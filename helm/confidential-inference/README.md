@@ -182,10 +182,10 @@ limits the address.
 The router reads its service account token and the cluster CA from one
 projected volume below `/mnt/c8s-data/kubernetes`, and checks the API server
 certificate for `router.discovery.apiServer.serverName`
-(`kubernetes.default.svc`). The `images/sglang-router` router and the pinned
-confidential-sglang router take the API server and these two files from their
-environment, without a kubeconfig (`images/sglang-router/README.md`). The
-engine image's router, used when no router image is set, reads the kubeconfig
+(`kubernetes.default.svc`). The pinned confidential-sglang router takes the
+API server and these two files from its environment, without a kubeconfig
+(confidential-sglang `confidential/router/README.md`). The engine image's
+router, used when no router image is set, reads the kubeconfig
 that `files/router-kubeconfig.py` writes to a private `/tmp` directory before
 it starts the router. The Role `sglang-router-pods` lets it get, list and
 watch pods in its namespace only.
@@ -281,9 +281,10 @@ a worker serve other bytes.
 
 ## Worker image
 
-Every worker runs the one engine image, `images.sglangConfidential`
-(`images/sglang-confidential`, plain upstream SGLang). The image holds no
-model. The values choose the model, its parsers and its source. A model is a
+Every worker runs the confidential-sglang engine image,
+`images.confidentialSglangEngine` (`docs/confidential-sglang-images.md`), in
+both modes: `inference.mode=simulator` runs its CPU simulator. The router runs
+`images.confidentialSglangRouter`. The image holds no model. The values choose the model, its parsers and its source. A model is a
 recipe in values only, for example:
 
 - `tests/fixtures/deployments/production-values.yaml`: DeepSeek-V4.1 on a C8s
@@ -448,7 +449,7 @@ compile listener (confidential-sglang `python/sglang/srt/utils/triton_load_watch
 and `pair_progress.compile_event`): one event per Triton compile that is not
 a cache hit, forwarded by sglang-pair once that worker is ready. It is not a
 scan of the cache directory against a baseline (the CompileWatcher of
-`images/sglang-confidential/wait_for_model.py` is the worker layout's; the
+confidential-sglang `confidential/helpers/wait_for_model.py` is the worker layout's; the
 pair does not forward the gate's `jit_compile`). So:
 
 - a seeded kernel is a cache hit: it is part of the pinned startup state and

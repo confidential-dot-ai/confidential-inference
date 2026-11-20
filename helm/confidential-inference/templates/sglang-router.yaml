@@ -264,7 +264,7 @@ spec:
             # Environment, so the exact allowlist pins the routes.
             - name: CI_ROUTER_MODEL_ROUTES
               value: {{ include "confidential-inference.routerRoutes" . | quote }}
-            # The images/sglang-router router builds its API client from these alone.
+            # The confidential-sglang router builds its API client from these alone.
             - name: CI_ROUTER_KUBE_API_SERVER
               value: {{ printf "https://kubernetes-api:%d" (int $api.port) | quote }}
             - name: CI_ROUTER_KUBE_TLS_SERVER_NAME

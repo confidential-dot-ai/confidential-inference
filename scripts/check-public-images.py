@@ -32,11 +32,6 @@ ACCEPT = ", ".join((
     "application/vnd.docker.distribution.manifest.v2+json",
 ))
 TIMEOUT = 60
-# Legacy in-repo sglang-router image replaced by confidential-sglang/router
-# and scheduled for removal in #342; skip its public-pull check until removed.
-SKIPPED_REPOSITORIES = frozenset({
-    "ghcr.io/confidential-dot-ai/confidential-inference/sglang-router",
-})
 
 Open = Callable[[urllib.request.Request], Any]
 
@@ -54,12 +49,7 @@ def references(document: Any) -> list[str]:
             for member in value:
                 yield from strings(member)
 
-    found = set()
-    for value in strings(document):
-        match = REFERENCE.match(value)
-        if match and match.group(1) not in SKIPPED_REPOSITORIES:
-            found.add(value)
-    return sorted(found)
+    return sorted({value for value in strings(document) if REFERENCE.match(value)})
 
 
 def manifest_url(reference: str) -> str:

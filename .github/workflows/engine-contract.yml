@@ -16,6 +16,7 @@ on:
   pull_request:
     paths:
       - tests/images/engine-contract/**
+      - helm/confidential-inference/templates/inference-workers.yaml
       - release/spec.yaml
       - release/inputs/confidential-sglang/**
       - .github/workflows/engine-contract.yml
@@ -84,6 +85,14 @@ jobs:
         env:
           ENGINE_IMAGE: ${{ steps.image.outputs.image }}
         run: docker pull --quiet "$ENGINE_IMAGE"
+
+      # The simulator test renders the chart's worker command. Installed after
+      # free disk space, which removes /opt/hostedtoolcache.
+      - name: install helm
+        if: steps.image.outputs.image != ''
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.14.4
 
       - name: test the contract
         env:
