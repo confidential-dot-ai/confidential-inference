@@ -367,8 +367,36 @@
                     }
                   },
                   "thinking": {
-                    "type": "object",
-                    "description": "Thinking control: `{type: 'enabled', budget_tokens: >=1024}`, `{type: 'adaptive'}`, or `{type: 'disabled'}`."
+                    "description": "Anthropic Messages thinking control, translated to `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking`. Mirrors Anthropic's vocabulary (use `{type: 'disabled'}` to turn thinking off, and `output_config.effort` for effort). Other shapes return 400 `invalid_messages_thinking`.",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": ["type", "budget_tokens"],
+                        "properties": {
+                          "type": {"type": "string", "const": "enabled"},
+                          "budget_tokens": {"type": "integer", "minimum": 1024},
+                          "display": {"type": "string", "enum": ["summarized", "omitted"]}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                          "type": {"type": "string", "const": "adaptive"},
+                          "display": {"type": "string", "enum": ["summarized", "omitted"]}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                          "type": {"type": "string", "const": "disabled"}
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
                   },
                   "output_config": {
                     "type": "object",
@@ -502,7 +530,7 @@
         "operationId": "createResponse",
         "tags": ["inference"],
         "summary": "Create an OpenAI-compatible response (stateless Responses API)",
-        "description": "This route accepts a stateless OpenAI Responses API request and translates it at the gateway boundary to `/v1/chat/completions` on the inference router and GPU workers, then formats the response (JSON or Responses SSE events) back into the Responses API schema. Authentication, the body limit, the body-read timeout, the per-key and global admission limits, model authorization, model-name rewriting, audit records, metrics, and usage accounting are the same as for `/v1/chat/completions`. The gateway keeps no response state: it rejects a request with a non-null `previous_response_id` or `conversation`, or with `store` or `background` set to a value other than `false` or `null` (400, `stateful_responses_not_supported`). Send the full `input` with each request. Text, image (`input_image`), reasoning history, function tools, `text.format`, and `reasoning` (`effort`: `none`..`max`, `summary`) are supported. The gateway does not serve `GET /v1/responses/{response_id}`, `POST /v1/responses/{response_id}/cancel`, `DELETE /v1/responses/{response_id}`, or `GET /v1/responses/{response_id}/input_items`. Set `stream: true` for a `text/event-stream` response. Usage uses `input_tokens` and `output_tokens` (including `output_tokens_details.reasoning_tokens`); in a stream, the usage is in the `response` of the terminal `response.completed` or `response.incomplete` event.",
+        "description": "This route accepts a stateless OpenAI Responses API request and translates it at the gateway boundary to `/v1/chat/completions` on the inference router and GPU workers, then formats the response (JSON or Responses SSE events) back into the Responses API schema. Authentication, the body limit, the body-read timeout, the per-key and global admission limits, model authorization, model-name rewriting, audit records, metrics, and usage accounting are the same as for `/v1/chat/completions`. The gateway keeps no response state: it rejects a request with a non-null `previous_response_id` or `conversation`, or with `store` or `background` set to a value other than `false` or `null` (400, `stateful_responses_not_supported`). Send the full `input` with each request. Supported `input` item types are `message` (`input_text`, `output_text`, `text`, `refusal`, `input_image`), `reasoning`, `function_call`, and `function_call_output` (other item types return 400 `unsupported_responses_input`, and unsupported content parts return 400 `unsupported_responses_content`). Supported `tools` type is `function` (other tool types return 400 `unsupported_responses_tool`). `text.format` (`text`, `json_object`, `json_schema`) and `reasoning` (`effort`: `none`..`max`, `summary`: `auto` | `concise` | `detailed`) are supported; `include: ['message.output_text.logprobs']` is normalized to `logprobs: true` before `unsupportedParameters` checks run. Translated `input_image` parts count against the router's image limits. The gateway does not serve `GET /v1/responses/{response_id}`, `POST /v1/responses/{response_id}/cancel`, `DELETE /v1/responses/{response_id}`, or `GET /v1/responses/{response_id}/input_items`. Set `stream: true` for a `text/event-stream` response. Usage uses `input_tokens` and `output_tokens` (including `output_tokens_details.reasoning_tokens`); in a stream, the usage is in the `response` of the terminal `response.completed` or `response.incomplete` event.",
         "security": [{"bearerAuth": []}],
         "parameters": [{"$ref": "#/components/parameters/RoutingKey"}],
         "requestBody": {

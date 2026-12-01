@@ -168,23 +168,21 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
     let Some(object) = payload.as_object_mut() else {
         return Ok(false);
     };
-    let has_reasoning = object.contains_key("reasoning");
-    let has_thinking = object.contains_key("thinking");
+    let has_reasoning = object.get("reasoning").is_some_and(|v| !v.is_null());
+    let has_thinking = object.get("thinking").is_some_and(|v| !v.is_null());
     let has_effort = object.get("reasoning_effort").is_some_and(|v| !v.is_null());
     if !has_reasoning && !has_thinking && !has_effort {
         return Ok(false);
     }
 
     let mut effort: Option<ParsedEffort> = None;
-    let mut thinking: Option<bool> = None;
+    let mut explicit_thinking: Option<bool> = None;
 
     if let Some(raw_effort) = object.get("reasoning_effort").filter(|v| !v.is_null()) {
         effort = Some(parse_chat_effort(raw_effort)?);
     }
 
-    if let Some(r) = object.remove("reasoning")
-        && !r.is_null()
-    {
+    if has_reasoning && let Some(r) = object.remove("reasoning") {
         let r_obj = r.as_object().ok_or("invalid_reasoning_parameter")?;
         if let Some(raw_e) = r_obj
             .get("effort")
@@ -198,41 +196,29 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
             .or_else(|| r_obj.get("enable"))
             .filter(|v| !v.is_null())
         {
-            let b = enabled.as_bool().ok_or("invalid_reasoning_parameter")?;
-            if b {
-                thinking = Some(true);
-            } else if thinking.is_none() {
-                thinking = Some(false);
-            }
+            explicit_thinking = Some(enabled.as_bool().ok_or("invalid_reasoning_parameter")?);
         }
     }
 
-    let mut thinking_type: Option<&str> = None;
-    if let Some(t) = object.remove("thinking")
-        && !t.is_null()
-    {
+    if has_thinking && let Some(t) = object.remove("thinking") {
         let t_obj = t.as_object().ok_or("invalid_reasoning_parameter")?;
         if let Some(raw_e) = t_obj.get("effort").filter(|v| !v.is_null()) {
             effort = Some(parse_chat_effort(raw_e)?);
         }
         if let Some(kind) = t_obj.get("type").filter(|v| !v.is_null()) {
-            thinking_type = Some(match kind.as_str() {
-                Some("enabled") => "enabled",
-                Some("disabled") => "disabled",
-                Some("adaptive") => "adaptive",
+            explicit_thinking = Some(match kind.as_str() {
+                Some("enabled" | "adaptive") => true,
+                Some("disabled") => false,
                 _ => return Err("invalid_reasoning_parameter"),
             });
-        } else {
-            thinking_type = Some("enabled");
+        } else if explicit_thinking.is_none() {
+            explicit_thinking = Some(true);
         }
     }
 
-    if let Some(ref e) = effort {
-        thinking = Some(!e.is_none());
-    }
-    if let Some(kind) = thinking_type {
-        thinking = Some(kind != "disabled");
-    }
+    // Explicit opt-in/opt-out (`thinking.type` or `reasoning.enabled`) wins
+    // over the effort-derived default.
+    let thinking = explicit_thinking.or_else(|| effort.as_ref().map(|e| !e.is_none()));
 
     // Write canonical `reasoning_effort` (string tier at top level; numeric
     // budget inside `chat_template_kwargs` so the router never rejects it).
@@ -271,7 +257,6 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
 /// value: anything but absent, `null`, or one of its `allowed` values. A body
 /// that is not a JSON object passes; the upstream rejects it.
 pub(crate) fn unsupported_parameter<'a>(
-    _api: Api,
     payload: &Value,
     parameters: &'a [UnsupportedParameter],
 ) -> Option<&'a str> {
@@ -401,6 +386,37 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], 30);
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
+
+        // Explicit opt-out wins over effort.
+        let mut body = json!({
+            "model": "public",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": {"effort": "low", "enabled": false}
+        });
+        assert!(normalize_chat_request(&mut body).unwrap());
+        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        let mut body = json!({
+            "model": "public",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "thinking": {"type": "disabled"}
+        });
+        assert!(normalize_chat_request(&mut body).unwrap());
+        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        // Null reasoning key is left untouched when normalizing reasoning_effort.
+        let mut body = json!({
+            "model": "public",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning": null,
+            "reasoning_effort": "high"
+        });
+        assert!(normalize_chat_request(&mut body).unwrap());
+        assert_eq!(body.get("reasoning"), Some(&Value::Null));
+        assert_eq!(body["reasoning_effort"], "high");
 
         // Boolean reasoning_effort is rejected.
         let mut bad = json!({

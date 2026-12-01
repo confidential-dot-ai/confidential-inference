@@ -421,13 +421,11 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
         "temperature",
         "top_p",
         "top_k",
-        "stop",
         "parallel_tool_calls",
         "presence_penalty",
         "frequency_penalty",
         "seed",
         "user",
-        "n",
         "min_p",
         "logprobs",
         "top_logprobs",
@@ -436,6 +434,22 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             result[key] = value.clone();
         }
     }
+    if let Some(stop) = object.get("stop").filter(|v| !v.is_null()) {
+        if let Some(s) = stop.as_str() {
+            result["stop"] = json!([s]);
+        } else if stop
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(Value::is_string))
+        {
+            result["stop"] = stop.clone();
+        } else {
+            return Err(ResponsesError::Invalid("invalid_responses_stop"));
+        }
+    }
+    // `include: ["message.output_text.logprobs"]` asks for output logprobs on
+    // Responses. Normalize it to `logprobs: true` here so the shared
+    // `unsupported_parameter` check enforces the recipe's logprobs policy on
+    // the translated Chat Completions body.
     if let Some(include) = object.get("include").filter(|v| !v.is_null()) {
         let items = include
             .as_array()

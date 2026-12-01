@@ -235,4 +235,35 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn reasoning_only_deltas_record_ttft_and_reasoning_tokens() {
+        let metrics = GatewayMetrics::new("test");
+        let mut facts = ResponseMetrics::new();
+        let mut response = ModelResponse::new("public".into(), true);
+        let input = concat!(
+            "data: {\"model\":\"backend\",\"choices\":[{\"delta\":{\"reasoning_content\":\"step 1\"}}]}\n\n",
+            "data: {\"model\":\"backend\",\"choices\":[{\"delta\":{\"reasoning_content\":\" step 2\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"model\":\"backend\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"completion_tokens_details\":{\"reasoning_tokens\":4}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let started = Instant::now();
+        let mut observe =
+            |v: &Value, usage| facts.observe(v, usage, &metrics, "public", "key", started);
+        response
+            .push_observed(input.as_bytes(), &mut observe)
+            .unwrap();
+        response.finish_observed(&mut observe).unwrap();
+        facts.finish(&metrics, "public", "key");
+        assert_eq!(response.observation().reasoning, Some(4));
+        let text = metrics.render_prometheus();
+        assert_eq!(
+            sample(
+                &text,
+                "gen_ai_server_time_to_first_token_count{",
+                "key_id=\"key\""
+            ),
+            1
+        );
+    }
 }
