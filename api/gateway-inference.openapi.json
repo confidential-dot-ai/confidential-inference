@@ -252,7 +252,7 @@
           "inference"
         ],
         "summary": "Create an Anthropic-compatible message",
-        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request. Text, image blocks, custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Set stream to true for Messages SSE events. The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Thinking controls, server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. Version and beta headers do not enable provider-specific features.",
+        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request. Text, image blocks, thinking blocks, thinking controls, output_config.effort, custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Set stream to true for Messages SSE events. The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. Version and beta headers do not enable provider-specific features.",
         "security": [
           {
             "bearerAuth": []
@@ -365,6 +365,20 @@
                     "items": {
                       "type": "string"
                     }
+                  },
+                  "thinking": {
+                    "type": "object",
+                    "description": "Thinking control: `{type: 'enabled', budget_tokens: >=1024}`, `{type: 'adaptive'}`, or `{type: 'disabled'}`."
+                  },
+                  "output_config": {
+                    "type": "object",
+                    "properties": {
+                      "effort": {
+                        "type": "string",
+                        "enum": ["minimal", "low", "medium", "high", "xhigh", "max"]
+                      }
+                    },
+                    "additionalProperties": false
                   },
                   "metadata": {
                     "type": "object"
@@ -891,6 +905,19 @@
           "instructions": {"type": "string"},
           "stream": {"type": "boolean", "default": false},
           "max_output_tokens": {"type": "integer"},
+          "reasoning": {
+            "type": "object",
+            "properties": {
+              "effort": {
+                "type": "string",
+                "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+              },
+              "summary": {
+                "type": "string",
+                "enum": ["auto", "concise", "detailed"]
+              }
+            }
+          },
           "tools": {"type": "array"},
           "store": {"type": ["boolean", "null"], "enum": [false, null], "description": "Only `false` or `null`. The gateway forwards `false`."},
           "background": {"type": ["boolean", "null"], "enum": [false, null], "description": "Only `false` or `null`."},

@@ -341,11 +341,18 @@ async fn authentication_model_and_body_limits_apply() {
 async fn unsupported_features_and_worker_errors_are_safe() {
     let g = gateway().await;
     let mut body = payload();
-    body["thinking"] = json!({"type":"enabled","budget_tokens":32});
+    body["service_tier"] = json!("auto");
     let (status, _, bytes) = send(&g, &body, &[("x-api-key", "accepted")]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let response: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(response["error"]["message"], "unsupported_messages_field");
+    assert!(g.received.lock().unwrap().is_empty());
+    body = payload();
+    body["thinking"] = json!({"type":"enabled","budget_tokens":32});
+    let (status, _, bytes) = send(&g, &body, &[("x-api-key", "accepted")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["error"]["message"], "invalid_messages_thinking");
     assert!(g.received.lock().unwrap().is_empty());
     body = payload();
     body["system"] = json!("worker-error");
@@ -356,6 +363,23 @@ async fn unsupported_features_and_worker_errors_are_safe() {
             .unwrap()
             .contains("private-worker-input")
     );
+}
+
+#[tokio::test]
+async fn thinking_and_effort_forward_to_chat_completions() {
+    let g = gateway().await;
+    let mut body = payload();
+    body["thinking"] = json!({"type":"enabled","budget_tokens":1024});
+    body["output_config"] = json!({"effort":"low"});
+    let (status, _, _) = send(&g, &body, &[("x-api-key", "accepted")]).await;
+    assert_eq!(status, StatusCode::OK);
+    let received = g.received.lock().unwrap();
+    let forwarded = &received[0].1;
+    assert_eq!(
+        forwarded["chat_template_kwargs"],
+        json!({"thinking":true,"enable_thinking":true})
+    );
+    assert_eq!(forwarded["reasoning_effort"], json!("low"));
 }
 #[tokio::test]
 async fn tool_result_round_trip_and_images_use_chat_fields() {
