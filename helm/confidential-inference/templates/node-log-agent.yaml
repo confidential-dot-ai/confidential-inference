@@ -96,7 +96,10 @@ processors:
     log_statements:
       - {{ printf "set(%s, \"gateway\") where %s and %s == \"gateway\"" $src $inNs $container | toJson }}
       - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"sglang-router\"" $src $inNs $container | toJson }}
-      - {{ printf "set(%s, \"inference-worker\") where %s and %s == \"sglang\" and IsMatch(%s, \"^inference-worker-[0-9]+-0$\")" $src $inNs $container $pod | toJson }}
+      # A replica's PD router (inference.layout pair) runs the same router launcher: its reviewed events.
+      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"pd-router\" and IsMatch(%s, \"^pd-router-[0-9]+-\")" $src $inNs $container $pod | toJson }}
+      - {{ printf "set(%s, \"inference-worker\") where %s and %s == \"sglang\" and IsMatch(%s, \"^inference-worker-[0-9]+$\")" $src $inNs $container $pod | toJson }}
+      - {{ printf "set(%s, \"inference-pair\") where %s and %s == \"sglang-pair\" and IsMatch(%s, \"^inference-pair-[0-9]+$\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"telemetry-collector\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^telemetry-collector-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"node-log-agent\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^node-log-agent-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"c8s\") where %s or (%s and (%s))" $src (join " or " $c8sNs) $inNs (join " or " $c8sCtr) | toJson }}
@@ -117,9 +120,9 @@ processors:
       # Text sources: the message, with tokens, addresses and user agents
       # replaced, cut to 256 characters.
       - {{ printf "set(%s, %s[\"msg\"]) where %s and IsString(%s[\"msg\"])" $msg $r $isText $r | toJson }}
-      - {{ printf "replace_pattern(%s, \"^\\\"(.*)\\\"$\", \"$$1\")" $msg | toJson }}
+      - {{ printf "replace_pattern(%s, \"^\\\"(.*)\\\"$\", \"$1\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, \"(?i)bearer\\\\s+[A-Za-z0-9._~+/=-]+\", \"Bearer [REDACTED]\")" $msg | toJson }}
-      - {{ printf "replace_pattern(%s, \"(?i)(authorization|user-agent|x-api-key)[\\\"']?\\\\s*[:=]\\\\s*.*\", \"$$1=[REDACTED]\")" $msg | toJson }}
+      - {{ printf "replace_pattern(%s, \"(?i)(authorization|user-agent|x-api-key)[\\\"']?\\\\s*[:=]\\\\s*.*\", \"$1=[REDACTED]\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, \"\\\\b([0-9]{1,3}\\\\.){3}[0-9]{1,3}\\\\b\", \"[ip]\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, \"(?i)\\\\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,7}\\\\b\", \"[ip]\")" $msg | toJson }}
       - {{ printf "set(%s, Substring(%s, 0, 256)) where %s != nil and Len(%s) > 256" $msg $msg $msg $msg | toJson }}
