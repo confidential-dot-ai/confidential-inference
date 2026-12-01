@@ -31,8 +31,10 @@ variable `exact`. A container that sets its own HOSTNAME has that value.
 `c8s allowlist derive` from the pinned c8s release builds each entry, so c8s
 itself decides which containers it injects and drops. The c8s core entries
 mirror the seed the Trust Authority serves byte for byte: one pinned entry per component
-shape and the router pod. scripts/bump-c8s.py renders the seed with the CLI
-of the pinned c8s commit and records it in release/inputs/c8s-seeds/. The
+shape and the router pod. The seed is the allowlist-seed-tdx.json asset of the
+pinned C8s release. The generator downloads it and takes it only when cosign
+verifies the release statement and the asset has the SHA-256 that the
+statement names (scripts/c8s_release.py). The
 pinned Go tool in tools/c8s-allowlist-canonical writes the canonical bytes,
 and `c8s allowlist lint --strict` must pass.
 
@@ -660,21 +662,35 @@ def entry_containers(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return (entry.get("initContainers") or []) + (entry.get("containers") or [])
 
 
-def seed_record(c8s: dict[str, Any]) -> dict[str, Any]:
-    """The record of the pinned commit in release/inputs/c8s-seeds/, which
-    scripts/bump-c8s.py renders with the CLI of that commit."""
-    path = ROOT / "release/inputs/c8s-seeds" / (c8s["sourceCommit"] + ".json")
-    if not path.exists():
-        raise GenerationError(f"no C8s seed record for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
-    record = read_json(path)
-    if record.get("sourceCommit") != c8s["sourceCommit"] or record.get("coreImages") != c8s["coreImages"]:
-        raise GenerationError("the C8s node seed inputs differ from the release pins")
-    return record
+# The signed C8s release of each pin, by (release, source commit): its verified
+# statement and its allowlist seed. One render reads them more than once.
+SIGNED_RELEASES: dict[tuple[str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+
+
+def signed_c8s_release(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The statement of the pinned C8s release and its allowlist seed.
+
+    cosign must verify the statement against the C8s release workflow, the
+    statement must name the pinned release and source commit, and the seed
+    asset must have the SHA-256 that the statement names. A pin without a
+    signed release, for example a dev build, has no seed.
+    """
+    key = (c8s["release"], c8s["sourceCommit"])
+    if key not in SIGNED_RELEASES:
+        with tempfile.TemporaryDirectory(prefix="c8s-release-") as directory:
+            try:
+                signed, path = c8s_releases.signed_allowlist_seed(
+                    c8s["release"], c8s["sourceCommit"], Path(directory), allow_beta="-beta." in c8s["release"])
+            except (c8s_releases.ReleaseError, ValueError) as error:
+                raise GenerationError(f"no signed C8s allowlist seed for {c8s['release']}: {error}") from error
+            SIGNED_RELEASES[key] = (signed, read_json(path))
+    signed, seed = SIGNED_RELEASES[key]
+    return copy.deepcopy(signed), copy.deepcopy(seed)
 
 
 def core_seed(c8s: dict[str, Any]) -> dict[str, Any]:
-    """The seed entries the release allowlist must mirror."""
-    seed = seed_record(c8s).get("allowlist", {})
+    """The seed entries the release allowlist must mirror: the signed seed asset of the pinned C8s release."""
+    _signed, seed = signed_c8s_release(c8s)
     if seed.get("schema") != "c8s.allowlist/v1" or not isinstance(seed.get("workloads"), dict):
         raise GenerationError("the C8s node seed has no valid allowlist")
     return seed["workloads"]
@@ -706,18 +722,21 @@ def components_section(c8s: dict[str, Any]) -> dict[str, Any]:
 
 def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
     """The pinned release's component set: its version, and the name and SHA-256 of the C8s release asset."""
-    return {"version": component_set_version(c8s), "asset": f"component-set-{seed_record(c8s)['hardwarePlatform']}.json",
+    return {"version": component_set_version(c8s), "asset": f"component-set-{c8s_releases.PLATFORM}.json",
             "sha256": "sha256:" + hashlib.sha256(component_set_file(c8s)).hexdigest()}
 
 
-def render_node_image(executable: Path, inputs: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
-    """Render the C8s seed and the component set file with the inputs of a seed record (`c8s node-image render`).
+def render_component_set(executable: Path, inputs: dict[str, Any]) -> bytes:
+    """Render the component set file with `c8s node-image render`.
 
-    The CLI runs Helm, which must be the version the record names.
+    `inputs` names the hardware platform, the kubelet and Helm versions of the
+    worker image build, and the core images. The CLI runs Helm, which must be
+    the version that `inputs` names.
     """
     found = run(["helm", "version", "--template", "{{.Version}}"]).decode().strip()
     if found != inputs["helmVersion"]:
-        raise GenerationError(f"the C8s seed renders with Helm {inputs['helmVersion']}; put it first on PATH, not {found}")
+        raise GenerationError(f"the C8s component set renders with Helm {inputs['helmVersion']}; "
+                              f"put it first on PATH, not {found}")
     images = {split_image(image)[0].rsplit("/", 1)[-1]: split_image(image) for image in inputs["coreImages"]}
     if not {"c8s-operator", "armtls-mesh", "volumed"} <= set(images):
         raise GenerationError("the C8s node image render needs the c8s-operator, armtls-mesh and volumed images")
@@ -729,29 +748,28 @@ def render_node_image(executable: Path, inputs: dict[str, Any]) -> tuple[dict[st
              "--armtls-mesh-image-digest", images["armtls-mesh"][1],
              "--volumed-image-repository", images["volumed"][0], "--volumed-image-digest", images["volumed"][1],
              "--output-dir", directory])
-        return read_json(Path(directory) / "allowlist-seed.json"), (Path(directory) / "component-set.json").read_bytes()
+        return (Path(directory) / "component-set.json").read_bytes()
 
 
-def verify_node_image_render(executable: Path, tool: Path | None, c8s: dict[str, Any]) -> None:
-    """Require the seed record and the component set file of the pinned commit to be the render of the pinned CLI."""
-    record = read_json(ROOT / "release/inputs/c8s-seeds" / (c8s["sourceCommit"] + ".json"))
-    missing = [key for key in ("hardwarePlatform", "kubeVersion", "helmVersion", "coreImages", "allowlist")
-               if key not in record]
-    if missing:
-        raise GenerationError(f"the C8s seed record names no {', '.join(missing)}, so it cannot be rendered again")
-    seed, rendered_component_set = render_node_image(executable, record)
-    if json.loads(canonicalize(seed, tool)) != record["allowlist"]:
-        raise GenerationError("the C8s seed record differs from the render of the pinned c8s CLI")
-    if rendered_component_set != component_set_file(c8s):
-        raise GenerationError("the C8s component set file differs from the render of the pinned c8s CLI")
+def verify_component_set(c8s: dict[str, Any]) -> None:
+    """Require the component set file of the pinned commit to have the SHA-256 that the signed statement
+    of the pinned C8s release names."""
+    signed, _seed = signed_c8s_release(c8s)
+    try:
+        expected = c8s_releases.signed_component_set_sha256(signed, c8s_releases.PLATFORM)
+    except c8s_releases.ReleaseError as error:
+        raise GenerationError(str(error)) from error
+    if hashlib.sha256(component_set_file(c8s)).hexdigest() != expected:
+        raise GenerationError(f"the C8s component set file is not the file that the signed c8s {c8s['release']} "
+                              "statement names")
 
 
 def core_entries(images: list[str], seed: dict[str, Any]) -> dict[str, Any]:
     """Mirror the chart's seed: every entry as rendered, nothing else.
 
-    The recorded seed is in canonical form, so the mirrored entries are
-    the canonical allowlist's entries byte for byte and the manifest contract
-    can require equality.
+    The seed asset of the C8s release is in canonical form, so the mirrored
+    entries are the canonical allowlist's entries byte for byte and the
+    manifest contract can require equality.
 
     The seed pins each component shape's command exactly: at the image
     entrypoint, at a command that extends it (`/c8s get-cert`), or at a

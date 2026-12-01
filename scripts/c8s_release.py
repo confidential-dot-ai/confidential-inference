@@ -40,6 +40,9 @@ C8S_BUNDLE = "release-statement.sigstore.json"
 C8S_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHART = re.compile(r"ghcr\.io/confidential-dot-ai/charts/c8s-cloud@sha256:[0-9a-f]{64}")
+# The CPU TEE of the worker node image: the platform of the allowlist seed and
+# the component set that the framework release takes from the C8s release.
+PLATFORM = "tdx"
 
 
 class ReleaseError(RuntimeError):
@@ -155,14 +158,57 @@ def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.Co
     return signed
 
 
+def signed_entry(signed: dict[str, Any], field: str, platform: str, asset: str, what: str) -> dict[str, str]:
+    """The {asset, sha256} entry that a signed statement gives `platform` under `field`."""
+    entries = signed.get(field)
+    entry = entries.get(platform) if isinstance(entries, dict) else None
+    if (not isinstance(entry, dict) or entry.get("asset") != asset
+            or SHA256.fullmatch(str(entry.get("sha256"))) is None):
+        raise ReleaseError(f"the signed c8s {signed['tag']} statement names no {what} for {platform}")
+    return entry
+
+
 def signed_component_set_sha256(signed: dict[str, Any], platform: str) -> str:
     """The SHA-256, in hex, that a signed statement gives the component set file of the CPU TEE."""
-    sets = signed.get("componentSets")
-    entry = sets.get(platform) if isinstance(sets, dict) else None
-    if (not isinstance(entry, dict) or entry.get("asset") != f"component-set-{platform}.json"
-            or SHA256.fullmatch(str(entry.get("sha256"))) is None):
-        raise ReleaseError(f"the signed c8s {signed['tag']} statement names no component set for {platform}")
-    return entry["sha256"]
+    return signed_entry(signed, "componentSets", platform, f"component-set-{platform}.json", "component set")["sha256"]
+
+
+def download_signed_asset(tag: str, entry: dict[str, str], directory: Path,
+                          run: Callable[..., subprocess.CompletedProcess[str]]) -> Path:
+    """Download the release asset of a signed statement entry into `directory`. Return its path
+    only when its SHA-256 equals the one the statement names."""
+    fetched = run(["gh", "release", "download", tag, "--repo", C8S_REPOSITORY, "--dir", str(directory),
+                   "--pattern", entry["asset"]], text=True, capture_output=True, check=False)
+    if fetched.returncode:
+        raise ReleaseError(f"cannot download the c8s {tag} asset {entry['asset']}: {fetched.stderr.strip()}")
+    path = directory / entry["asset"]
+    try:
+        actual = file_sha256(path)
+    except OSError as error:
+        raise ReleaseError(f"cannot read the c8s {tag} asset {entry['asset']}: {error}") from error
+    if actual != entry["sha256"]:
+        raise ReleaseError(f"the c8s {tag} asset {entry['asset']} does not match the SHA-256 of the signed statement")
+    return path
+
+
+def signed_allowlist_seed(tag: str, commit: str, directory: Path,
+                          run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+                          cosign: str | None = None, allow_beta: bool = False,
+                          platform: str = PLATFORM) -> tuple[dict[str, Any], Path]:
+    """Download the allowlist seed of the c8s tag for the CPU TEE into `directory`.
+
+    cosign verifies the release statement against the release workflow
+    identity (signed_statement), and the statement must name the C8s
+    repository, the tag and `commit`. From C8s #1070 it names the seed asset
+    of each CPU TEE (allowlist-seed-<platform>.json) with its SHA-256; the
+    downloaded asset must have that SHA-256. Return the statement and the
+    path of the asset.
+    """
+    signed = signed_statement(tag, directory, run, cosign, allow_beta)
+    if signed["commit"] != commit:
+        raise ReleaseError(f"the signed c8s {tag} statement does not name commit {commit}")
+    entry = signed_entry(signed, "allowlistSeeds", platform, f"allowlist-seed-{platform}.json", "allowlist seed")
+    return signed, download_signed_asset(tag, entry, directory, run)
 
 
 def host_platform() -> str:
@@ -196,18 +242,9 @@ def signed_cli(tag: str, commit: str, directory: Path,
     signed = signed_statement(tag, directory, run, cosign, allow_beta)
     if signed["commit"] != commit:
         raise ReleaseError(f"the signed c8s {tag} statement does not name commit {commit}")
-    entry = (signed.get("cli") or {}).get(target) if isinstance(signed.get("cli"), dict) else None
-    if (not isinstance(entry, dict) or entry.get("asset") != f"c8s-{target}"
-            or SHA256.fullmatch(str(entry.get("sha256"))) is None):
-        raise ReleaseError(f"the signed c8s {tag} statement names no c8s CLI for {target}")
+    entry = signed_entry(signed, "cli", target, f"c8s-{target}", "c8s CLI")
     if not download:
         return entry, None
-    fetched = run(["gh", "release", "download", tag, "--repo", C8S_REPOSITORY, "--dir", str(directory),
-                   "--pattern", entry["asset"]], text=True, capture_output=True, check=False)
-    if fetched.returncode:
-        raise ReleaseError(f"cannot download the c8s {tag} CLI {entry['asset']}: {fetched.stderr.strip()}")
-    binary = directory / entry["asset"]
-    if file_sha256(binary) != entry["sha256"]:
-        raise ReleaseError(f"the c8s {tag} CLI {entry['asset']} does not match the SHA-256 of the signed statement")
+    binary = download_signed_asset(tag, entry, directory, run)
     binary.chmod(0o755)
     return entry, binary
