@@ -72,7 +72,8 @@ executable.
 
 Releases after `v0.16.9` are framework releases: their `release-bundle.json`
 has the schema `confidential.ai/release-manifest/v2`. It names every image
-digest, the C8s core images, and the C8s node seed images, but no
+digest, the C8s core images, and the C8s node seed images (the images of
+the signed `allowlist-seed-tdx.json` asset of the pinned C8s release), but no
 allowlist: each deployment renders its own allowlist from the framework
 release and its environment. The release has no `allowlist.json` asset.
 

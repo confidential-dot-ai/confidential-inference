@@ -26,10 +26,12 @@ It refuses to render when:
 - the --environment or --deployment name is not lowercase letters, digits,
   and hyphens (at most 63 characters);
 - the chart renders an image that the framework release does not name;
-- the C8s seed record of the pinned commit (release/inputs/c8s-seeds/), its
-  seed or its component set, is not what `c8s node-image render` of the
-  --c8s CLI writes. The render runs the Helm version that the record names,
-  so put it first on PATH;
+- cosign does not verify the release statement of the pinned C8s release,
+  or the C8s core entries of the allowlist differ from its
+  `allowlist-seed-tdx.json` asset, or that asset or the component set file
+  of the pinned commit (release/inputs/c8s-component-sets/) does not have
+  the SHA-256 that the statement names. The render downloads the statement
+  and the seed with `gh` and verifies them with `cosign`;
 - the allowlist has a section other than the schema, the workloads, and the
   component set of the pinned C8s release, or a workload that has the name
   of a component set entry and differs from it;
@@ -406,8 +408,9 @@ def render(
             allowlist_bytes = ALLOWLIST_GENERATOR["generate"](
                 deployment, c8s, canonical_tool, overlay=overlay_path, image_env=configs, c8s=spec["c8s"],
             )
-            # The allowlist mirrors the seed record; it must be the render of the pinned CLI.
-            ALLOWLIST_GENERATOR["verify_node_image_render"](c8s, canonical_tool, spec["c8s"])
+            # The allowlist carries the component set file; it must be the file the C8s release signs.
+            ALLOWLIST_GENERATOR["verify_component_set"](spec["c8s"])
+            core_seed = ALLOWLIST_GENERATOR["core_seed"](spec["c8s"])
         except ALLOWLIST_GENERATOR["GenerationError"] as error:
             raise ManifestError(str(error)) from error
     allowlist = json.loads(allowlist_bytes)
@@ -417,7 +420,7 @@ def render(
         raise ManifestError(str(error)) from error
     require_shared_names_name_one_entry(allowlist)
     require_allowlist_contract(allowlist, policy, spec["c8s"]["coreImages"], documents, configs,
-                               feature, ALLOWLIST_GENERATOR["core_seed"](spec["c8s"]))
+                               feature, core_seed)
     require_workloads_name_rendered_images(allowlist, images)
     # The client check: every digest of the allowlist is named by the release.
     named = {image.rsplit("@", 1)[1] for image in
