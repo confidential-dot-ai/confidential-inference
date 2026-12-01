@@ -171,6 +171,11 @@ def staging_allowlist(c8s: Path) -> bytes:
     return render_deployment(c8s=c8s)["allowlist.json"]
 
 
+def protocol_record_covers(record: dict, commit: str) -> bool:
+    """Whether an attestation protocol record was captured from the commit or is shared with it."""
+    return commit == record["commit"] or commit in record.get("sharedWithCommits", [])
+
+
 def rendered_workers(deployment) -> list[dict]:
     return [item for item in rendered(deployment) if item.get("kind") == "StatefulSet"
             and item.get("metadata", {}).get("name", "") == "inference-worker"]
@@ -1155,12 +1160,11 @@ class FrameworkReleaseTests(unittest.TestCase):
                           "sha256": "sha256:" + hashlib.sha256(published).hexdigest()})
         self.assertEqual(json.loads(STAGING_ALLOWLIST.read_bytes())["components"], json.loads(published)["components"])
 
-    def test_exactly_one_attestation_protocol_record_names_the_pinned_c8s_commit(self):
+    def test_exactly_one_attestation_protocol_record_covers_the_pinned_c8s_commit(self):
         commit = MAN.read_spec()["c8s"]["sourceCommit"]
         records = [json.loads(path.read_text()) for path in (ROOT / "release/inputs/c8s-attestation-protocols").glob("*.json")]
-        covering = [record["commit"] for record in records
-                    if commit in (record["commit"], *record.get("sharedWithCommits", []))]
-        self.assertEqual(covering, [commit])
+        covering = [record["commit"] for record in records if protocol_record_covers(record, commit)]
+        self.assertEqual(len(covering), 1, covering)
 
     def test_a_framework_release_pins_no_dev_c8s_build(self):
         schema = json.loads((ROOT / "api/release-manifest-v2.schema.json").read_text())

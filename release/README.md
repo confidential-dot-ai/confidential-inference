@@ -158,7 +158,7 @@ exact beta workflow and source commit.
 
 It needs `crane`, Go, read access to the C8s Go module, and first on `PATH`
 the Helm version that the worker image build pins (`HELM_VERSION` in its
-`mkosi.sync`; v3.14.4 at C8s v0.120.5). `--c8s` gives a C8s CLI built from the
+`mkosi.sync`; v3.14.4 at C8s v0.121.1). `--c8s` gives a C8s CLI built from the
 tag; without it the script builds one. It changes the C8s pins in `spec.yaml`,
 the source lock, the seed record, the component set file, the node and Trust
 Authority manifests, the image config, and the allowlist test fixture, and
@@ -170,7 +170,7 @@ Do those steps by hand. Review the full diff before you commit.
 ## Move a deployment to C8s v0.99.29
 
 A release that pins C8s v0.99.29 or later runs only on workers of the
-pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.120.5.
+pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.121.1.
 From v0.99.38 each GPU worker runs the NVIDIA device plugin and
 dcgm-exporter as static pods (C8s #1700). The old cluster's Trust Authority state does
 not carry over: a new Trust Authority keeps its secrets in process memory, starts empty,
