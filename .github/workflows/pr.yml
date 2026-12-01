@@ -137,9 +137,9 @@ jobs:
           python3 -m pip install --user --break-system-packages --require-hashes \
             --requirement scripts/requirements-release-signing.txt
 
-      # The Helm version of the C8s worker image build, which renders the C8s
-      # seed (release/inputs/c8s-seeds/*.json helmVersion). The render and the
-      # release build require it, so the tests use it too.
+      # The release tests render the chart with `helm template`, and the chart
+      # test runs Helm too. This is the Helm version of the C8s worker image
+      # build, which the bump uses to render the C8s component set.
       - name: install helm
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
