@@ -1,11 +1,10 @@
 //! Metrics consume decoded values and the same bounded numeric observations
 //! as usage accounting. This module never reads or retains response bytes.
-use crate::{metrics::GatewayMetrics, model_response::Wire, usage::Observation};
+use crate::{metrics::GatewayMetrics, usage::Observation};
 use serde_json::Value;
 use std::time::Instant;
 
 pub(crate) struct ResponseMetrics {
-    wire: Wire,
     usage: Observation,
     first_output_at: Option<Instant>,
     last_output_at: Option<Instant>,
@@ -13,9 +12,8 @@ pub(crate) struct ResponseMetrics {
 }
 
 impl ResponseMetrics {
-    pub(crate) fn new(wire: Wire) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            wire,
             usage: Observation::default(),
             first_output_at: None,
             last_output_at: None,
@@ -33,20 +31,8 @@ impl ResponseMetrics {
     ) {
         // Counts are cumulative. Replace them and publish once on stream end.
         self.usage = usage;
-        let output = match self.wire {
-            Wire::Completions => {
-                record_finish_reasons(metrics, model, value);
-                has_output_delta(value)
-            }
-            Wire::Responses => {
-                let response = value.get("response").unwrap_or(value);
-                if let Some(reason) = responses_finish_reason(response) {
-                    metrics.record_finish_reason(model, reason);
-                }
-                has_responses_output_delta(value)
-            }
-        };
-        if output {
+        record_finish_reasons(metrics, model, value);
+        if has_output_delta(value) {
             let now = Instant::now();
             if let Some(previous) = self.last_output_at.replace(now) {
                 metrics.observe_time_per_output_token(
@@ -86,35 +72,6 @@ impl ResponseMetrics {
     }
 }
 
-fn responses_finish_reason(response: &Value) -> Option<&'static str> {
-    match response.get("status").and_then(Value::as_str)? {
-        "completed" => {
-            let calls_a_tool = response
-                .get("output")
-                .and_then(Value::as_array)
-                .is_some_and(|items| {
-                    items.iter().any(|item| {
-                        matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("function_call" | "custom_tool_call")
-                        )
-                    })
-                });
-            Some(if calls_a_tool { "tool_calls" } else { "stop" })
-        }
-        "incomplete" => match response
-            .get("incomplete_details")
-            .and_then(|details| details.get("reason"))
-            .and_then(Value::as_str)
-        {
-            Some("max_output_tokens") => Some("length"),
-            Some("content_filter") => Some("content_filter"),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 fn record_finish_reasons(metrics: &GatewayMetrics, model: &str, value: &Value) {
     let Some(choices) = value.get("choices").and_then(Value::as_array) else {
         return;
@@ -147,21 +104,6 @@ fn has_output_delta(value: &Value) -> bool {
         })
 }
 
-/// A Responses API text or reasoning delta with text in it.
-fn has_responses_output_delta(value: &Value) -> bool {
-    matches!(
-        value.get("type").and_then(Value::as_str),
-        Some(
-            "response.output_text.delta"
-                | "response.reasoning_text.delta"
-                | "response.reasoning_summary_text.delta"
-        )
-    ) && value
-        .get("delta")
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.is_empty())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -183,7 +125,7 @@ mod tests {
     #[test]
     fn shared_decode_preserves_split_utf8_and_counts_cumulative_usage_once() {
         let metrics = GatewayMetrics::new("test");
-        let mut facts = ResponseMetrics::new(Wire::Completions);
+        let mut facts = ResponseMetrics::new();
         let mut response = ModelResponse::new("public".into(), true);
         let input = concat!(
             "data: {\"model\":\"backend\",\"choices\":[{\"delta\":{\"content\":\"日\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\r\n\r\n",
@@ -245,7 +187,7 @@ mod tests {
             ("wrong", json!({"prompt_tokens":10,"completion_tokens":2})),
         ] {
             let metrics = GatewayMetrics::new("test");
-            let mut facts = ResponseMetrics::new(Wire::Completions);
+            let mut facts = ResponseMetrics::new();
             let mut response =
                 ModelResponse::new("public".into(), false).expected_model(Some("approved".into()));
             let body = json!({"model":model,"choices":[],"usage":usage}).to_string();
@@ -267,7 +209,7 @@ mod tests {
     #[test]
     fn large_json_responses_keep_their_numeric_metrics() {
         let metrics = GatewayMetrics::new("test");
-        let mut facts = ResponseMetrics::new(Wire::Completions);
+        let mut facts = ResponseMetrics::new();
         let mut response = ModelResponse::new("public".into(), false);
         let body = json!({"model":"backend","choices":[{"message":{"content":"x".repeat(1_100_000)},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":null}}).to_string();
         for chunk in body.as_bytes().chunks(4096) {
