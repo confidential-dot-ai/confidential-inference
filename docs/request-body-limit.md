@@ -187,3 +187,12 @@ streaming request, and all of a non-streaming request, must come within
    bodies above 1 MiB.
 5. Test with a body just below each limit and a body just above it. Expect
    200 and 413.
+
+## Non-streaming response buffering on translated routes
+
+`bodyMemoryBytes` budgets request bodies only. On translated routes
+(`/v1/responses` and `/v1/messages`), a non-streaming upstream Chat Completions
+JSON response is buffered up to `MAXIMUM_PENDING_BYTES` (16 MiB) while the
+gateway translates reasoning, text, and tool items into the client wire format.
+Streaming requests translate chunk-by-chunk and do not buffer the whole
+response.

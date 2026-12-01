@@ -458,7 +458,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             result["logprobs"] = Value::Bool(true);
         }
     }
-    if let Some(reasoning) = object.get("reasoning")
+    if let Some(reasoning) = object.get("reasoning").filter(|v| !v.is_null())
         && let Some((effort, thinking)) = parse_reasoning(reasoning)?
     {
         result["reasoning_effort"] = json!(effort);
@@ -1244,6 +1244,11 @@ mod tests {
             assert_eq!(chat["reasoning_effort"], tier);
             assert_eq!(chat["chat_template_kwargs"]["thinking"], expected_thinking);
         }
+        // Null reasoning is ignored without setting reasoning_effort.
+        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": null})).unwrap();
+        assert!(chat.get("reasoning_effort").is_none());
+        assert!(chat.get("chat_template_kwargs").is_none());
+
         // Empty reasoning object defaults effort to medium.
         let chat = request(&json!({"model": "public", "input": "hi", "reasoning": {}})).unwrap();
         assert_eq!(chat["reasoning_effort"], "medium");

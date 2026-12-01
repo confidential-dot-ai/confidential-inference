@@ -205,20 +205,34 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
         if let Some(raw_e) = t_obj.get("effort").filter(|v| !v.is_null()) {
             effort = Some(parse_chat_effort(raw_e)?);
         }
-        if let Some(kind) = t_obj.get("type").filter(|v| !v.is_null()) {
-            explicit_thinking = Some(match kind.as_str() {
-                Some("enabled" | "adaptive") => true,
-                Some("disabled") => false,
-                _ => return Err("invalid_reasoning_parameter"),
-            });
-        } else if explicit_thinking.is_none() {
-            explicit_thinking = Some(true);
-        }
+        let kind = t_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or("invalid_reasoning_parameter")?;
+        explicit_thinking = Some(match kind {
+            "enabled" | "adaptive" => true,
+            "disabled" => false,
+            _ => return Err("invalid_reasoning_parameter"),
+        });
     }
 
-    // Explicit opt-in/opt-out (`thinking.type` or `reasoning.enabled`) wins
-    // over the effort-derived default.
-    let thinking = explicit_thinking.or_else(|| effort.as_ref().map(|e| !e.is_none()));
+    // Check explicit `chat_template_kwargs.thinking` / `enable_thinking`
+    // before falling back to the effort-derived default, so an explicit
+    // opt-out never produces a contradictory `{thinking: true, enable_thinking: false}`.
+    let ctk_explicit = object
+        .get("chat_template_kwargs")
+        .and_then(Value::as_object)
+        .and_then(|ctk| {
+            ctk.get("thinking")
+                .and_then(Value::as_bool)
+                .or_else(|| ctk.get("enable_thinking").and_then(Value::as_bool))
+        });
+
+    // Explicit opt-in/opt-out (`chat_template_kwargs`, `thinking.type`, or
+    // `reasoning.enabled`) wins over the effort-derived default.
+    let thinking = ctk_explicit
+        .or(explicit_thinking)
+        .or_else(|| effort.as_ref().map(|e| !e.is_none()));
 
     // Write canonical `reasoning_effort` (string tier at top level; numeric
     // budget inside `chat_template_kwargs` so the router never rejects it).
@@ -240,10 +254,8 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
             .or_insert_with(|| json!({}));
         let ctk_obj = ctk.as_object_mut().ok_or("invalid_reasoning_parameter")?;
         if let Some(enabled) = thinking {
-            ctk_obj.entry("thinking").or_insert(Value::Bool(enabled));
-            ctk_obj
-                .entry("enable_thinking")
-                .or_insert(Value::Bool(enabled));
+            ctk_obj.insert("thinking".to_owned(), Value::Bool(enabled));
+            ctk_obj.insert("enable_thinking".to_owned(), Value::Bool(enabled));
         }
         if let Some(num) = numeric_effort {
             ctk_obj.entry("reasoning_effort").or_insert(num);
@@ -417,6 +429,31 @@ mod tests {
         assert!(normalize_chat_request(&mut body).unwrap());
         assert_eq!(body.get("reasoning"), Some(&Value::Null));
         assert_eq!(body["reasoning_effort"], "high");
+
+        // Explicit chat_template_kwargs.enable_thinking=false wins over effort
+        // without injecting a conflicting thinking=true.
+        let mut body = json!({
+            "model": "public",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        assert!(normalize_chat_request(&mut body).unwrap());
+        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        // Empty or unknown thinking.type is rejected.
+        for bad_thinking in [json!({}), json!({"type": "unknown"})] {
+            let mut bad = json!({
+                "model": "public",
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": bad_thinking
+            });
+            assert_eq!(
+                normalize_chat_request(&mut bad).unwrap_err(),
+                "invalid_reasoning_parameter"
+            );
+        }
 
         // Boolean reasoning_effort is rejected.
         let mut bad = json!({
