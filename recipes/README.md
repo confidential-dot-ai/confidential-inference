@@ -88,7 +88,7 @@ error.
 | `model.contextLength` | `--context-length`, in tokens | `inference.contextLength` |
 | `worker.toolCallParser` | `--tool-call-parser` (`pair`: what the plan sets) | `inference.toolCallParser` |
 | `worker.reasoningParser` | `--reasoning-parser`, or empty (`pair`: what the plan sets) | `inference.reasoningParser` |
-| `worker.speculativeAlgorithm` | `--speculative-algorithm`, or empty (`pair`: what the plan sets) | `inference.speculativeAlgorithm` |
+| `worker.speculativeAlgorithm` | `--speculative-algorithm`, or empty (`pair`: what the plan sets; a CED-split prefill, whose env sets `SGLANG_OPT_DSV41_CED_SPLIT=1`, runs only the encoder and may set none) | `inference.speculativeAlgorithm` |
 | `worker.moeRunnerBackend` | `worker` only: `--moe-runner-backend` | `inference.moeRunnerBackend` |
 | `worker.maxRunningRequests` | `worker` only: `--max-running-requests`; 0 lets SGLang size it | `inference.maxRunningRequests` |
 | `worker.extraArgs` | `worker` only: other SGLang flags, each `--flag` or `--flag=value`. A flag that the chart sets itself is refused (`CHART_FLAGS` in the script) | `inference.workerExtraArgs` |

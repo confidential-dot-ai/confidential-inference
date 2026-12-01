@@ -1,0 +1,85 @@
+# DeepSeek-V4.1-Flash-1017 at 1,048,576 tokens: each replica is one
+# prefill/decode pair on one 4x B200 VM, with the CED split. recipes/README.md
+# describes the fields.
+#
+# The pair runs confidential-sglang's launch plan dsv41-1m-ced, which the engine
+# image bakes at /opt/sglang/layouts/dsv41-1m-ced.json (confidential-sglang
+# recipes/deepseek-v41/container/dsv41-1m-ced.env): a CED-split prefill that runs
+# only the encoder (layers 0-20) as a two-stage pipeline (PP2 x TP1) on GPUs 0-1,
+# and a TP2 decode with DSpark on GPUs 2-3 that replays each prompt's tail
+# (layers 20-39), in one sglang-pair container, KV over NVLink, with the Engram
+# holder and the plan's PD router. The plan also turns on prefill admission: a
+# request expected to reach its first token after 2x the OpenRouter average for
+# its prompt size (2 to 30 s) gets 429 with Retry-After. The release pins the
+# plan's bytes (release/inputs/confidential-sglang/layouts/); the recipe copies
+# none of its flags.
+#
+# Qualified on a 4x B200 with NVIDIA's MXFP4 Engram tables (2026-11-28): 4.92M
+# TPM/GPU at 128 sessions, functional 168/168, needles 0/64, overload 429 only,
+# 30 min soak 0 failed. This recipe uses the official checkpoint (FP8 Engram,
+# ~203 GB locked by the holder, which a g1m-b200.4x's ~880 GiB holds); that
+# combination has not run yet.
+schema: confidential.ai/recipe/v2
+name: deepseek-v41-flash-1m-4xb200
+description: DeepSeek-V4.1-Flash-1017 at 1M context; each replica is one CED prefill/decode pair (PP2 encoder prefill + TP2 decode, NVLink KV) on one 4x B200; cache-aware routing between replicas.
+engine:
+  # The confidential-sglang engine image (release/spec.yaml confidentialSglang).
+  image: confidentialSglangEngine
+  # FlashInfer may compile a kernel that the image lacks. Set true once a run
+  # of this plan shows no MissingJITCacheError with FLASHINFER_DISABLE_JIT=1, as
+  # deepseek-v41-flash-262k-4xb200 did: 1M prompts reach shapes 262K never ran.
+  flashinferDisableJit: false
+replica:
+  layout: pair
+  plan: dsv41-1m-ced
+  gpus: 4
+  gpuArchitectures: [BLACKWELL]
+  # The pod's GPU evidence shows its four devices.
+  attestedGpuCount: 4
+model:
+  # The official checkpoint, with its FP8 Engram tables (~189 GiB locked by the
+  # holder). A g1m-b200.4x has ~880 GiB of RAM, so the MXFP4 Engram checkpoint
+  # is not needed, and the model volume of deepseek-v41-flash-262k-4xb200 holds
+  # the same bytes.
+  repository: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  revision: 1bae0e1088993b9b82de08f59de5be5a34e42170
+  # The byte manifest of deepseek-v41-flash-262k-4xb200, the same bytes:
+  # 83 files, 475 GiB.
+  manifest: model-manifest.json
+  manifestSha256: eb73a3749d5c99994b018a6063068c2ca28871900415fc364fbbfe1b07300629
+  # The Engram holder reads the index first.
+  checkFiles: [config.json, tokenizer_config.json, model.safetensors.index.json]
+  contextLength: 1048576
+worker:
+  # What the plan must set; recipe-values.py checks both workers. The CED
+  # prefill runs the encoder only, so it sets no speculative algorithm; the
+  # decode runs DSPARK.
+  toolCallParser: deepseekv41
+  reasoningParser: deepseek-v41
+  speculativeAlgorithm: DSPARK
+routing:
+  kind: sglang-router
+  policy: cache_aware
+  # The confidential-sglang router image: the cache-aware router between
+  # replicas and each replica's PD router.
+  image: confidentialSglangRouter
+behavior:
+  apis:
+    chat: {}
+    completions: {}
+    # A reasoning model can spend short outputs on reasoning.
+    responses: {minOutputTokens: 16}
+    messages: {}
+  # As deepseek-v41-flash-262k-4xb200. The CED v1 source (confidential-sglang
+  # dsv41-1m) adds DSpark logprobs, min_p and n > 1 under PD; drop entries
+  # here only after the functional suite passes on a boot of this plan with this image.
+  unsupportedParameters:
+    # Quoted: in YAML 1.1 a bare n is false.
+    - {name: "n", allowed: [1]}
+    # Completions only.
+    - {name: best_of, allowed: [1]}
+    - {name: min_p, allowed: [0]}
+    # Chat: a boolean. Completions: a count, where 0 still returns logprobs.
+    # Responses: an include of message.output_text.logprobs counts as true.
+    - {name: logprobs, allowed: [false]}
+    - {name: top_logprobs, allowed: [0]}
