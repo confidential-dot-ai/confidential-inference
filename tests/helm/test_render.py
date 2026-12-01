@@ -95,7 +95,7 @@ def check_plain_http_behind_the_mesh() -> None:
         if document["kind"] not in {"Deployment", "StatefulSet", "DaemonSet"}:
             continue
         for container in document["spec"]["template"]["spec"]["containers"]:
-            assert container["name"] not in {"cds-attest", "router-workload-proxy", "gateway-workload-proxy"}
+            assert container["name"] not in {"ta-attest", "router-workload-proxy", "gateway-workload-proxy"}
             assert "/etc/c8s/certs" not in json.dumps(container), (document["metadata"]["name"], container["name"])
             # The mesh forwards only HTTP probes.
             for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
@@ -841,7 +841,7 @@ def main() -> None:
     names = {item["metadata"]["name"] for item in workloads}
     assert {"gateway", "sglang-router", "inference-worker"}.issubset(names)
     assert not any(item["kind"] == "PersistentVolume" for item in documents)
-    assert not any(container["name"] == "cds-attest" for workload in workloads
+    assert not any(container["name"] == "ta-attest" for workload in workloads
                    for container in workload["spec"]["template"]["spec"]["containers"])
     assert not any(
         item["kind"] == "Service"
@@ -1073,7 +1073,7 @@ def main() -> None:
     # byte manifest of the staging model download.
     assert sorted(item["metadata"]["name"] for item in staging_documents if item["kind"] == "ConfigMap") == [
         "model-manifest", "sglang-router-kubeconfig"]
-    assert not any(container["name"] == "cds-attest" for document in staging_documents
+    assert not any(container["name"] == "ta-attest" for document in staging_documents
                    if document["kind"] in {"Deployment", "StatefulSet"}
                    for container in document["spec"]["template"]["spec"]["containers"])
     agent = next(item for item in staging_documents if item["kind"] == "Deployment"

@@ -185,10 +185,10 @@ structured:
       downloaded: {int: true}
       kept: {int: true}
 textSources: [c8s, telemetry-collector, node-log-agent]
-# The containers C8s injects into a member pod (C8s v0.101.5
+# The containers C8s injects into a member pod (C8s v0.116.4
 # pkg/workloadclaims). The front door's namespace (c8s.frontDoorNamespace) and
 # c8s-system are C8s sources too.
-c8sContainers: [c8s-cert, c8s-cert-wait, c8s-secret, c8s-volume, c8s-mesh, cds-attest]
+c8sContainers: [c8s-cert, c8s-cert-wait, c8s-secret, c8s-volume, c8s-mesh, ta-attest]
 # The keys that every kept record carries, set by the agent and the collector.
 identity: [service, namespace, pod, container, node, environment, deployment, framework_release]
 {{- end -}}
