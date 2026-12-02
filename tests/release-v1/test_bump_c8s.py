@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -114,7 +115,7 @@ class BumpTests(unittest.TestCase):
                "nodeManifestArtifact": {"tag": "rke2-tdx-v0.80.10", "digest": "sha256:" + "2" * 64,
                                         "manifestJson": "sha256:" + "3" * 64}}
         digests = {f"{BUMP.REGISTRY}guests/worker:v0.99.29-tdx-kubevirt": "4", f"{BUMP.REGISTRY}guests/worker:v0.99.29-tdx": "5",
-                   f"{BUMP.REGISTRY}guests/cds:v0.99.29-kubevirt": "6", f"{BUMP.REGISTRY}guests/cds:v0.99.29": "7"}
+                   f"{BUMP.REGISTRY}guests/trust-authority:v0.99.29-kubevirt": "6", f"{BUMP.REGISTRY}guests/trust-authority:v0.99.29": "7"}
         with mock.patch.object(BUMP, "digest", side_effect=lambda reference: "sha256:" + digests[reference] * 64), \
              mock.patch.object(BUMP, "core_images", return_value=["core"]), \
              mock.patch.dict(BUMP.NODE, {"manifest_json_digest": lambda reference, artifact: reference + artifact[7]}):
@@ -123,10 +124,10 @@ class BumpTests(unittest.TestCase):
                                                 "digest": "sha256:" + "4" * 64})
             self.assertEqual(new["nodeManifestArtifact"], {"tag": "v0.99.29-tdx", "digest": "sha256:" + "5" * 64,
                                                            "manifestJson": BUMP.REGISTRY + "guests/worker5"})
-            self.assertEqual(new["cdsImage"], {"reference": BUMP.REGISTRY + "guests/cds", "tag": "v0.99.29-kubevirt",
+            self.assertEqual(new["cdsImage"], {"reference": BUMP.REGISTRY + "guests/trust-authority", "tag": "v0.99.29-kubevirt",
                                                "digest": "sha256:" + "6" * 64})
             self.assertEqual(new["cdsManifestArtifact"], {"tag": "v0.99.29", "digest": "sha256:" + "7" * 64,
-                                                          "manifestJson": BUMP.REGISTRY + "guests/cds7"})
+                                                          "manifestJson": BUMP.REGISTRY + "guests/trust-authority7"})
             self.assertEqual((new["release"], new["sourceCommit"], new["coreImages"]), ("v0.99.29", "b" * 40, ["core"]))
             with self.assertRaisesRegex(BUMP.BumpError, "v0.99.0 and later"):
                 BUMP.new_c8s("v0.95.0", "b" * 40, old, Path("c8s"))
@@ -140,7 +141,7 @@ class BumpTests(unittest.TestCase):
         with mock.patch.object(BUMP, "ROOT", path.parent):
             BUMP.pin_c8s_mapping(path, value)
             self.assertEqual(BUMP.yaml.safe_load(path.read_text())["c8s"], value)
-            self.assertIn("  cdsImage:\n    reference: ghcr.io/confidential-dot-ai/guests/cds\n", path.read_text())
+            self.assertIn("  cdsImage:\n    reference: ghcr.io/confidential-dot-ai/guests/trust-authority\n", path.read_text())
             self.assertIn("\nmodel:\n  repository: example/model\n", path.read_text())
             del value["sourceCommit"]
             with self.assertRaisesRegex(BUMP.BumpError, "drop sourceCommit"):
@@ -152,46 +153,70 @@ class BumpTests(unittest.TestCase):
         mesh = BUMP.REGISTRY + "armtls-mesh@sha256:" + "2" * 64
         new = {"sourceCommit": "b" * 40, "coreImages": [operator, mesh]}
         seed = {"schema": "c8s.allowlist/v1", "workloads": {"c8s-router-" + "0" * 12: {}}}
+        component_set = {"schema": "c8s.allowlist/v1", "workloads": {}, "components": {"0.99.30": {"entries": {}}}}
+        component_set_file = json.dumps(component_set).encode() + b"\n"
         rendered = []
 
-        def render_seed(binary, inputs):
+        def render_node_image(binary, inputs):
             rendered.append((binary, inputs))
-            return seed
+            return seed, component_set_file
 
-        generator = {"render_seed": render_seed, "GenerationError": ValueError,
+        generator = {"render_node_image": render_node_image, "GenerationError": ValueError,
                      "canonicalize": lambda document, _tool: json.dumps(document).encode()}
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(BUMP, "ROOT", Path(directory)), mock.patch.object(BUMP, "run"), \
                 mock.patch.object(BUMP, "git_show", return_value=sync.encode()), \
                 mock.patch.object(BUMP.runpy, "run_path", return_value=generator):
             (Path(directory) / "release/inputs/c8s-seeds").mkdir(parents=True)
-            inputs, value = BUMP.render_core_seed(Path("c8s"), Path("repo"), new)
-            BUMP.record_core_seed(inputs, value, {"sourceCommit": "a" * 40})
+            inputs, value, set_file = BUMP.render_node_image(Path("c8s"), Path("repo"), new)
+            BUMP.record_node_image_render(inputs, value, set_file, {"sourceCommit": "a" * 40})
             record = json.loads((Path(directory) / "release/inputs/c8s-seeds" / (new["sourceCommit"] + ".json")).read_text())
+            recorded_set = (Path(directory) / "release/inputs/c8s-component-sets" / (new["sourceCommit"] + ".json")).read_bytes()
         expected = {"sourceCommit": "b" * 40, "coreImages": [operator, mesh], "hardwarePlatform": "tdx",
                     "kubeVersion": "v1.36.4", "helmVersion": "v3.14.4"}
         self.assertEqual(record, {**expected, "allowlist": seed})
+        self.assertEqual(recorded_set, component_set_file)
         self.assertEqual(rendered, [(Path("c8s"), expected)])
+
+    def test_the_bump_takes_only_the_component_set_file_that_the_signed_statement_names(self):
+        published = b'{"components": {}}\n'
+        commit = "c" * 40
+        signed = {"tag": "v0.99.30", "commit": commit,
+                  "componentSets": {"tdx": {"asset": "component-set-tdx.json", "sha256": hashlib.sha256(published).hexdigest()}}}
+        with mock.patch.object(BUMP.c8s_release, "signed_statement", return_value=signed):
+            BUMP.require_signed_component_set("v0.99.30", commit, published)
+            with self.assertRaisesRegex(BUMP.BumpError, "not the file the signed c8s v0.99.30 statement names"):
+                BUMP.require_signed_component_set("v0.99.30", commit, b'{"components": {"0.99.30": {}}}\n')
+            with self.assertRaisesRegex(BUMP.BumpError, f"statement names commit {commit}, not {'d' * 40}"):
+                BUMP.require_signed_component_set("v0.99.30", "d" * 40, published)
+        for unnamed in ({}, {"sev-snp": signed["componentSets"]["tdx"]},
+                        {"tdx": {"asset": "component-set-sev-snp.json", "sha256": "a" * 64}}):
+            with self.subTest(unnamed), mock.patch.object(
+                    BUMP.c8s_release, "signed_statement",
+                    return_value={"tag": "v0.99.30", "commit": commit, "componentSets": unnamed}), \
+                    self.assertRaisesRegex(BUMP.BumpError, "names no component set for tdx"):
+                BUMP.require_signed_component_set("v0.99.30", commit, published)
 
     def test_a_failed_prerequisite_writes_nothing_and_a_failed_step_restores_the_tree(self):
         args = BUMP.argparse.Namespace(c8s=None, tag="v0.99.30", protocol_review=False, confos_repo=None)
         steps = ("pin_spec", "bump_module", "add_source_lock", "share_protocol_manifest", "extend_cdi_record",
-                 "record_core_seed", "regenerate", "regenerate_fixture", "restore_tree")
+                 "record_node_image_render", "regenerate", "regenerate_fixture", "restore_tree")
         with contextlib.ExitStack() as stack:
             called = {name: stack.enter_context(mock.patch.object(BUMP, name)) for name in steps}
             stack.enter_context(mock.patch.object(BUMP, "c8s_cli", return_value=Path("c8s")))
+            stack.enter_context(mock.patch.object(BUMP, "require_signed_component_set"))
             render = stack.enter_context(mock.patch.object(
-                BUMP, "render_core_seed", side_effect=BUMP.BumpError("the C8s seed renders with Helm v3.14.4")))
+                BUMP, "render_node_image", side_effect=BUMP.BumpError("the C8s seed renders with Helm v3.14.4")))
             with self.assertRaisesRegex(BUMP.BumpError, "Helm v3.14.4"):
                 BUMP.write_bump(args, Path("c8s"), "b" * 40, {}, {})
             self.assertEqual([name for name, step in called.items() if step.called], [])
             render.side_effect = None
-            render.return_value = ({}, {})
+            render.return_value = ({}, {}, b"")
             called["share_protocol_manifest"].side_effect = BUMP.BumpError("protocol source files changed")
             with self.assertRaisesRegex(BUMP.BumpError, "protocol"):
                 BUMP.write_bump(args, Path("c8s"), "b" * 40, {"release": "v0.99.29", "sourceCommit": "a" * 40}, {})
             called["restore_tree"].assert_called_once_with()
-            self.assertFalse(called["record_core_seed"].called)
+            self.assertFalse(called["record_node_image_render"].called)
 
     def test_core_inventory_growth_preserves_comments_and_other_pins(self):
         path = self.write(SPEC_TEXT)
@@ -262,15 +287,19 @@ class BumpTests(unittest.TestCase):
         self.assertEqual(BUMP.yaml.safe_load(path.read_text()),
                          {"version": "v0.14.0-staging", "images": {"c8sOperator": "example@sha256:" + "4" * 64}})
 
-    def test_the_pin_moves_c8s_and_the_operator_image_in_the_spec(self):
+    def test_the_pin_moves_c8s_and_the_operator_image_in_the_spec_and_the_test_overlay(self):
         path = self.write(SPEC_TEXT + "images:\n  gateway: example/gateway\n  c8sOperator: old@sha256:" + "9" * 64 + "\n")
+        overlay = path.with_name("release-values.yaml")
+        overlay.write_text("release: v0.14.0\nimages:\n  c8sOperator: old@sha256:" + "9" * 64 + "\n")
         new = self.new_c8s()
         new["coreImages"].append("ghcr.io/confidential-dot-ai/c8s-operator@sha256:" + "5" * 64)
         with mock.patch.object(BUMP, "ROOT", path.parent):
-            BUMP.pin_spec(new, path)
+            BUMP.pin_spec(new, path, overlay)
         pinned = BUMP.yaml.safe_load(path.read_text())
         self.assertEqual(pinned["c8s"], new)
         self.assertEqual(pinned["images"], {"gateway": "example/gateway", "c8sOperator": BUMP.operator_image(new)})
+        self.assertEqual(BUMP.yaml.safe_load(overlay.read_text()),
+                         {"release": "v0.14.0", "images": {"c8sOperator": BUMP.operator_image(new)}})
 
     def test_the_cdi_record_extends_only_while_the_driver_inputs_hold(self):
         old = {"sourceCommit": "", "nodeImage": {"reference": "example/node", "digest": "sha256:" + "1" * 64}}
@@ -537,14 +566,14 @@ class BetaCompatibilityTests(unittest.TestCase):
     def test_channel_identity_is_exact_and_beta_orders_below_stable(self):
         release = BUMP.c8s_release
         self.assertLess(release.version('v0.37.0-beta.1'), release.version('v0.37.0'))
-        self.assertEqual(release.signer('v0.37.0-beta.1', True), 'https://github.com/confidential-dot-ai/C8s/.github/workflows/semver-tag.yml@refs/heads/beta')
+        self.assertEqual(release.signer('v0.37.0-beta.1', True), 'https://github.com/confidential-dot-ai/confidential-kubernetes/.github/workflows/semver-tag.yml@refs/heads/beta')
         with self.assertRaises(ValueError):
             release.signer('v0.37.0-beta.1')
 
     def test_signed_beta_requires_branch_prerelease_and_exact_statement(self):
         tag, commit = 'v0.37.0-beta.1', 'a' * 40
         release = BUMP.c8s_release
-        statement = {'repository': 'confidential-dot-ai/C8s', 'tag': tag, 'commit': commit}
+        statement = {'repository': 'confidential-dot-ai/confidential-kubernetes', 'tag': tag, 'commit': commit}
         calls = []
 
         def run(argv, **kwargs):
@@ -581,6 +610,10 @@ class BetaCompatibilityTests(unittest.TestCase):
         self.assertEqual(release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)['releaseSignature'],
                          'verified')
         del statement['allowlistSeeds']
+        statement['componentSets'] = {'tdx': {'asset': 'component-set-tdx.json', 'sha256': 'e' * 64}}
+        self.assertEqual(release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)['releaseSignature'],
+                         'verified')
+        del statement['componentSets']
         statement['chart'] = 'ghcr.io/confidential-dot-ai/charts/c8s-cloud@sha256:' + 'c' * 64
         self.assertEqual(release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)['releaseSignature'],
                          'verified')

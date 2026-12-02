@@ -115,8 +115,8 @@ Recreate override drops the chart's rollingUpdate. */ -}}
 {{ end -}}
 {{- end -}}
 
-{{/* Egress to the Trust Authority, which runs as its own VM outside the cluster. The C8s
-v0.99.29 pod ruleset admits this port only to C8s's own platform roles, such
+{{/* Egress to the Trust Authority, which runs as its own VM outside the cluster. From C8s
+v0.99.29 the pod ruleset admits this port only to C8s's own platform roles, such
 as the injected credential clients, but on any address outside the cluster
 ranges, and the clients attest the Trust Authority they reach. c8s.ta.cidrs names the
 Trust Authority address; the schema refuses an empty list, which would open the port to
@@ -131,7 +131,7 @@ every address. */}}
     {{- end }}
 {{- end }}
 
-{{/* Model download (inference.model.download). The C8s v0.99.29 worker mounts
+{{/* Model download (inference.model.download). From C8s v0.99.29 the worker mounts
 its models disk read-only, so a worker that does not read a C8s model volume
 downloads the model at each start into an emptyDir. The worker places a
 default-medium emptyDir under /var/lib/kubelet, on its encrypted scratch disk

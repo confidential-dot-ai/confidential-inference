@@ -23,13 +23,14 @@ image digests. The release commit is the image source commit.
 | --- | --- | --- |
 | `spec.yaml` | A person, or `bump-c8s.py` for `c8s` and `images.c8sOperator` | The C8s release with its node image, Trust Authority guest image and core images, and every image that the chart can run, by chart image key. A repository image has no digest. It names no version: the tag is the version |
 | `node-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the node image. It holds MRTD, RTMR1, and RTMR2 |
-| `cds-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `cdsImage.manifestSha256`, and the release publishes it as an asset; a deployment's `cds-pin.json` takes its launch digest from it |
+| `cds-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `cdsImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
 | `inputs/image-config.json` | `generate-release-allowlist.py --refresh-image-config` | The `ENV`, `ENTRYPOINT`, and `CMD` of every image in `spec.yaml` that this repository does not build, and of the C8s core images. Review the diff by hand |
 | `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit. `check-c8s-protocol-lockstep.py` compares them with the source lock |
 | `inputs/c8s-seeds/<commit>.json` | `bump-c8s.py` | The allowlist seed of a pinned C8s commit and the inputs it was rendered with |
+| `inputs/c8s-component-sets/<commit>.json` | `bump-c8s.py` | The component set file of a pinned C8s commit: the bytes of the `component-set-tdx.json` asset of its release. The release manifest binds its SHA-256 as `c8s.componentSet.sha256` |
 | `trust/` | A person | The release-signing policy and the Sigstore trusted root |
 
 ## The release build
@@ -129,7 +130,8 @@ environment name. The gateway
 pins `frameworkRelease` as exact environment values, so the live allowlist
 names the framework release and its bundle digest.
 It renders the chart, refuses an image that the framework release does not
-name, generates the allowlist, and runs `c8s allowlist lint --strict`. It
+name, generates the allowlist with the component set of the pinned C8s
+release, and runs `c8s allowlist lint --strict`. It
 writes `allowlist.json`, `release-values.yaml` (the image digests, the
 framework release, and the environment name; apply it after the environment
 values files), and `render.json` (the environment name and the SHA-256 of
@@ -156,58 +158,69 @@ exact beta workflow and source commit.
 
 It needs `crane`, Go, read access to the C8s Go module, and first on `PATH`
 the Helm version that the worker image build pins (`HELM_VERSION` in its
-`mkosi.sync`; v3.14.4 at C8s v0.101.9). `--c8s` gives a C8s CLI built from the
+`mkosi.sync`; v3.14.4 at C8s v0.124.3). `--c8s` gives a C8s CLI built from the
 tag; without it the script builds one. It changes the C8s pins in `spec.yaml`,
-the source lock, the seed record, the node and Trust Authority manifests, the image
-config, and the allowlist test fixture, and then runs the release checks.
+the source lock, the seed record, the component set file, the node and Trust
+Authority manifests, the image config, and the allowlist test fixture, and
+then runs the release checks.
 The script stops when the attestation
 protocol files move or change, or the NVIDIA inputs of the node image change.
 Do those steps by hand. Review the full diff before you commit.
 
-## Move a deployment to C8s v0.99.29
+## Move a deployment from a release before C8s v0.99.29
 
 A release that pins C8s v0.99.29 or later runs only on workers of the
-pinned C8s release with a standalone Trust Authority VM. This release pins C8s v0.101.9.
+pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.124.3.
 From v0.99.38 each GPU worker runs the NVIDIA device plugin and
 dcgm-exporter as static pods (C8s #1700). The old cluster's Trust Authority state does
 not carry over: a new Trust Authority keeps its secrets in process memory, starts empty,
-and mints a new mesh CA (C8s `docs/secrets.md`, `docs/cds-ha.md`). Keep the
+and mints a new mesh CA (C8s `docs/secrets.md`, `docs/ta-ha.md`). Keep the
 old cluster, its Trust Authority and its release serving until the new deployment passes
 every acceptance check.
 
-The file names `cds-config.yaml` and `cds-pin.json`, the manifest's
-`cdsImage` and the `cds-manifest.json` asset keep the Trust Authority's
-earlier name, CDS.
+The manifest's `cdsImage` and the `cds-manifest.json` asset keep the Trust
+Authority's earlier name, CDS.
 
 The deployment has two kinds of input. Launch files never change while a VM
-lives: `cds-config.yaml` for the Trust Authority and `worker.yaml` for each worker, which
-embeds the Trust Authority pin and so the exact bytes of `cds-config.yaml`. The worker
-documents the Trust Authority admits are not in either file: operator-signed decrees in
-the Trust Authority log carry them, and a later `node-images` decree replaces the set
-(C8s `docs/cds-ha.md`, `docs/launch-configuration.md`). Bring a deployment
-of workers up in this order:
+lives: `ta-config.yaml` for the Trust Authority and `worker.yaml` for each worker, which
+embeds the Trust Authority pin and so the exact bytes of `ta-config.yaml`. The worker
+documents the Trust Authority admits are not in either file: operator-signed `nodes`
+entries on the Trust Authority's chain carry them, and a later `nodes` entry replaces the set
+(C8s `docs/ta-ha.md`, `docs/launch-configuration.md`). Bring a deployment
+of workers up in this order. Each `c8s ta ha` command below takes
+`--endpoints TA_HOST:PORT`, `--ta-image-policy-file ta-pin.json` and
+`--operator-key`:
 
-1. Write `cds-config.yaml` with `c8s cds config new --replica CDS_HOST
-   --voters 1` and no `--node-pins`, so the launch file names no nodes.
-   `CDS_HOST` is the Trust Authority VM's DNS name or IPv4 address; name each replica
-   for more than one VM, with an odd `--voters`. A Trust Authority without `--replica`
-   needs `--node-pins`, which cannot bind a worker document that embeds the
-   configuration itself.
+1. Write `ta-config.yaml` and `ta-pin.json` with `c8s ta config new
+   --cluster-id CLUSTER_ID --ha-endpoint TA_HOST:PORT --node-pins empty-nodes.json`, where
+   `empty-nodes.json` is `{"schema_version":"1","tee":"tdx","measurements":[]}`,
+   so the launch file names no nodes. `TA_HOST` is the Trust Authority VM's DNS
+   name or IPv4 address. Name exactly one endpoint, since the deployment
+   writes secrets to it. A Trust Authority without `--ha-endpoint` cannot
+   admit a worker document that embeds its own configuration.
 2. Boot the Trust Authority VM from the release's `cdsImage` and that file.
-3. Write `worker.yaml` with `c8s worker new` against the deployment's
-   `cds-pin.json`.
-4. Sign the Genesis decree as C8s `docs/cds-ha-runbooks.md` runbook 1
-   describes, with `--image-manifest cds-manifest.json` from the release and
-   `--worker-document worker.yaml --worker-image worker-image.json`, where
-   `worker-image.json` holds the measurements of the release's node image
-   (`c8s cds ha decree genesis`).
-5. Admit every later or changed `worker.yaml` with a `node-images` decree on
-   the set in force.
+3. Post the chain store credential with `c8s ta ha store-credential --file
+   c8s-cds-store.kubeconfig`, the file `c8s worker control-plane credentials`
+   writes.
+4. Sign the chain's entry 0 with `c8s ta ha genesis --cluster CLUSTER_ID
+   --version C8S_RELEASE`, where `C8S_RELEASE` is `c8s.release` of
+   `spec.yaml`. It prints the genesis hash.
+5. Write `worker.yaml` with `c8s worker new` against the deployment's
+   `ta-pin.json`, with `--cds-chain 0:GENESIS_HASH`.
+6. Admit it with `c8s ta ha accept-node --worker-document worker.yaml
+   --worker-image worker-image.json`, where `worker-image.json` holds the
+   measurements of the release's node image.
+7. Write the deployment's allowlist to the Trust Authority with `c8s allowlist
+   upload` before a worker starts a pod. The allowlist carries the C8s
+   component set, and a worker refuses every injected sidecar, the router and
+   volumed until that set is in force. A pod refused before then stays
+   refused: delete it, and its replacement starts.
+8. Admit every later or changed `worker.yaml` with `c8s ta ha accept-node`.
 
 Hand traffic over only when all of these hold:
 
 - The Trust Authority VM runs the `cdsImage` that the release manifest pins, and its
-  `cds-pin.json` launch digest comes from the release's `cds-manifest.json`
+  `ta-pin.json` launch digest comes from the release's `cds-manifest.json`
   asset, whose SHA-256 equals `cdsImage.manifestSha256` of the verified
   release manifest.
 - Every client that verifies the deployment pins the worker's launch file
@@ -215,13 +228,16 @@ Hand traffic over only when all of these hold:
   [verification.md](../docs/verification.md#3-pin-the-workers-launch-file) describes.
   Worker admission alone does not show that clients enforce the Trust Authority image and
   configuration.
-- The operator keys in its `cds-config.yaml` are the deployment's operator
+- The operator keys in its `ta-config.yaml` are the deployment's operator
   keys.
 - Every application secret is written to the new Trust Authority.
 - Every encrypted volume key is written back from its escrow file with
-  `c8s secrets put` (C8s `docs/volumes.md`). A volume without an escrow file
+  `c8s secrets put` (C8s `docs/volumes.md`). From C8s v0.101.10 the key blob
+  must carry the volume's name: to a copy of an escrow file written before
+  that, add `"name"` with the name given to `c8s volume create --name`. A
+  volume without an escrow file, or with a name longer than 12 characters,
   cannot move; provision it again.
-- Every inference worker gets its model. The v0.99.29 worker mounts its
+- Every inference worker gets its model. From C8s v0.99.29 the worker mounts its
   models disk read-only, so the plain model cache cannot work. A deployment
   downloads the model at each start to the worker's encrypted scratch disk
   (`inference.model.download`), or reads a C8s model volume. A download needs
@@ -229,21 +245,28 @@ Hand traffic over only when all of these hold:
   `"egress": {"port": <port>}` for each inference workload: 443 for an HTTPS
   model server, 80 for a plain HTTP one (the chart README, "Model download"
   and "Plain HTTP model server").
+- Every worker VM has a disk with serial `confai-containerd` that holds the
+  deployment's images (C8s `images/node-guest/README.md`). A worker
+  without that disk keeps its images in a 32G RAM filesystem, which is too
+  small for the engine image.
+- The worker's control plane is rendered with `c8s worker control-plane
+  render --volumed-image-digest` set to the digest of the
+  `ghcr.io/confidential-dot-ai/volumed` image in the release's
+  `c8s.coreImages`.
 - Every client and gateway that pins a mesh CA pins the new Trust Authority's mesh CA.
   Leaves issued under the old mesh CA are not trusted by the new deployment.
 
 Accept the new deployment only after these checks pass on it:
 
 1. A confidential workload starts, and its injected `c8s-cert` client gets a
-   certificate from the standalone Trust Authority.
+   certificate from the Trust Authority.
 2. The Trust Authority admits each worker over TCP 1019, and the workers' pods start under
    the release allowlist.
-3. A credential client whose `cds-pin.json` names another Trust Authority launch digest
+3. A credential client whose `ta-pin.json` names another Trust Authority launch digest
    is refused.
-4. A worker launched with a `worker.yaml` that no entry of the decree in
-   force binds is refused admission and gets no credentials. Read the set in
-   force with `c8s cds ha decrees --config cds-config.yaml --cds-pin
-   cds-pin.json --json` (its `node_pins`), not from `cds-config.yaml`.
+4. A worker launched with a `worker.yaml` that no `nodes` entry in force
+   binds is refused admission and gets no credentials. Read the set in force
+   from the Trust Authority's `GET /measurements`, not from `ta-config.yaml`.
 5. The public attestation route verifies against the new release manifest
    and the RTMR[3] seed of the deployment's `worker.yaml`.
 6. The same check with the seed of another `worker.yaml`, for example one
@@ -269,8 +292,9 @@ pod specification, the `kubernetes` Service variables and `HOSTNAME`, the
 mounts that the C8s webhook adds, and the NVIDIA CDI record for GPU
 containers. `c8s allowlist derive` of the pinned C8s release writes each
 entry. The C8s core entries mirror the seed byte for byte: the Trust Authority serves the
-uploaded allowlist as it is, so it must carry the seed. C8s publishes no seed
-asset from v0.95.0. `bump-c8s.py` renders the seed with
+uploaded allowlist as it is, so it must carry the seed. C8s publishes the
+seed as the `allowlist-seed-tdx.json` release asset from v0.102.0, and
+`bump-c8s.py` renders the same seed with
 `c8s node-image render` of the pinned commit, with the kubelet and Helm
 versions of the worker image build, and records it in
 `inputs/c8s-seeds/<source commit>.json`. The generator reads the record of
@@ -283,7 +307,20 @@ except for the findings that the deployment accepts. The generator fails on
 any other finding, and on an accepted finding that no longer appears. A
 deployment without accepted findings accepts no finding.
 
-The allowlist pins the `kubernetes` Service address `10.53.0.1`. With C8s
+The allowlist also carries one component set, the set of the pinned C8s
+release. Its entries admit the injected sidecars, the router and volumed, and
+grant them their platform roles; the volumed entry holds host privilege.
+`bump-c8s.py` renders the set file with the same `c8s node-image render`,
+requires the SHA-256 that the signed C8s release statement names for
+`component-set-tdx.json`, and records those bytes in
+`inputs/c8s-component-sets/<source commit>.json`. The framework manifest
+names that SHA-256 (`c8s.componentSet`). `render-allowlist.py` renders the
+file again and fails unless the bytes are equal, and fails unless the
+allowlist holds the schema, the workloads and that set, and no other
+section. A workload that has the name of a set entry must equal that
+entry, as the seed's router and volumed entries do.
+
+The allowlist pins the `kubernetes` Service address `10.53.0.1`. From C8s
 v0.99.29 the control plane runs outside the TEE and the worker's launch file
 sets the Service range (`kubernetes.serviceCIDR`). Both must give the
 `kubernetes` Service `10.53.0.1`; the charts assume `10.53.0.0/16`.

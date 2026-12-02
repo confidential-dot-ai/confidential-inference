@@ -1,48 +1,48 @@
 {
   "version": 3,
   "build": {
-    "timestamp": "2026-11-17T20:52:26Z",
+    "timestamp": "2026-12-02T07:54:35Z",
     "memory": "16G",
     "format": "raw",
     "platform": "tdx"
   },
   "inputs": {
     "kernel": {
-      "linux_version": "6.18.62",
-      "vmlinuz_sha256": "3811dd6b00fcd238368e1877e29024d95b378f531f3257693d422859eb365a98",
+      "linux_version": "6.18.65",
+      "vmlinuz_sha256": "4f1a76d0fbee1d5503d04be92808a9ca189a87cdfddc9cf67318b27bdd687151",
       "required_config_sha256": "07bbcb7595dd93462c82b160f8ee0c27f352b90c3e1fd8ff3bb9713a3a10c530",
       "hardening_config_sha256": "0114a50e7b2695170be396b3820f2dbce940f84e7421414985197de17e4746ee",
-      "kernel_extra_config_sha256": "cc5b82b155f657c99c36a3b5fc5bf75b6aeea0d264702e6c3d6a9a41ee54d2e4",
-      "snapshot_config_sha256": "4b63d176eb5a0eb958074150959e62bcfe3f9539698c9fd2b7bdc1957d805d05",
+      "kernel_extra_config_sha256": "4be33f1cfe4f947d7d93554010e0f220fc784b302ef78586cf3cf3479642558f",
+      "snapshot_config_sha256": "defe09d9201e3b7251a631665af8a26eecc11f84a4b1bace30d9359558fe4b78",
       "module_signing_cert_sha256": "7c9f63b0206dc794e5be126b86ce50c68cd33d1c22ecd5979984614c476a986e",
       "randstruct_seed_sha256": "7d6b81e63586f80ea22920623630caee43ec2eeab3113be606ab75da779ce317",
       "trusted_dsdt_sha256": "ab8f158398fbaabe180f9a5fecae4916764f22ef135ef8db456e7bad213799f3",
-      "trusted_aml_patch_sha256": "e90708d5c9713b204269a58af18e5ca3b39bb6d9beeb4289f86e4dc798921fba",
-      "snp_mr_patch_sha256": "2d341cfb6569b94241f1ceb6d987f0c55343eccff586c12f1c7b6f8e26824e94"
+      "trusted_aml_patch_sha256": "664a7f24c09e27078c2157322729aac3ef5f87a75ee94da08e581b5b6a8ec964",
+      "snp_mr_patch_sha256": "334f654b4ddfafbd343a4ad63a9a3ae48346e5c71c2cd008b56faaa89e2b35ea"
     },
     "initrd": {
       "path": "initrd.img",
-      "sha256": "6640a3163ae43eeb0c6ad33d1313d0f367aba5d0921c4e0d5347d64345299959"
+      "sha256": "b88b2c4070df16f4a34674734127bb2ae05ae0a4110e5c6ef07ed7efa2db72e1"
     },
     "base_image": {
       "path": "image.raw",
-      "sha256": "f5e39e8164816092a62bc35ce5884df34f5b38db99928b856e962145959bfc02"
+      "sha256": "68e90bc966d2e28f755325a689c8c35383923cbd235c06d8f9ad2d2f164ae877"
     }
   },
   "outputs": {
     "disk_image": {
       "path": "disk.raw",
-      "sha256": "f5e39e8164816092a62bc35ce5884df34f5b38db99928b856e962145959bfc02"
+      "sha256": "68e90bc966d2e28f755325a689c8c35383923cbd235c06d8f9ad2d2f164ae877"
     },
     "uki": {
       "path": "uki.efi",
-      "sha256": "d73c49691dcd82f74bd721730b4531092413c54dfd8ec3396d88faa5eaf47c12"
+      "sha256": "26345719ebc5a7c0f467f874d5da83edaeaa2f7103287ffb7a456c4bfee76626"
     }
   },
   "tdx": {
     "mrtd": "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
-    "rtmr1": "cf980aa2f0b121a2c9a04b8ba715f78ed7a1218fd923eca8a05d3bf860f62a19234e07cf31868a92374d8dffdb078b33",
-    "rtmr2": "f95b6ddc76f6024193dd10e4565732b14ecbc34d50659fa457efc2dc04b0ff75e620bc3e9fed39f04c647e64efc56dc2",
+    "rtmr1": "95d4a94f44f9ac42b9d27dcc903c562bb340aaa6a3ebfaec9743de1fb0b10b2750ff54e79f398ea9aad261e8d9ed1171",
+    "rtmr2": "5e3d7ae5b017bbeefd9ec42ca1d1b7f0ee996a9a87e19749cc983b23f928973fa0e3bf9d9b6643b91eed90d543233f1e",
     "firmware": {
       "path": "OVMF.tdx.fd",
       "sha256": "a7edaeff6fc4bef8924461cb0fb68a194c3595d08ccad2720cca926dea12f7cf"

@@ -209,6 +209,28 @@
           "items": {
             "$ref": "#/$defs/imageReference"
           }
+        },
+        "componentSet": {
+          "description": "The C8s component set. The components section of every deployment allowlist holds this set alone. asset names the file of the C8s release for TDX, the CPU TEE of the node image, and sha256 is of that file.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "asset",
+            "sha256"
+          ],
+          "properties": {
+            "asset": {
+              "const": "component-set-tdx.json"
+            },
+            "version": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-beta\\.[1-9][0-9]*)?$"
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256Digest"
+            }
+          }
         }
       }
     },
@@ -427,6 +449,32 @@
         "required": [
           "cdsImage"
         ]
+      }
+    },
+    {
+      "$comment": "C8s v0.107.0 and later admit their own containers from a component set, which the release must pin.",
+      "if": {
+        "properties": {
+          "c8s": {
+            "required": [
+              "release"
+            ],
+            "properties": {
+              "release": {
+                "pattern": "^v(?:0\\.(?:10[7-9]|1[1-9][0-9]|[2-9][0-9]{2}|[1-9][0-9]{3,})|[1-9][0-9]*)\\."
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "c8s": {
+            "required": [
+              "componentSet"
+            ]
+          }
+        }
       }
     }
   ]

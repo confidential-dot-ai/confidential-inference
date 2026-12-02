@@ -159,7 +159,7 @@ No model is in an image. A worker gets its model in one of two ways:
 - A download at each start from a model server
   (`inference.model.download.enabled`).
 
-The plain model cache (`inference.model.cache`) is refused. The C8s v0.99.29
+The plain model cache (`inference.model.cache`) is refused. From C8s v0.99.29 the
 worker mounts its models disk (`/var/lib/models`) read-only, so `fetch-model`
 cannot fill it.
 
@@ -183,7 +183,7 @@ each boot. The chart does this:
    (`volumeDirectory/<volume name>`). Then it starts SGLang. The model path is
    the same as with the C8s model volume, so the worker argv does not change.
 
-A C8s v0.99.29 worker drops all outbound traffic of a pod, except to the
+From C8s v0.99.29 a worker drops all outbound traffic of a pod, except to the
 exits of its allowlist entry. The node gives a pod its exits only when all
 its main containers run. Thus the download runs in a main container, not in
 an init container. Each `inference.model.download.hosts` entry is one exit on
@@ -458,7 +458,7 @@ To make a seed:
 4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
    true` and `inference.pair.kernelCache.seed.manifest` to the manifest text.
 
-The chart does not keep the cache on the node. The pinned C8s (v0.101.9)
+The chart does not keep the cache on the node. The pinned C8s (v0.124.3)
 refuses every tenant `hostPath` (its `deny-host-namespaces` policy) and has no
 StorageClass on its node image (C8s #1129 removed local-path). The node's
 writable disk is dm-crypt with a per-boot key and no integrity, so the host

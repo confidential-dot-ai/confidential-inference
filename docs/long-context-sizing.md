@@ -21,8 +21,8 @@ A request goes through these components in this order.
 
 | Component | Body | Time | Concurrency and memory |
 | --- | --- | --- | --- |
-| C8s front door nginx (C8s v0.101.5) | `router.maxRequestBodyBytes` of the worker launch file (`c8s worker new --router-max-request-body-bytes`), 1 MiB by default. It streams the body | 3600 s with no data from the routing listener (`proxy_read_timeout`), 3600 s to send (`proxy_send_timeout`), 60 s between two writes to the client (`send_timeout`) | No limit found |
-| C8s routing listener (`cds-attest`, port 8802) | No limit. It streams the body | `--backend-timeout` 1 h with no data in either direction | No limit found |
+| C8s front door nginx (C8s v0.124.3) | `router.maxRequestBodyBytes` of the worker launch file (`c8s worker new --router-max-request-body-bytes`), 1 MiB by default. It streams the body | 3600 s with no data from the routing listener (`proxy_read_timeout`), 3600 s to send (`proxy_send_timeout`), 60 s between two writes to the client (`send_timeout`) | No limit found |
+| C8s routing listener (`ta-attest`, port 8802) | No limit. It streams the body | `--backend-timeout` 1 h with no data in either direction | No limit found |
 | Gateway | `gateway.protection.maximumBodyBytes` (at most 64 MiB) | `bodyTimeoutSeconds` (60 at most) for the body; `firstTokenTimeoutSeconds`, `streamIdleTimeoutSeconds` and `upstreamTimeoutSeconds` for the response | `inferenceConcurrency`, `inferenceQueue`, `perKeyConcurrency`, `perAddressConcurrency`, `globalRequestConcurrency`, `bodyMemoryBytes`, `gateway.resources.memory` |
 | SGLang router | 512 MiB (`--max-payload-size` default) | `router.requestTimeoutSeconds` (`--request-timeout-secs`), the whole request | `router.maxConcurrentRequests` (off by default), `router.resources.memory` |
 | SGLang worker | No limit found | No limit found | `inference.maxRunningRequests`, the KV cache, `inference.contextLength` |
@@ -31,7 +31,7 @@ The C8s sealed tunnel (`/tunnel` on the front door) is a different path. It
 accepts at most 8 MiB for each request record (`MaxTunnelRecordBytes`) and
 buffers at most 32 MiB of each response. A client that uses the tunnel
 cannot send a 1M-token request. The open C8s issue
-[confidential-dot-ai/C8s#1777](https://github.com/confidential-dot-ai/C8s/issues/1777)
+[confidential-dot-ai/confidential-kubernetes#1777](https://github.com/confidential-dot-ai/confidential-kubernetes/issues/1777)
 covers the front-door body limit.
 
 ## 2. The GPU capacity
