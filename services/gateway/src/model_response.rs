@@ -30,16 +30,42 @@ pub(crate) trait Output {
     }
 }
 
-pub(crate) struct OpenAiOutput;
+#[derive(Default)]
+pub(crate) struct OpenAiOutput {
+    exclude_reasoning: bool,
+}
+
+impl OpenAiOutput {
+    pub(crate) fn new(exclude_reasoning: bool) -> Self {
+        Self { exclude_reasoning }
+    }
+}
+
+fn strip_reasoning_fields(value: &mut Value) {
+    let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for choice in choices {
+        for container in ["message", "delta"] {
+            if let Some(object) = choice.get_mut(container).and_then(Value::as_object_mut) {
+                object.remove("reasoning_content");
+                object.remove("reasoning");
+            }
+        }
+    }
+}
 
 impl Output for OpenAiOutput {
     fn value(
         &mut self,
-        value: Value,
+        mut value: Value,
         _usage: Observation,
         streaming: bool,
         ending: &[u8],
     ) -> io::Result<Vec<u8>> {
+        if self.exclude_reasoning {
+            strip_reasoning_fields(&mut value);
+        }
         let mut output = if streaming {
             b"data: ".to_vec()
         } else {
@@ -74,7 +100,7 @@ pub(crate) struct ModelResponse<W = OpenAiOutput> {
 impl ModelResponse<OpenAiOutput> {
     pub(crate) fn new(model: String, event_stream: bool) -> Self {
         Self {
-            output: OpenAiOutput,
+            output: OpenAiOutput::default(),
             model,
             event_stream,
             pending: Vec::new(),

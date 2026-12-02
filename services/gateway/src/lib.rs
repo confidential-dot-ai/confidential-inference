@@ -424,13 +424,15 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         return client_error(StatusCode::UNAUTHORIZED, "model_not_authorized");
     }
     let model = model.as_str();
-    let body_changed = match api.prepare(&mut payload) {
-        Ok(changed) => changed,
+    let prepared = match api.prepare(&mut payload) {
+        Ok(prepared) => prepared,
         Err(error) => {
             state.metrics.record_key_rejection(error.code(), &key_id);
             return error.response();
         }
     };
+    let body_changed = prepared.body_changed;
+    let exclude_reasoning = prepared.exclude_reasoning;
     // The worker would refuse these only after it tokenizes the whole
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
     // checked, so a field the API translation drops is not refused.
@@ -614,7 +616,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             response_metrics.observe(value, observation, &metrics, &metric_model, &metric_key_id, started);
         };
         let expected_model = usage_request.as_ref().map(|usage| usage.served_model().to_owned());
-        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream));
+        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
         let mut wait = first_token_timeout;

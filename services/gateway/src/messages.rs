@@ -1,6 +1,9 @@
 //! Translate the Messages API at the gateway boundary. The inference router
 //! receives only Chat Completions. No conversation state survives a request.
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use crate::{inference_api::ErrorCode, model_response::Output, usage::Observation};
 use axum::{
@@ -205,6 +208,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                         reasoning.push(thought.to_owned());
                     }
                 }
+                Some("redacted_thinking") if role == "assistant" => {}
                 Some("tool_use") if role == "assistant" => {
                     if !block["input"].is_object() {
                         return Err("invalid_tool_input");
@@ -288,15 +292,25 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                 json!(!disable.as_bool().ok_or("invalid_messages_tool_choice")?);
         }
     }
-    if let Some(thinking) = payload.get("thinking")
-        && let Some(enabled) = parse_thinking(thinking)?
-    {
-        result["chat_template_kwargs"] = json!({"thinking": enabled, "enable_thinking": enabled});
+    let thinking_enabled = match payload.get("thinking") {
+        Some(thinking) => parse_thinking(thinking)?,
+        None => None,
+    };
+    let effort = match payload.get("output_config") {
+        Some(output_config) => parse_output_effort(output_config)?,
+        None => None,
+    };
+    if thinking_enabled == Some(false) && effort.is_some_and(|level| level != "none") {
+        return Err("invalid_messages_thinking");
     }
-    if let Some(output_config) = payload.get("output_config")
-        && let Some(effort) = parse_output_effort(output_config)?
-    {
-        result["reasoning_effort"] = json!(effort);
+    if let Some(enabled) = thinking_enabled {
+        result["chat_template_kwargs"] = json!({"thinking": enabled, "enable_thinking": enabled});
+        if !enabled {
+            result["reasoning_effort"] = json!("none");
+        }
+    }
+    if let Some(level) = effort {
+        result["reasoning_effort"] = json!(level);
     }
     // metadata identifies the caller for some providers. This service keeps
     // no customer metadata and does not send it to the worker.
@@ -484,7 +498,7 @@ struct Stream {
     done: bool,
     next_index: usize,
     thinking_index: Option<usize>,
-    thinking_stopped: bool,
+    closed_blocks: BTreeSet<usize>,
     text_index: Option<usize>,
     tools: BTreeMap<u64, Tool>,
     reason: Option<String>,
@@ -494,14 +508,16 @@ struct Stream {
 
 impl Stream {
     fn close_thinking(&mut self, output: &mut Vec<u8>) {
-        if let Some(index) = self.thinking_index
-            && !self.thinking_stopped
-        {
-            self.thinking_stopped = true;
+        if let Some(index) = self.thinking_index.take() {
+            output.extend(event(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":""}}),
+            ));
             output.extend(event(
                 "content_block_stop",
                 &json!({"type":"content_block_stop","index":index}),
             ));
+            self.closed_blocks.insert(index);
         }
     }
 
@@ -592,11 +608,12 @@ impl Stream {
     }
 
     fn finish(&mut self) -> io::Result<Vec<u8>> {
-        let reason = self.reason.as_ref().ok_or_else(invalid_upstream)?;
+        let reason = self.reason.clone().ok_or_else(invalid_upstream)?;
         if !self.started {
             return Err(invalid_upstream());
         }
         let mut output = Vec::new();
+        self.close_thinking(&mut output);
         for tool in self.tools.values_mut().filter(|tool| tool.index.is_none()) {
             if tool.id.is_empty() || tool.name.is_empty() {
                 return Err(invalid_upstream());
@@ -607,7 +624,7 @@ impl Stream {
             output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":tool.id,"name":tool.name,"input":{}}})));
         }
         for index in 0..self.next_index {
-            if self.thinking_stopped && self.thinking_index == Some(index) {
+            if self.closed_blocks.contains(&index) {
                 continue;
             }
             output.extend(event(
