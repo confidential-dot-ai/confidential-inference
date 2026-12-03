@@ -31,6 +31,12 @@ pub(crate) fn tag_error(mut response: Response<Body>, code: &'static str) -> Res
     response
 }
 
+#[derive(Debug)]
+pub(crate) struct PreparedRequest {
+    pub(crate) body_changed: bool,
+    pub(crate) exclude_reasoning: bool,
+}
+
 pub(crate) enum RequestError {
     Messages(&'static str),
     Responses(ResponsesError),
@@ -70,27 +76,40 @@ impl Api {
         }
     }
 
-    pub(crate) fn output(self, streaming: bool) -> ClientOutput {
+    pub(crate) fn output(self, streaming: bool, exclude_reasoning: bool) -> ClientOutput {
         match self {
-            Self::Messages => ClientOutput::Messages(messages::MessagesOutput::new(streaming)),
-            Self::Responses => ClientOutput::Responses(responses::ResponsesOutput::new(streaming)),
-            _ => ClientOutput::OpenAi(OpenAiOutput),
+            Self::Messages => {
+                ClientOutput::Messages(Box::new(messages::MessagesOutput::new(streaming)))
+            }
+            Self::Responses => {
+                ClientOutput::Responses(Box::new(responses::ResponsesOutput::new(streaming)))
+            }
+            _ => ClientOutput::OpenAi(OpenAiOutput::new(exclude_reasoning)),
         }
     }
 
-    /// Return whether a stated policy changed the body.
-    pub(crate) fn prepare(self, payload: &mut Value) -> Result<bool, RequestError> {
+    /// Apply gateway request policies and return whether the body changed.
+    pub(crate) fn prepare(self, payload: &mut Value) -> Result<PreparedRequest, RequestError> {
         match self {
             Self::Messages => {
                 *payload = messages::request(payload).map_err(RequestError::Messages)?;
-                Ok(true)
+                Ok(PreparedRequest {
+                    body_changed: true,
+                    exclude_reasoning: false,
+                })
             }
             Self::Responses => {
                 *payload = responses::request(payload).map_err(RequestError::Responses)?;
-                Ok(true)
+                Ok(PreparedRequest {
+                    body_changed: true,
+                    exclude_reasoning: false,
+                })
             }
-            Self::ChatCompletions => normalize_chat_request(payload).map_err(RequestError::Chat),
-            Self::Completions => Ok(false),
+            Self::ChatCompletions => prepare_chat_completions(payload).map_err(RequestError::Chat),
+            Self::Completions => Ok(PreparedRequest {
+                body_changed: false,
+                exclude_reasoning: false,
+            }),
         }
     }
 
@@ -114,14 +133,21 @@ impl ParsedEffort {
     fn is_none(&self) -> bool {
         matches!(self, Self::Tier("none"))
     }
+
+    fn as_string(&self) -> String {
+        match self {
+            Self::Tier(tier) => (*tier).to_owned(),
+            Self::Numeric(num) => num.to_string(),
+        }
+    }
 }
 
-fn parse_chat_effort(value: &Value) -> Result<ParsedEffort, &'static str> {
+fn parse_chat_effort(value: &Value, error: &'static str) -> Result<ParsedEffort, &'static str> {
     if value.is_boolean() {
-        return Err("invalid_reasoning_parameter");
+        return Err(error);
     }
     if let Some(s) = value.as_str() {
-        return match s {
+        return match s.trim() {
             "none" => Ok(ParsedEffort::Tier("none")),
             "minimal" => Ok(ParsedEffort::Tier("minimal")),
             "low" => Ok(ParsedEffort::Tier("low")),
@@ -130,17 +156,17 @@ fn parse_chat_effort(value: &Value) -> Result<ParsedEffort, &'static str> {
             "xhigh" => Ok(ParsedEffort::Tier("xhigh")),
             "max" => Ok(ParsedEffort::Tier("max")),
             other => {
-                if let Ok(n) = other.trim().parse::<u64>()
+                if let Ok(n) = other.parse::<u64>()
                     && (1..=100).contains(&n)
                 {
                     Ok(ParsedEffort::Numeric(json!(n)))
-                } else if let Ok(f) = other.trim().parse::<f64>()
+                } else if let Ok(f) = other.parse::<f64>()
                     && f.is_finite()
                     && (0.0..=0.99).contains(&f)
                 {
                     Ok(ParsedEffort::Numeric(json!(f)))
                 } else {
-                    Err("invalid_reasoning_parameter")
+                    Err(error)
                 }
             }
         };
@@ -149,7 +175,7 @@ fn parse_chat_effort(value: &Value) -> Result<ParsedEffort, &'static str> {
         if (1..=100).contains(&n) {
             return Ok(ParsedEffort::Numeric(json!(n)));
         }
-        return Err("invalid_reasoning_parameter");
+        return Err(error);
     }
     if let Some(f) = value.as_f64()
         && f.is_finite()
@@ -157,63 +183,179 @@ fn parse_chat_effort(value: &Value) -> Result<ParsedEffort, &'static str> {
     {
         return Ok(ParsedEffort::Numeric(json!(f)));
     }
-    Err("invalid_reasoning_parameter")
+    Err(error)
 }
 
-/// Standardize Chat Completions reasoning controls (`reasoning_effort`,
-/// `reasoning`, `thinking`) into the canonical upstream fields (`reasoning_effort`
-/// string + `chat_template_kwargs`) so the inference router forwards them
-/// unchanged without needing custom schema extensions.
-fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
+/// Normalize Chat Completions reasoning parameters into the canonical upstream
+/// fields (`reasoning_effort` string + `chat_template_kwargs`) so
+/// `sgl-model-gateway` forwards them cleanly without custom schema extensions.
+///
+/// Accepts:
+/// - `reasoning_effort` as a tier string or finite numeric budget (stringified
+///   at top level for `sgl-model-gateway` and preserved numerically in
+///   `chat_template_kwargs.reasoning_effort`)
+/// - `OpenRouter` `reasoning: { enabled?, enable?, effort?, reasoning_effort?, max_tokens?, exclude? }`
+/// - Anthropic/DeepSeek `thinking: { type: "enabled"|"adaptive"|"disabled", effort?, budget_tokens? }`
+/// - `OpenRouter` legacy `include_reasoning: bool`
+///
+/// A body that is not a JSON object passes unchanged; the upstream rejects it.
+#[allow(clippy::too_many_lines)]
+fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'static str> {
     let Some(object) = payload.as_object_mut() else {
-        return Ok(false);
+        return Ok(PreparedRequest {
+            body_changed: false,
+            exclude_reasoning: false,
+        });
     };
+
+    let has_reasoning_effort = object.get("reasoning_effort").is_some_and(|v| !v.is_null());
     let has_reasoning = object.get("reasoning").is_some_and(|v| !v.is_null());
     let has_thinking = object.get("thinking").is_some_and(|v| !v.is_null());
-    let has_effort = object.get("reasoning_effort").is_some_and(|v| !v.is_null());
-    if !has_reasoning && !has_thinking && !has_effort {
-        return Ok(false);
+    let has_include_reasoning = object
+        .get("include_reasoning")
+        .is_some_and(|v| !v.is_null());
+    let has_any_key = object.contains_key("reasoning_effort")
+        || object.contains_key("reasoning")
+        || object.contains_key("thinking")
+        || object.contains_key("include_reasoning");
+
+    if !has_any_key {
+        return Ok(PreparedRequest {
+            body_changed: false,
+            exclude_reasoning: false,
+        });
     }
 
+    if has_reasoning && (has_reasoning_effort || has_thinking) {
+        return Err("conflicting_reasoning_parameters");
+    }
+
+    let mut body_changed = false;
+    let mut exclude_reasoning = false;
     let mut effort: Option<ParsedEffort> = None;
     let mut explicit_thinking: Option<bool> = None;
 
     if let Some(raw_effort) = object.get("reasoning_effort").filter(|v| !v.is_null()) {
-        effort = Some(parse_chat_effort(raw_effort)?);
+        effort = Some(parse_chat_effort(
+            raw_effort,
+            "invalid_reasoning_parameter",
+        )?);
+        body_changed = true;
     }
 
-    if has_reasoning && let Some(r) = object.remove("reasoning") {
-        let r_obj = r.as_object().ok_or("invalid_reasoning_parameter")?;
-        if let Some(raw_e) = r_obj
-            .get("effort")
-            .or_else(|| r_obj.get("reasoning_effort"))
-            .filter(|v| !v.is_null())
-        {
-            effort = Some(parse_chat_effort(raw_e)?);
-        }
-        if let Some(enabled) = r_obj
-            .get("enabled")
-            .or_else(|| r_obj.get("enable"))
-            .filter(|v| !v.is_null())
-        {
-            explicit_thinking = Some(enabled.as_bool().ok_or("invalid_reasoning_parameter")?);
+    if let Some(reasoning_value) = object.remove("reasoning") {
+        body_changed = true;
+        if !reasoning_value.is_null() {
+            let r_obj = reasoning_value
+                .as_object()
+                .ok_or("invalid_reasoning_parameter")?;
+            let enabled = match r_obj.get("enabled").or_else(|| r_obj.get("enable")) {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(flag)) => Some(*flag),
+                Some(_) => return Err("invalid_reasoning_parameter"),
+            };
+            let exclude = match r_obj.get("exclude") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err("invalid_reasoning_parameter"),
+            };
+            exclude_reasoning |= exclude;
+
+            let r_effort = match r_obj
+                .get("effort")
+                .or_else(|| r_obj.get("reasoning_effort"))
+            {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_chat_effort(value, "invalid_reasoning_parameter")?),
+            };
+            let max_tokens = match r_obj.get("max_tokens") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_u64().ok_or("invalid_reasoning_parameter")?),
+            };
+
+            if let Some(parsed) = r_effort {
+                if enabled == Some(false) && !parsed.is_none() {
+                    return Err("conflicting_reasoning_parameters");
+                }
+                effort = Some(parsed);
+            } else if enabled == Some(false) || max_tokens == Some(0) {
+                effort = Some(ParsedEffort::Tier("none"));
+            }
+            if let Some(flag) = enabled {
+                explicit_thinking = Some(flag);
+            } else if let Some(n) = max_tokens {
+                explicit_thinking = Some(n > 0);
+            }
         }
     }
 
-    if has_thinking && let Some(t) = object.remove("thinking") {
-        let t_obj = t.as_object().ok_or("invalid_reasoning_parameter")?;
-        if let Some(raw_e) = t_obj.get("effort").filter(|v| !v.is_null()) {
-            effort = Some(parse_chat_effort(raw_e)?);
+    if let Some(thinking_value) = object.remove("thinking") {
+        body_changed = true;
+        if !thinking_value.is_null() {
+            let t_obj = thinking_value
+                .as_object()
+                .ok_or("invalid_thinking_parameter")?;
+            let kind = t_obj
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or("invalid_thinking_parameter")?;
+            let t_effort = match t_obj.get("effort") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(parse_chat_effort(value, "invalid_thinking_parameter")?),
+            };
+            match kind {
+                "disabled" => {
+                    if t_effort.as_ref().is_some_and(|e| !e.is_none())
+                        || effort.as_ref().is_some_and(|e| !e.is_none())
+                    {
+                        return Err("conflicting_reasoning_parameters");
+                    }
+                    effort = Some(ParsedEffort::Tier("none"));
+                    explicit_thinking = Some(false);
+                }
+                "enabled" | "adaptive" => {
+                    if let Some(budget) = t_obj.get("budget_tokens").filter(|v| !v.is_null())
+                        && budget.as_u64().is_none_or(|n| n == 0)
+                    {
+                        return Err("invalid_thinking_parameter");
+                    }
+                    if let Some(parsed) = t_effort {
+                        effort = Some(parsed);
+                    }
+                    explicit_thinking = Some(true);
+                }
+                _ => return Err("invalid_thinking_parameter"),
+            }
         }
-        let kind = t_obj
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or("invalid_reasoning_parameter")?;
-        explicit_thinking = Some(match kind {
-            "enabled" | "adaptive" => true,
-            "disabled" => false,
-            _ => return Err("invalid_reasoning_parameter"),
-        });
+    }
+
+    if let Some(include_value) = object.remove("include_reasoning") {
+        body_changed = true;
+        if !include_value.is_null() {
+            let include = include_value
+                .as_bool()
+                .ok_or("invalid_reasoning_parameter")?;
+            if !include {
+                exclude_reasoning = true;
+            } else if !has_reasoning_effort
+                && !has_reasoning
+                && !has_thinking
+                && has_include_reasoning
+            {
+                let already_set = object
+                    .get("chat_template_kwargs")
+                    .and_then(Value::as_object)
+                    .and_then(|kwargs| {
+                        kwargs
+                            .get("thinking")
+                            .or_else(|| kwargs.get("enable_thinking"))
+                    })
+                    .is_some_and(|v| !v.is_null());
+                if !already_set {
+                    explicit_thinking = Some(true);
+                }
+            }
+        }
     }
 
     // Check explicit `chat_template_kwargs.thinking` / `enable_thinking`
@@ -228,31 +370,27 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
                 .or_else(|| ctk.get("enable_thinking").and_then(Value::as_bool))
         });
 
-    // Explicit opt-in/opt-out (`chat_template_kwargs`, `thinking.type`, or
-    // `reasoning.enabled`) wins over the effort-derived default.
     let thinking = ctk_explicit
         .or(explicit_thinking)
         .or_else(|| effort.as_ref().map(|e| !e.is_none()));
 
-    // Write canonical `reasoning_effort` (string tier at top level; numeric
-    // budget inside `chat_template_kwargs` so the router never rejects it).
     let mut numeric_effort: Option<Value> = None;
-    match effort {
-        Some(ParsedEffort::Tier(tier)) => {
-            object.insert("reasoning_effort".to_owned(), json!(tier));
-        }
-        Some(ParsedEffort::Numeric(num)) => {
-            object.remove("reasoning_effort");
+    if let Some(parsed) = effort {
+        object.insert(
+            "reasoning_effort".to_owned(),
+            Value::String(parsed.as_string()),
+        );
+        if let ParsedEffort::Numeric(num) = parsed {
             numeric_effort = Some(num);
         }
-        None => {}
+        body_changed = true;
     }
 
     if thinking.is_some() || numeric_effort.is_some() {
         let ctk = object
             .entry("chat_template_kwargs".to_owned())
             .or_insert_with(|| json!({}));
-        let ctk_obj = ctk.as_object_mut().ok_or("invalid_reasoning_parameter")?;
+        let ctk_obj = ctk.as_object_mut().ok_or("invalid_chat_template_kwargs")?;
         if let Some(enabled) = thinking {
             ctk_obj.insert("thinking".to_owned(), Value::Bool(enabled));
             ctk_obj.insert("enable_thinking".to_owned(), Value::Bool(enabled));
@@ -260,9 +398,13 @@ fn normalize_chat_request(payload: &mut Value) -> Result<bool, &'static str> {
         if let Some(num) = numeric_effort {
             ctk_obj.entry("reasoning_effort").or_insert(num);
         }
+        body_changed = true;
     }
 
-    Ok(true)
+    Ok(PreparedRequest {
+        body_changed,
+        exclude_reasoning,
+    })
 }
 
 /// The first configured parameter that the upstream body sets to a refused
@@ -308,8 +450,8 @@ pub(crate) fn unsupported_parameter_response(name: &str) -> Response<Body> {
 /// The selected writer owns only the state needed by that client format.
 pub(crate) enum ClientOutput {
     OpenAi(OpenAiOutput),
-    Messages(messages::MessagesOutput),
-    Responses(responses::ResponsesOutput),
+    Messages(Box<messages::MessagesOutput>),
+    Responses(Box<responses::ResponsesOutput>),
 }
 
 impl Output for ClientOutput {
@@ -369,7 +511,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "enabled", "effort": "high"}
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
+        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
         assert!(body.get("thinking").is_none());
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(
@@ -383,31 +525,32 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning": {"effort": "low"}
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
+        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
         assert!(body.get("reasoning").is_none());
         assert_eq!(body["reasoning_effort"], "low");
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
 
-        // Numeric reasoning_effort -> moved to chat_template_kwargs so router accepts it.
+        // Numeric reasoning_effort -> stringified at top level and preserved in chat_template_kwargs.
         let mut body = json!({
             "model": "public",
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning_effort": 30
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
-        assert!(body.get("reasoning_effort").is_none());
+        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
+        assert_eq!(body["reasoning_effort"], "30");
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], 30);
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
 
-        // Explicit opt-out wins over effort.
+        // Conflicting opt-out + non-none effort is rejected.
         let mut body = json!({
             "model": "public",
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning": {"effort": "low", "enabled": false}
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
-        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(
+            prepare_chat_completions(&mut body).unwrap_err(),
+            "conflicting_reasoning_parameters"
+        );
 
         let mut body = json!({
             "model": "public",
@@ -415,19 +558,19 @@ mod tests {
             "reasoning_effort": "high",
             "thinking": {"type": "disabled"}
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
-        assert_eq!(body["chat_template_kwargs"]["thinking"], false);
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(
+            prepare_chat_completions(&mut body).unwrap_err(),
+            "conflicting_reasoning_parameters"
+        );
 
-        // Null reasoning key is left untouched when normalizing reasoning_effort.
+        // Null reasoning key does not conflict with reasoning_effort.
         let mut body = json!({
             "model": "public",
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning": null,
             "reasoning_effort": "high"
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
-        assert_eq!(body.get("reasoning"), Some(&Value::Null));
+        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
         assert_eq!(body["reasoning_effort"], "high");
 
         // Explicit chat_template_kwargs.enable_thinking=false wins over effort
@@ -438,7 +581,7 @@ mod tests {
             "reasoning_effort": "high",
             "chat_template_kwargs": {"enable_thinking": false}
         });
-        assert!(normalize_chat_request(&mut body).unwrap());
+        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
         assert_eq!(body["chat_template_kwargs"]["thinking"], false);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
 
@@ -450,8 +593,8 @@ mod tests {
                 "thinking": bad_thinking
             });
             assert_eq!(
-                normalize_chat_request(&mut bad).unwrap_err(),
-                "invalid_reasoning_parameter"
+                prepare_chat_completions(&mut bad).unwrap_err(),
+                "invalid_thinking_parameter"
             );
         }
 
@@ -462,7 +605,7 @@ mod tests {
             "reasoning_effort": true
         });
         assert_eq!(
-            normalize_chat_request(&mut bad).unwrap_err(),
+            prepare_chat_completions(&mut bad).unwrap_err(),
             "invalid_reasoning_parameter"
         );
     }

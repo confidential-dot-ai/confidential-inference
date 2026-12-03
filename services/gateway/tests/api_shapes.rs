@@ -221,7 +221,7 @@ async fn chat_completions_standardizes_all_reasoning_shapes() {
     assert!(sent[0].get("chat_template_kwargs").is_none());
     assert_eq!(sent[1]["reasoning_effort"], "low");
     assert_eq!(sent[1]["chat_template_kwargs"]["thinking"], true);
-    assert!(sent[2].get("reasoning_effort").is_none());
+    assert_eq!(sent[2]["reasoning_effort"], "30");
     assert_eq!(sent[2]["chat_template_kwargs"]["reasoning_effort"], 30);
     assert_eq!(sent[2]["chat_template_kwargs"]["thinking"], true);
     assert!(sent[3].get("thinking").is_none());
