@@ -32,20 +32,20 @@ applies.
 | SGLang router | 512 MiB (`--max-payload-size` default) | Upstream default. The chart does not set it. No change is necessary |
 | SGLang worker HTTP server | No body limit found | No change is necessary |
 
-C8s v0.99.38 has these details (paths in the C8s repository):
+C8s v0.124.3 has these details (paths in the C8s repository):
 
 - `internal/cmds/nodeservices/router.go:22-37`: the launch-file field and
   the 1 MiB default.
-- `charts/lib/files/router-nginx/nginx.conf:365-370`: nginx includes the
+- `charts/lib/files/router-nginx/nginx.conf:361-365`: nginx includes the
   limit in the application location and streams the body.
 - `charts/cloud/templates/router-helpers.tpl:25`: the cloud chart sets a
   fixed 1 MiB.
 - `internal/routing/proxy.go:26`: the tunnel record limit is a fixed 8 MiB.
 
 The launch commits the digest of the whole launch file. Thus a change to the
-front-door limit needs a new launch file, a `node-images` decree, and a new
-launch of the worker VM. C8s issue
-[confidential-dot-ai/C8s#1777](https://github.com/confidential-dot-ai/C8s/issues/1777)
+front-door limit needs a new launch file, its admission with
+`c8s ta ha accept-node`, and a new launch of the worker VM. C8s issue
+[confidential-dot-ai/confidential-kubernetes#1777](https://github.com/confidential-dot-ai/confidential-kubernetes/issues/1777)
 asks for a change without a relaunch, a limit for each route, a cloud chart
 value, and a decision on the tunnel limit.
 
@@ -148,11 +148,11 @@ the body:
 | Value | Default | Maximum | Applies to |
 | --- | --- | --- | --- |
 | `upstreamTimeoutSeconds` | 14400 | 86400 | The whole request, its stream included |
-| `firstTokenTimeoutSeconds` | 3600 | 14400 | The first chunk of the response body after the router's headers |
+| `firstTokenTimeoutSeconds` | 1800 | 14400 | From the router's response headers to the first body chunk. A stream's headers come when the worker takes the request; a non-streaming response's come with its whole body, so this value does not bound it. Size a long-context deployment with `docs/long-context-sizing.md` |
 | `streamIdleTimeoutSeconds` | 60 | 300 | Each later chunk |
 
 `router.requestTimeoutSeconds` (default 14460) must be at least
-`upstreamTimeoutSeconds`. In C8s v0.101.5 the front door nginx
+`upstreamTimeoutSeconds`. In C8s v0.124.3 the front door nginx
 (`proxy_read_timeout 3600s`) and the routing listener (`--backend-timeout`,
 1 hour) end a request with no data for 1 hour. Thus the first token of a
 streaming request, and all of a non-streaming request, must come within
@@ -177,7 +177,7 @@ streaming request, and all of a non-streaming request, must come within
    concurrency from the GPUs (`docs/long-context-sizing.md`).
 2. Write the worker launch file with
    `c8s worker new --router-max-request-body-bytes 33554432`. This needs a
-   `node-images` decree and a new launch of the worker VM. Plan this with the
+   `c8s ta ha accept-node` admission and a new launch of the worker VM. Plan this with the
    operator. Until C8s#1777 is done, there is no other method.
 3. Render the allowlist again. The gateway settings are environment, so the
    allowlist pins them.
@@ -187,3 +187,12 @@ streaming request, and all of a non-streaming request, must come within
    bodies above 1 MiB.
 5. Test with a body just below each limit and a body just above it. Expect
    200 and 413.
+
+## Non-streaming response buffering on translated routes
+
+`bodyMemoryBytes` budgets request bodies only. On translated routes
+(`/v1/responses` and `/v1/messages`), a non-streaming upstream Chat Completions
+JSON response is buffered up to `MAXIMUM_PENDING_BYTES` (16 MiB) while the
+gateway translates reasoning, text, and tool items into the client wire format.
+Streaming requests translate chunk-by-chunk and do not buffer the whole
+response.

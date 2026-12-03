@@ -1,6 +1,9 @@
 //! Translate the Messages API at the gateway boundary. The inference router
 //! receives only Chat Completions. No conversation state survives a request.
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use crate::{inference_api::ErrorCode, model_response::Output, usage::Observation};
 use axum::{
@@ -82,6 +85,58 @@ fn flush_content(messages: &mut Vec<Value>, role: &str, parts: &mut Vec<Value>) 
     }
 }
 
+fn parse_thinking(value: &Value) -> Result<Option<bool>, Invalid> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or("invalid_messages_thinking")?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "type" | "budget_tokens" | "display") {
+            return Err("invalid_messages_thinking");
+        }
+    }
+    let budget = object.get("budget_tokens").filter(|v| !v.is_null());
+    let display = object.get("display").filter(|v| !v.is_null());
+    if let Some(d) = display
+        && !matches!(d.as_str(), Some("summarized" | "omitted"))
+    {
+        return Err("invalid_messages_thinking");
+    }
+    match object.get("type").and_then(Value::as_str) {
+        Some("enabled") => match budget.and_then(Value::as_u64) {
+            Some(n) if n >= 1024 => Ok(Some(true)),
+            _ => Err("invalid_messages_thinking"),
+        },
+        Some("adaptive") if budget.is_none() => Ok(Some(true)),
+        Some("disabled") if budget.is_none() && display.is_none() => Ok(Some(false)),
+        _ => Err("invalid_messages_thinking"),
+    }
+}
+
+fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value.as_object().ok_or("invalid_messages_output_config")?;
+    for key in object.keys() {
+        if key != "effort" {
+            return Err("unsupported_messages_field");
+        }
+    }
+    let Some(effort) = object.get("effort").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match effort.as_str() {
+        Some("minimal") => Ok(Some("minimal")),
+        Some("low") => Ok(Some("low")),
+        Some("medium") => Ok(Some("medium")),
+        Some("high") => Ok(Some("high")),
+        Some("xhigh") => Ok(Some("xhigh")),
+        Some("max") => Ok(Some("max")),
+        _ => Err("invalid_messages_output_config"),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
     let object = payload.as_object().ok_or("invalid_messages_request")?;
@@ -101,6 +156,8 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                 | "stop_sequences"
                 | "tools"
                 | "tool_choice"
+                | "thinking"
+                | "output_config"
                 | "metadata"
         ) {
             return Err("unsupported_messages_field");
@@ -134,8 +191,24 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         }
         let mut parts = Vec::new();
         let mut calls = Vec::new();
+        let mut reasoning = Vec::new();
         for block in content.as_array().ok_or("invalid_messages_content")? {
             match block["type"].as_str() {
+                Some("thinking") if role == "assistant" => {
+                    let thought = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .ok_or("invalid_messages_content")?;
+                    if let Some(sig) = block.get("signature").filter(|v| !v.is_null())
+                        && !sig.is_string()
+                    {
+                        return Err("invalid_messages_content");
+                    }
+                    if !thought.is_empty() {
+                        reasoning.push(thought.to_owned());
+                    }
+                }
+                Some("redacted_thinking") if role == "assistant" => {}
                 Some("tool_use") if role == "assistant" => {
                     if !block["input"].is_object() {
                         return Err("invalid_tool_input");
@@ -160,10 +233,17 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                 _ => parts.push(content_part(block)?),
             }
         }
-        if calls.is_empty() {
+        if calls.is_empty() && reasoning.is_empty() {
             flush_content(&mut messages, &role, &mut parts);
         } else {
-            messages.push(json!({"role":role,"content":parts,"tool_calls":calls}));
+            let mut msg = json!({"role":role,"content":parts});
+            if !calls.is_empty() {
+                msg["tool_calls"] = json!(calls);
+            }
+            if !reasoning.is_empty() {
+                msg["reasoning_content"] = json!(reasoning.join("\n"));
+            }
+            messages.push(msg);
         }
     }
     let mut result = json!({"model":text(payload,"model")?,"messages":messages,"max_tokens":maximum,"stream":stream});
@@ -212,6 +292,26 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                 json!(!disable.as_bool().ok_or("invalid_messages_tool_choice")?);
         }
     }
+    let thinking_enabled = match payload.get("thinking") {
+        Some(thinking) => parse_thinking(thinking)?,
+        None => None,
+    };
+    let effort = match payload.get("output_config") {
+        Some(output_config) => parse_output_effort(output_config)?,
+        None => None,
+    };
+    if thinking_enabled == Some(false) && effort.is_some_and(|level| level != "none") {
+        return Err("invalid_messages_thinking");
+    }
+    if let Some(enabled) = thinking_enabled {
+        result["chat_template_kwargs"] = json!({"thinking": enabled, "enable_thinking": enabled});
+        if !enabled {
+            result["reasoning_effort"] = json!("none");
+        }
+    }
+    if let Some(level) = effort {
+        result["reasoning_effort"] = json!(level);
+    }
     // metadata identifies the caller for some providers. This service keeps
     // no customer metadata and does not send it to the worker.
     Ok(result)
@@ -240,6 +340,12 @@ fn usage(value: Observation) -> Value {
 fn message(value: &Value, observation: Observation) -> io::Result<Value> {
     let choice = value["choices"].get(0).ok_or_else(invalid_upstream)?;
     let mut content = Vec::new();
+    if let Some(reasoning) = choice["message"]["reasoning_content"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        content.push(json!({"type":"thinking","thinking":reasoning,"signature":""}));
+    }
     if let Some(text) = choice["message"]["content"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -391,6 +497,8 @@ struct Stream {
     started: bool,
     done: bool,
     next_index: usize,
+    thinking_index: Option<usize>,
+    closed_blocks: BTreeSet<usize>,
     text_index: Option<usize>,
     tools: BTreeMap<u64, Tool>,
     reason: Option<String>,
@@ -399,6 +507,20 @@ struct Stream {
 }
 
 impl Stream {
+    fn close_thinking(&mut self, output: &mut Vec<u8>) {
+        if let Some(index) = self.thinking_index.take() {
+            output.extend(event(
+                "content_block_delta",
+                &json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":""}}),
+            ));
+            output.extend(event(
+                "content_block_stop",
+                &json!({"type":"content_block_stop","index":index}),
+            ));
+            self.closed_blocks.insert(index);
+        }
+    }
+
     fn value(&mut self, value: &Value, observation: Observation) -> io::Result<Vec<u8>> {
         let mut output = Vec::new();
         if !self.started {
@@ -418,7 +540,23 @@ impl Stream {
             self.reason = Some("stop_sequence".to_owned());
         }
         let delta = &choice["delta"];
+        if let Some(reasoning) = delta["reasoning_content"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            let index = if let Some(index) = self.thinking_index {
+                index
+            } else {
+                let index = self.next_index;
+                self.next_index += 1;
+                self.thinking_index = Some(index);
+                output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}})));
+                index
+            };
+            output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":reasoning}})));
+        }
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+            self.close_thinking(&mut output);
             let index = if let Some(index) = self.text_index {
                 index
             } else {
@@ -431,6 +569,7 @@ impl Stream {
             output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
+            self.close_thinking(&mut output);
             for call in calls {
                 let key = call["index"].as_u64().ok_or_else(invalid_upstream)?;
                 if !self.tools.contains_key(&key) && self.tools.len() >= 1024 {
@@ -469,11 +608,12 @@ impl Stream {
     }
 
     fn finish(&mut self) -> io::Result<Vec<u8>> {
-        let reason = self.reason.as_ref().ok_or_else(invalid_upstream)?;
+        let reason = self.reason.clone().ok_or_else(invalid_upstream)?;
         if !self.started {
             return Err(invalid_upstream());
         }
         let mut output = Vec::new();
+        self.close_thinking(&mut output);
         for tool in self.tools.values_mut().filter(|tool| tool.index.is_none()) {
             if tool.id.is_empty() || tool.name.is_empty() {
                 return Err(invalid_upstream());
@@ -484,6 +624,9 @@ impl Stream {
             output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":tool.id,"name":tool.name,"input":{}}})));
         }
         for index in 0..self.next_index {
+            if self.closed_blocks.contains(&index) {
+                continue;
+            }
             output.extend(event(
                 "content_block_stop",
                 &json!({"type":"content_block_stop","index":index}),
@@ -570,5 +713,130 @@ mod tests {
         let mut stream = decoder();
         assert!(stream.push(&frame(&json!({"model":"public","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x".repeat(1025),"function":{"name":"first","arguments":""}}]}}]}))).is_err());
         assert_eq!(request(&json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]})).unwrap_err(),"unsupported_messages_content");
+    }
+
+    #[test]
+    fn thinking_and_output_config_effort_are_translated() {
+        let base =
+            json!({"model":"public","max_tokens":2048,"messages":[{"role":"user","content":"hi"}]});
+
+        let mut req = base.clone();
+        req["thinking"] = json!({"type":"enabled","budget_tokens":1024});
+        req["output_config"] = json!({"effort":"high"});
+        let out = request(&req).unwrap();
+        assert_eq!(
+            out["chat_template_kwargs"],
+            json!({"thinking":true,"enable_thinking":true})
+        );
+        assert_eq!(out["reasoning_effort"], json!("high"));
+
+        let mut req = base.clone();
+        req["thinking"] = json!({"type":"adaptive"});
+        let out = request(&req).unwrap();
+        assert_eq!(
+            out["chat_template_kwargs"],
+            json!({"thinking":true,"enable_thinking":true})
+        );
+
+        let mut req = base.clone();
+        req["thinking"] = json!({"type":"disabled"});
+        let out = request(&req).unwrap();
+        assert_eq!(
+            out["chat_template_kwargs"],
+            json!({"thinking":false,"enable_thinking":false})
+        );
+
+        // Invalid thinking configs are refused.
+        for bad in [
+            json!({"type":"enabled","budget_tokens":32}),
+            json!({"type":"enabled"}),
+            json!({"type":"adaptive","budget_tokens":1024}),
+            json!({"type":"disabled","budget_tokens":1024}),
+            json!({"type":"unknown"}),
+        ] {
+            let mut req = base.clone();
+            req["thinking"] = bad;
+            assert_eq!(request(&req).unwrap_err(), "invalid_messages_thinking");
+        }
+
+        // Invalid output_config is refused.
+        let mut req = base.clone();
+        req["output_config"] = json!({"effort":"extreme"});
+        assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_config");
+
+        let mut req = base.clone();
+        req["output_config"] = json!({"format":{"type":"json_schema"}});
+        assert_eq!(request(&req).unwrap_err(), "unsupported_messages_field");
+    }
+
+    #[test]
+    fn thinking_blocks_round_trip_in_history_responses_and_streams() {
+        // Assistant history thinking block -> reasoning_content.
+        let req = json!({
+            "model": "public",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "step 1", "signature": ""},
+                    {"type": "text", "text": "answer"}
+                ]},
+                {"role": "user", "content": "next"}
+            ]
+        });
+        let converted = request(&req).unwrap();
+        assert_eq!(converted["messages"][1]["reasoning_content"], "step 1");
+        assert_eq!(
+            converted["messages"][1]["content"],
+            json!([{"type":"text","text":"answer"}])
+        );
+
+        // Non-streaming reasoning_content -> thinking block before text.
+        let upstream = json!({
+            "model": "public",
+            "choices": [{
+                "message": {"reasoning_content": "thought", "content": "answer"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+        });
+        let resp = message(&upstream, Observation::default()).unwrap();
+        assert_eq!(
+            resp["content"],
+            json!([
+                {"type":"thinking","thinking":"thought","signature":""},
+                {"type":"text","text":"answer"}
+            ])
+        );
+
+        // Streaming delta.reasoning_content -> thinking_delta, closed before text block.
+        let frames = [
+            json!({"model":"public","choices":[{"delta":{"reasoning_content":"step 1"}}]}),
+            json!({"model":"public","choices":[{"delta":{"reasoning_content":" step 2"}}]}),
+            json!({"model":"public","choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}),
+            json!({"model":"public","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        ];
+        let mut input = frames.iter().flat_map(frame).collect::<Vec<_>>();
+        input.extend(b"data: [DONE]\r\n\r\n");
+        let mut stream = decoder();
+        let mut output = Vec::new();
+        for b in input {
+            output.extend(stream.push(&[b]).unwrap());
+        }
+        assert!(stream.stream_done());
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("\"type\":\"thinking\""));
+        assert!(text.contains("\"thinking\":\"step 1\",\"type\":\"thinking_delta\""));
+        assert!(text.contains("\"thinking\":\" step 2\",\"type\":\"thinking_delta\""));
+        assert!(text.contains("\"text\":\"answer\",\"type\":\"text_delta\""));
+        // Thinking block (index 0) and text block (index 1) each stopped exactly once.
+        assert_eq!(text.matches("event: content_block_stop").count(), 2);
+        let stop0 = text
+            .find("\"index\":0,\"type\":\"content_block_stop\"")
+            .unwrap();
+        let start1 = text
+            .find("\"index\":1,\"type\":\"content_block_start\"")
+            .unwrap();
+        assert!(stop0 < start1);
     }
 }

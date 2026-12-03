@@ -55,11 +55,11 @@ c8s:
   # `c8s-router` from v0.66.0 (c8s #814 runs the router as a mesh member in
   # its own namespace).
   frontDoorNamespace: c8s-system
-  # The CDS the injected credential clients dial. It runs as its own VM
+  # The Trust Authority the injected credential clients dial. It runs as its own VM
   # outside the cluster, on 8443 unless it was started on another port. The
-  # CDS address is a deployment value: set it here as a /32. The default is a
-  # documentation address (RFC 5737) that reaches no CDS.
-  cds:
+  # Trust Authority address is a deployment value: set it here as a /32. The default is a
+  # documentation address (RFC 5737) that reaches no Trust Authority.
+  ta:
     port: 8443
     cidrs: [192.0.2.1/32]
 
@@ -166,11 +166,17 @@ gateway:
     # The total time of one upstream request, its stream included (at most
     # 86400). router.requestTimeoutSeconds must be at least this value.
     upstreamTimeoutSeconds: 14400
-    # The wait for the first response chunk after the router's headers: the
-    # router and worker queues and the prefill of the whole prompt (at most
-    # 14400, and not more than upstreamTimeoutSeconds). The C8s front door
-    # (v0.101.5) ends a request with no data for 3600 seconds first.
-    firstTokenTimeoutSeconds: 3600
+    # The wait from the router's response headers to the first body chunk
+    # (at most 14400, and not more than upstreamTimeoutSeconds). For a stream
+    # the worker sends its headers when it takes the request, so this covers
+    # the worker's queue and the prefill; the router's own queue comes before
+    # the headers and counts against upstreamTimeoutSeconds. The router sends
+    # a non-streaming response's headers with its whole body, so this value
+    # does not bound it. The C8s front door (v0.124.3) ends a request with no
+    # data for 3600 seconds. 30 minutes suits a deployment with little worker
+    # queueing; a long-context one sets this from docs/long-context-sizing.md,
+    # section 6.
+    firstTokenTimeoutSeconds: 1800
     # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
     globalRequestConcurrency: 256
@@ -252,8 +258,9 @@ inference:
       # expectedFileList: a list of {path, sha256} that replaces expectedFiles
       # (see the confidential-inference.expectedFiles helper).
     # The plain model cache (a hostPath models disk that fetch-model fills)
-    # is unsupported on C8s v0.99.29, which mounts that disk read-only. The
-    # chart refuses to render with it enabled. Use download instead.
+    # is unsupported from C8s v0.99.29, whose worker mounts that disk
+    # read-only. The chart refuses to render with it enabled. Use download
+    # instead.
     cache:
       enabled: false
     # Download the model at each start into the worker's encrypted scratch
@@ -521,7 +528,7 @@ telemetry:
     enabled: false
   # C8s's platform kube-state-metrics, host:port (empty = not scraped). Set
   # it with the c8s release that gives members an exit to it; the address is
-  # not settled yet (C8s: probably a node address and port, like CDS).
+  # not settled yet (C8s: probably a node address and port, like the Trust Authority).
   kubeStateMetrics:
     target: ""
     # The families the stock Kubernetes dashboard (grafana.com 13332) and the

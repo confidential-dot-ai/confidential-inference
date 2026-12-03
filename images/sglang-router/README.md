@@ -145,8 +145,9 @@ refuses a value below `inference.replicas` x the worker's
 
 Image slots are held until the response body ends or the client goes away,
 so a streaming response counts for its whole lifetime. The limits apply to
-`/v1/chat/completions` only: the pinned `openai-protocol` 1.0.0 drops every
-non-text `/v1/responses` part, so that endpoint carries no images to count.
+`/v1/chat/completions` traffic at the router, which also covers `/v1/messages`
+and `/v1/responses` because the gateway translates `image` and `input_image`
+parts into chat `image_url` parts before forwarding.
 
 The patch also changes `--max-concurrent-requests N`. Without
 `--rate-limit-tokens-per-second`, N is now a concurrency ceiling: a permit

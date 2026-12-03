@@ -44,7 +44,7 @@ spec:
       port: {{ .Values.inference.port }}
       targetPort: inference
 {{- if .Values.inference.model.cache.enabled }}
-{{- fail "inference.model.cache is unsupported on C8s v0.99.29: the worker mounts /var/lib/models read-only; use inference.model.download or the c8s model volume" }}
+{{- fail "inference.model.cache is unsupported from C8s v0.99.29: the worker mounts /var/lib/models read-only; use inference.model.download or the c8s model volume" }}
 {{- end }}
 {{- $download := .Values.inference.model.download.enabled }}
 {{- $simulatorMode := eq .Values.inference.mode "simulator" }}
@@ -270,6 +270,9 @@ spec:
           env:
             - name: HOME
               value: /tmp
+            # A fixed HOSTNAME keeps the env exact in the c8s allowlist.
+            - name: HOSTNAME
+              value: inference-worker
             # /health answers without a generation; /health_generate still
             # generates one token. The probes below explain the split.
             - name: SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION

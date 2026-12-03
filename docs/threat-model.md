@@ -20,10 +20,10 @@ the caller's own key value, or prompt text from it.
 
 Trust the CPU and GPU hardware security mechanisms, their vendor attestation
 chains, the accepted measured node image, and the software and policies that
-you review. With C8s v0.99.29, CDS runs as its own confidential VM outside
-the cluster, from the CDS guest image that the release pins. Its launch binds
+you review. From C8s v0.99.29, the Trust Authority runs as its own confidential VM outside
+the cluster, from the Trust Authority guest image that the release pins. Its launch binds
 the exact bytes of its per-deployment `cds-config.yaml`, and the worker's
-launch file pins that CDS image and configuration. Host management and
+launch file pins that Trust Authority image and configuration. Host management and
 Kubernetes declarations are not proof of approved execution. Measured
 admission and connection controls must enforce those declarations.
 
@@ -46,8 +46,8 @@ binds the SHA-256 of the route manifest in use. A client that pins that digest
 rejects a changed route, for example a route from `api.confidential.ai` to an
 allowlisted workload other than the gateway.
 
-With C8s v0.99.29, the image tuple does not identify the CDS. Pin the RTMR[3]
-seed of the worker's reviewed launch file too: the launch file selects the CDS
+From C8s v0.99.29, the image tuple does not identify the Trust Authority. Pin the RTMR[3]
+seed of the worker's reviewed launch file too: the launch file selects the Trust Authority
 image and configuration that admit workers and issue their identities.
 
 ## Policy and configuration protection
@@ -71,7 +71,7 @@ reviews the rest of the policy. Keep your approved bytes until you explicitly
 accept an update.
 
 A workload certificate records a policy decision at issuance. A new connection
-proof does not establish that CDS has not changed the policy since issuance.
+proof does not establish that the Trust Authority has not changed the policy since issuance.
 TEErminator caches verdicts and checks certificate identity and expiry. Do not
 claim immediate disconnection of every stream after a policy update.
 
@@ -87,13 +87,13 @@ not identify the full TDX guest image.
 
 The accepted GPU node image uses a measured confidential-computing boot gate.
 Every passed-through GPU must satisfy that gate before the node's Kubernetes
-runtime starts: containerd on the C8s v0.99.29 worker, RKE2 on the node
+runtime starts: containerd on the worker from C8s v0.99.29, RKE2 on the node
 images of earlier releases. Failure
 blocks node admission and powers off the node. This is the supported GPU
 verification contract, not a public raw-GPU-evidence collection.
 
 Current C8s node storage uses encrypted scratch state with a per-boot key held
-inside the guest, and encrypted application volumes supplied through CDS.
+inside the guest, and encrypted application volumes supplied through the Trust Authority.
 The historical plain control-plane state disk is not a current production
 requirement. For a selected release, review its exact node image and storage
 implementation. Encryption alone does not imply authenticated disk contents;
@@ -141,13 +141,13 @@ operator-signature verification mode.
 
 ## Restricted Kubernetes credentials
 
-CDS policy-update authority is different from Kubernetes permissions. Before
+Permission to update Trust Authority policy is separate from Kubernetes permissions. Before
 C8s v0.99.29, the C8s operator authentication key also authorized credential
 release. The `c8s-operator` workload is a different component.
 
 The C8s node image pinned by the `v0.14.29` example issues Kubernetes user
 `operator` in group `c8s:node-operators`, rather than `system:masters`.
-The measured [role and binding](https://github.com/confidential-dot-ai/c8s/blob/deca64d1f5bf6c70e00c1a42ad0638bdf654efbc/node-guest-image/c8s/mkosi.extra/var/lib/rancher/rke2/server/manifests/cred-release-rbac.yaml)
+The measured [role and binding](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/deca64d1f5bf6c70e00c1a42ad0638bdf654efbc/node-guest-image/c8s/mkosi.extra/var/lib/rancher/rke2/server/manifests/cred-release-rbac.yaml)
 permit application management and restrict access to the security controls.
 Measured admission guards deny exec, attach, port-forward, and ephemeral
 containers. They also protect system namespaces and prevent operator changes
@@ -155,7 +155,7 @@ to the guards and cluster-wide permissions. Credential release waits for its
 measured readiness checks before serving credentials. Review these controls
 at the C8s commit in your selected release; group names alone grant no rights.
 
-With C8s v0.99.29, the Kubernetes control plane runs outside every TEE and
+From C8s v0.99.29, the Kubernetes control plane runs outside every TEE and
 issues the Kubernetes credentials; a measured node releases none. Treat the
 control plane as untrusted. The measured worker's kubelet serves no exec,
 attach, or port-forward handler, and its runtime wrapper `c8s-runc` refuses
@@ -172,20 +172,20 @@ a lower revision than the one it holds, so that channel cannot roll the key
 set back through the snapshot route; it can still remove keys, which is a
 denial of service, not a loss of confidentiality.
 The gateway keeps its keys in memory only. It pulls them from the admin over
-HTTPS: the admin URL, its CA and the gateway's admin token are a CDS
+HTTPS: the admin URL, its CA and the gateway's admin token are a Trust Authority
 application secret, so only the attested gateway reads them. A restarted
 gateway holds no revision, so it accepts the admin's current snapshot at any
 revision; the admin that owns the registry is trusted for the key set either
 way.
-CDS application secrets are distinct from Kubernetes Secrets. Launch checks
+Trust Authority application secrets are distinct from Kubernetes Secrets. Launch checks
 do not establish that approved application code never writes sensitive data
 to a log or exposes it through an API.
 
 RTMR3 binds the launch configuration. It does not define Kubernetes
 permissions. In releases before C8s v0.99.29, the permissions and guards are
-part of the measured node implementation. With C8s v0.99.29, RTMR3 starts
+part of the measured node implementation. From C8s v0.99.29, RTMR3 starts
 from the digest of the worker's launch file. A measured worker takes the
-operator keys from the CDS configuration that this file pins, and the guards
+operator keys from the Trust Authority configuration that this file pins, and the guards
 are the measured worker's admission and runtime controls.
 
 ## Request media

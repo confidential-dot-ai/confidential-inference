@@ -73,8 +73,7 @@ async fn spawn_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
             listener,
             Router::new()
                 .route("/v1/chat/completions", post(answer.clone()))
-                .route("/v1/completions", post(answer.clone()))
-                .route("/v1/responses", post(answer)),
+                .route("/v1/completions", post(answer)),
         )
         .await;
     });

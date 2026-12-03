@@ -37,7 +37,7 @@ const USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest total time of one upstream request, its stream included: 24 h.
 const MAXIMUM_UPSTREAM_TIMEOUT_SECONDS: u64 = 86_400;
 /// The longest wait for the first response chunk: 4 h. The C8s front door
-/// closes a request with no data for 1 h (v0.101.5), which applies first.
+/// closes a request with no data for 1 h (v0.124.3), which applies first.
 const MAXIMUM_FIRST_TOKEN_TIMEOUT_SECONDS: u64 = 14_400;
 
 /// The only field of the admin client secret the gateway reads.
@@ -49,7 +49,7 @@ struct AdminSecret {
 #[derive(Parser, Debug, Clone)]
 #[command(name = "confidential-gateway")]
 struct Args {
-    // The admin client token: a CDS secret, JSON `{"token": ...}`
+    // The admin client token: a Trust Authority secret, JSON `{"token": ...}`
     // (`crate::admin_client`). Other fields of the secret are ignored.
     #[arg(
         long,

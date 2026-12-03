@@ -3,6 +3,7 @@
 This chart installs the gateway, router, inference workers, and optional
 metrics components in a C8s Kubernetes cluster.
 
+Set `c8s.ta.cidrs` to the Trust Authority addresses and `c8s.ta.port` to its TCP port (default 8443).
 The default values form a small GPU-free simulator deployment. An operator
 must supply an external values file for a real environment. The file must pin
 every image by its Linux AMD64 digest. `scripts/render-allowlist.py` sets
@@ -86,8 +87,9 @@ done
 All worker pods are one C8s workload: the `confidential.ai/cw` annotation
 names the allowlist entry `inference.attestedWorkload` (default
 `inference-worker`), and every pod claims it. The pods differ only in their
-name, so the entry requires `HOSTNAME` and admits any value
-(`scripts/generate-release-allowlist.py`). This is so for every value of
+name, and the chart sets `HOSTNAME` to `inference-worker` in each, so the
+entry names an exact value for every variable. C8s requires that of an
+entry that declares egress. This is so for every value of
 `inference.replicas`, 1 included: a scale of the StatefulSet at runtime (for
 example from 1 to 2 pods) needs no new allowlist. The deployment's allowlist policy
 has one item for them: `{"name": "inference-worker", "controller":
@@ -149,13 +151,13 @@ the worker addresses. The mesh authenticates every worker connection.
 
 No model is in an image. A worker gets its model in one of two ways:
 
-- The C8s model volume (the default): an encrypted volume that CDS opens for
+- The C8s model volume (the default): an encrypted volume that the Trust Authority opens for
   the pod (`inference.model.c8sVolumeSource`, the `confidential.ai/c8s-volumes`
   annotation).
 - A download at each start from a model server
   (`inference.model.download.enabled`).
 
-The plain model cache (`inference.model.cache`) is refused. The C8s v0.99.29
+The plain model cache (`inference.model.cache`) is refused. From C8s v0.99.29 the
 worker mounts its models disk (`/var/lib/models`) read-only, so `fetch-model`
 cannot fill it.
 
@@ -179,7 +181,7 @@ each boot. The chart does this:
    (`volumeDirectory/<volume name>`). Then it starts SGLang. The model path is
    the same as with the C8s model volume, so the worker argv does not change.
 
-A C8s v0.99.29 worker drops all outbound traffic of a pod, except to the
+From C8s v0.99.29 a worker drops all outbound traffic of a pod, except to the
 exits of its allowlist entry. The node gives a pod its exits only when all
 its main containers run. Thus the download runs in a main container, not in
 an init container. Each `inference.model.download.hosts` entry is one exit on
@@ -288,7 +290,7 @@ API server.
 With `inference.model.download.enabled: false`, the pair reads its weights
 from the C8s volume of the first `inference.model.volumeNames` entry, as a
 worker does. For example, the GPU worker's `persistent` disk, opened from the
-CDS path `/confidential-inference/volumes/persistent`:
+Trust Authority path `/confidential-inference/volumes/persistent`:
 
 ```yaml
 inference:
@@ -454,7 +456,7 @@ To make a seed:
 4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
    true` and `inference.pair.kernelCache.seed.manifest` to the manifest text.
 
-The chart does not keep the cache on the node. The pinned C8s (v0.101.9)
+The chart does not keep the cache on the node. The pinned C8s (v0.124.3)
 refuses every tenant `hostPath` (its `deny-host-namespaces` policy) and has no
 StorageClass on its node image (C8s #1129 removed local-path). The node's
 writable disk is dm-crypt with a per-boot key and no integrity, so the host
@@ -477,8 +479,15 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
 
 - `gateway.protection.bodyMemoryBytes` bounds the memory of all request
   bodies together (`docs/request-body-limit.md`).
-- `gateway.protection.firstTokenTimeoutSeconds` (default 3600) is the wait
-  for the first chunk: the queue and the prefill.
+- `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
+  from the router's response headers to the first chunk of a stream: the
+  worker's queue and the prefill. A non-streaming response is bounded by
+  `upstreamTimeoutSeconds` and the C8s front door's 1 h, not by this value.
+  The default was 3600. A
+  deployment that queues long prompts (context near 1M tokens, or many more
+  requests than run at once) must set it from section 6 of
+  `docs/long-context-sizing.md` before it upgrades, or its streams end after
+  30 minutes without a first chunk.
   `upstreamTimeoutSeconds` (default 14400) is the whole request.
 - `router.requestTimeoutSeconds` (default 14460) must be at least
   `upstreamTimeoutSeconds`.

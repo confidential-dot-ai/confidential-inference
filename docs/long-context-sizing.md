@@ -21,8 +21,8 @@ A request goes through these components in this order.
 
 | Component | Body | Time | Concurrency and memory |
 | --- | --- | --- | --- |
-| C8s front door nginx (C8s v0.101.5) | `router.maxRequestBodyBytes` of the worker launch file (`c8s worker new --router-max-request-body-bytes`), 1 MiB by default. It streams the body | 3600 s with no data from the routing listener (`proxy_read_timeout`), 3600 s to send (`proxy_send_timeout`), 60 s between two writes to the client (`send_timeout`) | No limit found |
-| C8s routing listener (`cds-attest`, port 8802) | No limit. It streams the body | `--backend-timeout` 1 h with no data in either direction | No limit found |
+| C8s front door nginx (C8s v0.124.3) | `router.maxRequestBodyBytes` of the worker launch file (`c8s worker new --router-max-request-body-bytes`), 1 MiB by default. It streams the body | 3600 s with no data from the routing listener (`proxy_read_timeout`), 3600 s to send (`proxy_send_timeout`), 60 s between two writes to the client (`send_timeout`) | No limit found |
+| C8s routing listener (`ta-attest`, port 8802) | No limit. It streams the body | `--backend-timeout` 1 h with no data in either direction | No limit found |
 | Gateway | `gateway.protection.maximumBodyBytes` (at most 64 MiB) | `bodyTimeoutSeconds` (60 at most) for the body; `firstTokenTimeoutSeconds`, `streamIdleTimeoutSeconds` and `upstreamTimeoutSeconds` for the response | `inferenceConcurrency`, `inferenceQueue`, `perKeyConcurrency`, `perAddressConcurrency`, `globalRequestConcurrency`, `bodyMemoryBytes`, `gateway.resources.memory` |
 | SGLang router | 512 MiB (`--max-payload-size` default) | `router.requestTimeoutSeconds` (`--request-timeout-secs`), the whole request | `router.maxConcurrentRequests` (off by default), `router.resources.memory` |
 | SGLang worker | No limit found | No limit found | `inference.maxRunningRequests`, the KV cache, `inference.contextLength` |
@@ -31,7 +31,7 @@ The C8s sealed tunnel (`/tunnel` on the front door) is a different path. It
 accepts at most 8 MiB for each request record (`MaxTunnelRecordBytes`) and
 buffers at most 32 MiB of each response. A client that uses the tunnel
 cannot send a 1M-token request. The open C8s issue
-[confidential-dot-ai/C8s#1777](https://github.com/confidential-dot-ai/C8s/issues/1777)
+[confidential-dot-ai/confidential-kubernetes#1777](https://github.com/confidential-dot-ai/confidential-kubernetes/issues/1777)
 covers the front-door body limit.
 
 ## 2. The GPU capacity
@@ -145,13 +145,34 @@ Measure the router memory in the load test
 
 | Value | Set it to | Default |
 | --- | --- | --- |
-| `gateway.protection.firstTokenTimeoutSeconds` | The longest queue wait plus `P`: `ceil((N - C) / C) x (P + D) + P`, with a margin. At most 3600 in effect: the C8s front door ends a request with no data for 1 h | 3600 |
+| `gateway.protection.firstTokenTimeoutSeconds` | The longest queue wait plus `P`: `ceil((N - C) / C) x (P + D) + P`, with a margin; see the ceiling below. The default suits a small, lightly queued deployment | 1800 |
 | `gateway.protection.upstreamTimeoutSeconds` | `firstTokenTimeoutSeconds + D`, with a margin | 14400 |
 | `gateway.protection.streamIdleTimeoutSeconds` | The longest gap between two output chunks under full load. The chunked prefill of other requests runs between the decode steps | 60 |
 | `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60 | 14460 |
 
-A non-streaming request sends nothing until it ends, so it must end within
-1 h (the C8s front door). Use streaming for long requests.
+One rule bounds the wait: the C8s front door ends a request that sends no
+data for 3600 s, so a value above 3600 changes nothing unless the front door
+is raised first. Keep `firstTokenTimeoutSeconds` at or below 3600.
+
+The `firstTokenTimeoutSeconds` clock starts at the router's response
+headers. For a stream, the worker sends its headers when it takes the
+request, so the clock covers the worker's queue (`P + D` per turn waited)
+and the request's own prefill `P`. The router's queue comes before the
+headers and counts against `upstreamTimeoutSeconds`. The default fits a
+deployment where `N <= C`, with no worker queue, and `P` well under 1800 s.
+With `N > C`, apply the formula: for example `P = 600`, `N = 64` and
+`C = 24` give `2 x (600 + D) + 600`, above 1800.
+
+The router (sgl-model-gateway `pd_router.rs`) sends a non-streaming
+response's headers only with its whole body, so `firstTokenTimeoutSeconds`
+does not bound it. `upstreamTimeoutSeconds` does, and the C8s front door
+ends it after 1 h with no data. Use streaming for long requests.
+
+A stream that misses `firstTokenTimeoutSeconds` is ended after its headers
+(status 200), with no partial body. An OpenAI-format or Responses stream is
+cut off with no `[DONE]`; a streaming Messages response ends with an
+`event: error` frame (`services/gateway/src/lib.rs`, `model_response.rs`,
+`messages.rs`).
 
 The gateway waits up to `gateway.shutdownGraceSeconds` (900) for requests in
 flight when it stops. A rollout ends a longer request.
@@ -174,6 +195,7 @@ gateway:
     bodyTimeoutSeconds: 60
     inferenceConcurrency: 64
     perKeyConcurrency: 64
+    # Above the 1800 default: 40 requests queue behind 24 1M-token prefills.
     firstTokenTimeoutSeconds: 3600
     upstreamTimeoutSeconds: 14400
 router:
