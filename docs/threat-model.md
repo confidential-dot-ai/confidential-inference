@@ -50,6 +50,15 @@ From C8s v0.99.29, the image tuple does not identify the Trust Authority. Pin th
 seed of the worker's reviewed launch file too: the launch file selects the Trust Authority
 image and configuration that admit workers and issue their identities.
 
+The gateway's outbound TLS clients (admin and inference) send an
+X25519MLKEM768 key share first. They use only the rustls `aws-lc-rs` provider
+with `prefer-post-quantum`; `ring` is allowed directly, for admin signatures,
+but not as a rustls provider. `services/gateway/tests/post_quantum_tls.rs`
+tests both clients, and the `pr.yml` rustls step checks the features of the
+gateway and the maintenance gateway. The feature names are those of rustls
+0.23: recheck them when rustls changes. The maintenance gateway has no TLS of
+its own; the C8s TLS-LB terminates its connections.
+
 ## Policy and configuration protection
 
 Production retains an operator-managed allowlist and Kubernetes update rights.

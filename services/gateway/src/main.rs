@@ -244,11 +244,7 @@ async fn main() -> Result<()> {
         metrics.clone(),
     ));
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let http = confidential_gateway::inference_client(timeout)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
     let usage = args.usage_enabled.then(|| {

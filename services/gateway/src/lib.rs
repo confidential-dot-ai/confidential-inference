@@ -155,6 +155,20 @@ struct AppState {
 /// raise the limit. See `docs/request-body-limit.md`.
 pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 
+/// The client for `GATEWAY_INFERENCE_URL`, which may be an `https` URL in
+/// direct-router mode.
+///
+/// # Errors
+///
+/// Returns an error when reqwest cannot build the client.
+pub fn inference_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 pub fn router(
     config: GatewayConfig,
     keys: Arc<dyn ApiKeyVerifier>,

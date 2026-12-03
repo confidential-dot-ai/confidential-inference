@@ -1,45 +1,89 @@
-//! The gateway's outbound TLS must negotiate a post-quantum key exchange.
-//! This test installs no process-wide rustls provider, so it uses the
-//! provider the gateway's own dependency features select.
+//! The gateway's outbound TLS clients must send an X25519MLKEM768 key share
+//! in their first `ClientHello`. A server that accepts only that group then
+//! completes a full handshake without a `HelloRetryRequest`, which needs the
+//! rustls `prefer-post-quantum` feature. The tests install no process-wide
+//! rustls provider, so the clients use the one the gateway's features select.
 
-use std::sync::Arc;
+use std::{
+    io::{Read as _, Write as _},
+    net::{SocketAddr, TcpListener},
+    sync::Arc,
+    thread::JoinHandle,
+    time::Duration,
+};
 
-use axum::{Router, http::StatusCode, routing::get};
-use axum_server::tls_rustls::RustlsConfig;
 use confidential_gateway::admin_client::{AdminClient, Config};
+use rcgen::CertifiedKey;
 use rustls::{
-    ServerConfig,
+    HandshakeKind, NamedGroup, ServerConfig, ServerConnection,
     crypto::{CryptoProvider, aws_lc_rs},
     pki_types::PrivatePkcs8KeyDer,
 };
 use serde_json::json;
 
-#[tokio::test]
-async fn the_admin_client_connects_to_a_server_that_accepts_only_x25519mlkem768()
--> Result<(), Box<dyn std::error::Error>> {
-    let certified = rcgen::generate_simple_self_signed(vec!["admin.test".to_owned()])?;
+type Handshake = (Option<HandshakeKind>, Option<NamedGroup>);
+
+/// Accepts one TLS 1.3 connection with only X25519MLKEM768 and reports how
+/// the handshake went. A completed handshake gets a 418 response.
+fn serve_once(certified: &CertifiedKey<rcgen::KeyPair>) -> (SocketAddr, JoinHandle<Handshake>) {
     let hybrid_only = CryptoProvider {
         kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
         ..aws_lc_rs::default_provider()
     };
-    let server = ServerConfig::builder_with_provider(Arc::new(hybrid_only))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certified.cert.der().clone()],
-            PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
-        )?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    let app = Router::new().route(
-        "/api/gateway/key-snapshot",
-        get(|| async { StatusCode::IM_A_TEAPOT }),
-    );
-    tokio::spawn(
-        axum_server::from_tcp_rustls(listener, RustlsConfig::from_config(Arc::new(server)))
-            .serve(app.into_make_service()),
-    );
+    let config = ServerConfig::builder_with_provider(Arc::new(hybrid_only))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .and_then(|builder| {
+            builder.with_no_client_auth().with_single_cert(
+                vec![certified.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+            )
+        })
+        .unwrap_or_else(|error| panic!("server config: {error}"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| panic!("bind: {error}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("address: {error}"));
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener
+            .accept()
+            .unwrap_or_else(|error| panic!("accept: {error}"));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut tls = ServerConnection::new(Arc::new(config))
+            .unwrap_or_else(|error| panic!("server connection: {error}"));
+        // A client that rejects the certificate ends the handshake with an
+        // alert; the key exchange is already done by then.
+        while tls.is_handshaking() && tls.complete_io(&mut tcp).is_ok() {}
+        let handshake = (
+            tls.handshake_kind(),
+            tls.negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+        );
+        if !tls.is_handshaking() {
+            let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 418 I'm a teapot\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            tls.send_close_notify();
+            let _ = tls.complete_io(&mut tcp);
+        }
+        handshake
+    });
+    (address, server)
+}
 
+fn handshake(server: JoinHandle<Handshake>) -> Handshake {
+    server
+        .join()
+        .unwrap_or_else(|_| panic!("the test server panicked"))
+}
+
+const HYBRID_FIRST: Handshake = (Some(HandshakeKind::Full), Some(NamedGroup::X25519MLKEM768));
+
+#[tokio::test]
+async fn the_admin_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>> {
+    let certified = rcgen::generate_simple_self_signed(vec!["admin.test".to_owned()])?;
+    let (address, server) = serve_once(&certified);
     let config: Config = serde_json::from_value(json!({
         "endpoint": format!("https://admin.test:{}/api/usage/ingest", address.port()),
         "token": "t".repeat(32),
@@ -49,5 +93,25 @@ async fn the_admin_client_connects_to_a_server_that_accepts_only_x25519mlkem768(
     let client = AdminClient::new(&config)?;
     // "http_status" means the TLS handshake passed and the 418 was the only failure.
     assert_eq!(client.key_snapshot().await.err(), Some("http_status"));
+    assert_eq!(handshake(server), HYBRID_FIRST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_inference_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>>
+{
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let (address, server) = serve_once(&certified);
+    let client = confidential_gateway::inference_client(Duration::from_secs(5))?;
+    // The client does not trust the test certificate, so the request fails
+    // after the key exchange.
+    assert!(
+        client
+            .get(format!("https://{address}/"))
+            .send()
+            .await
+            .is_err()
+    );
+    assert_eq!(handshake(server), HYBRID_FIRST);
     Ok(())
 }
