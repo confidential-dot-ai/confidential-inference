@@ -6,7 +6,7 @@ holds manifest.json, which records the TDX measurements MRTD, RTMR1, and
 RTMR2 of the image. This script downloads that file through the digest
 chain that release/spec.yaml pins, checks every digest, checks the
 measurements, and writes the exact bytes to release/node-manifest.json, and
-for the Trust Authority guest image to release/cds-manifest.json.
+for the Trust Authority guest image to release/ta-manifest.json.
 
 Anyone can repeat the check: the SHA-256 of each file must equal the
 manifest.json layer digest of the pinned artifact.
@@ -52,7 +52,7 @@ def sha256(data: bytes) -> str:
 
 # The pinned guest images: the image key and its measurement artifact key in `c8s`.
 NODE = ("nodeImage", "nodeManifestArtifact")
-TA = ("cdsImage", "cdsManifestArtifact")
+TA = ("taImage", "taManifestArtifact")
 
 
 def read_spec(spec: Any) -> dict[str, Any]:
@@ -121,7 +121,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", type=Path, default=release_spec.SPEC, help="the release specification")
     parser.add_argument("--output", type=Path, default=release_spec.NODE_MANIFEST)
-    parser.add_argument("--ta-output", "--cds-output", type=Path, default=release_spec.TA_MANIFEST)
+    parser.add_argument("--ta-output", type=Path, default=release_spec.TA_MANIFEST)
     parser.add_argument(
         "--check", action="store_true",
         help="fail when the committed file differs from the registry bytes",
@@ -130,7 +130,7 @@ def main() -> int:
     try:
         spec = read_spec(release_spec.read_spec(args.spec))
         data, record = fetch(spec)
-        ta_data, record["cds"] = fetch(spec, TA)
+        ta_data, record["ta"] = fetch(spec, TA)
         for path, content in ((args.output, data), (args.ta_output, ta_data)):
             if args.check:
                 if path.read_bytes() != content:

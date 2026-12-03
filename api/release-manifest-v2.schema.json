@@ -259,8 +259,8 @@
     "rtmr2": {
       "$ref": "#/$defs/sha384Hex"
     },
-    "cdsImage": {
-      "description": "The Trust Authority guest image of the C8s release and the SHA-256 of its manifest.json (the release asset cds-manifest.json). A deployment's Trust Authority pin binds a launch digest from that manifest.json.",
+    "taImage": {
+      "description": "The Trust Authority guest image of the C8s release and the SHA-256 of its manifest.json (the release asset ta-manifest.json). A deployment's Trust Authority pin binds a launch digest from that manifest.json.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -447,7 +447,7 @@
       },
       "then": {
         "required": [
-          "cdsImage"
+          "taImage"
         ]
       }
     },

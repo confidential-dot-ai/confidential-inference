@@ -122,7 +122,7 @@ ranges, and the clients attest the Trust Authority they reach. c8s.ta.cidrs name
 Trust Authority address; the schema refuses an empty list, which would open the port to
 every address. */}}
 {{- define "confidential-inference.taEgress" -}}
-{{- $ta := mergeOverwrite (deepCopy .Values.c8s.cds) (.Values.c8s.ta | default dict) -}}
+{{- $ta := .Values.c8s.ta -}}
 - ports:
     - {protocol: TCP, port: {{ $ta.port }}}
   to:

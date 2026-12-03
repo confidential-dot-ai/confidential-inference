@@ -4,8 +4,6 @@ This chart installs the gateway, router, inference workers, and optional
 metrics components in a C8s Kubernetes cluster.
 
 Set `c8s.ta.cidrs` to the Trust Authority addresses and `c8s.ta.port` to its TCP port (default 8443).
-Values under `c8s.ta` override matching fields under `c8s.cds`, which holds the defaults.
-
 The default values form a small GPU-free simulator deployment. An operator
 must supply an external values file for a real environment. The file must pin
 every image by its Linux AMD64 digest. `scripts/render-allowlist.py` sets
@@ -292,7 +290,7 @@ API server.
 With `inference.model.download.enabled: false`, the pair reads its weights
 from the C8s volume of the first `inference.model.volumeNames` entry, as a
 worker does. For example, the GPU worker's `persistent` disk, opened from the
-CDS path `/confidential-inference/volumes/persistent`:
+Trust Authority path `/confidential-inference/volumes/persistent`:
 
 ```yaml
 inference:

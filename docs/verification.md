@@ -104,17 +104,17 @@ runs the pinned worker image under another Trust Authority passes.
 
 1. Use the deployment's `worker.yaml` and `cds-config.yaml` from the
    deployment owner.
-2. Download the release's `cds-manifest.json` asset, the manifest.json of
-   the Trust Authority guest image. Its SHA-256 must equal `cdsImage.manifestSha256` of
+2. Download the release's `ta-manifest.json` asset, the manifest.json of
+   the Trust Authority guest image. Its SHA-256 must equal `taImage.manifestSha256` of
    the release manifest you verified:
 
    ```sh
-   curl -fsSLO "https://github.com/confidential-dot-ai/confidential-inference/releases/download/$RELEASE/cds-manifest.json"
-   test "sha256:$(sha256sum < cds-manifest.json | cut -d' ' -f1)" = "$(jq -r .cdsImage.manifestSha256 release-bundle.json)"
+   curl -fsSLO "https://github.com/confidential-dot-ai/confidential-inference/releases/download/$RELEASE/ta-manifest.json"
+   test "sha256:$(sha256sum < ta-manifest.json | cut -d' ' -f1)" = "$(jq -r .taImage.manifestSha256 release-bundle.json)"
    ```
 
 3. Review `worker.yaml`. Each `cds.measurements` entry must carry the MRTD,
-   RTMR1, and RTMR2 of that `cds-manifest.json`, and embed the exact bytes of
+   RTMR1, and RTMR2 of that `ta-manifest.json`, and embed the exact bytes of
    `cds-config.yaml` as `launch_file`. A worker refuses an entry that carries
    only `launch_file_digest`; that form binds the worker documents in a
    `nodes` entry on the Trust Authority's chain, not the Trust Authority pin.

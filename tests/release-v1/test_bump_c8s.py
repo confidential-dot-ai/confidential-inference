@@ -124,9 +124,9 @@ class BumpTests(unittest.TestCase):
                                                 "digest": "sha256:" + "4" * 64})
             self.assertEqual(new["nodeManifestArtifact"], {"tag": "v0.99.29-tdx", "digest": "sha256:" + "5" * 64,
                                                            "manifestJson": BUMP.REGISTRY + "guests/worker5"})
-            self.assertEqual(new["cdsImage"], {"reference": BUMP.REGISTRY + "guests/trust-authority", "tag": "v0.99.29-kubevirt",
+            self.assertEqual(new["taImage"], {"reference": BUMP.REGISTRY + "guests/trust-authority", "tag": "v0.99.29-kubevirt",
                                                "digest": "sha256:" + "6" * 64})
-            self.assertEqual(new["cdsManifestArtifact"], {"tag": "v0.99.29", "digest": "sha256:" + "7" * 64,
+            self.assertEqual(new["taManifestArtifact"], {"tag": "v0.99.29", "digest": "sha256:" + "7" * 64,
                                                           "manifestJson": BUMP.REGISTRY + "guests/trust-authority7"})
             self.assertEqual((new["release"], new["sourceCommit"], new["coreImages"]), ("v0.99.29", "b" * 40, ["core"]))
             with self.assertRaisesRegex(BUMP.BumpError, "v0.99.0 and later"):
@@ -137,11 +137,11 @@ class BumpTests(unittest.TestCase):
     def test_new_c8s_keys_are_appended_to_the_mapping(self):
         path = self.write(SPEC_TEXT)
         value = self.new_c8s()
-        value["cdsImage"] = {"reference": BUMP.TA_IMAGE, "tag": "v0.99.29-kubevirt", "digest": "sha256:" + "5" * 64}
+        value["taImage"] = {"reference": BUMP.TA_IMAGE, "tag": "v0.99.29-kubevirt", "digest": "sha256:" + "5" * 64}
         with mock.patch.object(BUMP, "ROOT", path.parent):
             BUMP.pin_c8s_mapping(path, value)
             self.assertEqual(BUMP.yaml.safe_load(path.read_text())["c8s"], value)
-            self.assertIn("  cdsImage:\n    reference: ghcr.io/confidential-dot-ai/guests/trust-authority\n", path.read_text())
+            self.assertIn("  taImage:\n    reference: ghcr.io/confidential-dot-ai/guests/trust-authority\n", path.read_text())
             self.assertIn("\nmodel:\n  repository: example/model\n", path.read_text())
             del value["sourceCommit"]
             with self.assertRaisesRegex(BUMP.BumpError, "drop sourceCommit"):
@@ -260,17 +260,17 @@ class BumpTests(unittest.TestCase):
         self.assertTrue(path.read_text().endswith("\nother: v0.33.4\n"))
 
     def test_a_stable_bump_moves_the_committed_pins_whose_tags_repeat_the_release(self):
-        # cdsManifestArtifact.tag repeats c8s.release for a stable release.
+        # taManifestArtifact.tag repeats c8s.release for a stable release.
         path = self.write((ROOT / "release/spec.yaml").read_text())
         old = BUMP.yaml.safe_load(path.read_text())["c8s"]
-        self.assertEqual(old["cdsManifestArtifact"]["tag"], old["release"])
+        self.assertEqual(old["taManifestArtifact"]["tag"], old["release"])
         new = json.loads(json.dumps(old).replace("v0.99.29", "v0.99.40"))
         new["sourceCommit"] = "f" * 40
         for index, image in enumerate(new["coreImages"]):
             new["coreImages"][index] = image.split("@")[0] + "@sha256:" + "%x" % (index + 1) * 64
-        for key in ("nodeImage", "nodeManifestArtifact", "cdsImage", "cdsManifestArtifact"):
+        for key in ("nodeImage", "nodeManifestArtifact", "taImage", "taManifestArtifact"):
             new[key]["digest"] = "sha256:" + "a" * 64
-        for key in ("nodeManifestArtifact", "cdsManifestArtifact"):
+        for key in ("nodeManifestArtifact", "taManifestArtifact"):
             new[key]["manifestJson"] = "sha256:" + "b" * 64
         before = BUMP.yaml.safe_load(path.read_text())
         with mock.patch.object(BUMP, "ROOT", path.parent):

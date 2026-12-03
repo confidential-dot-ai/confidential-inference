@@ -277,8 +277,8 @@ def new_c8s(tag: str, commit: str, old: dict[str, Any], c8s_repo: Path) -> dict[
         "manifestJson": NODE["manifest_json_digest"](reference, artifact_digest),
     })
     ta_tag = f"{image_tag(tag)}-kubevirt"
-    value["cdsImage"] = {"reference": TA_IMAGE, "tag": ta_tag, "digest": digest(f"{TA_IMAGE}:{ta_tag}")}
-    value["cdsManifestArtifact"] = {
+    value["taImage"] = {"reference": TA_IMAGE, "tag": ta_tag, "digest": digest(f"{TA_IMAGE}:{ta_tag}")}
+    value["taManifestArtifact"] = {
         "tag": image_tag(tag),
         "digest": ta_artifact,
         "manifestJson": NODE["manifest_json_digest"](TA_IMAGE, ta_artifact),
