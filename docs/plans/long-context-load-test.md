@@ -91,6 +91,23 @@ Record: the time to the first chunk (p50, p95, maximum), the total time,
 the upload time of the body, and the memory of the gateway and the router
 over time.
 
+### Staging check for decode during queued prefill
+
+Use the staging deployment with one Qwen3.5-0.8B worker. Open a few
+streaming chat requests with near-context-limit prompts. Ask for enough
+output to keep those streams active. After each stream emits its first
+output token, send fresh near-context-limit prompts until there are `N`
+requests in flight. Use distinct prefixes to exercise prefill, and reserve
+room for `max_tokens` within the 262,144-token context limit.
+
+Use a monotonic clock to record the gaps between output chunks on the
+original streams while the new requests are still in flight. The original
+streams must continue to emit output under load, with every gap shorter
+than `gateway.protection.streamIdleTimeoutSeconds` (60 seconds by default).
+Every request must return 200 and end with `data: [DONE]`. Repeat the
+check with longer requested output if the original streams finish before
+the new prompts reach the worker.
+
 ## Test 2: candidate gate for real 1M-token requests
 
 Run this on the candidate deployment, with the production model and GPUs,
