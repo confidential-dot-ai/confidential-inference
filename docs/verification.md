@@ -96,17 +96,16 @@ names; start with [release/README.md](../release/README.md).
 
 ## 3. Pin the worker's launch file
 
-This step applies to every release that pins C8s v0.99.29 or later, which
-includes C8s v0.101.9 of the Confidential Cloud catalog. The release's MRTD,
+This step applies to every release that pins C8s v0.99.29 or later. The release's MRTD,
 RTMR1, and RTMR2 pin the worker image only. The worker's launch file,
-`worker.yaml`, selects the CDS image and configuration, the CDS address, and
+`worker.yaml`, selects the Trust Authority image and configuration, the Trust Authority address, and
 the Kubernetes API server. Pin that file too: without it, an endpoint that
-runs the pinned worker image under another CDS passes.
+runs the pinned worker image under another Trust Authority passes.
 
 1. Use the deployment's `worker.yaml` and `cds-config.yaml` from the
    deployment owner.
 2. Download the release's `cds-manifest.json` asset, the manifest.json of
-   the CDS guest image. Its SHA-256 must equal `cdsImage.manifestSha256` of
+   the Trust Authority guest image. Its SHA-256 must equal `cdsImage.manifestSha256` of
    the release manifest you verified:
 
    ```sh
@@ -118,7 +117,7 @@ runs the pinned worker image under another CDS passes.
    RTMR1, and RTMR2 of that `cds-manifest.json`, and embed the exact bytes of
    `cds-config.yaml` as `launch_file`. A worker refuses an entry that carries
    only `launch_file_digest`; that form binds the worker documents in a
-   `node-images` decree, not the CDS pin.
+   `nodes` entry on the Trust Authority's chain, not the Trust Authority pin.
 4. Review the operator keys and node ranges in `cds-config.yaml`. The
    operator keys are the deployment's C8s update authority. They are not a
    client trust anchor in this procedure.
@@ -188,7 +187,31 @@ jq -r '.workloads.gateway.containers[0].env.values | .CI_FRAMEWORK_RELEASE, .CI_
 ```
 
 The release name must equal `$RELEASE`. The digest must be `sha256:`
-followed by the `sha256sum` value of `release-bundle.json` from step 2. Then check that the live allowlist runs only images of that release:
+followed by the `sha256sum` value of `release-bundle.json` from step 2.
+
+The live allowlist has three sections: `schema`, `workloads`, and
+`components`. `components` must hold the component set of the pinned C8s
+release and nothing else. A component set admits the containers that C8s
+runs in every pod and on every worker, and grants them their platform roles;
+its volumed entry holds host privilege. Download the set from the C8s
+release and check it against the release manifest:
+
+```sh
+C8S_RELEASE=$(jq -r .c8s.release release-bundle.json)
+SET=$(jq -r .c8s.componentSet.asset release-bundle.json)
+curl -fsSLO "https://github.com/confidential-dot-ai/confidential-kubernetes/releases/download/$C8S_RELEASE/$SET"
+test "sha256:$(sha256sum < "$SET" | cut -d' ' -f1)" = "$(jq -r .c8s.componentSet.sha256 release-bundle.json)"
+jq -n -e '[inputs] | length == 1 and (.[0] | type == "object" and keys == ["components", "schema", "workloads"])' allowlist-live.json
+jq -n -e --slurpfile live allowlist-live.json --slurpfile set "$SET" '$live[0].components == $set[0].components'
+jq -n -e --slurpfile live allowlist-live.json '$live[0] | .workloads as $workloads | [.components[].entries | to_entries[] | select($workloads[.key] != null) | $workloads[.key] == (.value | del(.nodeService))] | all'
+```
+
+`test` must succeed and each `jq` must print `true`. The last command checks
+each workload that has the name of a set entry: C8s matches the two as one
+entry, so the workload must equal the set entry without its `nodeService`
+mark. That mark names a node service, and only a set entry carries it.
+
+Then check that the workloads run only images of that release:
 
 ```sh
 jq -r '[.images[], .c8s.coreImages[], .c8s.seedImages[]] | map(split("@")[1]) | unique[]' release-bundle.json > release-digests.txt
@@ -254,10 +277,13 @@ does not track signed route revisions; it permits any route digest that
 remains in the approved set.
 
 This procedure does not prove that every policy enforced since boot was
-approved. TEErminator caches a passing verdict for one minute, bounded by the
+approved. That includes an earlier component set. A C8s operator key writes a
+component set, and a set can give a container host privilege on a worker;
+step 5 of this procedure checks the set of the policy that you pin, and no
+earlier one. TEErminator caches a passing verdict for one minute, bounded by the
 serving certificate's expiry and exact certificate identity. A workload stamp
 states the policy used at certificate issuance. Fresh connection evidence does
-not turn that stamp into an instantaneous read of the current CDS policy.
+not turn that stamp into an instantaneous read of the current Trust Authority policy.
 Do not claim that an allowlist write immediately closes all existing streams.
 
 Review changes before replacing your local policy file. Do not automatically
@@ -297,7 +323,7 @@ At the exact C8s commit pinned by your selected release, inspect:
 - `pkg/allowlist/mountenv_test.go`,
   `TestMountPolicyRefusesAnUndeclaredDestination`: a bind over an undeclared
   image executable path is rejected without changing the image digest.
-- `internal/cmds/cds/attest_matchedworkload_test.go`: workload stamps require
+- `internal/cmds/ta/attest_matchedworkload_test.go`: workload stamps require
   matching environment and mount evidence.
 
 These checks run at different layers. A policy must declare the restrictions

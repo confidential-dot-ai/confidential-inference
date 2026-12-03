@@ -95,7 +95,7 @@ def check_plain_http_behind_the_mesh() -> None:
         if document["kind"] not in {"Deployment", "StatefulSet", "DaemonSet"}:
             continue
         for container in document["spec"]["template"]["spec"]["containers"]:
-            assert container["name"] not in {"cds-attest", "router-workload-proxy", "gateway-workload-proxy"}
+            assert container["name"] not in {"ta-attest", "router-workload-proxy", "gateway-workload-proxy"}
             assert "/etc/c8s/certs" not in json.dumps(container), (document["metadata"]["name"], container["name"])
             # The mesh forwards only HTTP probes.
             for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
@@ -127,7 +127,7 @@ def g7_violations(documents: list[dict], secret_reads: dict[str, list[str]]) -> 
 
 
 def check_model_cache() -> None:
-    """The C8s v0.99.29 worker mounts the plain models disk read-only, so the chart refuses the plain cache."""
+    """From C8s v0.99.29 the worker mounts the plain models disk read-only, so the chart refuses the plain cache."""
     for name, cache, error in (
             ("enabled", {"enabled": True}, "inference.model.cache is unsupported"),
             ("old cache setting", {"enabled": False, "hostPath": "/var/lib/models/model"}, "hostPath")):
@@ -415,14 +415,14 @@ def check_c8s_admission() -> None:
 
     deny = {"kind": "NetworkPolicy", "metadata": {"name": "deny"},
             "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"ports": [{"port": 443}]}]}}
-    cds = {"kind": "NetworkPolicy", "metadata": {"name": "cds"},
+    ta = {"kind": "NetworkPolicy", "metadata": {"name": "cds"},
            "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [
                {"to": [{"ipBlock": {"cidr": "198.51.100.4/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}]}}
     restricted = pod(user)
     found = admission["refusals"]([restricted, deny])
-    assert len(found) == 1 and "CDS on TCP 8443" in found[0], found
-    assert admission["refusals"]([restricted, deny, cds]) == []
-    assert len(admission["refusals"]([restricted, deny, cds], 9443)) == 1
+    assert len(found) == 1 and "Trust Authority on TCP 8443" in found[0], found
+    assert admission["refusals"]([restricted, deny, ta]) == []
+    assert len(admission["refusals"]([restricted, deny, ta], 9443)) == 1
 
 TELEMETRY = (
     "--set", "telemetry.enabled=true",
@@ -590,7 +590,7 @@ def check_telemetry_collector() -> None:
     # server, for service discovery) are the only pods with an exit; each
     # exit is a hostAliases address. The collector's and the gateway's have
     # their one ipBlock; the router's API server is a node, so its rule names
-    # only the port. The CDS rule on TCP 8443 is the only other ipBlock.
+    # only the port. The Trust Authority rule on TCP 8443 is the only other ipBlock.
     exits = {name for name, pod in pods.items() if pod.get("hostAliases")}
     assert "telemetry-collector" in exits and exits <= {"telemetry-collector", "gateway", "sglang-router"}, exits
     collector = pods["telemetry-collector"]
@@ -841,7 +841,7 @@ def main() -> None:
     names = {item["metadata"]["name"] for item in workloads}
     assert {"gateway", "sglang-router", "inference-worker"}.issubset(names)
     assert not any(item["kind"] == "PersistentVolume" for item in documents)
-    assert not any(container["name"] == "cds-attest" for workload in workloads
+    assert not any(container["name"] == "ta-attest" for workload in workloads
                    for container in workload["spec"]["template"]["spec"]["containers"])
     assert not any(
         item["kind"] == "Service"
@@ -1073,7 +1073,7 @@ def main() -> None:
     # byte manifest of the staging model download.
     assert sorted(item["metadata"]["name"] for item in staging_documents if item["kind"] == "ConfigMap") == [
         "model-manifest", "sglang-router-kubeconfig"]
-    assert not any(container["name"] == "cds-attest" for document in staging_documents
+    assert not any(container["name"] == "ta-attest" for document in staging_documents
                    if document["kind"] in {"Deployment", "StatefulSet"}
                    for container in document["spec"]["template"]["spec"]["containers"])
     agent = next(item for item in staging_documents if item["kind"] == "Deployment"

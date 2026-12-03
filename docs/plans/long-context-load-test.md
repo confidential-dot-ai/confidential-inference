@@ -132,7 +132,7 @@ the measured memory. Write them in the deployment values and in
 ## Open items
 
 - C8s: the 1 h idle limit of the front door and the routing listener is
-  fixed in C8s v0.101.5. A first token after more than 1 h needs a C8s
+  fixed in C8s v0.124.3. A first token after more than 1 h needs a C8s
   change.
 - The sealed tunnel accepts at most 8 MiB for each request. A tunnel client
   cannot send a 1M-token request.
