@@ -259,6 +259,23 @@
     "rtmr2": {
       "$ref": "#/$defs/sha384Hex"
     },
+    "cdsImage": {
+      "description": "Legacy name (framework releases up to v0.19.x) for the Trust Authority guest image and the SHA-256 of its manifest.json.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference",
+        "manifestSha256"
+      ],
+      "properties": {
+        "reference": {
+          "$ref": "#/$defs/imageReference"
+        },
+        "manifestSha256": {
+          "$ref": "#/$defs/sha256Digest"
+        }
+      }
+    },
     "taImage": {
       "description": "The Trust Authority guest image of the C8s release and the SHA-256 of its manifest.json (the release asset ta-manifest.json). A deployment's Trust Authority pin binds a launch digest from that manifest.json.",
       "type": "object",
@@ -446,13 +463,22 @@
         }
       },
       "then": {
-        "required": [
-          "taImage"
+        "anyOf": [
+          {
+            "required": [
+              "taImage"
+            ]
+          },
+          {
+            "required": [
+              "cdsImage"
+            ]
+          }
         ]
       }
     },
     {
-      "$comment": "C8s v0.107.0 and later admit their own containers from a component set, which the release must pin.",
+      "$comment": "C8s v0.107.0 and later admit their own containers from a component set and name taImage.",
       "if": {
         "properties": {
           "c8s": {
@@ -468,6 +494,9 @@
         }
       },
       "then": {
+        "required": [
+          "taImage"
+        ],
         "properties": {
           "c8s": {
             "required": [
