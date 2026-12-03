@@ -93,20 +93,37 @@ over time.
 
 ### Staging check for decode during queued prefill
 
-Use the staging deployment with one Qwen3.5-0.8B worker. Open a few
-streaming chat requests with near-context-limit prompts. Ask for enough
-output to keep those streams active. After each stream emits its first
-output token, send fresh near-context-limit prompts until there are `N`
-requests in flight. Use distinct prefixes to exercise prefill, and reserve
-room for `max_tokens` within the 262,144-token context limit.
+Use the staging deployment with one Qwen3.5-0.8B worker and no other
+inference traffic. Set the total in-flight target `Q` to 64, including
+the original streams. This run uses the staging gateway settings
+`inferenceConcurrency: 64` and `queueTimeoutSeconds: 30`. Keep `Q` at
+or below the effective inference, per-key and per-address limits.
 
-Use a monotonic clock to record the gaps between output chunks on the
-original streams while the new requests are still in flight. The original
-streams must continue to emit output under load, with every gap shorter
-than `gateway.protection.streamIdleTimeoutSeconds` (60 seconds by default).
-Every request must return 200 and end with `data: [DONE]`. Repeat the
-check with longer requested output if the original streams finish before
-the new prompts reach the worker.
+Open two requests to `POST /v1/chat/completions` with `stream: true` and
+`max_tokens` between 512 and 1024. Ask for a long answer. After both
+streams emit their first output token, submit `Q - 2` fresh streaming
+requests with `max_tokens: 64`. Give each request a distinct prefix and
+a prompt near the 262,144-token context limit, leaving room for its
+`max_tokens`. Omit optional usage and logprobs. Keep each response under
+8 MiB, well below the router's 512 MiB payload limit.
+
+For each original stream, record the output chunk count, each gap
+between output chunks and the maximum gap. Use a monotonic clock.
+Record the status, elapsed time, response bytes and presence of
+`data: [DONE]` for every request.
+
+- **Pass.** The original streams emit output while the new prompts are
+  queued, with every gap below the configured `streamIdleTimeoutSeconds`
+  (60 seconds by default). Every request returns 200 and ends with
+  `data: [DONE]` within `upstreamTimeoutSeconds`.
+- **Fail.** With admitted requests and response sizes and total times
+  within budget, an original stream reaches the idle limit or a stream
+  closes without `data: [DONE]`.
+- **Repeat with corrected settings.** A 429, an exhausted response byte
+  budget or an elapsed upstream deadline makes the run inconclusive.
+  Correct the admission or response budget first. If the original
+  streams finish before the new prompts reach the worker, ask for a
+  longer answer within the stated token range and repeat.
 
 ## Test 2: candidate gate for real 1M-token requests
 
