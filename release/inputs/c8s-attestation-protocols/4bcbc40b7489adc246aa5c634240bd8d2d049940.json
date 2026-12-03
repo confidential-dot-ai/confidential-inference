@@ -1,0 +1,109 @@
+{
+  "schema": "confidential-inference.c8s-attestation-protocol-manifest/v1",
+  "commit": "4bcbc40b7489adc246aa5c634240bd8d2d049940",
+  "attestationProtocol": "c8s/attest-pq/v1+xwing",
+  "capturedFrom": {
+    "cdsattestRoutes": "internal/cmds/taattest/server.go",
+    "bundleTypes": "pkg/types/verify.go",
+    "cdsAllowlistRoutes": "internal/cmds/ta/routes.go",
+    "allowlistDocument": "pkg/allowlist/allowlist.go"
+  },
+  "cdsattestRoutes": [
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/attest-pq"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-pq",
+      "note": "always 400 invalid_request (client-first POST only)"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-lb"
+    },
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/tunnel"
+    }
+  ],
+  "retiredRoutes": [
+    {
+      "method": "PUT",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    },
+    {
+      "method": "DELETE",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    }
+  ],
+  "attestPqRequest": {
+    "method": "POST",
+    "bodyFields": [
+      "nonce",
+      "xwing_ek"
+    ]
+  },
+  "attestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode",
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest"
+  ],
+  "identityProofFields": [
+    "algorithm",
+    "leaf_sha256",
+    "mesh_ca_sha256",
+    "signature"
+  ],
+  "cdsRoutes": [
+    {
+      "method": "GET",
+      "path": "/allowlist"
+    },
+    {
+      "method": "PUT",
+      "path": "/allowlist"
+    },
+    {
+      "method": "GET",
+      "path": "/ca"
+    },
+    {
+      "method": "GET",
+      "path": "/operator-keys"
+    },
+    {
+      "method": "GET",
+      "path": "/measurements"
+    },
+    {
+      "method": "GET",
+      "path": "/ha/chain",
+      "note": "a replica of a set: the signed policy log that nodes follow"
+    },
+    {
+      "method": "POST",
+      "path": "/ha/entries",
+      "note": "a replica of a set: allowlist and route writes as chain entries; PUT /allowlist answers 409"
+    }
+  ],
+  "allowlistDocumentTopLevelFields": [
+    "schema",
+    "workloads",
+    "components"
+  ],
+  "capturedFromNote": "Read from the C8s v0.124.3 source. Against e0e4fd3c (v0.101.9 shares it), the route and bundle sources moved to internal/cmds/ta and internal/cmds/taattest with the Trust Authority rename; the attestation bundle field cds_cert_pem is ta_cert_pem and the front-door mode cds is ta (C8s #1916); the allowlist document gained its components section; a Trust Authority replica of a set serves its signed policy log under /ha/ and takes allowlist writes only as chain entries (C8s #1782). The attest-pq routes and request, the other bundle fields and the identity proof fields are unchanged. pkg/allowlist/allowlist.go adds the fsVerityFile mount rule kind (C8s #938); the document's top-level fields are unchanged."
+}

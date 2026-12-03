@@ -1,28 +1,28 @@
 {
   "version": 3,
   "build": {
-    "timestamp": "2026-11-17T20:48:36Z",
+    "timestamp": "2026-12-02T07:50:19Z",
     "memory": "4G",
     "format": "raw",
     "platform": "multi"
   },
   "inputs": {
     "kernel": {
-      "linux_version": "6.18.62",
-      "vmlinuz_sha256": "b333cf6092126c8f47981911b9d89ebdace120afb4574ae776327b450013c40d",
+      "linux_version": "6.18.65",
+      "vmlinuz_sha256": "c673d91d91b8681237b24725c109ffdcce6be914f68230f717434451ede2af57",
       "required_config_sha256": "07bbcb7595dd93462c82b160f8ee0c27f352b90c3e1fd8ff3bb9713a3a10c530",
       "hardening_config_sha256": "0114a50e7b2695170be396b3820f2dbce940f84e7421414985197de17e4746ee",
       "kernel_extra_config_sha256": "",
-      "snapshot_config_sha256": "739a0dbd098669f556cc6b3585b544a2d91ad3af1f34c1c82cece1b3421814e2",
+      "snapshot_config_sha256": "021e7cf73cf3c6b56435962740f41d7f411bc3ae07836d943c93fb2328cde7a5",
       "module_signing_cert_sha256": "7c9f63b0206dc794e5be126b86ce50c68cd33d1c22ecd5979984614c476a986e",
       "randstruct_seed_sha256": "7d6b81e63586f80ea22920623630caee43ec2eeab3113be606ab75da779ce317",
       "trusted_dsdt_sha256": "ab8f158398fbaabe180f9a5fecae4916764f22ef135ef8db456e7bad213799f3",
-      "trusted_aml_patch_sha256": "e90708d5c9713b204269a58af18e5ca3b39bb6d9beeb4289f86e4dc798921fba",
-      "snp_mr_patch_sha256": "2d341cfb6569b94241f1ceb6d987f0c55343eccff586c12f1c7b6f8e26824e94"
+      "trusted_aml_patch_sha256": "664a7f24c09e27078c2157322729aac3ef5f87a75ee94da08e581b5b6a8ec964",
+      "snp_mr_patch_sha256": "334f654b4ddfafbd343a4ad63a9a3ae48346e5c71c2cd008b56faaa89e2b35ea"
     },
     "initrd": {
       "path": "initrd.img",
-      "sha256": "6640a3163ae43eeb0c6ad33d1313d0f367aba5d0921c4e0d5347d64345299959"
+      "sha256": "b88b2c4070df16f4a34674734127bb2ae05ae0a4110e5c6ef07ed7efa2db72e1"
     },
     "firmware": {
       "path": "OVMF.fd",
@@ -30,17 +30,17 @@
     },
     "base_image": {
       "path": "image.raw",
-      "sha256": "c6ae61a988ebc10ce681fe0a1cee6afddd1ff923d3c9667061e0ff7a204a32a8"
+      "sha256": "d6cfec451c3c91bcda08e0e7dda6db95506d9ffe9c3a02346569f5014d574fdc"
     }
   },
   "outputs": {
     "disk_image": {
       "path": "disk.raw",
-      "sha256": "c6ae61a988ebc10ce681fe0a1cee6afddd1ff923d3c9667061e0ff7a204a32a8"
+      "sha256": "d6cfec451c3c91bcda08e0e7dda6db95506d9ffe9c3a02346569f5014d574fdc"
     },
     "uki": {
       "path": "uki.efi",
-      "sha256": "02ebccac57960b8b948209f8c70ffe082ad0ee91b0aba38e0bdaf6d2bd5f19df"
+      "sha256": "1a5a03f19b59bfd50f1d55862c78832f067ff2ae98772f799399534443c10fde"
     }
   },
   "snp_variants": [
@@ -48,12 +48,12 @@
       "smp": 2,
       "igvm": {
         "path": "guest-smp2.igvm",
-        "sha256": "be6cd8b168320e01cd48a42512223264d0102709fccb126a58dcedd07fb609a0"
+        "sha256": "2bd5522e1d9bed3f9a33d6fcb322dbac3833ac7823d12dad4bb6d444c86b134a"
       },
       "measurement": {
-        "snp_launch_digest": "c9b73da9350b4cc5280600735fcf9e99a7af49319ce6cbc9e263c7f5bda063ece9250617959c012ba2df79448684f561",
+        "snp_launch_digest": "477d1b3933df4c04f0625c165ebeddf1968d2cd24c06712931c46c57cf0e2b4dc1491dd3d1e7bf9593a2b606baa02fcd",
         "algorithm": "sha384",
-        "page_count": 12062,
+        "page_count": 12066,
         "vmsa_count": 2
       }
     },
@@ -61,12 +61,12 @@
       "smp": 4,
       "igvm": {
         "path": "guest-smp4.igvm",
-        "sha256": "56edddf39e7c9e9138cb43138552995a29fbe64d88ddbcb1bff92b9a62cd8e0d"
+        "sha256": "41c11244567d8f31b2c955f1916aebb567a20ca8103bc7e1286de0c61411da80"
       },
       "measurement": {
-        "snp_launch_digest": "3073d15f0c66aee4a2c54db504898153f820d72f6b33e45f5fea7d72c7871bf965dae7bd5ed4375bbf27b593bb14d1fb",
+        "snp_launch_digest": "6c700a5f86bd26f4d2d25b1b5e2558ae73db9c48548d7dbbedd8a7c798e0ba22416c2c6a744c2c6a467f331ceaaacf9b",
         "algorithm": "sha384",
-        "page_count": 12064,
+        "page_count": 12068,
         "vmsa_count": 4
       }
     },
@@ -74,12 +74,12 @@
       "smp": 8,
       "igvm": {
         "path": "guest-smp8.igvm",
-        "sha256": "6d2ff6885ffc66bb13ea32d918785ad0c7188abf8ddcdbb81d20ebc4f5233147"
+        "sha256": "8254f7575466ab2ef72fc3c770b12a5852928f97e9547365481fec73581dfea9"
       },
       "measurement": {
-        "snp_launch_digest": "74aae2c85100c348a2095ca8c502476ab03d1521f358e49952e25534ee228268788a9e71e90eac930d2c8a363a95912b",
+        "snp_launch_digest": "d69f7b86bbbb687f837a1242c7b0365c6aaa684c86c991dd573b42c1849dd3f539967b27645b16083c251960355f7be7",
         "algorithm": "sha384",
-        "page_count": 12068,
+        "page_count": 12072,
         "vmsa_count": 8
       }
     },
@@ -87,20 +87,20 @@
       "smp": 16,
       "igvm": {
         "path": "guest-smp16.igvm",
-        "sha256": "9df0c877a5e5fd39d86660d38554f5b3a9c13b8fd7901b0b6bdc936ba06c92ba"
+        "sha256": "e8867a836f0b9caab58072e6fba618b252a2d2dcd67b19b3a40ae863cd2457c2"
       },
       "measurement": {
-        "snp_launch_digest": "9b81b4fa55bebb72897d4f45b1eb978110c0be80c4b6ff15701b3767e38f5b79665063812f1f6c0bdda6625e11ec5a86",
+        "snp_launch_digest": "9aee02cedb22c53f4c971c3a40188fb2d4b2c6ba0cb58d66df3c2c99cd5887ad55151e4915ec52da2c5bc3a4d7666b82",
         "algorithm": "sha384",
-        "page_count": 12076,
+        "page_count": 12080,
         "vmsa_count": 16
       }
     }
   ],
   "tdx": {
     "mrtd": "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
-    "rtmr1": "f9ff2cba52cca46a8610403b0a6fa3a501c51bb99c682251a90660efcf9f54b5547afa6c80074779b5f00b53eef2e594",
-    "rtmr2": "6c6c30fc1f9469426485594ef11dbd941571bf6c01e4c7aacc01455f75077ef09885b36c4064427a9bd239237f29577f",
+    "rtmr1": "1b8a7a3b50d91ed301a74d8e0ce5460c786ad25004e820cd7f792c210923915081c30d15f643c8fa1dedc56afac80c7a",
+    "rtmr2": "6abb4979f1afcf492a854ee6b87ff9b2215ae0ac4c7ca4915302b28da101e5a7a1381652efbc8565acc3c26bb32d26db",
     "firmware": {
       "path": "OVMF.tdx.fd",
       "sha256": "a7edaeff6fc4bef8924461cb0fb68a194c3595d08ccad2720cca926dea12f7cf"

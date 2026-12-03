@@ -46,7 +46,7 @@ inference:
     - dsv4
     - dsv4-1
     c8sVolumeSource: /confidential-inference/volumes/dsv4
-    # The worker downloads the model at each start (C8s v0.99.29 workers).
+    # The worker downloads the model at each start (from C8s v0.99.29).
     # The manifest is `fetch-model manifest` of the model revision.
     download:
       enabled: true

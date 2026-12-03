@@ -560,9 +560,9 @@
         }
       }
     },
-    "/.well-known/cds-cert.pem": {
+    "/.well-known/ta-cert.pem": {
       "get": {
-        "operationId": "getCdsCertificate",
+        "operationId": "getTaCertificate",
         "tags": ["tls-lb-static"],
         "summary": "Read the Trust Authority TLS certificate",
         "description": "Nginx aliases this path directly to a local PEM file. The gateway process never sees this request.",

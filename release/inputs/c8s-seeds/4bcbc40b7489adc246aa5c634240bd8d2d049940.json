@@ -1,0 +1,1732 @@
+{
+  "sourceCommit": "4bcbc40b7489adc246aa5c634240bd8d2d049940",
+  "coreImages": [
+    "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+    "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+    "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:7f75285503414094ac8fad8ec064bc7288d197366280b394afa98e2b5b97afbf",
+    "ghcr.io/confidential-dot-ai/volumed@sha256:e67caffdbcf7723e28c7a96f2c0d312b9db9ee09bb3ad75b54d4b38cbd73fc12",
+    "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61"
+  ],
+  "hardwarePlatform": "tdx",
+  "kubeVersion": "v1.36.6",
+  "helmVersion": "v3.14.4",
+  "allowlist": {
+    "schema": "c8s.allowlist/v1",
+    "workloads": {
+      "armtls-mesh-a3c59c1fddb2-a6ba47c8": {
+        "label": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+        "initContainers": [],
+        "containers": [
+          {
+            "digest": "sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/app/c8s",
+                "armtls-mesh"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "--cert-path=/etc/c8s/certs/tls.crt",
+                "--key-path=/etc/c8s/certs/tls.key",
+                "--ca-path=/etc/c8s/certs/ca.crt"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_MESH_PROBES": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/app/c8s",
+                "armtls-mesh"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "--cert-path=/etc/c8s/certs/tls.crt",
+                "--key-path=/etc/c8s/certs/tls.key",
+                "--ca-path=/etc/c8s/certs/ca.crt"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/app/c8s",
+                "armtls-mesh"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "--cert-path=/etc/c8s/certs/tls.crt",
+                "--key-path=/etc/c8s/certs/tls.key",
+                "--ca-path=/etc/c8s/certs/ca.crt"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "c8s-operator-5daacd939d43-72f10912": {
+        "label": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+        "initContainers": [],
+        "containers": [
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "get-cert"
+              ]
+            },
+            "args": {
+              "policy": "any"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s/discovery",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_POD_NAME": {
+                  "present": true
+                },
+                "C8S_POD_UID": {
+                  "present": true
+                },
+                "C8S_WORKLOAD_ID": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "HOST_IP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "get-cert"
+              ]
+            },
+            "args": {
+              "policy": "any"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_POD_NAME": {
+                  "present": true
+                },
+                "C8S_POD_UID": {
+                  "present": true
+                },
+                "C8S_WORKLOAD_ID": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "HOST_IP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "get-secret"
+              ]
+            },
+            "args": {
+              "policy": "any"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s/discovery",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s/secrets",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_POD_NAME": {
+                  "present": true
+                },
+                "C8S_POD_UID": {
+                  "present": true
+                },
+                "C8S_WORKLOAD_ID": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "HOST_IP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "get-secret"
+              ]
+            },
+            "args": {
+              "policy": "any"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s/secrets",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_POD_NAME": {
+                  "present": true
+                },
+                "C8S_POD_UID": {
+                  "present": true
+                },
+                "C8S_WORKLOAD_ID": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "HOST_IP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "get-volume"
+              ]
+            },
+            "args": {
+              "policy": "any"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s/discovery",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_POD_NAME": {
+                  "present": true
+                },
+                "C8S_POD_UID": {
+                  "present": true
+                },
+                "C8S_WORKLOAD_ID": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "HOST_IP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "get-volume"
+              ]
+            },
+            "args": {
+              "policy": "any"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "C8S_POD_NAME": {
+                  "present": true
+                },
+                "C8S_POD_UID": {
+                  "present": true
+                },
+                "C8S_WORKLOAD_ID": {
+                  "present": true
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "HOST_IP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "probe-file"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "--wait",
+                "--timeout=3m0s",
+                "/etc/c8s/certs/tls.crt"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s/discovery",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s",
+                "probe-file"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "--wait",
+                "--timeout=3m0s",
+                "/etc/c8s/certs/tls.crt"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "acme",
+                "--domains-file=/run/c8s-node/router/hostnames",
+                "--acme-email-file=/run/c8s-node/router/acme-email",
+                "--acme-directory-url-file=/run/c8s-node/router/acme-directory-url",
+                "--standby-cert-dir=/etc/c8s/certs",
+                "--challenge-port=8402",
+                "--http-port=8080",
+                "--route-publication-port=8800",
+                "--ready-port=8403"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s-acme-key",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "allowlist-proxy",
+                "--host=127.0.0.1",
+                "--port=8801",
+                "--attestation-api-url=unix:///run/c8s/workload-claims/attestation-api.sock"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/run/c8s/workload-claims",
+                  "kind": "host",
+                  "source": "/run/nri-image-policy",
+                  "readOnly": true
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "get-cert",
+                "--attestation-api-url=unix:///run/c8s/workload-claims/attestation-api.sock",
+                "--san-file=/run/c8s-node/tls-san",
+                "--cert-path=/etc/c8s/certs/tls.crt",
+                "--key-path=/etc/c8s/certs/tls.key",
+                "--ca-path=/etc/c8s/certs/ca.crt",
+                "--initial-retry-timeout=2m",
+                "--renew-interval=1h",
+                "--continue-on-initial-error",
+                "--discovery-out=/discovery/discovery.json",
+                "--discovery-ta-cert-url=/.well-known/ta-cert.pem",
+                "--discovery-public-tls-mode-file=/run/c8s-node/router/front-door-mode",
+                "--discovery-public-tls-hostnames-file=/run/c8s-node/router/hostnames",
+                "--discovery-mesh-ca-url=/.well-known/mesh-ca.pem",
+                "--ca-watch-interval=10s",
+                "--expected-workload=c8s-router-1e79b900a545"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/discovery",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/run/c8s/workload-claims",
+                  "kind": "host",
+                  "source": "/run/nri-image-policy",
+                  "readOnly": true
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "probe-file",
+                "--wait",
+                "--timeout=3m0s",
+                "/etc/c8s/certs/tls.crt"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "ta-attest",
+                "--host=127.0.0.1",
+                "--port=8800",
+                "--platform=tdx",
+                "--generation=",
+                "--attestation-api-url=unix:///run/nri-image-policy/attestation-api.sock",
+                "--front-door-mode-file=/run/c8s-node/router/front-door-mode",
+                "--serving-cert-file=/etc/c8s/certs/tls.crt",
+                "--acme-serving-cert-file=/etc/c8s-acme-tls/cert.pem",
+                "--measured-policies-file=/run/nri-image-policy/measured-policies",
+                "--image-policy-file=/run/c8s-node/ta.json",
+                "--operator-keys-file=/run/c8s-node/operator-pubkey",
+                "--routes-poll-interval=30s",
+                "--routing-host=127.0.0.1",
+                "--routing-port=8802",
+                "--backend-timeout=1h",
+                "--reserved-paths=/allowlist,/.well-known/c8s/,/.well-known/acme-challenge/,/v1/discovery,/.well-known/ta-cert.pem,/.well-known/mesh-ca.pem,/readyz,/healthz",
+                "--publish-routes"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/run/nri-image-policy",
+                  "kind": "host",
+                  "source": "/run/nri-image-policy",
+                  "readOnly": true
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "c8s-router-1e79b900a545": {
+        "initContainers": [
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "acme",
+                "--domains-file=/run/c8s-node/router/hostnames",
+                "--acme-email-file=/run/c8s-node/router/acme-email",
+                "--acme-directory-url-file=/run/c8s-node/router/acme-directory-url",
+                "--standby-cert-dir=/etc/c8s/certs",
+                "--challenge-port=8402",
+                "--http-port=8080",
+                "--route-publication-port=8800",
+                "--ready-port=8403"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s-acme-key",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          }
+        ],
+        "containers": [
+          {
+            "digest": "sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "ta-attest",
+                "--host=127.0.0.1",
+                "--port=8800",
+                "--platform=tdx",
+                "--generation=",
+                "--attestation-api-url=unix:///run/nri-image-policy/attestation-api.sock",
+                "--front-door-mode-file=/run/c8s-node/router/front-door-mode",
+                "--serving-cert-file=/etc/c8s/certs/tls.crt",
+                "--acme-serving-cert-file=/etc/c8s-acme-tls/cert.pem",
+                "--measured-policies-file=/run/nri-image-policy/measured-policies",
+                "--image-policy-file=/run/c8s-node/ta.json",
+                "--operator-keys-file=/run/c8s-node/operator-pubkey",
+                "--routes-poll-interval=30s",
+                "--routing-host=127.0.0.1",
+                "--routing-port=8802",
+                "--backend-timeout=1h",
+                "--reserved-paths=/allowlist,/.well-known/c8s/,/.well-known/acme-challenge/,/v1/discovery,/.well-known/ta-cert.pem,/.well-known/mesh-ca.pem,/readyz,/healthz",
+                "--publish-routes"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/run/nri-image-policy",
+                  "kind": "host",
+                  "source": "/run/nri-image-policy",
+                  "readOnly": true
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+            "image": "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/bin/sh",
+                "/usr/lib/c8s/router-nginx/serve.sh"
+              ]
+            },
+            "args": {
+              "policy": "deny"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/discovery",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s-acme-key",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/tmp",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/usr/lib/c8s/router-nginx",
+                  "kind": "host",
+                  "source": "/usr/lib/c8s/router-nginx",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/var/cache/nginx",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/var/lib/c8s-tunnel-body",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "DYNPKG_RELEASE": {
+                  "exact": "1"
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "NGINX_VERSION": {
+                  "exact": "1.30.7"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "PKG_RELEASE": {
+                  "exact": "1"
+                }
+              }
+            }
+          }
+        ],
+        "hostPorts": [
+          {
+            "protocol": "TCP",
+            "hostPort": 80,
+            "containerPort": 8080
+          },
+          {
+            "protocol": "TCP",
+            "hostPort": 443,
+            "containerPort": 8443
+          }
+        ]
+      },
+      "c8s-volumed-974b7cf7434e": {
+        "initContainers": null,
+        "containers": [
+          {
+            "digest": "sha256:e67caffdbcf7723e28c7a96f2c0d312b9db9ee09bb3ad75b54d4b38cbd73fc12",
+            "image": "ghcr.io/confidential-dot-ai/volumed@sha256:e67caffdbcf7723e28c7a96f2c0d312b9db9ee09bb3ad75b54d4b38cbd73fc12",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/app/c8s",
+                "volumed"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "--socket-dir=/run/nri-image-policy",
+                "--state-dir=/var/lib/c8s/volumed",
+                "--kubelet-root=/var/lib/kubelet"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/dev",
+                  "kind": "host",
+                  "source": "/dev"
+                },
+                {
+                  "destination": "/run/nri-image-policy",
+                  "kind": "host",
+                  "source": "/run/nri-image-policy"
+                },
+                {
+                  "destination": "/sys",
+                  "kind": "host",
+                  "source": "/sys",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/sys/fs/cgroup",
+                  "kind": "host",
+                  "source": "/sys/fs/cgroup",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/var/lib/c8s/volumed",
+                  "kind": "host",
+                  "source": "/var/lib/c8s/volumed"
+                },
+                {
+                  "destination": "/var/lib/kubelet",
+                  "kind": "host",
+                  "source": "/var/lib/kubelet"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "nginx-unprivileged-8432c57ac86f-7a2212e4": {
+        "label": "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+        "initContainers": [],
+        "containers": [
+          {
+            "digest": "sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+            "image": "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/bin/sh",
+                "/usr/lib/c8s/router-nginx/serve.sh"
+              ]
+            },
+            "args": {
+              "policy": "deny"
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/discovery",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s-acme-key",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/tmp",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/usr/lib/c8s/router-nginx",
+                  "kind": "host",
+                  "source": "/usr/lib/c8s/router-nginx",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/var/cache/nginx",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/var/lib/c8s-tunnel-body",
+                  "kind": "emptyDir"
+                }
+              ]
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "DYNPKG_RELEASE": {
+                  "exact": "1"
+                },
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "NGINX_VERSION": {
+                  "exact": "1.30.7"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "PKG_RELEASE": {
+                  "exact": "1"
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

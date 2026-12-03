@@ -171,7 +171,7 @@ gateway:
     # The wait for the first response chunk after the router's headers: the
     # router and worker queues and the prefill of the whole prompt (at most
     # 14400, and not more than upstreamTimeoutSeconds). The C8s front door
-    # (v0.101.5) ends a request with no data for 3600 seconds first.
+    # (v0.124.3) ends a request with no data for 3600 seconds first.
     firstTokenTimeoutSeconds: 3600
     # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
@@ -254,8 +254,9 @@ inference:
       # expectedFileList: a list of {path, sha256} that replaces expectedFiles
       # (see the confidential-inference.expectedFiles helper).
     # The plain model cache (a hostPath models disk that fetch-model fills)
-    # is unsupported on C8s v0.99.29, which mounts that disk read-only. The
-    # chart refuses to render with it enabled. Use download instead.
+    # is unsupported from C8s v0.99.29, whose worker mounts that disk
+    # read-only. The chart refuses to render with it enabled. Use download
+    # instead.
     cache:
       enabled: false
     # Download the model at each start into the worker's encrypted scratch
