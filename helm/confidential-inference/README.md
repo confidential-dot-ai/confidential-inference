@@ -481,8 +481,15 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
 
 - `gateway.protection.bodyMemoryBytes` bounds the memory of all request
   bodies together (`docs/request-body-limit.md`).
-- `gateway.protection.firstTokenTimeoutSeconds` (default 3600) is the wait
-  for the first chunk: the queue and the prefill.
+- `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
+  from the router's response headers to the first chunk of a stream: the
+  worker's queue and the prefill. A non-streaming response is bounded by
+  `upstreamTimeoutSeconds` and the C8s front door's 1 h, not by this value.
+  The default was 3600. A
+  deployment that queues long prompts (context near 1M tokens, or many more
+  requests than run at once) must set it from section 6 of
+  `docs/long-context-sizing.md` before it upgrades, or its streams end after
+  30 minutes without a first chunk.
   `upstreamTimeoutSeconds` (default 14400) is the whole request.
 - `router.requestTimeoutSeconds` (default 14460) must be at least
   `upstreamTimeoutSeconds`.

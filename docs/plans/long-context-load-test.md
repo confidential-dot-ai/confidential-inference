@@ -116,8 +116,11 @@ prefill time. Use English text, source code and CJK text.
 
 - Every request of steps 1 to 3 gets 200, a complete stream and the counted
   `usage.prompt_tokens`.
-- The longest time to the first token in step 3 is less than
-  `firstTokenTimeoutSeconds` and less than 3600 s (the C8s front door).
+- The longest client-side time to the first token in step 3 (a stricter
+  measure than the gateway's, which starts at the router's headers) is less
+  than the deployment's configured `gateway.protection.firstTokenTimeoutSeconds`
+  (sized for 1M tokens in `docs/long-context-sizing.md` section 6, above the
+  chart's 1800 default) and less than 3600 s (the C8s front door).
 - The longest total time is less than `upstreamTimeoutSeconds`.
 - No worker leaves the router's set of healthy workers during the test
   (the router logs and the `/health` checks). A long prefill can delay the

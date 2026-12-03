@@ -739,7 +739,7 @@ def main() -> None:
     assert production_settings['bodyTimeoutSeconds'] == 10
     assert production_settings['bodyMemoryBytes'] == 268435456
     assert production_settings['upstreamTimeoutSeconds'] == 14400
-    assert production_settings['firstTokenTimeoutSeconds'] == 3600
+    assert production_settings['firstTokenTimeoutSeconds'] == 1800
     assert production_settings['streamIdleTimeoutSeconds'] == 60
     check_long_request_limits(production)
     check_flashinfer_disable_jit(production)

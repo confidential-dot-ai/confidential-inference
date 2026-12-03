@@ -148,7 +148,7 @@ the body:
 | Value | Default | Maximum | Applies to |
 | --- | --- | --- | --- |
 | `upstreamTimeoutSeconds` | 14400 | 86400 | The whole request, its stream included |
-| `firstTokenTimeoutSeconds` | 3600 | 14400 | The first chunk of the response body after the router's headers |
+| `firstTokenTimeoutSeconds` | 1800 | 14400 | From the router's response headers to the first body chunk. A stream's headers come when the worker takes the request; a non-streaming response's come with its whole body, so this value does not bound it. Size a long-context deployment with `docs/long-context-sizing.md` |
 | `streamIdleTimeoutSeconds` | 60 | 300 | Each later chunk |
 
 `router.requestTimeoutSeconds` (default 14460) must be at least
