@@ -182,7 +182,7 @@ class RecipeTests(unittest.TestCase):
             "mode": "model", "layout": "worker", "engineImage": "confidentialSglangEngine", "gpusPerReplica": 1,
             "gpuArchitectures": ["BLACKWELL"], "attestedGpuCount": 1, "contextLength": 262144,
             "toolCallParser": "qwen3_coder", "reasoningParser": "qwen3", "moeRunnerBackend": "auto",
-            "workerExtraArgs": [], "flashinferDisableJit": True})
+            "workerExtraArgs": ["--enable-mixed-chunk"], "flashinferDisableJit": True})
         self.assertEqual(inference["model"]["name"], "Qwen/Qwen3.5-0.8B")
         self.assertEqual(inference["model"]["revision"], "2fc06364715b967f1860aea9cf38778875588b17")
         self.assertEqual(inference["model"]["mountVerification"]["expectedFileList"], [
@@ -223,11 +223,12 @@ class RecipeTests(unittest.TestCase):
         args = container["args"]
         server = args[args.index("sglang.launch_server") + 1:]
         # confidential-sglang recipes/qwen35-0.8b/container/serve.sh, plus the
-        # chart's cold-path warmup, the recipe's context length and the chart's model path.
+        # chart's cold-path warmup, the recipe's scheduling options and the chart's model path.
         self.assertEqual([arg for arg in server if not arg.startswith("--model-path=")], [
             "--served-model-name=Qwen/Qwen3.5-0.8B", "--revision=2fc06364715b967f1860aea9cf38778875588b17",
             "--tool-call-parser=qwen3_coder", "--reasoning-parser=qwen3", "--tp=1", "--moe-runner-backend=auto",
-            "--warmups=confidential_cold_path", "--context-length=262144", "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
+            "--warmups=confidential_cold_path", "--enable-mixed-chunk", "--context-length=262144",
+            "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
             "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--enable-cache-report", "--host=0.0.0.0",
             "--port=30000"])
         env = {item["name"]: item.get("value") for item in container["env"]}
