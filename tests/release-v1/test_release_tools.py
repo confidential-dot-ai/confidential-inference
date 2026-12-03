@@ -760,8 +760,8 @@ class FrameworkReleaseTests(unittest.TestCase):
 
     def test_the_framework_manifest_names_the_software_and_no_deployment_value(self):
         files = build_framework(publication(published_release_images()))
-        self.assertEqual(sorted(files), ["cds-manifest.json", "confidential-inference-0.17.0.tgz", "recipes.json",
-                                         "release-bundle.json"])
+        self.assertEqual(sorted(files), ["confidential-inference-0.17.0.tgz", "recipes.json",
+                                         "release-bundle.json", "ta-manifest.json"])
         manifest = json.loads(files["release-bundle.json"])
         spec = MAN.read_spec()
         self.assertEqual(manifest["schema"], "confidential.ai/release-manifest/v2")
@@ -783,8 +783,8 @@ class FrameworkReleaseTests(unittest.TestCase):
         # The pinned C8s seed names the operator, mesh, router and volumed images, all C8s core images.
         self.assertTrue(manifest["c8s"]["seedImages"])
         self.assertLessEqual(set(manifest["c8s"]["seedImages"]), set(spec["c8s"]["coreImages"]))
-        self.assertEqual(manifest["cdsImage"]["reference"],
-                         spec["c8s"]["cdsImage"]["reference"] + "@" + spec["c8s"]["cdsImage"]["digest"])
+        self.assertEqual(manifest["taImage"]["reference"],
+                         spec["c8s"]["taImage"]["reference"] + "@" + spec["c8s"]["taImage"]["digest"])
 
         self.assertEqual(manifest["chart"], {
             "name": "confidential-inference", "version": "0.17.0",
@@ -1033,51 +1033,51 @@ class FrameworkReleaseTests(unittest.TestCase):
     def test_the_ta_manifest_matches_the_pinned_artifact_layer(self):
         spec = MAN.read_spec()
         data = SPEC.TA_MANIFEST.read_bytes()
-        self.assertEqual(MAN.sha256(data), spec["c8s"]["cdsManifestArtifact"]["manifestJson"])
+        self.assertEqual(MAN.sha256(data), spec["c8s"]["taManifestArtifact"]["manifestJson"])
         NODE.check_measurements(json.loads(data))
         self.assertEqual(MAN.ta_image(SPEC.TA_MANIFEST, spec), {
-            "reference": spec["c8s"]["cdsImage"]["reference"] + "@" + spec["c8s"]["cdsImage"]["digest"],
+            "reference": spec["c8s"]["taImage"]["reference"] + "@" + spec["c8s"]["taImage"]["digest"],
             "manifestSha256": MAN.sha256(data)})
 
     def test_the_spec_pins_the_ta_guest_image_and_its_manifest_artifact(self):
         spec = copy.deepcopy(MAN.read_spec())
-        ta, artifact = spec["c8s"]["cdsImage"], spec["c8s"]["cdsManifestArtifact"]
-        for key in ("cdsImage", "cdsManifestArtifact"):
+        ta, artifact = spec["c8s"]["taImage"], spec["c8s"]["taManifestArtifact"]
+        for key in ("taImage", "taManifestArtifact"):
             with self.subTest(missing=key), self.assertRaisesRegex(MAN.ManifestError, f"c8s.{key} needs"):
                 MAN.validate_spec({**spec, "c8s": {k: v for k, v in spec["c8s"].items() if k != key}})
-        with self.assertRaisesRegex(MAN.ManifestError, "cdsManifestArtifact needs"):
-            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "cdsManifestArtifact": {**artifact, "manifestJson": "x"}}})
-        with self.assertRaisesRegex(MAN.ManifestError, "cdsImage needs"):
-            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "cdsImage": {**ta, "digest": "latest"}}})
+        with self.assertRaisesRegex(MAN.ManifestError, "taManifestArtifact needs"):
+            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "taManifestArtifact": {**artifact, "manifestJson": "x"}}})
+        with self.assertRaisesRegex(MAN.ManifestError, "taImage needs"):
+            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "taImage": {**ta, "digest": "latest"}}})
 
     def test_the_release_carries_the_ta_manifest_it_binds(self):
         files = build_framework(publication(published_release_images()))
         manifest = json.loads(files["release-bundle.json"])
-        self.assertEqual(files["cds-manifest.json"], SPEC.TA_MANIFEST.read_bytes())
-        self.assertEqual(MAN.sha256(files["cds-manifest.json"]), manifest["cdsImage"]["manifestSha256"])
+        self.assertEqual(files["ta-manifest.json"], SPEC.TA_MANIFEST.read_bytes())
+        self.assertEqual(MAN.sha256(files["ta-manifest.json"]), manifest["taImage"]["manifestSha256"])
         spec = MAN.read_spec()["c8s"]
-        self.assertEqual(manifest["cdsImage"]["reference"], spec["cdsImage"]["reference"] + "@" + spec["cdsImage"]["digest"])
+        self.assertEqual(manifest["taImage"]["reference"], spec["taImage"]["reference"] + "@" + spec["taImage"]["digest"])
 
     def test_a_changed_ta_manifest_stops_the_build(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "cds-manifest.json"
+            path = Path(directory) / "ta-manifest.json"
             path.write_bytes(SPEC.TA_MANIFEST.read_bytes() + b" ")
-            with self.assertRaisesRegex(MAN.ManifestError, "differs from c8s.cdsManifestArtifact.manifestJson"):
+            with self.assertRaisesRegex(MAN.ManifestError, "differs from c8s.taManifestArtifact.manifestJson"):
                 MAN.ta_image(path, MAN.read_spec())
 
     def test_fetch_needs_the_node_and_the_ta_pins_whole(self):
         node = {"nodeImage": {"reference": "ghcr.io/example/worker"},
                 "nodeManifestArtifact": {"digest": "sha256:" + "1" * 64}}
-        ta = {"cdsImage": {"reference": "ghcr.io/example/cds"}, "cdsManifestArtifact": {"digest": "sha256:" + "2" * 64}}
+        ta = {"taImage": {"reference": "ghcr.io/example/cds"}, "taManifestArtifact": {"digest": "sha256:" + "2" * 64}}
         cases = {
             "node and Trust Authority": ({**node, **ta}, None),
-            "node only": (node, "pins cdsImage and cdsManifestArtifact"),
-            "Trust Authority image only": ({"cdsImage": ta["cdsImage"]}, "no c8s node image"),
-            "node and the Trust Authority image without its artifact": ({**node, "cdsImage": ta["cdsImage"]},
-                                                            "pins cdsImage and cdsManifestArtifact"),
+            "node only": (node, "pins taImage and taManifestArtifact"),
+            "Trust Authority image only": ({"taImage": ta["taImage"]}, "no c8s node image"),
+            "node and the Trust Authority image without its artifact": ({**node, "taImage": ta["taImage"]},
+                                                            "pins taImage and taManifestArtifact"),
             "node without its artifact": ({"nodeImage": node["nodeImage"]}, "no c8s node image"),
-            "Trust Authority image with a tag": ({**node, **ta, "cdsImage": {"reference": "ghcr.io/example/cds:v1"}},
-                                     "cdsImage.reference"),
+            "Trust Authority image with a tag": ({**node, **ta, "taImage": {"reference": "ghcr.io/example/cds:v1"}},
+                                     "taImage.reference"),
             "no c8s": (None, "no c8s node image"),
         }
         for name, (c8s, error) in cases.items():
@@ -1102,10 +1102,10 @@ class FrameworkReleaseTests(unittest.TestCase):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
                     mock.patch.object(NODE, "fetch", side_effect=fetch), contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()) as stderr:
-                paths = Path(directory) / "node.json", Path(directory) / "cds.json"
+                paths = Path(directory) / "node.json", Path(directory) / "ta.json"
                 paths[0].write_bytes(node_file)
                 paths[1].write_bytes(ta_file)
-                argv = ["fetch-node-manifest.py", "--check", "--output", str(paths[0]), "--cds-output", str(paths[1])]
+                argv = ["fetch-node-manifest.py", "--check", "--output", str(paths[0]), "--ta-output", str(paths[1])]
                 with mock.patch.object(sys, "argv", argv):
                     self.assertEqual(NODE.main(), status, stderr.getvalue())
                 self.assertEqual((paths[0].read_bytes(), paths[1].read_bytes()), (node_file, ta_file))
@@ -1143,14 +1143,14 @@ class FrameworkReleaseTests(unittest.TestCase):
             "v0.99.0": True, "v0.99.29": True, "v0.99.29-beta.1": True, "v0.100.0": True, "v1.0.0": True,
         }.items():
             with self.subTest(release=release):
-                jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}, "cdsImage": ta}, rules)
+                jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}, "taImage": ta}, rules)
                 if required:
                     with self.assertRaises(jsonschema.ValidationError):
                         jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}}, rules)
                 else:
                     jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}}, rules)
         manifest = framework_manifest()
-        self.assertIn("cdsImage", manifest)
+        self.assertIn("taImage", manifest)
         jsonschema.validate(manifest, schema)
 
     def test_a_release_of_c8s_v0_107_or_later_must_pin_its_component_set(self):
@@ -1163,12 +1163,12 @@ class FrameworkReleaseTests(unittest.TestCase):
             "v0.107.0": True, "v0.124.3": True, "v0.124.3-beta.1": True, "v0.200.0": True, "v0.1000.0": True, "v1.0.0": True,
         }.items():
             with self.subTest(release=release):
-                jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}, "cdsImage": ta}, rules)
+                jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}, "taImage": ta}, rules)
                 if required:
                     with self.assertRaises(jsonschema.ValidationError):
-                        jsonschema.validate({"c8s": {"release": release}, "cdsImage": ta}, rules)
+                        jsonschema.validate({"c8s": {"release": release}, "taImage": ta}, rules)
                 else:
-                    jsonschema.validate({"c8s": {"release": release}, "cdsImage": ta}, rules)
+                    jsonschema.validate({"c8s": {"release": release}, "taImage": ta}, rules)
 
     def test_the_framework_manifest_names_the_component_set_file_of_the_pinned_c8s_release(self):
         c8s = MAN.read_spec()["c8s"]

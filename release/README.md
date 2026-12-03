@@ -23,7 +23,7 @@ image digests. The release commit is the image source commit.
 | --- | --- | --- |
 | `spec.yaml` | A person, or `bump-c8s.py` for `c8s` and `images.c8sOperator` | The C8s release with its node image, Trust Authority guest image and core images, and every image that the chart can run, by chart image key. A repository image has no digest. It names no version: the tag is the version |
 | `node-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the node image. It holds MRTD, RTMR1, and RTMR2 |
-| `cds-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `cdsImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
+| `ta-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `taImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
 | `inputs/image-config.json` | `generate-release-allowlist.py --refresh-image-config` | The `ENV`, `ENTRYPOINT`, and `CMD` of every image in `spec.yaml` that this repository does not build, and of the C8s core images. Review the diff by hand |
 | `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
@@ -43,9 +43,9 @@ evidence:
 
 | Asset | Contents |
 | --- | --- |
-| `release-bundle.json` | The framework release manifest. The workflow signs it. It must match `api/release-manifest-v2.schema.json`. It names every image digest (`images`), the C8s release and core images (`c8s`), the node image and its measurements, the Trust Authority guest image (`cdsImage`), the confidential-sglang record (`confidentialSglang`), the recipes (`recipes`), the chart, and the source lock |
+| `release-bundle.json` | The framework release manifest. The workflow signs it. It must match `api/release-manifest-v2.schema.json`. It names every image digest (`images`), the C8s release and core images (`c8s`), the node image and its measurements, the Trust Authority guest image (`taImage`), the confidential-sglang record (`confidentialSglang`), the recipes (`recipes`), the chart, and the source lock |
 | `confidential-inference-X.Y.Z.tgz` | The chart package at version X.Y.Z (the tag without `v`). The manifest binds its SHA-256 as `chart.archiveSha256` and the registry reference the publish job pushes it to as `chart.reference` (`ghcr.io/confidential-dot-ai/confidential-inference/charts/confidential-inference:X.Y.Z`). `chart.sha256` is the tree hash of `helm/confidential-inference` at the tag |
-| `cds-manifest.json` | The C8s `manifest.json` of the pinned Trust Authority guest image (`release/cds-manifest.json`). The manifest binds its SHA-256 as `cdsImage.manifestSha256` |
+| `ta-manifest.json` | The C8s `manifest.json` of the pinned Trust Authority guest image (`release/ta-manifest.json`). The manifest binds its SHA-256 as `taImage.manifestSha256` |
 | `recipes.json` | Every recipe of `recipes/` with its files (`recipes/README.md`). The manifest binds its SHA-256 as `recipes.sha256` and the SHA-256 of each `recipe.yaml` |
 
 The build takes the image digests from two signed sources:
@@ -178,7 +178,7 @@ and mints a new mesh CA (C8s `docs/secrets.md`, `docs/ta-ha.md`). Keep the
 old cluster, its Trust Authority and its release serving until the new deployment passes
 every acceptance check.
 
-The manifest's `cdsImage` and the `cds-manifest.json` asset keep the Trust
+The manifest's `taImage` and the `ta-manifest.json` asset keep the Trust
 Authority's earlier name, CDS.
 
 The deployment has two kinds of input. Launch files never change while a VM
@@ -198,7 +198,7 @@ of workers up in this order. Each `c8s ta ha` command below takes
    name or IPv4 address. Name exactly one endpoint, since the deployment
    writes secrets to it. A Trust Authority without `--ha-endpoint` cannot
    admit a worker document that embeds its own configuration.
-2. Boot the Trust Authority VM from the release's `cdsImage` and that file.
+2. Boot the Trust Authority VM from the release's `taImage` and that file.
 3. Post the chain store credential with `c8s ta ha store-credential --file
    c8s-cds-store.kubeconfig`, the file `c8s worker control-plane credentials`
    writes.
@@ -219,9 +219,9 @@ of workers up in this order. Each `c8s ta ha` command below takes
 
 Hand traffic over only when all of these hold:
 
-- The Trust Authority VM runs the `cdsImage` that the release manifest pins, and its
-  `ta-pin.json` launch digest comes from the release's `cds-manifest.json`
-  asset, whose SHA-256 equals `cdsImage.manifestSha256` of the verified
+- The Trust Authority VM runs the `taImage` that the release manifest pins, and its
+  `ta-pin.json` launch digest comes from the release's `ta-manifest.json`
+  asset, whose SHA-256 equals `taImage.manifestSha256` of the verified
   release manifest.
 - Every client that verifies the deployment pins the worker's launch file
   besides the release's node image, as
@@ -272,7 +272,7 @@ Accept the new deployment only after these checks pass on it:
 6. The same check with the seed of another `worker.yaml`, for example one
    that names another Trust Authority configuration, fails.
 
-Releases on C8s v0.99.0 and later carry `cdsImage`, which the release
+Releases on C8s v0.99.0 and later carry `taImage`, which the release
 manifest schema of earlier source commits refuses. Verify such a release with
 `scripts/verify-release-bundle-signature.py` and
 `api/release-manifest-v2.schema.json` from its own source commit or a later one.

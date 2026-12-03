@@ -241,7 +241,7 @@ def refusals(documents: list[dict], ta_port: int = TA_PORT) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check rendered pod templates against C8s worker admission.")
-    parser.add_argument("--ta-port", "--cds-port", type=int, default=TA_PORT, help="the port the Trust Authority serves on (default %(default)s)")
+    parser.add_argument("--ta-port", type=int, default=TA_PORT, help="the port the Trust Authority serves on (default %(default)s)")
     parser.add_argument("rendered", help="rendered manifests, or - for standard input")
     args = parser.parse_args()
     text = sys.stdin.read() if args.rendered == "-" else Path(args.rendered).read_text()

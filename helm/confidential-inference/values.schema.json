@@ -62,8 +62,7 @@
     "c8s": {
       "type": "object",
       "properties": {
-        "cds": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]},
-        "ta": {"$ref": "#/definitions/taEgress"}
+        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]}
       }
     },
     "attestationReceipts": {

@@ -11,9 +11,7 @@ trustedProxyCidrs: [10.52.0.0/16]
 # started on another port. The Trust Authority address is a deployment value: set it here
 # as a /32. The default is a documentation address (RFC 5737) that reaches no
 # Trust Authority.
-ta: {}
-# cds holds the defaults of the Trust Authority endpoint. ta overrides individual fields.
-cds:
+ta:
   port: 8443
   cidrs: [192.0.2.1/32]
 resources:

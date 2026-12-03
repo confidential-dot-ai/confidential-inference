@@ -164,9 +164,7 @@ class NetworkContractTests(unittest.TestCase):
         }
 
     def test_each_confidential_workload_reaches_only_the_configured_ta(self) -> None:
-        for values in ("c8s.cds.cidrs={198.51.100.4/32}",
-                       "c8s.ta.cidrs={198.51.100.4/32}",
-                       "c8s.cds.cidrs={192.0.2.10/32},c8s.ta.cidrs={198.51.100.4/32}"):
+        for values in ("c8s.ta.cidrs={198.51.100.4/32}",):
             output = subprocess.run(
                 ["helm", "template", "example", str(CHART), *NEUTRAL_MODE,
                  "--set", values],
@@ -181,8 +179,6 @@ class NetworkContractTests(unittest.TestCase):
     def test_the_maintenance_gateway_reaches_only_the_configured_ta(self) -> None:
         ta_port = self.port("c8s-credential-release")["cvmPort"]
         for values, peers in ((("--set", "ta.cidrs={198.51.100.4/32}"), [{"ipBlock": {"cidr": "198.51.100.4/32"}}]),
-                              (("--set", "cds.cidrs={192.0.2.10/32},ta.cidrs={198.51.100.4/32}"), [{"ipBlock": {"cidr": "198.51.100.4/32"}}]),
-                              (("--set", "cds.cidrs={198.51.100.4/32}"), [{"ipBlock": {"cidr": "198.51.100.4/32"}}]),
                               ((), [{"ipBlock": {"cidr": "192.0.2.1/32"}}])):
             output = subprocess.run(["helm", "template", "example", str(ROOT / "helm/maintenance-gateway"), *values],
                                     cwd=ROOT, check=True, text=True, capture_output=True).stdout
@@ -212,9 +208,7 @@ class NetworkContractTests(unittest.TestCase):
 
     def test_an_empty_ta_address_list_is_refused(self) -> None:
         for chart, values in ((CHART, (*NEUTRAL_MODE, "--set-json", "c8s.ta.cidrs=[]")),
-                              (ROOT / "helm/maintenance-gateway", ("--set-json", "ta.cidrs=[]")),
-                              (CHART, (*NEUTRAL_MODE, "--set-json", "c8s.cds.cidrs=[]")),
-                              (ROOT / "helm/maintenance-gateway", ("--set-json", "cds.cidrs=[]"))):
+                              (ROOT / "helm/maintenance-gateway", ("--set-json", "ta.cidrs=[]"))):
             with self.subTest(chart=chart.name):
                 result = subprocess.run(["helm", "template", "example", str(chart), *values],
                                         cwd=ROOT, text=True, capture_output=True)

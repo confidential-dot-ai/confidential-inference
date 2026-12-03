@@ -265,7 +265,7 @@ class PairLayoutTests(unittest.TestCase):
                                 for port in rule.get("ports", [])])
         download = policies["inference-worker-model-download"]
         self.assertIn("inference-pair", download["podSelector"]["matchExpressions"][0]["values"])
-        cds = policies["workloads-to-c8s-cds"]["podSelector"]["matchExpressions"][0]["values"]
+        cds = policies["workloads-to-c8s-ta"]["podSelector"]["matchExpressions"][0]["values"]
         self.assertTrue({"inference-pair", "pd-router"} <= set(cds))
 
     def test_c8s_admission_accepts_every_pod(self):

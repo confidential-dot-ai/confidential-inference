@@ -54,8 +54,8 @@ The build writes four files to --output-dir:
   (chart.reference). The build writes the archive itself with fixed metadata
   (not helm package, whose output carries file times), so a rebuild gives
   the same bytes;
-- cds-manifest.json: the Trust Authority guest image manifest.json (release/cds-manifest.json).
-  The manifest binds its SHA-256 (cdsImage.manifestSha256). A client needs
+- ta-manifest.json: the Trust Authority guest image manifest.json (release/ta-manifest.json).
+  The manifest binds its SHA-256 (taImage.manifestSha256). A client needs
   its measurements to check the Trust Authority pin of a deployment;
 - recipes.json: every recipe of recipes/ with its files (recipes/README.md).
   The manifest binds its SHA-256 (recipes.sha256) and each recipe.yaml. A pair
@@ -180,14 +180,14 @@ def validate_spec(spec: Any) -> dict[str, Any]:
             "c8s.nodeManifestArtifact.digest must be a SHA-256 digest")
     require(DIGEST.fullmatch(str(c8s["nodeManifestArtifact"].get("manifestJson"))) is not None,
             "c8s.nodeManifestArtifact.manifestJson must be a SHA-256 digest")
-    ta = c8s.get("cdsImage")
+    ta = c8s.get("taImage")
     require(isinstance(ta, dict) and isinstance(ta.get("reference"), str)
             and DIGEST.fullmatch(str(ta.get("digest"))) is not None,
-            "c8s.cdsImage needs a reference and a digest")
-    artifact = c8s.get("cdsManifestArtifact")
+            "c8s.taImage needs a reference and a digest")
+    artifact = c8s.get("taManifestArtifact")
     require(isinstance(artifact, dict) and DIGEST.fullmatch(str(artifact.get("digest"))) is not None
             and DIGEST.fullmatch(str(artifact.get("manifestJson"))) is not None,
-            "c8s.cdsManifestArtifact needs a digest and a manifestJson SHA-256 digest")
+            "c8s.taManifestArtifact needs a digest and a manifestJson SHA-256 digest")
     core_images = c8s.get("coreImages")
     require(isinstance(core_images, list) and core_images
             and len(set(core_images)) == len(core_images)
@@ -326,9 +326,9 @@ def node_measurements(path: Path, spec: dict[str, Any]) -> dict[str, Any]:
 def ta_image(path: Path, spec: dict[str, Any]) -> dict[str, str]:
     """The pinned Trust Authority guest image and the SHA-256 of its manifest.json, which the Trust Authority pin of a deployment binds."""
     data = path.read_bytes()
-    require(sha256(data) == spec["c8s"]["cdsManifestArtifact"]["manifestJson"],
-            f"{path.name} differs from c8s.cdsManifestArtifact.manifestJson")
-    image = spec["c8s"]["cdsImage"]
+    require(sha256(data) == spec["c8s"]["taManifestArtifact"]["manifestJson"],
+            f"{path.name} differs from c8s.taManifestArtifact.manifestJson")
+    image = spec["c8s"]["taImage"]
     return {"reference": f"{image['reference']}@{image['digest']}", "manifestSha256": sha256(data)}
 
 
@@ -642,9 +642,9 @@ def build(
         "mrtd": node["tdx"]["mrtd"],
         "rtmr1": node["tdx"]["rtmr1"],
         "rtmr2": node["tdx"]["rtmr2"],
-        # The SHA-256 of release/cds-manifest.json, the manifest.json of the
+        # The SHA-256 of release/ta-manifest.json, the manifest.json of the
         # pinned Trust Authority guest image, which the release publishes beside the manifest.
-        "cdsImage": ta,
+        "taImage": ta,
         "confidentialSglang": sglang,
         "recipes": recipes,
         "sourceLock": {
@@ -654,7 +654,7 @@ def build(
     }
     validate_schema(manifest)
     return {"release-bundle.json": encode(manifest), archive_name: archive,
-            "cds-manifest.json": ta_manifest.read_bytes(), RECIPES_FILE: recipes_data}
+            "ta-manifest.json": ta_manifest.read_bytes(), RECIPES_FILE: recipes_data}
 
 
 def encode(manifest: dict[str, Any]) -> bytes:

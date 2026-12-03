@@ -19,11 +19,11 @@ c8s:
     tag: v0.124.3-tdx
     digest: sha256:12d3c49c29cc18f907acda18c265b3ffb8e8b097f68880c60e58206058416cb5
     manifestJson: sha256:de9f2d7ce47461758f8393deb14310c796459a466504f5150b05d189e886b31f
-  cdsImage:
+  taImage:
     reference: ghcr.io/confidential-dot-ai/guests/trust-authority
     tag: v0.124.3-kubevirt
     digest: sha256:f321069f0a766838b0b6799646e6394f87d09d1a2943ba0fa5073a031e080ee1
-  cdsManifestArtifact:
+  taManifestArtifact:
     tag: v0.124.3
     digest: sha256:fe3710f46e0103f3a8203eca85edad95f11aa0c13e1a4318f4bebd60a9d83ff4
     manifestJson: sha256:c7a392d42537eb34f315d06fd3ffda7a7dab0e83c8c876a7fb8bfc8143d8fcd3
