@@ -1,7 +1,6 @@
 # Qwen3.5-0.8B, one worker on one B200. recipes/README.md describes the fields.
-# The worker argv matches confidential-sglang recipes/qwen35-0.8b
-# (container/serve.sh on branch recipe-qwen35-0.8b): every flag there is one
-# the chart sets, so extraArgs is empty.
+# The chart sets the worker arguments from confidential-sglang recipes/qwen35-0.8b
+# (container/serve.sh on branch recipe-qwen35-0.8b).
 schema: confidential.ai/recipe/v2
 name: qwen35-0.8b-1xb200
 description: Qwen3.5-0.8B on the confidential-sglang engine; each replica is one worker on one B200; cache-aware routing between replicas.
@@ -37,7 +36,8 @@ worker:
   moeRunnerBackend: auto
   speculativeAlgorithm: ""
   maxRunningRequests: 0
-  extraArgs: []
+  # Let the worker decode open streams while it prefills other long prompts.
+  extraArgs: [--enable-mixed-chunk]
 routing:
   kind: sglang-router
   policy: cache_aware

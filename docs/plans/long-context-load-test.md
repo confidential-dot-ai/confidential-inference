@@ -91,6 +91,67 @@ Record: the time to the first chunk (p50, p95, maximum), the total time,
 the upload time of the body, and the memory of the gateway and the router
 over time.
 
+### Staging check for decode during queued prefill
+
+Use the real staging deployment with no other inference traffic. In
+`confidential-inference-internal`, `environments/staging/environment.yaml`
+selects the signed `qwen35-0.8b-1xb200` recipe and one replica. The
+recipe supplies `inference.mode: model`, the aggregated `worker` layout
+and `inference.contextLength: 262144`. This check covers the aggregated
+layout. The DeepSeek-V4.1 pair layouts have separate prefill and decode
+workers and need their own measurements.
+
+Use the staging gateway protection settings in
+`environments/staging/values.yaml`: `inferenceConcurrency: 64`,
+`queueTimeoutSeconds: 30`, `firstTokenTimeoutSeconds: 1800` and
+`upstreamTimeoutSeconds: 1800`. Verify the rendered idle limit is
+`streamIdleTimeoutSeconds: 60`. Changes to these settings go through the
+normal staging publish flow, which re-renders the deployment allowlist
+with `scripts/render-allowlist.py` and publishes it with the deployment.
+
+Record the effective deadlines, the worker's `max_total_num_tokens` from
+its start log and its `--chunked-prefill-size=4096`. A full-context
+prompt can take 64 prefill chunks. Measure prefill time, decode time and
+worker capacity as in [the sizing guide](../long-context-sizing.md#6-time).
+Choose a total in-flight target `Q` within the gateway, key and client
+address limits. Start with `Q = 8` and use the measured capacity to
+check worst-case queue wait plus prefill and decode against the upstream
+deadline. Reduce the wave size if it will exceed the deadline. The goal
+is a sustained prefill queue on the worker, not a particular request count.
+
+Open two requests to `POST /v1/chat/completions` with `stream: true` and
+`max_tokens` between 512 and 1024. Ask for a long answer. After both
+streams emit their first output token, submit a wave of up to `Q - 2`
+fresh streaming requests with `max_tokens: 64`. Confirm that prefill is
+queued on the same worker while the original streams are active. If the
+worker clears the queue too early, submit another bounded wave as slots
+free up. Give each request a distinct prefix and
+a prompt near the 262,144-token context limit, leaving room for its
+`max_tokens`. Omit optional usage and logprobs. Keep each response under
+8 MiB, well below the router's 512 MiB payload limit.
+
+For each original stream, record the output chunk count, each gap
+between output chunks and the maximum gap. Use a monotonic clock.
+Record the status, elapsed time, response bytes and presence of
+`data: [DONE]` for every request.
+
+- **Pass.** Both original streams emit output while prefill is queued,
+  every observed gap is under 60 seconds, and both end with
+  `data: [DONE]`. Record the queued requests' results and deadlines
+  separately from this decode check.
+- **Fail.** During a valid overlap, an original stream reaches the idle
+  limit or ends without `data: [DONE]` before the upstream deadline.
+- **Repeat with corrected settings.** A 429, an exhausted response byte
+  budget or an elapsed upstream deadline makes the run inconclusive.
+  Correct the admission or response budget first. If the original
+  streams finish before the new prompts reach the worker, ask for a
+  longer answer within the stated token range and repeat.
+
+Mixed chunking gives decode more chances to run while prefill is busy.
+It can increase prefill time and p95 time to first token. Record that
+tradeoff along with the inter-chunk gaps on the Qwen worker before
+keeping the setting.
+
 ## Test 2: candidate gate for real 1M-token requests
 
 Run this on the candidate deployment, with the production model and GPUs,
