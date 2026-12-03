@@ -36,6 +36,7 @@ mod model_response;
 pub mod protection;
 pub mod request_body;
 mod response_metrics;
+mod responses;
 pub mod routing_key;
 pub mod settings;
 pub mod usage;
@@ -302,12 +303,11 @@ async fn completions(State(state): State<Arc<AppState>>, request: Request) -> Re
     proxy_inference(state, request, Api::Completions).await
 }
 
-/// The `OpenAI` Responses API. The `SGLang` worker serves it natively and the
-/// router forwards it, so the gateway proxies it like the completion routes. The
-/// gateway keeps no response state, so it accepts only stateless requests
-/// (`inference_api::Api::prepare`).
+/// The `OpenAI` Responses API, translated at the gateway boundary to Chat
+/// Completions. The gateway keeps no response state, so it accepts only
+/// stateless requests (`responses::request`).
 async fn responses(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
-    proxy_inference(state, request, Api::Responses).await
+    responses::complete_json(proxy_inference(state, request, Api::Responses).await).await
 }
 
 async fn messages(State(state): State<Arc<AppState>>, mut request: Request) -> Response<Body> {
@@ -424,7 +424,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         return client_error(StatusCode::UNAUTHORIZED, "model_not_authorized");
     }
     let model = model.as_str();
-    let wire = api.wire();
     let body_changed = match api.prepare(&mut payload) {
         Ok(changed) => changed,
         Err(error) => {
@@ -436,7 +435,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
     // checked, so a field the API translation drops is not refused.
     if let Some(name) =
-        inference_api::unsupported_parameter(api, &payload, &config.unsupported_parameters)
+        inference_api::unsupported_parameter(&payload, &config.unsupported_parameters)
     {
         state
             .metrics
@@ -610,12 +609,12 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let _active_request = active_request;
         let _router_request = router_request;
         let mut upstream_stream = upstream.bytes_stream();
-        let mut response_metrics = ResponseMetrics::new(wire);
+        let mut response_metrics = ResponseMetrics::new();
         let mut observe = |value: &Value, observation| {
             response_metrics.observe(value, observation, &metrics, &metric_model, &metric_key_id, started);
         };
         let expected_model = usage_request.as_ref().map(|usage| usage.served_model().to_owned());
-        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).wire(wire).with_output(api.output(is_event_stream));
+        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
         let mut wait = first_token_timeout;
@@ -626,7 +625,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                     if rewrite_model {
                         match model_response.push_observed(&chunk, &mut observe) {
                             Ok(output) => {
-                                if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(model_response.done_outcome()); } }
+                                if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
                             Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield model_response.failure(error).map(axum::body::Bytes::from); break; }
@@ -646,7 +645,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request {
                                     usage.observation = model_response.observation();
-                                    usage.finish(if !is_event_stream || model_response.stream_done() { model_response.done_outcome() } else { usage::Outcome::Interrupted });
+                                    usage.finish(if !is_event_stream || model_response.stream_done() { usage::Outcome::Completed } else { usage::Outcome::Interrupted });
                                 }
                                 if !output.is_empty() { yield Ok(axum::body::Bytes::from(output)); }
                             },
@@ -1146,7 +1145,7 @@ mod tests {
     fn records_only_safe_openai_usage_from_json() {
         let metrics = GatewayMetrics::new("production");
         let mut response = model_response::ModelResponse::new("deepseek".into(), false);
-        let mut facts = ResponseMetrics::new(model_response::Wire::Completions);
+        let mut facts = ResponseMetrics::new();
         response.push_observed(br#"{"choices":[{"message":{"content":"private"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}"#, &mut |_, _| {}).unwrap_or_else(|_| unreachable!());
         response
             .finish_observed(&mut |value, observation| {
@@ -1174,7 +1173,7 @@ mod tests {
     #[test]
     fn records_stream_timing_and_usage_without_content() {
         let metrics = GatewayMetrics::new("production");
-        let mut stream = ResponseMetrics::new(model_response::Wire::Completions);
+        let mut stream = ResponseMetrics::new();
         let mut response = model_response::ModelResponse::new("deepseek".into(), true);
         let started = Instant::now();
         response

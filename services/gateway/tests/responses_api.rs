@@ -3,6 +3,7 @@
 //! limit, model rewriting, and usage accounting for JSON and event streams.
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -49,65 +50,46 @@ impl AuditSink for CapturedAudit {
     }
 }
 
-fn completed_response(status: &str) -> Value {
+fn chat_completion() -> Value {
     json!({
-        "id": "resp_1",
-        "object": "response",
-        "created_at": 0,
+        "id": "chatcmpl_1",
+        "object": "chat.completion",
         "model": BACKEND_MODEL,
-        "status": status,
-        "store": false,
-        "output": [{
-            "type": "message",
-            "id": "msg_1",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": "private-output", "annotations": []}]
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "reasoning_content": "private-thought",
+                "content": "private-output"
+            },
+            "finish_reason": "stop"
         }],
         "usage": {
-            "input_tokens": 10,
-            "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 0},
-            "output_tokens": 5,
-            "output_tokens_details": {"reasoning_tokens": 2},
+            "prompt_tokens": 10,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens": 5,
+            "completion_tokens_details": {"reasoning_tokens": 2},
             "total_tokens": 15
         }
     })
 }
 
-fn event(kind: &str, fields: &Value) -> String {
-    let mut payload = json!({"type": kind});
-    for (key, value) in fields.as_object().unwrap_or_else(|| unreachable!()) {
-        payload[key] = value.clone();
+fn chat_stream() -> String {
+    let chunks = [
+        json!({"model": BACKEND_MODEL, "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "private-thought"}, "finish_reason": null}]}),
+        json!({"model": BACKEND_MODEL, "choices": [{"index": 0, "delta": {"content": "private-"}, "finish_reason": null}]}),
+        json!({"model": BACKEND_MODEL, "choices": [{"index": 0, "delta": {"content": "output"}, "finish_reason": "stop"}]}),
+        json!({"model": BACKEND_MODEL, "choices": [], "usage": chat_completion()["usage"]}),
+    ];
+    let mut out = String::new();
+    for chunk in chunks {
+        let _ = write!(out, "data: {chunk}\n\n");
     }
-    format!("event: {kind}\ndata: {payload}\n\n")
+    out.push_str("data: [DONE]\n\n");
+    out
 }
 
-fn event_stream() -> String {
-    let mut created = completed_response("in_progress");
-    created["output"] = json!([]);
-    created["usage"] = Value::Null;
-    [
-        event(
-            "response.created",
-            &json!({"sequence_number": 0, "response": created}),
-        ),
-        event(
-            "response.output_text.delta",
-            &json!({"sequence_number": 1, "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "private-"}),
-        ),
-        event(
-            "response.output_text.delta",
-            &json!({"sequence_number": 2, "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "output"}),
-        ),
-        event(
-            "response.completed",
-            &json!({"sequence_number": 3, "response": completed_response("completed")}),
-        ),
-    ]
-    .concat()
-}
-
-/// A fake `SGLang` `/v1/responses`. It records each body it receives.
+/// A fake `SGLang` `/v1/chat/completions`. It records each body it receives.
 async fn start_upstream() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
     let received = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&received);
@@ -117,7 +99,7 @@ async fn start_upstream() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     tokio::spawn(async move {
         let app = Router::new().route(
-            "/v1/responses",
+            "/v1/chat/completions",
             post(move |Json(payload): Json<Value>| {
                 let captured = Arc::clone(&captured);
                 async move {
@@ -129,11 +111,11 @@ async fn start_upstream() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
                     if streaming {
                         (
                             [(header::CONTENT_TYPE, "text/event-stream")],
-                            Body::from(Bytes::from(event_stream())),
+                            Body::from(Bytes::from(chat_stream())),
                         )
                             .into_response()
                     } else {
-                        Json(completed_response("completed")).into_response()
+                        Json(chat_completion()).into_response()
                     }
                 }
             }),
@@ -234,30 +216,49 @@ fn assert_accounted(event: &Event) {
 }
 
 #[tokio::test]
-async fn a_json_response_is_proxied_rewritten_and_accounted() {
+async fn a_json_response_is_translated_rewritten_and_accounted() {
     let gateway = gateway().await;
     let (status, body) = send(
         &gateway,
         Some("Bearer accepted"),
-        &json!({"model": PUBLIC_MODEL, "input": "private-prompt"}),
+        &json!({
+            "model": PUBLIC_MODEL,
+            "input": "private-prompt",
+            "reasoning": {"effort": "high"}
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    assert_eq!(body["object"], "response");
     assert_eq!(body["model"], PUBLIC_MODEL);
-    assert_eq!(body["output"][0]["content"][0]["text"], "private-output");
+    assert_eq!(body["store"], false);
+    assert_eq!(body["output"][0]["type"], "reasoning");
+    assert_eq!(body["output"][0]["content"][0]["text"], "private-thought");
+    assert_eq!(body["output"][1]["type"], "message");
+    assert_eq!(body["output"][1]["content"][0]["text"], "private-output");
     assert_eq!(body["usage"]["input_tokens"], 10);
+    assert_eq!(
+        body["usage"]["output_tokens_details"]["reasoning_tokens"],
+        2
+    );
 
-    // The gateway tells the upstream not to store the response, and adds no
-    // chat-completions field.
+    // The gateway translates to /v1/chat/completions with canonical reasoning fields.
     let received = gateway
         .received
         .lock()
         .unwrap_or_else(|_| unreachable!())
         .clone();
     assert_eq!(received.len(), 1);
-    assert_eq!(received[0]["store"], false);
-    assert_eq!(received[0]["input"], "private-prompt");
+    assert_eq!(
+        received[0]["messages"],
+        json!([{"role": "user", "content": "private-prompt"}])
+    );
+    assert_eq!(received[0]["reasoning_effort"], "high");
+    assert_eq!(
+        received[0]["chat_template_kwargs"],
+        json!({"thinking": true, "enable_thinking": true})
+    );
     assert_eq!(received[0]["stream"], false);
     assert!(received[0].get("stream_options").is_none());
 
@@ -285,24 +286,33 @@ async fn a_json_response_is_proxied_rewritten_and_accounted() {
 }
 
 #[tokio::test]
-async fn an_event_stream_is_relayed_and_accounted_from_response_completed() {
+async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
     let gateway = gateway().await;
     let (status, body) = send(
         &gateway,
         Some("Bearer accepted"),
-        &json!({"model": PUBLIC_MODEL, "input": [{"role": "user", "content": "private-prompt"}], "stream": true}),
+        &json!({
+            "model": PUBLIC_MODEL,
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "private-prompt"},
+                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+            ]}],
+            "stream": true
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let text = String::from_utf8(body.to_vec()).unwrap_or_default();
     assert!(text.starts_with("event: response.created\n"), "{text}");
+    assert!(
+        text.contains("event: response.reasoning_text.delta\n"),
+        "{text}"
+    );
     assert!(text.contains("\"delta\":\"private-\""), "{text}");
     assert!(text.contains("event: response.completed\n"), "{text}");
     assert!(!text.contains(BACKEND_MODEL), "{text}");
-    assert_eq!(
-        text.matches(&format!("\"model\":\"{PUBLIC_MODEL}\""))
-            .count(),
-        2,
+    assert!(
+        text.contains(&format!("\"model\":\"{PUBLIC_MODEL}\"")),
         "{text}"
     );
     // The caller sees its usage in the terminal event; no `[DONE]` is added.
@@ -314,8 +324,11 @@ async fn an_event_stream_is_relayed_and_accounted_from_response_completed() {
         .lock()
         .unwrap_or_else(|_| unreachable!())
         .clone();
-    assert_eq!(received[0]["store"], false);
-    assert!(received[0].get("stream_options").is_none());
+    assert_eq!(
+        received[0]["messages"][0]["content"][1]["image_url"]["url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+    assert_eq!(received[0]["stream_options"]["include_usage"], true);
 
     let events = usage_events(&gateway.recorder);
     assert_eq!(events.len(), 1);
