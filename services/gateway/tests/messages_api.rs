@@ -228,9 +228,11 @@ fn assert_usage(g: &Gateway) {
 #[tokio::test]
 async fn sdk_key_json_tools_and_usage() {
     let g = gateway().await;
+    let mut body = payload();
+    body["cache_salt"] = json!("caller");
     let (status, headers, bytes) = send(
         &g,
-        &payload(),
+        &body,
         &[
             ("x-api-key", "accepted"),
             ("anthropic-version", "2023-06-01"),
@@ -251,14 +253,15 @@ async fn sdk_key_json_tools_and_usage() {
         json!({"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}})
     );
     assert_eq!(response["stop_reason"], "tool_use");
-    assert_eq!(response["usage"]["input_tokens"], 6);
-    assert_eq!(response["usage"]["cache_read_input_tokens"], 4);
+    assert_eq!(response["usage"]["input_tokens"], 10);
+    assert!(response["usage"].get("cache_read_input_tokens").is_none());
     let received = g.received.lock().unwrap();
     assert_eq!(
         received[0].1["messages"][0],
         json!({"role":"system","content":"private-system"})
     );
     assert_eq!(received[0].1["max_tokens"], 64);
+    assert_eq!(received[0].1["cache_salt"].as_str().map(str::len), Some(64));
     assert!(!received[0].0.contains_key("x-api-key"));
     assert!(!received[0].0.contains_key("authorization"));
     drop(received);
@@ -298,6 +301,11 @@ async fn streaming_text_and_tool_arguments_have_messages_events() {
         .find(|e| e["type"] == "message_delta")
         .unwrap();
     assert_eq!(final_delta["usage"]["output_tokens"], 5);
+    assert!(
+        final_delta["usage"]
+            .get("cache_read_input_tokens")
+            .is_none()
+    );
     assert_eq!(final_delta["delta"]["stop_reason"], "tool_use");
     assert_eq!(
         g.received.lock().unwrap()[0].1["stream_options"]["include_usage"],

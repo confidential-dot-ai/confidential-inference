@@ -1442,8 +1442,11 @@ class RenderTests(unittest.TestCase):
         router = next(item for item in documents if item.get("kind") == "Deployment"
                       and item.get("metadata", {}).get("name") == "sglang-router")
         args = router["spec"]["template"]["spec"]["containers"][0]["args"]
-        self.assertEqual(args[:2], ["--service-discovery",
+        self.assertEqual(args[7:9], ["--service-discovery",
                                     "--service-discovery-namespace=confidential-inference-staging"])
+        self.assertEqual(args[:2], ["-I", "-c"])
+        self.assertEqual(args[3:7], ["https://kubernetes-api:6443", "kubernetes.default.svc",
+                                     "confidential-inference-staging", "/mnt/c8s-data/kubernetes"])
         # Staging sets the API server address at deploy time, so the router's
         # exit is the range it can be in (router.discovery.apiServer.cidrs),
         # and the pod still dials the deploy-time address (C8s #1047).
@@ -1459,8 +1462,8 @@ class RenderTests(unittest.TestCase):
         with self.assertRaisesRegex(REN.ManifestError, "entries differ"):
             contract(changed)
         changed = json.loads(json.dumps(allowlist))
-        changed["workloads"]["sglang-router"]["containers"][0]["args"]["argv"][1] = \
-            "--service-discovery-namespace=wrong"
+        changed["workloads"]["sglang-router"]["containers"][0]["args"]["argv"][2] = \
+            "different setup script"
         with self.assertRaisesRegex(REN.ManifestError, "process differs"):
             contract(changed)
         changed = json.loads(json.dumps(allowlist))

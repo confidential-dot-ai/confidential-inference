@@ -496,7 +496,9 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
 - `inference.contextLength` and `inference.maxRunningRequests` (default 0:
   the model's own value) set the worker flags.
 
-The gateway sends an `X-SMG-Routing-Key` header on every request it can
-identify a conversation for (`services/gateway/src/routing_key.rs`). The
-removed PD router's `manual` policy read it. The aggregated router's
-`cache_aware` policy does not: it picks a worker by prefix match and load.
+The gateway sets a per-API-key cache salt on inference requests. The router
+applies the salt to text completions. Client responses omit cache-hit counts.
+
+The gateway derives its own `X-SMG-Routing-Key` when it can identify a
+conversation and ignores the caller's routing header. The aggregated router's
+`cache_aware` policy picks a worker by prefix match and load.

@@ -413,7 +413,7 @@ async fn gateway_preserves_public_model_for_both_completion_routes_and_streams()
     async fn backend(Json(request): Json<Value>) -> axum::response::Response {
         use axum::response::IntoResponse;
         assert_eq!(request["model"], "deepseek");
-        let result = json!({"id":"same", "model":"internal-version", "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":2}});
+        let result = json!({"id":"same", "model":"internal-version", "choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":4},"cache_read_input_tokens":4}});
         if request["stream"] == true {
             let event = format!("data: {result}\n\ndata: [DONE]\n\n");
             let chunks: Vec<_> = event
@@ -465,6 +465,8 @@ async fn gateway_preserves_public_model_for_both_completion_routes_and_streams()
                 .unwrap_or_else(|_| unreachable!());
             let text = std::str::from_utf8(&bytes).unwrap_or_else(|_| unreachable!());
             assert!(!text.contains("internal-version"));
+            assert!(!text.contains("cached_tokens"));
+            assert!(!text.contains("cache_read_input_tokens"));
             let json_bytes = if stream {
                 text.lines()
                     .find_map(|line| line.strip_prefix("data: "))
@@ -486,25 +488,26 @@ async fn gateway_preserves_public_model_for_both_completion_routes_and_streams()
     server.abort();
 }
 
-/// An upstream that records the `X-SMG-Routing-Key` of every request.
-async fn spawn_routing_capture() -> (
-    SocketAddr,
-    Arc<Mutex<Vec<Option<String>>>>,
-    oneshot::Sender<()>,
-) {
+type RoutingCapture = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+/// Record the routing header and cache salt received by the upstream.
+async fn spawn_routing_capture() -> (SocketAddr, RoutingCapture, oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     let keys = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&keys);
-    let handler = move |headers: HeaderMap| {
+    let handler = move |headers: HeaderMap, Json(payload): Json<Value>| {
         let observed = Arc::clone(&observed);
         async move {
             let key = headers
                 .get("x-smg-routing-key")
                 .map(|value| value.to_str().unwrap_or_default().to_owned());
-            observed.lock().unwrap_or_else(|_| unreachable!()).push(key);
+            observed
+                .lock()
+                .unwrap_or_else(|_| unreachable!())
+                .push((key, payload["cache_salt"].clone()));
             Json(json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}))
         }
     };
@@ -567,7 +570,7 @@ async fn gateway_keeps_a_conversation_on_one_routing_key() {
         {"role": "assistant", "content": "hello"},
         {"role": "user", "content": "again"}
     ]});
-    let other = json!({"model": "deepseek", "messages": [{"role": "user", "content": "other"}]});
+    let other = json!({"model": "deepseek", "messages": [{"role": "user", "content": "other"}], "cache_salt": "caller"});
     let prompt = json!({"model": "deepseek", "prompt": "hi"});
     let requests = [
         // 0, 1: two turns of one conversation.
@@ -576,18 +579,19 @@ async fn gateway_keeps_a_conversation_on_one_routing_key() {
         // 2: the same conversation under another API key. 3: another one.
         (chat, "accepted-2", None, &opening),
         (chat, "accepted", None, &other),
-        // 4, 5: a client key wins over the messages.
+        // 4, 5: changing the header does not change gateway routing.
         (chat, "accepted", Some("session-7"), &opening),
         (chat, "accepted", Some("session-7"), &other),
-        // 6: legacy completions without a client key. 7: with one.
+        // 6, 7: legacy completions are sent without a routing key.
         (legacy, "accepted", None, &prompt),
         (legacy, "accepted", Some("session-7"), &prompt),
     ];
     for (route, bearer, client_key, body) in requests {
         post_inference(&app, route, bearer, client_key, body).await;
     }
-    let keys = keys.lock().unwrap_or_else(|_| unreachable!()).clone();
-    assert_eq!(keys.len(), 8);
+    let captured = keys.lock().unwrap_or_else(|_| unreachable!()).clone();
+    assert_eq!(captured.len(), 8);
+    let (keys, salts): (Vec<_>, Vec<_>) = captured.into_iter().unzip();
     for key in [&keys[0], &keys[2], &keys[3], &keys[4]] {
         let key = key.as_deref().unwrap_or_else(|| unreachable!());
         assert_eq!(key.len(), 32);
@@ -596,11 +600,18 @@ async fn gateway_keeps_a_conversation_on_one_routing_key() {
     assert_eq!(keys[0], keys[1]);
     assert_ne!(keys[0], keys[2]);
     assert_ne!(keys[0], keys[3]);
-    assert_ne!(keys[0], keys[4]);
-    assert_eq!(keys[4], keys[5]);
+    assert_eq!(keys[0], keys[4]);
+    assert_eq!(keys[3], keys[5]);
     assert_eq!(keys[6], None);
-    assert_eq!(keys[7], keys[4]);
-    // The caller's own value never reaches the router.
-    assert!(keys.iter().flatten().all(|key| !key.contains("session")));
+    assert_eq!(keys[7], None);
+    assert_ne!(salts[0], salts[2]);
+    for (index, salt) in salts.iter().enumerate() {
+        let salt = salt.as_str().unwrap_or_default();
+        assert_eq!(salt.len(), 64);
+        assert!(salt.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        if index != 2 {
+            assert_eq!(salt, salts[0]);
+        }
+    }
     let _ = stop.send(());
 }

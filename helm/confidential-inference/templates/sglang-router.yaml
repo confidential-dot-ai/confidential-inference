@@ -63,44 +63,6 @@ spec:
 {{- fail (printf "router.discovery.apiServer.address %s is in no range of router.discovery.apiServer.cidrs %v: the router's allowlist exits would not reach it" $api.address $api.cidrs) }}
 {{- end }}
 {{- end }}
-# The router's Kubernetes client configuration. A C8s mesh member cannot
-# reach the API server through the `kubernetes` Service: the Service address
-# is in a cluster range, so the mesh captures the connection. The router
-# dials the API server's own address, which is its one allowlist exit (the
-# hostAliases address below). The token and the CA come from the projected
-# volume, below /mnt/c8s-data so that the C8s allowlist pins the mount.
-#
-# The API server is outside the trust boundary, like DNS: it only selects
-# the worker addresses. The mesh authenticates every worker connection.
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: sglang-router-kubeconfig
-  labels:
-    {{- include "confidential-inference.labels" . | nindent 4 }}
-    app.kubernetes.io/component: sglang-router
-data:
-  kubeconfig: |
-    apiVersion: v1
-    kind: Config
-    clusters:
-      - name: cluster
-        cluster:
-          server: {{ printf "https://%s:%d" $api.address (int $api.port) }}
-          certificate-authority: {{ include "confidential-inference.routerKubernetesDirectory" . }}/ca.crt
-          tls-server-name: {{ $api.serverName }}
-    users:
-      - name: sglang-router
-        user:
-          tokenFile: {{ include "confidential-inference.routerKubernetesDirectory" . }}/token
-    contexts:
-      - name: discovery
-        context:
-          cluster: cluster
-          user: sglang-router
-          namespace: {{ .Release.Namespace }}
-    current-context: discovery
----
 # Service discovery reads the worker pods of this namespace, nothing else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -164,8 +126,6 @@ spec:
         confidential.ai/environment: {{ .Values.environment | quote }}
       annotations:
         confidential.ai/cw: sglang-router
-        # A changed client configuration rolls the router.
-        checksum/kubeconfig: {{ printf "%s:%d:%s" $api.address (int $api.port) $api.serverName | sha256sum }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.router.metricsPort | quote }}
     spec:
@@ -199,11 +159,19 @@ spec:
             runAsGroup: 1001
             capabilities:
               drop: ["ALL"]
-          # The launcher runs sglang_router.launch_router, keeps its output in
-          # memory, and writes only reviewed JSON events to stdout
-          # (images/sglang-router/README.md).
-          command: ["python3", "/usr/local/bin/ci-sglang-router"]
+          # The allowlist pins the setup script and its arguments. The
+          # deploy-time address comes from hostAliases and the mesh permits
+          # only the declared exits. The service account mount supplies only
+          # the token and CA.
+          command: ["python3"]
           args:
+            - -I
+            - -c
+            - {{ required "The router kubeconfig setup source is missing." (.Files.Get "files/router-kubeconfig.py") | quote }}
+            - {{ printf "https://kubernetes-api:%d" (int $api.port) | quote }}
+            - {{ $api.serverName | quote }}
+            - {{ .Release.Namespace | quote }}
+            - {{ include "confidential-inference.routerKubernetesDirectory" . | quote }}
             # The router watches the worker pods (or, with inference.layout
             # pair, the PD router pods) of this namespace (upstream
             # service discovery). It adds each pod that is Running and Ready
@@ -276,10 +244,6 @@ spec:
             # Environment, so the exact allowlist pins the routes.
             - name: CI_ROUTER_MODEL_ROUTES
               value: {{ include "confidential-inference.routerRoutes" . | quote }}
-            # The Kubernetes client reads this file before the in-cluster
-            # default (kube-rs Config::infer).
-            - name: KUBECONFIG
-              value: {{ include "confidential-inference.routerKubernetesDirectory" . }}/kubeconfig
           volumeMounts:
             - name: kubernetes
               mountPath: {{ include "confidential-inference.routerKubernetesDirectory" . }}
@@ -307,8 +271,7 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
       volumes:
-        # The service account token (the service account does not mount one
-        # itself), the cluster CA and the client configuration, in memory.
+        # The service account token and cluster CA for discovery.
         - name: kubernetes
           projected:
             sources:
@@ -319,10 +282,6 @@ spec:
                   name: kube-root-ca.crt
                   items:
                     - {key: ca.crt, path: ca.crt}
-              - configMap:
-                  name: sglang-router-kubeconfig
-                  items:
-                    - {key: kubeconfig, path: kubeconfig}
 {{- end }}
 
 {{- end -}}

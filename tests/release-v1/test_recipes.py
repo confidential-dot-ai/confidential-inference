@@ -228,7 +228,7 @@ class RecipeTests(unittest.TestCase):
             "--served-model-name=Qwen/Qwen3.5-0.8B", "--revision=2fc06364715b967f1860aea9cf38778875588b17",
             "--tool-call-parser=qwen3_coder", "--reasoning-parser=qwen3", "--tp=1", "--moe-runner-backend=auto",
             "--warmups=confidential_cold_path", "--context-length=262144", "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
-            "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--enable-cache-report", "--host=0.0.0.0",
+            "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--host=0.0.0.0",
             "--port=30000"])
         env = {item["name"]: item.get("value") for item in container["env"]}
         self.assertEqual(env["FLASHINFER_DISABLE_JIT"], "1")
