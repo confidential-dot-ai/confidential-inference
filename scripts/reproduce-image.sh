@@ -49,6 +49,10 @@ git_() {
     git -c core.attributesFile=/dev/null -c core.autocrlf=false -C "$root" "$@"
 }
 
+if [[ $remote != "$repository" ]]; then
+  printf 'warning: fetching commits and main from %s, not %s\n' "$remote" "$repository" >&2
+fi
+
 root="$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 work=""
 builder=""
