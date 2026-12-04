@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/kubernetes/kube-state-metrics",
+    "commit": "291a9628407643cc8ef134e1f877709aad012fdd",
+    "version": "v2.16.0",
+    "commitDate": "2025-06-25T12:52:30Z",
+    "license": "Apache-2.0"
+  },
+  "goVersion": "go1.24.4",
+  "goSumSha256": "885bcbc589810a047b91953995fe97aa1d6e8751e4c3110d526d1bb9076e03e6",
+  "runtime": {
+    "uid": 65534,
+    "gid": 65534,
+    "entrypoint": ["/kube-state-metrics", "--port=8080", "--telemetry-port=8081"]
+  }
+}

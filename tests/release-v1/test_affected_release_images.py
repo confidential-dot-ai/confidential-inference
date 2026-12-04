@@ -29,6 +29,8 @@ class AffectedReleaseImagesTests(unittest.TestCase):
     def test_image_change_selects_only_its_image(self) -> None:
         self.assertEqual(names(["images/gateway/Dockerfile"]), ["gateway"])
         self.assertEqual(names(["images/rollout-client/Dockerfile"]), ["rollout-client"])
+        self.assertEqual(names(["images/kube-state-metrics/Dockerfile",
+                                "images/kube-state-metrics/source.lock"]), ["kube-state-metrics"])
 
     def test_router_patch_and_source_pin_do_not_select_workers(self) -> None:
         self.assertEqual(names(['images/sglang-router/patches/worker-withdrawal.patch',
@@ -49,6 +51,7 @@ class AffectedReleaseImagesTests(unittest.TestCase):
                     "images/gateway/README.md",
                     "images/gateway/build.sh",
                     "images/sglang-confidential/README.md",
+                    "images/kube-state-metrics/README.md",
                     "services/gateway/tests/fake_upstream.rs",
                     "helm/confidential-inference/values.yaml",
                     ".github/workflows/release-images.yml",
