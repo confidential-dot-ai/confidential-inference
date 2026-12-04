@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -23,10 +23,12 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
 
 const MAX_CLOCK_SKEW_SECONDS: u64 = 60;
 const MAX_ADMIN_BODY_BYTES: usize = 1_048_576;
+const MAX_SIGNED_BODY_READS: usize = 8;
 const MAX_NONCES: usize = 4_096;
 
 /// The largest admin signer certificate file that the gateway reads.
@@ -40,6 +42,8 @@ pub struct AdminRequestVerifier {
     public_key: Arc<Vec<u8>>,
     nonces: Arc<Mutex<BTreeMap<String, u64>>>,
     api_key_hashes: Arc<Vec<[u8; 32]>>,
+    signed_body_reads: Arc<Semaphore>,
+    body_timeout: Duration,
 }
 
 impl AdminRequestVerifier {
@@ -66,7 +70,16 @@ impl AdminRequestVerifier {
             public_key: Arc::new(public_key),
             nonces: Arc::new(Mutex::new(BTreeMap::new())),
             api_key_hashes: Arc::new(Vec::new()),
+            signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
+            body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
         })
+    }
+
+    /// Use the gateway's configured request body timeout.
+    #[must_use]
+    pub fn with_body_timeout(mut self, body_timeout: Duration) -> Self {
+        self.body_timeout = body_timeout;
+        self
     }
 
     /// Accept the admin API keys whose SHA-256 the file lists.
@@ -191,27 +204,42 @@ pub async fn require_signed_admin_request(
     request: Request,
     next: Next,
 ) -> Response {
-    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(value) => value.as_secs(),
-        Err(_) => return rejection("clock_unavailable"),
-    };
     let (parts, body) = request.into_parts();
-    let Ok(body) = to_bytes(body, MAX_ADMIN_BODY_BYTES).await else {
-        return rejection("invalid_body");
-    };
-    let path = parts
-        .uri
-        .path_and_query()
-        .map_or_else(|| parts.uri.path(), |value| value.as_str());
     // A request that names an Authorization header is judged by it alone.
-    let result = if parts.headers.contains_key(AUTHORIZATION) {
-        one_header(&parts.headers, AUTHORIZATION.as_str())
+    let signed = if parts.headers.contains_key(AUTHORIZATION) {
+        if let Err(code) = one_header(&parts.headers, AUTHORIZATION.as_str())
             .and_then(|value| verifier.verify_api_key(value))
+        {
+            return rejection(code);
+        }
+        None
     } else {
-        verifier.verify(parts.method.as_str(), path, &parts.headers, &body, now)
+        let Ok(permit) = verifier.signed_body_reads.try_acquire() else {
+            return crate::protection::overload("admin_body_capacity");
+        };
+        let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(value) => value.as_secs(),
+            Err(_) => return rejection("clock_unavailable"),
+        };
+        Some((permit, now))
     };
-    if let Err(code) = result {
-        return rejection(code);
+    let body =
+        tokio::time::timeout(verifier.body_timeout, to_bytes(body, MAX_ADMIN_BODY_BYTES)).await;
+    let body = match body {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return rejection("invalid_body"),
+        Err(_) => return crate::client_error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+    };
+    if let Some((permit, now)) = signed {
+        drop(permit);
+        let path = parts
+            .uri
+            .path_and_query()
+            .map_or_else(|| parts.uri.path(), |value| value.as_str());
+        if let Err(code) = verifier.verify(parts.method.as_str(), path, &parts.headers, &body, now)
+        {
+            return rejection(code);
+        }
     }
     next.run(Request::from_parts(parts, Body::from(body))).await
 }
@@ -394,6 +422,8 @@ mod tests {
             public_key: Arc::new(Vec::new()),
             nonces: Arc::new(Mutex::new(BTreeMap::new())),
             api_key_hashes: Arc::new(Vec::new()),
+            signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
+            body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
         }
         .with_api_key_hashes(hashes.as_bytes())
     }
@@ -418,11 +448,91 @@ mod tests {
             public_key: Arc::new(Vec::new()),
             nonces: Arc::new(Mutex::new(BTreeMap::new())),
             api_key_hashes: Arc::new(Vec::new()),
+            signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
+            body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
         };
         assert_eq!(
             without_keys.verify_api_key("Bearer cia_new"),
             Err("invalid_api_key")
         );
+        Ok(())
+    }
+
+    fn protected_admin(verifier: AdminRequestVerifier) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/admin",
+                axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                verifier,
+                require_signed_admin_request,
+            ))
+    }
+
+    #[tokio::test]
+    async fn an_invalid_admin_key_is_rejected_without_polling_the_body()
+    -> Result<(), Box<dyn Error>> {
+        use tower::ServiceExt;
+
+        let hash = hex::encode(Sha256::digest(b"cia_key"));
+        let app = protected_admin(key_only_verifier(&hash)?);
+        let body = Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("body polled before the API key was accepted")
+            },
+        ));
+        let response = app
+            .oneshot(
+                Request::post("/admin")
+                    .header(AUTHORIZATION, "Bearer cia_invalid")
+                    .body(body)?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = to_bytes(response.into_body(), 1024).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?["code"],
+            "invalid_api_key"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signed_body_slots_are_bounded_and_released_after_timeout() -> Result<(), Box<dyn Error>>
+    {
+        use tower::ServiceExt;
+
+        let hash = hex::encode(Sha256::digest(b"cia_key"));
+        let verifier = key_only_verifier(&hash)?.with_body_timeout(Duration::from_millis(100));
+        let slots = verifier.signed_body_reads.clone();
+        let app = protected_admin(verifier);
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let body = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            let mut request = Box::pin(app.clone().oneshot(Request::post("/admin").body(body)?));
+            assert!(futures_util::poll!(&mut request).is_pending());
+            pending.push(request);
+        }
+        let response = app
+            .clone()
+            .oneshot(Request::post("/admin").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let response = app
+            .oneshot(
+                Request::post("/admin")
+                    .header(AUTHORIZATION, "Bearer cia_key")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        for request in pending {
+            assert_eq!(request.await?.status(), StatusCode::REQUEST_TIMEOUT);
+        }
+        assert_eq!(slots.available_permits(), 8);
         Ok(())
     }
 

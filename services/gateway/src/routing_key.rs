@@ -9,18 +9,11 @@
 //! The gateway never forwards a caller's header value. It sends an HMAC, under
 //! a secret drawn at process start, of the caller's API key ID and one of:
 //!
-//! - the caller's own `X-SMG-Routing-Key`, when it is 1 to 128 visible ASCII
-//!   bytes;
-//! - otherwise, for `/v1/chat/completions`, the model and the messages up to
-//!   and including the first user message, which every later turn of the
-//!   conversation repeats unchanged;
-//! - otherwise, for `/v1/responses`, the model, the `instructions`, and the
-//!   `input` items up to and including the first user message. The gateway
-//!   accepts only stateless Responses requests, so each turn sends the full
-//!   input again. A string `input` counts as one user message.
+//! - for chat completions, the model and the messages up to and including
+//!   the first user message, which every later turn repeats unchanged;
+//! - for stateless Responses, the model, instructions and input up to and
+//!   including the first user message. A string input is one user message.
 //!
-//! `/v1/completions` gets a key only from the caller's header: its prompt
-//! grows with each turn, and no fixed part of it identifies a conversation.
 //! The router therefore never sees a client string or prompt text, and one API
 //! key can neither share nor target another key's routing slot. A gateway
 //! restart draws a new secret, so each conversation is assigned a worker
@@ -38,7 +31,6 @@ pub static HEADER: HeaderName = HeaderName::from_static("x-smg-routing-key");
 const CONTEXT: &[u8] = b"confidential.ai/gateway-routing-key/v1";
 /// The key is 16 bytes of the HMAC: 32 hex characters.
 const KEY_BYTES: usize = 16;
-const MAXIMUM_CLIENT_KEY_BYTES: usize = 128;
 
 /// Derives routing keys under one secret.
 pub struct RoutingKeys {
@@ -62,20 +54,9 @@ impl RoutingKeys {
         Self { secret }
     }
 
-    /// The routing key for one request, from the caller's `X-SMG-Routing-Key`
-    /// or the request body, or `None` when nothing identifies its
-    /// conversation.
+    /// Derive the key from the conversation opening.
     #[must_use]
-    pub fn derive(
-        &self,
-        key_id: &str,
-        route: &str,
-        client_key: Option<&HeaderValue>,
-        payload: &Value,
-    ) -> Option<HeaderValue> {
-        if let Some(value) = client_key.filter(|value| valid_client_key(value)) {
-            return Some(self.sign(key_id, b"client", value.as_bytes()));
-        }
+    pub fn derive(&self, key_id: &str, route: &str, payload: &Value) -> Option<HeaderValue> {
         match route {
             "/v1/chat/completions" => {
                 self.sign_opening(key_id, b"chat", &conversation_opening(payload)?)
@@ -104,6 +85,7 @@ impl RoutingKeys {
         Some(Self::key(mac))
     }
 
+    #[cfg(test)]
     fn sign(&self, key_id: &str, kind: &[u8], material: &[u8]) -> HeaderValue {
         let mut mac = self.mac(key_id, kind);
         mac.update(&(material.len() as u64).to_be_bytes());
@@ -187,15 +169,6 @@ struct ResponsesOpening<'a> {
     model: &'a str,
 }
 
-fn valid_client_key(value: &HeaderValue) -> bool {
-    let bytes = value.as_bytes();
-    (1..=MAXIMUM_CLIENT_KEY_BYTES).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_graphic)
-}
-
-/// The model and each message's role and content, up to and including the
-/// first user message. The fields are in key order, like the keys of a
-/// `serde_json` object, so the encoding does not depend on the order of the
-/// caller's keys. It borrows the content: it copies no prompt text.
 fn conversation_opening(payload: &Value) -> Option<ChatOpening<'_>> {
     let model = payload.get("model")?.as_str()?;
     let mut opening = Vec::new();
@@ -267,16 +240,13 @@ mod tests {
             {"role": "system", "content": "s"},
             {"role": "user", "content": [{"type": "text", "text": "hello"}]},
         ]});
-        assert_eq!(
-            keys.derive("key", CHAT, None, &chat),
-            sign(b"chat", &expected)
-        );
+        assert_eq!(keys.derive("key", CHAT, &chat), sign(b"chat", &expected));
         let responses = json!({"model": "m", "input": [{"role": "user"}]});
         let expected = json!({"model": "m", "instructions": null, "input": [
             {"role": "user", "content": null},
         ]});
         assert_eq!(
-            keys.derive("key", "/v1/responses", None, &responses),
+            keys.derive("key", "/v1/responses", &responses),
             sign(b"responses", &expected)
         );
         let text = json!({"model": "m", "instructions": "i", "input": "hi"});
@@ -284,7 +254,7 @@ mod tests {
             {"role": "user", "content": "hi"},
         ]});
         assert_eq!(
-            keys.derive("key", "/v1/responses", None, &text),
+            keys.derive("key", "/v1/responses", &text),
             sign(b"responses", &expected)
         );
     }
@@ -299,16 +269,8 @@ mod tests {
         json!({"model": "deepseek", "messages": messages})
     }
 
-    fn header(value: &[u8]) -> HeaderValue {
-        HeaderValue::from_bytes(value).unwrap_or_else(|_| unreachable!())
-    }
-
-    fn derive(
-        client_key: Option<&HeaderValue>,
-        route: &str,
-        payload: &Value,
-    ) -> Option<HeaderValue> {
-        keys().derive("key_record_1", route, client_key, payload)
+    fn derive(route: &str, payload: &Value) -> Option<HeaderValue> {
+        keys().derive("key_record_1", route, payload)
     }
 
     #[test]
@@ -323,20 +285,20 @@ mod tests {
             {"role": "assistant", "content": "7"},
             {"role": "user", "content": "Another."}
         ]));
-        let key = derive(None, CHAT, &first);
+        let key = derive(CHAT, &first);
         assert!(key.is_some());
-        assert_eq!(key, derive(None, CHAT, &second));
+        assert_eq!(key, derive(CHAT, &second));
         let other = turn(&json!([
             {"role": "system", "content": "You are terse."},
             {"role": "user", "content": "Name a colour."}
         ]));
-        assert_ne!(key, derive(None, CHAT, &other));
+        assert_ne!(key, derive(CHAT, &other));
     }
 
     #[test]
     fn the_key_is_32_hex_characters_without_the_material() {
-        let key = derive(Some(&header(b"conversation-42")), CHAT, &json!({}))
-            .unwrap_or_else(|| unreachable!());
+        let payload = turn(&json!([{"role": "user", "content": "conversation-42"}]));
+        let key = derive(CHAT, &payload).unwrap_or_else(|| unreachable!());
         let text = key.to_str().unwrap_or_else(|_| unreachable!());
         assert_eq!(text.len(), 32);
         assert!(text.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -346,68 +308,25 @@ mod tests {
     #[test]
     fn api_keys_never_share_a_key() {
         let payload = turn(&json!([{"role": "user", "content": "hello"}]));
-        let client_key = header(b"conversation-42");
-        for client_key in [Some(&client_key), None] {
-            let first = keys().derive("key_record_1", CHAT, client_key, &payload);
-            let second = keys().derive("key_record_2", CHAT, client_key, &payload);
-            assert!(first.is_some());
-            assert_ne!(first, second);
-        }
+        let first = keys().derive("key_record_1", CHAT, &payload);
+        let second = keys().derive("key_record_2", CHAT, &payload);
+        assert!(first.is_some());
+        assert_ne!(first, second);
     }
 
     #[test]
     fn secrets_never_share_a_key() {
         let payload = turn(&json!([{"role": "user", "content": "hello"}]));
         assert_ne!(
-            keys().derive("key_record_1", CHAT, None, &payload),
-            RoutingKeys::with_secret([8; 32]).derive("key_record_1", CHAT, None, &payload)
+            keys().derive("key_record_1", CHAT, &payload),
+            RoutingKeys::with_secret([8; 32]).derive("key_record_1", CHAT, &payload)
         );
-    }
-
-    #[test]
-    fn a_valid_client_key_wins_over_the_messages() {
-        let first = turn(&json!([{"role": "user", "content": "one"}]));
-        let second = turn(&json!([{"role": "user", "content": "two"}]));
-        let client_key = header(b"conversation-42");
-        let client_key = Some(&client_key);
-        assert_eq!(
-            derive(client_key, CHAT, &first),
-            derive(client_key, CHAT, &second)
-        );
-        assert_ne!(derive(client_key, CHAT, &first), derive(None, CHAT, &first));
-        // Legacy completions get a key from the header alone.
-        assert_eq!(
-            derive(client_key, "/v1/completions", &json!({"prompt": "x"})),
-            derive(client_key, CHAT, &first)
-        );
-    }
-
-    #[test]
-    fn an_invalid_client_key_falls_back_to_the_messages() {
-        let payload = turn(&json!([{"role": "user", "content": "hello"}]));
-        let derived = derive(None, CHAT, &payload);
-        let too_long = vec![b'k'; MAXIMUM_CLIENT_KEY_BYTES + 1];
-        for value in [
-            b"".as_slice(),
-            b"has space",
-            b"tab\there",
-            b"caf\xc3\xa9",
-            &too_long,
-        ] {
-            assert_eq!(
-                derive(Some(&header(value)), CHAT, &payload),
-                derived,
-                "{value:?}"
-            );
-        }
-        let longest = header(&[b'k'; MAXIMUM_CLIENT_KEY_BYTES]);
-        assert_ne!(derive(Some(&longest), CHAT, &payload), derived);
     }
 
     #[test]
     fn no_key_when_nothing_identifies_the_conversation() {
         let prompt = json!({"model": "deepseek", "prompt": "x"});
-        assert_eq!(derive(None, "/v1/completions", &prompt), None);
+        assert_eq!(derive("/v1/completions", &prompt), None);
         for payload in [
             json!({"model": "deepseek"}),
             json!({"model": "deepseek", "messages": []}),
@@ -416,7 +335,7 @@ mod tests {
             json!({"model": "deepseek", "messages": [{"content": "no role"}]}),
             json!({"messages": [{"role": "user", "content": "no model"}]}),
         ] {
-            assert_eq!(derive(None, CHAT, &payload), None, "{payload}");
+            assert_eq!(derive(CHAT, &payload), None, "{payload}");
         }
     }
 
@@ -430,7 +349,7 @@ mod tests {
             r#"{"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"deepseek"}"#,
         )
         .unwrap_or_else(|_| unreachable!());
-        assert_eq!(derive(None, CHAT, &first), derive(None, CHAT, &second));
+        assert_eq!(derive(CHAT, &first), derive(CHAT, &second));
     }
 
     #[test]
@@ -444,9 +363,9 @@ mod tests {
             {"role": "system", "content": "A"},
             {"role": "user", "content": "b"}
         ]));
-        let key = derive(None, CHAT, &base);
-        assert_ne!(key, derive(None, CHAT, &other_model));
-        assert_ne!(key, derive(None, CHAT, &other_system));
+        let key = derive(CHAT, &base);
+        assert_ne!(key, derive(CHAT, &other_model));
+        assert_ne!(key, derive(CHAT, &other_system));
     }
 
     #[test]
@@ -459,22 +378,22 @@ mod tests {
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "7"}]},
             {"role": "user", "content": "Another."}
         ]});
-        let key = derive(None, RESPONSES, &first);
+        let key = derive(RESPONSES, &first);
         assert!(key.is_some());
-        assert_eq!(key, derive(None, RESPONSES, &second));
+        assert_eq!(key, derive(RESPONSES, &second));
         let other =
             json!({"model": "deepseek", "instructions": "Be verbose.", "input": "Name a prime."});
-        assert_ne!(key, derive(None, RESPONSES, &other));
+        assert_ne!(key, derive(RESPONSES, &other));
         // The kind keeps a Responses key apart from a chat key.
         let chat = turn(&json!([{"role": "user", "content": "Name a prime."}]));
-        assert_ne!(key, derive(None, CHAT, &chat));
+        assert_ne!(key, derive(CHAT, &chat));
         for payload in [
             json!({"model": "deepseek"}),
             json!({"model": "deepseek", "input": []}),
             json!({"model": "deepseek", "input": [{"type": "function_call_output", "output": "x"}]}),
             json!({"input": "no model"}),
         ] {
-            assert_eq!(derive(None, RESPONSES, &payload), None, "{payload}");
+            assert_eq!(derive(RESPONSES, &payload), None, "{payload}");
         }
     }
 }

@@ -199,7 +199,6 @@ spec:
             - --max-running-requests={{ $.Values.inference.simulator.maxRunningRequests }}
             - --random-seed=0
             - --enable-metrics
-            - --enable-cache-report
             - --host=0.0.0.0
             - --port={{ $.Values.inference.port }}
             {{- else }}
@@ -258,7 +257,6 @@ spec:
             - --chunked-prefill-size=4096
             - --swa-full-tokens-ratio=0.1
             - --enable-metrics
-            - --enable-cache-report
             {{- if and $.Values.telemetry.enabled $.Values.telemetry.traces.enabled }}
             - --enable-trace
             - --trace-modules=request

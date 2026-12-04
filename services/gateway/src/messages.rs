@@ -333,8 +333,7 @@ fn stop_reason(reason: &str) -> Result<&'static str, io::Error> {
 
 fn usage(value: Observation) -> Value {
     let input = value.input.unwrap_or(0);
-    let cached = value.cached.unwrap_or(0).min(input);
-    json!({"input_tokens":input-cached,"output_tokens":value.output.unwrap_or(0),"cache_read_input_tokens":cached,"cache_creation_input_tokens":0})
+    json!({"input_tokens":input,"output_tokens":value.output.unwrap_or(0),"cache_creation_input_tokens":0})
 }
 
 fn message(value: &Value, observation: Observation) -> io::Result<Value> {

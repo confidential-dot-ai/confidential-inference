@@ -23,7 +23,7 @@ use confidential_gateway::{
     log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
-    router_with_usage,
+    router_with_admin,
     settings::GatewaySettings,
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
@@ -259,23 +259,6 @@ async fn main() -> Result<()> {
         tokio::spawn(recorder.clone().deliver(admin.clone()));
         recorder
     });
-    let public = router_with_usage(
-        GatewayConfig {
-            catalog_model_ids,
-            inference_model_ids,
-            upstream_base_url: args.inference_url.trim_end_matches('/').to_owned(),
-            maximum_body_bytes: args.maximum_body_bytes,
-            upstream_timeout: timeout,
-            protection,
-            unsupported_parameters,
-        },
-        keys.clone(),
-        Arc::new(TracingAuditSink::new(key_pseudonyms)),
-        metrics.clone(),
-        http,
-        usage.clone(),
-    );
-    let public = with_instance_header(public, args.gateway_instance_id.as_deref())?;
     let admin_certificate =
         read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
             .context("read the admin request signer certificate")?;
@@ -292,11 +275,28 @@ async fn main() -> Result<()> {
     } else {
         tracing::info!("no admin API key file; admin requests need the v1 signature");
     }
-    let admin_routes = admin_router(keys).layer(middleware::from_fn_with_state(
-        admin_verifier,
+    let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
+        admin_verifier.with_body_timeout(protection.body_timeout),
         require_signed_admin_request,
     ));
-    let app = public.merge(admin_routes);
+    let app = router_with_admin(
+        GatewayConfig {
+            catalog_model_ids,
+            inference_model_ids,
+            upstream_base_url: args.inference_url.trim_end_matches('/').to_owned(),
+            maximum_body_bytes: args.maximum_body_bytes,
+            upstream_timeout: timeout,
+            protection,
+            unsupported_parameters,
+        },
+        keys,
+        Arc::new(TracingAuditSink::new(key_pseudonyms)),
+        metrics.clone(),
+        http,
+        usage.clone(),
+        admin_routes,
+    );
+    let app = with_instance_header(app, args.gateway_instance_id.as_deref())?;
 
     let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen)
         .await

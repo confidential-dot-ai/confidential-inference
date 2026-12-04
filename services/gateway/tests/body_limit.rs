@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, to_bytes},
     extract::{DefaultBodyLimit, State},
     http::{Request, StatusCode, header},
     routing::post,
@@ -26,6 +26,8 @@ use tower::ServiceExt as _;
 
 /// The limit `docs/request-body-limit.md` recommends for a 1M-token context.
 const ONE_MILLION_TOKEN_LIMIT: usize = 32 * 1024 * 1024;
+const CHAT_PREFIX: &[u8] = br#"{"model":"deepseek","messages":[{"role":"user","content":""#;
+const CHAT_SUFFIX: &[u8] = br#""}]}"#;
 
 struct Keys;
 
@@ -41,10 +43,21 @@ impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
 }
 
-/// A router stand-in that reads the whole body and counts the bytes.
+/// A router stand-in that records the complete prompt after gateway rewriting.
 async fn start_upstream(received: Arc<AtomicUsize>) -> String {
-    async fn completion(State(received): State<Arc<AtomicUsize>>, body: Bytes) -> Json<Value> {
-        received.store(body.len(), Ordering::SeqCst);
+    async fn completion(
+        State(received): State<Arc<AtomicUsize>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        assert_eq!(body["model"], "deepseek");
+        assert!(
+            body["cache_salt"]
+                .as_str()
+                .is_some_and(|salt| !salt.is_empty())
+        );
+        let prompt = body["messages"][0]["content"].as_str().unwrap_or_default();
+        assert!(prompt.bytes().all(|byte| byte == b'x'));
+        received.store(prompt.len(), Ordering::SeqCst);
         Json(json!({"id":"ok"}))
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -88,13 +101,10 @@ async fn app(maximum_body_bytes: usize, received: Arc<AtomicUsize>) -> Router {
 
 /// A valid chat request of exactly `size` bytes.
 fn chat_body(size: usize) -> Vec<u8> {
-    let prefix = br#"{"model":"deepseek","messages":[{"role":"user","content":""#;
-    let suffix = br#""}]}"#;
-    let padding = size - prefix.len() - suffix.len();
     let mut body = Vec::with_capacity(size);
-    body.extend_from_slice(prefix);
-    body.resize(prefix.len() + padding, b'x');
-    body.extend_from_slice(suffix);
+    body.extend_from_slice(CHAT_PREFIX);
+    body.resize(size - CHAT_SUFFIX.len(), b'x');
+    body.extend_from_slice(CHAT_SUFFIX);
     assert_eq!(body.len(), size);
     body
 }
@@ -124,7 +134,10 @@ async fn a_body_of_exactly_the_limit_reaches_the_router_whole() {
         .await
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(received.load(Ordering::SeqCst), ONE_MILLION_TOKEN_LIMIT);
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        ONE_MILLION_TOKEN_LIMIT - CHAT_PREFIX.len() - CHAT_SUFFIX.len()
+    );
 }
 
 #[tokio::test]
