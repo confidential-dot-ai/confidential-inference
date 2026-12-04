@@ -45,7 +45,7 @@ images:
 # bytes, and the release build adds both images as images.confidentialSglangEngine
 # and images.confidentialSglangRouter. Pin a record with
 # `scripts/confidential_sglang_release.py pin images-<12hex>`; it changes the
-# record line only (docs/confidential-sglang-images.md).
+# record line only (see release/README.md).
 # images-000000000000 is the PLACEHOLDER until confidential-sglang publishes
 # its first record. The release build refuses to build a release with it.
 confidentialSglang:

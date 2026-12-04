@@ -1,7 +1,7 @@
 # Repository instructions
 
 Before you change code or create a release, read and follow
-`docs/runbooks/developer-workflow.md`.
+`CONTRIBUTING.md` and `release/README.md`.
 
 ## Release authorization
 

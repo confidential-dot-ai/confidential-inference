@@ -73,12 +73,15 @@ budget.
 
 - `maintenance-dns-receipt.schema.json`: secret-free DNS change receipts.
 
-The network port and observability references moved to
-[docs/network-ports.yaml](../docs/network-ports.yaml) and
-[docs/observability-metrics.yaml](../docs/observability-metrics.yaml). The C8s
-source lock (pinned C8s commits and source hashes) moved to
+## Contracts and references
+
+- [network-ports.yaml](network-ports.yaml): internal and external service port contract.
+- [observability-metrics.yaml](observability-metrics.yaml): exported metrics and recording rules contract.
+
+The C8s
+source lock (pinned C8s commits and source hashes) lives in
 [release/inputs/c8s-source-lock.json](../release/inputs/c8s-source-lock.json),
-and the C8s attestation protocol captures to
+and the C8s attestation protocol captures in
 [release/inputs/c8s-attestation-protocols](../release/inputs/c8s-attestation-protocols).
 The signed release still records the lock path and digest; releases before
 the move name `contracts/c8s-admission-source-lock.json`.

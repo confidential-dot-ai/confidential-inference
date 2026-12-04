@@ -510,8 +510,7 @@ def node_log_agent(documents: list[dict]) -> tuple[dict, dict]:
 def check_node_log_agent() -> None:
     """The agent reads the pod logs read-only, has no exit, no secret and no API token, and sends only to the collector.
 
-    Acceptance criteria 6 and 7 of docs/plans/logging-acceptance.md, as far
-    as a render shows them. tests/telemetry/test_node_log_agent.py runs the
+    Checks the rendered manifest constraints. tests/telemetry/test_node_log_agent.py runs the
     pipeline in the pinned collector.
     """
     assert not any(item["kind"] == "DaemonSet" for item in render())
@@ -1111,7 +1110,7 @@ def main() -> None:
 
 def check_long_request_limits(production: list[dict]) -> None:
     """The router outlasts the gateway, and its admission never sits below
-    the workers (docs/long-context-sizing.md)."""
+    the workers."""
     def router_args(documents):
         router = next(item for item in documents if item['kind'] == 'Deployment'
                       and item['metadata']['name'] == 'sglang-router')

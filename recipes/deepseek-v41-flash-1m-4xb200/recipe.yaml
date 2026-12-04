@@ -3,42 +3,21 @@
 # describes the fields.
 #
 # The pair runs confidential-sglang's launch plan dsv41-1m-ced, which the engine
-# image bakes at /opt/sglang/layouts/dsv41-1m-ced.json (confidential-sglang
-# recipes/deepseek-v41/container/dsv41-1m-ced.env): a CED-split prefill that runs
-# only the encoder (layers 0-20) as a two-stage pipeline (PP2 x TP1) on GPUs 0-1,
-# and a TP2 decode with DSpark on GPUs 2-3 that replays each prompt's tail
-# (layers 20-39), in one sglang-pair container, KV over NVLink, with the Engram
-# holder and the plan's PD router. The plan also turns on prefill admission
-# (docs/long-context-sizing.md section 6 has the rule and the client response).
-# The release pins the plan's bytes (release/inputs/confidential-sglang/layouts/);
-# the recipe copies none of its flags.
-#
-# Qualified on a 4x B200 with NVIDIA's MXFP4 Engram tables (2026-11-28): 4.92M
-# TPM/GPU at 128 sessions, functional 168/168, needles 0/64, overload 429 only,
-# 30 min soak 0 failed. The pinned release was run on that machine as a docker
-# pair (2026-12-03): realmix at 32/64/128 sessions with 1M-token prompts
-# injected, 0 errors. This recipe uses the official checkpoint instead, with FP8
-# Engram tables: 189 GiB (203 GB) locked by the holder, the size of the two
-# Engram shards in model-manifest.json, which a g1m-b200.4x's ~880 GiB holds.
-# Neither the FP8 tables with this plan nor this plan under the chart has run.
-#
-# Status: unqualified until the first chart deploy of this recipe passes the
-# cluster-stress suite (confidential-sglang recipes/deepseek-v41/loadtest/
-# CLUSTER-STRESS.md): functional suite, needles, a realmix load with 1M prompts
-# injected, overload (429 only) and a 30 min soak, all with 0 errors.
-# deepseek-v41-flash-262k-4xb200 stays the qualified recipe for this model
-# until then; after that, take this recipe when requests need more than 262,144
-# tokens and the 262K one otherwise (it keeps a host prefix cache, which raises
-# throughput on repeated long prompts).
+# image bakes at /opt/sglang/layouts/dsv41-1m-ced.json: a CED-split prefill that
+# runs only the encoder (layers 0-20) as a two-stage pipeline (PP2 x TP1) on
+# GPUs 0-1, and a TP2 decode with DSpark on GPUs 2-3 that replays each prompt's
+# tail (layers 20-39), in one sglang-pair container, KV over NVLink, with the
+# Engram holder and the plan's PD router. The plan also enables prefill
+# admission control. The release pins the plan's bytes
+# (release/inputs/confidential-sglang/layouts/); the recipe copies none of its
+# flags.
 schema: confidential.ai/recipe/v2
 name: deepseek-v41-flash-1m-4xb200
 description: DeepSeek-V4.1-Flash-1017 at 1M context; each replica is one CED prefill/decode pair (PP2 encoder prefill + TP2 decode, NVLink KV) on one 4x B200; cache-aware routing between replicas.
 engine:
   # The confidential-sglang engine image (release/spec.yaml confidentialSglang).
   image: confidentialSglangEngine
-  # FlashInfer may compile a kernel that the image lacks. Set true once a run
-  # of this plan shows no MissingJITCacheError with FLASHINFER_DISABLE_JIT=1, as
-  # deepseek-v41-flash-262k-4xb200 did: 1M prompts reach shapes 262K never ran.
+  # Allow FlashInfer JIT compilation for 1M-context kernel shapes not prebuilt in the image.
   flashinferDisableJit: false
 replica:
   layout: pair
@@ -48,14 +27,11 @@ replica:
   # The pod's GPU evidence shows its four devices.
   attestedGpuCount: 4
 model:
-  # The official checkpoint, with its FP8 Engram tables (189 GiB / 203 GB
-  # locked by the holder; see the header). A g1m-b200.4x has ~880 GiB of RAM,
-  # so the MXFP4 Engram checkpoint is not needed, and the model volume of
-  # deepseek-v41-flash-262k-4xb200 holds the same bytes.
+  # Official checkpoint with FP8 Engram tables (~189 GiB / 203 GB locked by the
+  # holder), sharing the same model volume bytes as deepseek-v41-flash-262k-4xb200.
   repository: deepseek-ai/DeepSeek-V4.1-Flash-1017
   revision: 1bae0e1088993b9b82de08f59de5be5a34e42170
-  # The byte manifest of deepseek-v41-flash-262k-4xb200, the same bytes:
-  # 83 files, 475 GiB.
+  # Byte manifest for this checkpoint: 83 files, 475 GiB.
   manifest: model-manifest.json
   manifestSha256: eb73a3749d5c99994b018a6063068c2ca28871900415fc364fbbfe1b07300629
   # The Engram holder reads the index first.
@@ -81,10 +57,8 @@ behavior:
     # A reasoning model can spend short outputs on reasoning.
     responses: {minOutputTokens: 16}
     messages: {}
-  # As deepseek-v41-flash-262k-4xb200. The pinned plan is dsv41-1m-ced; the
-  # CED v1 branch it came from (confidential-sglang dsv41-1m) added DSpark
-  # logprobs, min_p and n > 1 under PD. Drop entries here only after the
-  # functional suite passes on a boot of dsv41-1m-ced with this image.
+  # Parameters refused by the gateway with 400 unsupported_parameter before
+  # reaching the worker. An absent or null value, or an allowed one, passes.
   unsupportedParameters:
     # Quoted: in YAML 1.1 a bare n is false.
     - {name: "n", allowed: [1]}

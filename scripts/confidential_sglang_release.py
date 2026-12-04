@@ -5,8 +5,7 @@ confidential-sglang builds one SGLang engine image and one router image. Its
 image workflow builds each image twice on clean runners, requires equal
 digests, pushes the image, and publishes a release record: the JSON asset
 `images-<12hex>.json` of the GitHub release `images-<12hex>`, where <12hex> is the
-first 12 hex digits of the source commit. docs/confidential-sglang-images.md
-describes the record.
+first 12 hex digits of the source commit (see release/README.md).
 
 This repository does not build these images, so a framework release has no
 Release-images build proof for them. It carries the confidential-sglang

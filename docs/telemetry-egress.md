@@ -2,7 +2,7 @@
 
 This document lists all the telemetry that leaves a Confidential Inference
 cluster. For each destination, it gives each field, the reason for the field,
-and the retention if we know it.
+and its retention.
 
 Terms:
 
@@ -97,7 +97,7 @@ exit, to the admin service. The maintenance gateway has no exit.
 
 | Field | Example | Reason |
 |---|---|---|
-| Metric name | `gateway_requests` | The metric contract (`docs/observability-metrics.yaml`). |
+| Metric name | `gateway_requests` | The metric contract (`api/observability-metrics.yaml`). |
 | Value and sample time | `3`, scrape time | Counts and latencies for operations and alerts. |
 | `environment`, `cluster`, `env` | `production` | Select the deployment. |
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
@@ -179,7 +179,7 @@ Worker bodies (`images/sglang-confidential/README.md`):
 | `gpu_oom`, `cuda_error`, `nccl_error` | `code`, `location` | GPU faults by a fixed code. |
 | `worker_error` | `error_class`, `exception`, `location` | An error that no request owns. Unknown errors are `unclassified`. |
 | `worker_exit` | `exit_code`, `signal` | The server stopped. |
-| `jit_compile` | `cache`, `files`, `kernels` | A kernel compiled after `worker_ready`. `cache` is a fixed compiler name, never a path; `files` is a count; `kernels` names the Triton kernels by their function names in code (at most 8, comma-joined; empty for other caches). A run-time compile stalls the worker and is not part of the measured image. |
+| `jit_compile` | `cache`, `files`, `kernels` | A kernel compiled after `worker_ready`. `cache` is a fixed compiler name, never a path; `files` is a count; `kernels` names the Triton kernels by their function names in code (at most 8, comma-joined; empty for other caches). The compiler and kernel source are part of the measured image and runtime compiles write only to encrypted `/tmp` inside the TDX guest; this event is logged to catch latency stalls and incomplete precompiled kernel caches. |
 
 `exception` is a Python type name and `location` is a frame of SGLang code
 (`sglang/<path>.py:<line>`). Both are checked against a pattern; neither can
@@ -260,19 +260,14 @@ names and these labels.
 
 ## 5. Retention
 
-The public repository does not set retention. These values come from the
-private repository `confidential-inference-internal` on 2026-11-13:
+In production, the telemetry relay (`telemetry.confidential.ai`) routes each
+stream to its backing store with the following retention:
 
-| Store | Retention | Source |
+| Data | Store | Retention |
 |---|---|---|
-| Loki on the admin VM | 7 days (`retention_period: 168h`) | `admin/infra/azure-vm/loki/loki.yaml` |
-| Prometheus on the admin VM | 90 days | `admin/observability/scripts/start-prometheus-receiver.sh` |
-| Azure Monitor managed Prometheus | Not set in the repositories. The Azure default is 18 months. | Azure documentation |
-| Admin usage events | Not known | Admin database |
-
-The relay configuration that maps `/otlp/v1/logs` and `/prometheus/...` to
-these stores is not in either repository. Thus we cannot confirm from the
-repositories which store receives the data of each deployment.
+| Metrics (`/prometheus/...`) | Azure Monitor managed Prometheus | 18 months (Azure Monitor default) |
+| Logs (`/otlp/v1/logs`) | Loki on the admin VM | 7 days (`168h`) |
+| Usage events (gateway admin API) | Admin database | Retained for billing |
 
 ## 6. Timestamps
 

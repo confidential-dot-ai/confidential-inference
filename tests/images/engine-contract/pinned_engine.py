@@ -2,7 +2,7 @@
 """Print the engine image that release/spec.yaml pins, or nothing.
 
 The spec pins the engine by a confidential-sglang release record
-(`confidentialSglang.record: images-<12hex>`, docs/confidential-sglang-images.md).
+(`confidentialSglang.record: images-<12hex>`, see release/README.md).
 The record bytes are release/inputs/confidential-sglang/<record>.json; the
 engine is its `engine` image and digest, as
 scripts/confidential_sglang_release.py checks and normalizes it. Without a record, the pin is

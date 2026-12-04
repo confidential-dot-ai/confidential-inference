@@ -1,11 +1,9 @@
 # Threat model
 
 This document describes the client-verification contract for a Confidential
-Cloud deployment. Current production and existing client configurations stay
-unchanged. For exact commands and the link to the current production
-instructions, read [verification.md](verification.md).
-Historical release snapshots in Git history do not describe the current
-serving cluster.
+Cloud deployment. For exact verification commands and how to interpret
+attestation evidence, read [verification.md](verification.md). Historical
+release snapshots in Git history do not describe the current serving cluster.
 
 ## Request path and trust boundary
 
@@ -25,7 +23,7 @@ Trust the CPU and GPU hardware security mechanisms, their vendor attestation
 chains, the accepted measured node image, and the software and policies that
 you review. From C8s v0.99.29, the Trust Authority runs as its own confidential VM outside
 the cluster, from the Trust Authority guest image that the release pins. Its launch binds
-the exact bytes of its per-deployment `cds-config.yaml`, and the worker's
+the exact bytes of its per-deployment `ta-config.yaml`, and the worker's
 launch file pins that Trust Authority image and configuration. Host management and
 Kubernetes declarations are not proof of approved execution. Measured
 admission and connection controls must enforce those declarations.
@@ -144,25 +142,16 @@ operator-signature verification mode.
 
 ## Restricted Kubernetes credentials
 
-Permission to update Trust Authority policy is separate from Kubernetes permissions. Before
-C8s v0.99.29, the C8s operator authentication key also authorized credential
-release. The `c8s-operator` workload is a different component.
-
-The C8s node image pinned by the `v0.14.29` example issues Kubernetes user
-`operator` in group `c8s:node-operators`, rather than `system:masters`.
-The measured [role and binding](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/deca64d1f5bf6c70e00c1a42ad0638bdf654efbc/node-guest-image/c8s/mkosi.extra/var/lib/rancher/rke2/server/manifests/cred-release-rbac.yaml)
-permit application management and restrict access to the security controls.
-Measured admission guards deny exec, attach, port-forward, and ephemeral
-containers. They also protect system namespaces and prevent operator changes
-to the guards and cluster-wide permissions. Credential release waits for its
-measured readiness checks before serving credentials. Review these controls
-at the C8s commit in your selected release; group names alone grant no rights.
+Permission to update Trust Authority policy is separate from Kubernetes
+permissions. The `c8s-operator` workload is a different component.
 
 From C8s v0.99.29, the Kubernetes control plane runs outside every TEE and
 issues the Kubernetes credentials; a measured node releases none. Treat the
 control plane as untrusted. The measured worker's kubelet serves no exec,
 attach, or port-forward handler, and its runtime wrapper `c8s-runc` refuses
-the `exec` verb.
+the `exec` verb. (For earlier pre-v0.99.29 RKE2 deployments and platform-layer
+admission mechanics, see the
+[Confidential Kubernetes documentation](https://github.com/confidential-dot-ai/confidential-kubernetes/tree/main/docs).)
 
 The operator role can read pod logs, Kubernetes Secrets, and ConfigMaps.
 Protect request data and confidential keys from those readable resources.
@@ -223,5 +212,5 @@ publisher listeners. Decode workers contact the KV bootstrap server on
 - Public source and build evidence support independent review. Customers
   select the releases, policy, and update authority that they accept.
 
-The exact current verification procedure and dated deployment findings are in
+For the step-by-step verification procedure and evidence guide, see
 [verification.md](verification.md).

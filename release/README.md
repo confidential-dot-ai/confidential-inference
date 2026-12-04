@@ -25,7 +25,7 @@ image digests. The release commit is the image source commit.
 | `node-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the node image. It holds MRTD, RTMR1, and RTMR2 |
 | `ta-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `taImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
 | `inputs/image-config.json` | `generate-release-allowlist.py --refresh-image-config` | The `ENV`, `ENTRYPOINT`, and `CMD` of every image in `spec.yaml` that this repository does not build, and of the C8s core images. Review the diff by hand |
-| `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
+| `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The `confidential-dot-ai/confidential-sglang` release record named by `spec.yaml` `confidentialSglang.record`: the production engine and router images by digest, their source commit, workflow run ID on `main`, and two matching clean-rebuild digests |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit. `check-c8s-protocol-lockstep.py` compares them with the source lock |
@@ -320,7 +320,8 @@ allowlist holds the schema, the workloads and that set, and no other
 section. A workload that has the name of a set entry must equal that
 entry, as the seed's router and volumed entries do.
 
-The allowlist pins the `kubernetes` Service address `10.53.0.1`. From C8s
-v0.99.29 the control plane runs outside the TEE and the worker's launch file
-sets the Service range (`kubernetes.serviceCIDR`). Both must give the
-`kubernetes` Service `10.53.0.1`; the charts assume `10.53.0.0/16`.
+The allowlist pins the deployment's `kubernetes` Service IP (for example
+`10.53.0.1` or `10.95.0.1`, configured per deployment). From C8s v0.99.29 the
+control plane runs outside the TEE and each deployment sets its Service range
+in `worker.yaml` (`kubernetes.serviceCIDR`) and its allowlist policy; both must
+agree on the cluster's `kubernetes` Service address.

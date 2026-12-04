@@ -1,13 +1,5 @@
 # Verify Confidential Inference
 
-## Confidential Cloud deployments
-
-This procedure is for a client of a Confidential Cloud deployment. Do not
-apply it to current production or change existing client configurations.
-The current deployment keeps its existing verification policy. Its
-instructions remain available at
-[the current deployment's source commit](https://github.com/confidential-dot-ai/confidential-inference/blob/f127c4747dda30c60e0ebe26fd6b7d0fdd5936c3/docs/verification.md).
-
 ## What verification proves
 
 TEErminator checks the server before your request leaves your machine. It
@@ -32,7 +24,7 @@ trust:
 - the front-door workload name in the deployment's policy;
 - the approved route digest: the SHA-256 of the reviewed route manifest,
   64 lowercase hexadecimal characters without `sha256:`;
-- the deployment's `worker.yaml` and `cds-config.yaml`.
+- the deployment's `worker.yaml` and `ta-config.yaml` (or `ta-pin.json`, which embeds `ta-config.yaml` as `launch_file`; earlier docs called this `cds-config.yaml`).
 
 Review the route configuration before you accept its digest. Do not copy a
 digest from an unverified live endpoint and treat it as approved. The signed
@@ -84,7 +76,7 @@ curl -fsSL --remote-name-all "https://github.com/confidential-dot-ai/confidentia
 cosign verify-blob --bundle release-bundle.sigstore.json \
   --certificate-identity "https://github.com/confidential-dot-ai/confidential-inference/.github/workflows/release-bundle.yml@refs/tags/$RELEASE" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com release-bundle.json
-jq -r '.schema, .release, .c8s.release' release-bundle.json
+jq -r '.schema, .release.name, .c8s.release' release-bundle.json
 sha256sum release-bundle.json
 ```
 
@@ -102,7 +94,7 @@ RTMR1, and RTMR2 pin the worker image only. The worker's launch file,
 the Kubernetes API server. Pin that file too: without it, an endpoint that
 runs the pinned worker image under another Trust Authority passes.
 
-1. Use the deployment's `worker.yaml` and `cds-config.yaml` from the
+1. Use the deployment's `worker.yaml` and `ta-config.yaml` (or `ta-pin.json`) from the
    deployment owner.
 2. Download the release's `ta-manifest.json` asset, the manifest.json of
    the Trust Authority guest image. Its SHA-256 must equal `taImage.manifestSha256` of
@@ -115,10 +107,10 @@ runs the pinned worker image under another Trust Authority passes.
 
 3. Review `worker.yaml`. Each `cds.measurements` entry must carry the MRTD,
    RTMR1, and RTMR2 of that `ta-manifest.json`, and embed the exact bytes of
-   `cds-config.yaml` as `launch_file`. A worker refuses an entry that carries
+   `ta-config.yaml` as `launch_file` (also present in `ta-pin.json`). A worker refuses an entry that carries
    only `launch_file_digest`; that form binds the worker documents in a
    `nodes` entry on the Trust Authority's chain, not the Trust Authority pin.
-4. Review the operator keys and node ranges in `cds-config.yaml`. The
+4. Review the operator keys and node ranges in `ta-config.yaml`. The
    operator keys are the deployment's C8s update authority. They are not a
    client trust anchor in this procedure.
 5. Compute the worker's RTMR[3] seed, `SHA-384(0x00 * 48 ‖ SHA-384(worker.yaml))`:
@@ -226,21 +218,6 @@ change what the approved code does within its own limits. A release
 signature does not cover them. If a check in this step fails, stop: do not
 start the proxy.
 
-> **macOS:** if the TCB check times out (`unable to receive tcbInfo: ...
-> context deadline exceeded`), your system may be missing the Sectigo R46
-> intermediate certificate that Intel's PCS uses. Add it to your login
-> keychain, then check again:
->
-> ```sh
-> curl -fsSLO http://crt.sectigo.com/SectigoPublicServerAuthenticationRootR46_AAA.crt
-> openssl x509 -inform DER -in SectigoPublicServerAuthenticationRootR46_AAA.crt -noout -fingerprint -sha256
-> security add-certificates -k ~/Library/Keychains/login.keychain-db SectigoPublicServerAuthenticationRootR46_AAA.crt
-> ```
->
-> The fingerprint must be
-> `CE:75:58:0B:C6:79:6D:3B:3E:A2:C3:E7:42:59:D0:D4:03:07:24:08:E9:60:C7:71:39:C2:FB:5A:3D:94:19:E4`.
-> This adds an intermediate certificate only; it changes no trust setting.
-
 ## 6. Send requests through TEErminator
 
 Start the proxy with `./teerminator start` and point your OpenAI client at it:
@@ -301,18 +278,130 @@ path. An allowlisted image with a permissive entry deserves separate review.
 
 ## GPU verification
 
-The pinned node image runs a measured GPU confidential-computing boot gate.
-It verifies the passed-through NVIDIA GPUs before the node's Kubernetes
-runtime can start: containerd on the C8s v0.99.29 and later worker, RKE2 on
-the node images of earlier releases. A failed check prevents node admission
-and powers off the node. Review the gate, systemd dependency, and source lock
-at the release's C8s commit.
+The pinned node image runs a measured NVIDIA Confidential Computing (CC) boot
+gate inside the TDX guest. Every passed-through GPU must pass attestation
+before the node's Kubernetes runtime can start (`containerd` on C8s v0.99.29
+and later workers; RKE2 on earlier releases). A failed check prevents node
+admission and powers off the node. GPU driver and firmware files (mounted as
+`nodeRootFile`) are part of the measured read-only root filesystem
+(`RTMR1`/`RTMR2`). Review the gate, systemd dependency, and source lock at the
+release's C8s commit.
 
-This contract verifies the enforcement code through the node measurements.
-It does not require clients to verify raw GPU reports, and the endpoint does
-not return those reports. TEErminator does not claim to be a separate NVIDIA
-verifier. The serving workers must remain inside that measured enforcement
-boundary.
+Clients do not verify raw per-GPU NVIDIA attestation reports on each request:
+in a multi-node, multi-GPU inference cluster with dynamic replicas, shipping
+and verifying raw GPU quotes per connection does not scale and tightly couples
+clients to ephemeral backend topology. Instead, this contract verifies the
+measured enforcement boundary through the node measurements, and the endpoint
+does not return raw GPU reports. TEErminator does not claim to be a separate
+NVIDIA verifier; the serving workers must remain inside that measured
+enforcement boundary.
+
+## Interpreting the Evidence
+
+When you inspect a deployment's `ta-pin.json`, `worker.yaml`, `allowlist.json`,
+and `component-set-tdx.json`, the following notes explain the fields that most
+often raise questions during a security review.
+
+### Trust Authority boot config (`ta-pin.json` and `nodes.measurements: []`)
+
+`ta-pin.json` embeds `ta-config.yaml` as `launch_file`. That boot config is
+immutable for the lifetime of the Trust Authority VM and is measured into its
+TDX `RTMR[3]`. Seeing `nodes: {"schema_version":"1","tee":"tdx","measurements":[]}`
+inside `launch_file` means **deny-all at boot**, not "admit any node". Active
+worker measurements are admitted after boot via operator-signed `nodes` entries
+on the Trust Authority's chain, which you can inspect via the Trust Authority's
+`GET /measurements` endpoint or the router's `/.well-known/c8s/log` endpoint.
+
+### Operator key and policy history
+
+`ta-config.yaml` lists the deployment's `operatorPublicKeys` (ECDSA P-256).
+Confidential AI holds the operator private key and provides the public key to
+customers. The operator key signs all Trust Authority chain mutations
+(`genesis`, `policy`, `routes`, `accepted`, `operator-keys`, `member`, `nodes`,
+`secret`). The chain is an **append-only, never-pruned hash chain** linked from
+`genesis` (see C8s [`docs/ta-ha.md`](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/main/docs/ta-ha.md)
+for chain mechanics). Clients auditing the chain from genesis verify every link
+and reject any chain that fails to extend a previously observed head, so
+post-boot allowlist, node, or route changes cannot occur silently or be erased
+from history.
+
+### Hostnames and deployment identifiers
+
+Production deployments use the following hostnames and identifiers:
+
+- **Public API:** `api.confidential.ai` (pre-promotion candidate alias:
+  `candidate.api.confidential.ai`).
+- **Per-deployment router:** `<uuid>.deployments.api.confidential.ai`.
+- **Trust Authority replica:** `<uuid>.cds.deployments.api.confidential.ai`.
+- **Telemetry and gateway admin relay:** `telemetry.confidential.ai`
+  (`172.173.67.102:443`).
+- **`clusterID` vs. `deployment_name`:** `clusterID` is the VM cluster UUID
+  bound into the Trust Authority configuration, whereas `deployment_name` (for
+  example `production-<commit>`) identifies the immutable deployment snapshot
+  rendered for that environment.
+
+### External egress
+
+Only two workloads in the chart have external egress:
+
+- **`gateway`** — connects to the admin service via `telemetry.confidential.ai`
+  (`172.173.67.102:443`) to pull API key snapshots and send billing usage
+  events.
+- **`telemetry-collector`** — exports metrics (Azure Monitor managed
+  Prometheus) and filtered logs (Loki) through `telemetry.confidential.ai`
+  (`172.173.67.102:443`).
+
+Inference workers, `sglang-router`, and `node-log-agent` have no external
+egress. See [telemetry-egress.md](telemetry-egress.md) for the exact
+field-by-field inventory and privacy enforcement layers.
+
+### `sglang-router` Kubernetes API egress (`:6443`)
+
+`sglang-router` has an allowlisted egress rule to the cluster Kubernetes API
+(`:6443`) solely for `pd-router` pod discovery on port `8040`
+(`--service-discovery`). Even though the Kubernetes control plane runs outside
+the TEE and is treated as untrusted, it cannot exfiltrate prompts through this
+path: `sglang-router` has no external egress, only dials port `8040` on
+discovered endpoints, and C8s `armtls-mesh` enforces hardware-attested mTLS on
+all pod-to-pod traffic.
+
+### `GATEWAY_ALLOW_DIRECT_INFERENCE_URL=true` (`v0.20.2`)
+
+In `v0.20.2` allowlists, `gateway` carries
+`GATEWAY_ALLOW_DIRECT_INFERENCE_URL=true`. This is a legacy guard from
+pre-C8s-mesh loopback-proxy deployments; `GATEWAY_INFERENCE_URL` is exact-pinned
+to `http://sglang-router:30000` and C8s `armtls-mesh` encrypts and attests the
+hop. The flag is being removed in
+[PR #395](https://github.com/confidential-dot-ai/confidential-inference/pull/395).
+
+### `--trust-remote-code` and model integrity
+
+Inference workers may pass `--trust-remote-code` to SGLang so model-bundled
+Python modules load from the local model directory. Three layers ensure no
+unreviewed or tampered code can execute:
+
+1. **Authenticated read-only mount:** C8s mounts the persistent model volume as
+   an EROFS filesystem protected by `dm-verity`.
+2. **Pre-start byte verification:** Before SGLang starts, `wait-for-model`
+   verifies that the mount is a `dm-verity` EROFS volume, checks
+   `.model-lock-local-manifest.json` against the exact SHA-256 pinned in
+   `allowlist.json` (which matches `recipes.json` in the signed framework
+   release), and hashes every model file — including every `.py` file — against
+   that manifest.
+3. **Offline execution with zero egress:** Workers run with `HF_HUB_OFFLINE=1`
+   and have no external egress, so nothing can be fetched from the network at
+   runtime.
+
+### C8s infrastructure entries and `component-set-tdx.json`
+
+Allowlist entries for `c8s-operator`, `c8s-router`, `c8s-volumed`,
+`armtls-mesh`, and `component-set-tdx.json` (including permissive `args`/`env`
+rules on C8s helper containers and `c8s-volumed`'s host mounts) come verbatim
+from the pinned C8s release's signed `allowlist-seed-tdx.json` and
+`component-set-tdx.json` assets. Step 5 verifies that your live allowlist's
+`components` section matches the pinned C8s release byte-for-byte. See the
+[Confidential Kubernetes documentation](https://github.com/confidential-dot-ai/confidential-kubernetes/tree/main/docs)
+for platform-layer details.
 
 ## Configuration negative tests
 
