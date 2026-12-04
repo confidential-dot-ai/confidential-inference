@@ -33,7 +33,6 @@ pub(crate) fn tag_error(mut response: Response<Body>, code: &'static str) -> Res
 
 #[derive(Debug)]
 pub(crate) struct PreparedRequest {
-    pub(crate) body_changed: bool,
     pub(crate) exclude_reasoning: bool,
 }
 
@@ -88,26 +87,23 @@ impl Api {
         }
     }
 
-    /// Apply gateway request policies and return whether the body changed.
+    /// Apply gateway request policies.
     pub(crate) fn prepare(self, payload: &mut Value) -> Result<PreparedRequest, RequestError> {
         match self {
             Self::Messages => {
                 *payload = messages::request(payload).map_err(RequestError::Messages)?;
                 Ok(PreparedRequest {
-                    body_changed: true,
                     exclude_reasoning: false,
                 })
             }
             Self::Responses => {
                 *payload = responses::request(payload).map_err(RequestError::Responses)?;
                 Ok(PreparedRequest {
-                    body_changed: true,
                     exclude_reasoning: false,
                 })
             }
             Self::ChatCompletions => prepare_chat_completions(payload).map_err(RequestError::Chat),
             Self::Completions => Ok(PreparedRequest {
-                body_changed: false,
                 exclude_reasoning: false,
             }),
         }
@@ -203,7 +199,6 @@ fn parse_chat_effort(value: &Value, error: &'static str) -> Result<ParsedEffort,
 fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'static str> {
     let Some(object) = payload.as_object_mut() else {
         return Ok(PreparedRequest {
-            body_changed: false,
             exclude_reasoning: false,
         });
     };
@@ -221,7 +216,6 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
 
     if !has_any_key {
         return Ok(PreparedRequest {
-            body_changed: false,
             exclude_reasoning: false,
         });
     }
@@ -230,7 +224,6 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
         return Err("conflicting_reasoning_parameters");
     }
 
-    let mut body_changed = false;
     let mut exclude_reasoning = false;
     let mut effort: Option<ParsedEffort> = None;
     let mut explicit_thinking: Option<bool> = None;
@@ -240,120 +233,110 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
             raw_effort,
             "invalid_reasoning_parameter",
         )?);
-        body_changed = true;
     }
 
-    if let Some(reasoning_value) = object.remove("reasoning") {
-        body_changed = true;
-        if !reasoning_value.is_null() {
-            let r_obj = reasoning_value
-                .as_object()
-                .ok_or("invalid_reasoning_parameter")?;
-            let enabled = match r_obj.get("enabled").or_else(|| r_obj.get("enable")) {
-                None | Some(Value::Null) => None,
-                Some(Value::Bool(flag)) => Some(*flag),
-                Some(_) => return Err("invalid_reasoning_parameter"),
-            };
-            let exclude = match r_obj.get("exclude") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(flag)) => *flag,
-                Some(_) => return Err("invalid_reasoning_parameter"),
-            };
-            exclude_reasoning |= exclude;
+    if let Some(reasoning_value) = object.remove("reasoning").filter(|value| !value.is_null()) {
+        let r_obj = reasoning_value
+            .as_object()
+            .ok_or("invalid_reasoning_parameter")?;
+        let enabled = match r_obj.get("enabled").or_else(|| r_obj.get("enable")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(flag)) => Some(*flag),
+            Some(_) => return Err("invalid_reasoning_parameter"),
+        };
+        let exclude = match r_obj.get("exclude") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err("invalid_reasoning_parameter"),
+        };
+        exclude_reasoning |= exclude;
 
-            let r_effort = match r_obj
-                .get("effort")
-                .or_else(|| r_obj.get("reasoning_effort"))
-            {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(parse_chat_effort(value, "invalid_reasoning_parameter")?),
-            };
-            let max_tokens = match r_obj.get("max_tokens") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(value.as_u64().ok_or("invalid_reasoning_parameter")?),
-            };
+        let r_effort = match r_obj
+            .get("effort")
+            .or_else(|| r_obj.get("reasoning_effort"))
+        {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_chat_effort(value, "invalid_reasoning_parameter")?),
+        };
+        let max_tokens = match r_obj.get("max_tokens") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or("invalid_reasoning_parameter")?),
+        };
 
-            if let Some(parsed) = r_effort {
-                if enabled == Some(false) && !parsed.is_none() {
+        if let Some(parsed) = r_effort {
+            if enabled == Some(false) && !parsed.is_none() {
+                return Err("conflicting_reasoning_parameters");
+            }
+            effort = Some(parsed);
+        } else if enabled == Some(false) || max_tokens == Some(0) {
+            effort = Some(ParsedEffort::Tier("none"));
+        }
+        if let Some(flag) = enabled {
+            explicit_thinking = Some(flag);
+        } else if let Some(n) = max_tokens {
+            explicit_thinking = Some(n > 0);
+        }
+    }
+
+    if let Some(thinking_value) = object.remove("thinking").filter(|value| !value.is_null()) {
+        let t_obj = thinking_value
+            .as_object()
+            .ok_or("invalid_thinking_parameter")?;
+        let kind = t_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or("invalid_thinking_parameter")?;
+        let t_effort = match t_obj.get("effort") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_chat_effort(value, "invalid_thinking_parameter")?),
+        };
+        match kind {
+            "disabled" => {
+                if t_effort.as_ref().is_some_and(|e| !e.is_none())
+                    || effort.as_ref().is_some_and(|e| !e.is_none())
+                {
                     return Err("conflicting_reasoning_parameters");
                 }
-                effort = Some(parsed);
-            } else if enabled == Some(false) || max_tokens == Some(0) {
                 effort = Some(ParsedEffort::Tier("none"));
+                explicit_thinking = Some(false);
             }
-            if let Some(flag) = enabled {
-                explicit_thinking = Some(flag);
-            } else if let Some(n) = max_tokens {
-                explicit_thinking = Some(n > 0);
+            "enabled" | "adaptive" => {
+                if let Some(budget) = t_obj.get("budget_tokens").filter(|v| !v.is_null())
+                    && budget.as_u64().is_none_or(|n| n == 0)
+                {
+                    return Err("invalid_thinking_parameter");
+                }
+                if let Some(parsed) = t_effort {
+                    effort = Some(parsed);
+                }
+                explicit_thinking = Some(true);
             }
+            _ => return Err("invalid_thinking_parameter"),
         }
     }
 
-    if let Some(thinking_value) = object.remove("thinking") {
-        body_changed = true;
-        if !thinking_value.is_null() {
-            let t_obj = thinking_value
-                .as_object()
-                .ok_or("invalid_thinking_parameter")?;
-            let kind = t_obj
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or("invalid_thinking_parameter")?;
-            let t_effort = match t_obj.get("effort") {
-                None | Some(Value::Null) => None,
-                Some(value) => Some(parse_chat_effort(value, "invalid_thinking_parameter")?),
-            };
-            match kind {
-                "disabled" => {
-                    if t_effort.as_ref().is_some_and(|e| !e.is_none())
-                        || effort.as_ref().is_some_and(|e| !e.is_none())
-                    {
-                        return Err("conflicting_reasoning_parameters");
-                    }
-                    effort = Some(ParsedEffort::Tier("none"));
-                    explicit_thinking = Some(false);
-                }
-                "enabled" | "adaptive" => {
-                    if let Some(budget) = t_obj.get("budget_tokens").filter(|v| !v.is_null())
-                        && budget.as_u64().is_none_or(|n| n == 0)
-                    {
-                        return Err("invalid_thinking_parameter");
-                    }
-                    if let Some(parsed) = t_effort {
-                        effort = Some(parsed);
-                    }
-                    explicit_thinking = Some(true);
-                }
-                _ => return Err("invalid_thinking_parameter"),
-            }
-        }
-    }
-
-    if let Some(include_value) = object.remove("include_reasoning") {
-        body_changed = true;
-        if !include_value.is_null() {
-            let include = include_value
-                .as_bool()
-                .ok_or("invalid_reasoning_parameter")?;
-            if !include {
-                exclude_reasoning = true;
-            } else if !has_reasoning_effort
-                && !has_reasoning
-                && !has_thinking
-                && has_include_reasoning
-            {
-                let already_set = object
-                    .get("chat_template_kwargs")
-                    .and_then(Value::as_object)
-                    .and_then(|kwargs| {
-                        kwargs
-                            .get("thinking")
-                            .or_else(|| kwargs.get("enable_thinking"))
-                    })
-                    .is_some_and(|v| !v.is_null());
-                if !already_set {
-                    explicit_thinking = Some(true);
-                }
+    if let Some(include_value) = object
+        .remove("include_reasoning")
+        .filter(|value| !value.is_null())
+    {
+        let include = include_value
+            .as_bool()
+            .ok_or("invalid_reasoning_parameter")?;
+        if !include {
+            exclude_reasoning = true;
+        } else if !has_reasoning_effort && !has_reasoning && !has_thinking && has_include_reasoning
+        {
+            let already_set = object
+                .get("chat_template_kwargs")
+                .and_then(Value::as_object)
+                .and_then(|kwargs| {
+                    kwargs
+                        .get("thinking")
+                        .or_else(|| kwargs.get("enable_thinking"))
+                })
+                .is_some_and(|v| !v.is_null());
+            if !already_set {
+                explicit_thinking = Some(true);
             }
         }
     }
@@ -383,7 +366,6 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
         if let ParsedEffort::Numeric(num) = parsed {
             numeric_effort = Some(num);
         }
-        body_changed = true;
     }
 
     if thinking.is_some() || numeric_effort.is_some() {
@@ -398,13 +380,9 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
         if let Some(num) = numeric_effort {
             ctk_obj.entry("reasoning_effort").or_insert(num);
         }
-        body_changed = true;
     }
 
-    Ok(PreparedRequest {
-        body_changed,
-        exclude_reasoning,
-    })
+    Ok(PreparedRequest { exclude_reasoning })
 }
 
 /// The first configured parameter that the upstream body sets to a refused
@@ -511,7 +489,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "enabled", "effort": "high"}
         });
-        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
+        prepare_chat_completions(&mut body).unwrap();
         assert!(body.get("thinking").is_none());
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(
@@ -525,7 +503,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning": {"effort": "low"}
         });
-        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
+        prepare_chat_completions(&mut body).unwrap();
         assert!(body.get("reasoning").is_none());
         assert_eq!(body["reasoning_effort"], "low");
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
@@ -536,7 +514,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning_effort": 30
         });
-        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
+        prepare_chat_completions(&mut body).unwrap();
         assert_eq!(body["reasoning_effort"], "30");
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], 30);
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
@@ -570,7 +548,7 @@ mod tests {
             "reasoning": null,
             "reasoning_effort": "high"
         });
-        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
+        prepare_chat_completions(&mut body).unwrap();
         assert_eq!(body["reasoning_effort"], "high");
 
         // Explicit chat_template_kwargs.enable_thinking=false wins over effort
@@ -581,7 +559,7 @@ mod tests {
             "reasoning_effort": "high",
             "chat_template_kwargs": {"enable_thinking": false}
         });
-        assert!(prepare_chat_completions(&mut body).unwrap().body_changed);
+        prepare_chat_completions(&mut body).unwrap();
         assert_eq!(body["chat_template_kwargs"]["thinking"], false);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
 

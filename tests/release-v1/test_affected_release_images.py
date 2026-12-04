@@ -97,16 +97,16 @@ class AffectedReleaseImagesTests(unittest.TestCase):
                 git("commit", "-q", "-m", message)
                 return git("rev-parse", "HEAD")
 
-            image = IMAGES["kube-state-metrics"]
+            image = IMAGES["rollout-client"]
             git("init", "-q", "-b", "main")
-            inputs = commit("images/kube-state-metrics/Dockerfile", "a\n")
+            inputs = commit("images/rollout-client/Dockerfile", "a\n")
             unrelated = commit("README.md", "b\n")
             # The same input on another branch, by another commit.
             git("checkout", "-q", "--orphan", "other")
             git("rm", "-q", "-r", "--cached", ".")
             (Path(tmp) / "README.md").unlink()
-            other = commit("images/kube-state-metrics/Dockerfile", "a\n", "same input, other commit")
-            changed = commit("images/kube-state-metrics/Dockerfile", "c\n")
+            other = commit("images/rollout-client/Dockerfile", "a\n", "same input, other commit")
+            changed = commit("images/rollout-client/Dockerfile", "c\n")
 
             revision, epoch = input_revision(image, inputs, cwd=tmp)
             self.assertRegex(revision, "^[0-9a-f]{40}$")

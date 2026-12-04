@@ -224,6 +224,7 @@ async fn a_json_response_is_translated_rewritten_and_accounted() {
         &json!({
             "model": PUBLIC_MODEL,
             "input": "private-prompt",
+            "cache_salt": "caller",
             "reasoning": {"effort": "high"}
         }),
     )
@@ -238,6 +239,7 @@ async fn a_json_response_is_translated_rewritten_and_accounted() {
     assert_eq!(body["output"][1]["type"], "message");
     assert_eq!(body["output"][1]["content"][0]["text"], "private-output");
     assert_eq!(body["usage"]["input_tokens"], 10);
+    assert!(!body["usage"].to_string().contains("cached_tokens"));
     assert_eq!(
         body["usage"]["output_tokens_details"]["reasoning_tokens"],
         2
@@ -254,6 +256,7 @@ async fn a_json_response_is_translated_rewritten_and_accounted() {
         received[0]["messages"],
         json!([{"role": "user", "content": "private-prompt"}])
     );
+    assert_eq!(received[0]["cache_salt"].as_str().map(str::len), Some(64));
     assert_eq!(received[0]["reasoning_effort"], "high");
     assert_eq!(
         received[0]["chat_template_kwargs"],
@@ -318,6 +321,7 @@ async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
     // The caller sees its usage in the terminal event; no `[DONE]` is added.
     assert!(text.contains("\"output_tokens\":5"), "{text}");
     assert!(!text.contains("[DONE]"), "{text}");
+    assert!(!text.contains("cached_tokens"), "{text}");
 
     let received = gateway
         .received

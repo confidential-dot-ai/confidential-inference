@@ -39,6 +39,8 @@ RECORD = "images-0123456789ab"
 QWEN = ROOT / "recipes/qwen35-0.8b-1xb200/recipe.yaml"
 DSV41 = ROOT / "recipes/deepseek-v41-flash-262k-4xb200/recipe.yaml"
 LAYOUT = "dsv41-262k"
+CED = ROOT / "recipes/deepseek-v41-flash-1m-4xb200/recipe.yaml"
+CED_LAYOUT = "dsv41-1m-ced"
 CHART = ROOT / "helm/confidential-inference"
 
 
@@ -228,7 +230,7 @@ class RecipeTests(unittest.TestCase):
             "--served-model-name=Qwen/Qwen3.5-0.8B", "--revision=2fc06364715b967f1860aea9cf38778875588b17",
             "--tool-call-parser=qwen3_coder", "--reasoning-parser=qwen3", "--tp=1", "--moe-runner-backend=auto",
             "--warmups=confidential_cold_path", "--context-length=262144", "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
-            "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--enable-cache-report", "--host=0.0.0.0",
+            "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--host=0.0.0.0",
             "--port=30000"])
         env = {item["name"]: item.get("value") for item in container["env"]}
         self.assertEqual(env["FLASHINFER_DISABLE_JIT"], "1")
@@ -434,6 +436,64 @@ class PairRecipeTests(unittest.TestCase):
         RV.recipe_values(RV.load(DSV41), RV.release_image_keys(None))
 
 
+class CedPairRecipeTests(unittest.TestCase):
+    """The 4x B200 CED pair recipe: one replica is the plan dsv41-1m-ced, whose prefill
+    runs the encoder only (no speculative algorithm) and whose decode runs DSPARK."""
+
+    def layout(self) -> dict:
+        return CSR.read_layout(RECORD, CED_LAYOUT, FIXTURES)
+
+    def values(self, recipe: dict | None = None, layout: dict | None = None) -> dict:
+        loaded = RV.load(CED)
+        if recipe is not None:
+            loaded = {**recipe, "_modelManifest": loaded["_modelManifest"]}
+        return RV.values(loaded, release_images(), layout or self.layout())
+
+    def test_the_recipe_names_the_layout_and_the_model_of_the_262k_recipe(self):
+        recipe = yaml.safe_load(CED.read_text())
+        self.assertEqual(recipe["replica"], {"layout": "pair", "plan": CED_LAYOUT, "gpus": 4,
+                                             "gpuArchitectures": ["BLACKWELL"], "attestedGpuCount": 4})
+        self.assertEqual(recipe["model"]["contextLength"], 1048576)
+        b200 = yaml.safe_load(DSV41.read_text())
+        self.assertEqual({key: recipe["model"][key] for key in ("repository", "revision", "manifestSha256")},
+                         {key: b200["model"][key] for key in ("repository", "revision", "manifestSha256")})
+        self.assertEqual((CED.parent / "model-manifest.json").read_bytes(),
+                         (DSV41.parent / "model-manifest.json").read_bytes())
+
+    def test_the_pair_values_come_from_the_layout(self):
+        inference = self.values()["inference"]
+        self.assertEqual((inference["layout"], inference["gpusPerReplica"], inference["contextLength"]),
+                         ("pair", 4, 1048576))
+        pair = inference["pair"]
+        prefill, decode = pair["prefill"], pair["decode"]
+        # PP2 x TP1 encoder prefill on GPUs 0-1, TP2 decode on GPUs 2-3.
+        self.assertEqual((prefill["gpus"], prefill["port"], prefill["bootstrapPort"]), (2, 8041, 8999))
+        self.assertEqual((decode["gpus"], decode["port"], decode["maxRunningRequests"]), (2, 8042, 128))
+        self.assertNotIn("--speculative-algorithm", prefill["args"])
+        self.assertIn("--speculative-algorithm", decode["args"])
+        self.assertEqual(prefill["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+        self.assertIn("--max-concurrent-requests", pair["router"]["args"])
+
+    def test_only_a_ced_prefill_may_run_without_the_speculative_algorithm(self):
+        layout = copy.deepcopy(self.layout())
+        del layout["plan"]["workers"][0]["env"]["SGLANG_OPT_DSV41_CED_SPLIT"]
+        with self.assertRaisesRegex(RV.RecipeError, "worker prefill sets --speculative-algorithm None"):
+            self.values(layout=layout)
+        # The decode must still run the recipe's algorithm.
+        layout = copy.deepcopy(self.layout())
+        command = layout["plan"]["workers"][1]["command"]
+        index = command.index("--speculative-algorithm")
+        del command[index:index + 2]
+        with self.assertRaisesRegex(RV.RecipeError, "worker decode sets --speculative-algorithm None"):
+            self.values(layout=layout)
+
+    def test_a_plan_with_two_prefills_is_refused(self):
+        layout = copy.deepcopy(self.layout())
+        layout["plan"]["workers"].insert(0, copy.deepcopy(layout["plan"]["workers"][0]))
+        with self.assertRaisesRegex(RV.RecipeError, "is not one prefill/decode pair"):
+            self.values(layout=layout)
+
+
 class LayoutImageTests(unittest.TestCase):
     """confidential_sglang_release.image_layouts reads the layouts from the image layers, top first."""
 
@@ -499,10 +559,12 @@ class LayoutImageTests(unittest.TestCase):
             CSR.image_layouts("ghcr.io/x/engine:latest", run)
 
     def test_check_image_compares_the_committed_layouts_with_the_image(self):
-        committed = (FIXTURES / "layouts" / RECORD / f"{LAYOUT}.json").read_bytes()
-        CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {LAYOUT: committed})
+        committed = {path.stem: path.read_bytes() for path in (FIXTURES / "layouts" / RECORD).glob("*.json")}
+        CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: committed)
         with self.assertRaisesRegex(CSR.RecordError, "differ from the layouts of its engine image"):
-            CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {LAYOUT: committed + b" "})
+            CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {**committed, LAYOUT: committed[LAYOUT] + b" "})
+        with self.assertRaisesRegex(CSR.RecordError, "differ from the layouts of its engine image"):
+            CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {LAYOUT: committed[LAYOUT]})
 
 
 if __name__ == "__main__":

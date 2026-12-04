@@ -15,8 +15,10 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use tower_http::{
     cors::{AllowHeaders, Any, CorsLayer},
     limit::RequestBodyLimitLayer,
@@ -165,7 +167,6 @@ pub fn router(
     router_with_usage(config, keys, audit, metrics, http, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn router_with_usage(
     config: GatewayConfig,
     keys: Arc<dyn ApiKeyVerifier>,
@@ -174,7 +175,23 @@ pub fn router_with_usage(
     http: reqwest::Client,
     usage: Option<Arc<usage::Recorder>>,
 ) -> Router {
+    router_with_admin(config, keys, audit, metrics, http, usage, Router::new())
+}
+
+/// Build the gateway with admin routes that share the public request limits.
+/// The admin router must already enforce admin authentication.
+pub fn router_with_admin(
+    config: GatewayConfig,
+    keys: Arc<dyn ApiKeyVerifier>,
+    audit: Arc<dyn AuditSink>,
+    metrics: Arc<GatewayMetrics>,
+    http: reqwest::Client,
+    usage: Option<Arc<usage::Recorder>>,
+    admin: Router,
+) -> Router {
     let protection = Arc::new(ProtectionState::new(config.protection.clone()));
+    let limits =
+        middleware::from_fn_with_state(protection.clone(), protection::enforce_public_limits);
     let router_label = url::Url::parse(&config.upstream_base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
@@ -207,10 +224,7 @@ pub fn router_with_usage(
         // The handler enforces the configured limit with the API error body.
         // This layer only bounds the largest limit the settings accept.
         .layer(RequestBodyLimitLayer::new(MAXIMUM_BODY_BYTES_CEILING))
-        .layer(middleware::from_fn_with_state(
-            protection,
-            protection::enforce_public_limits,
-        ))
+        .layer(limits.clone())
         .layer(middleware::from_fn(messages_errors))
         .layer(middleware::from_fn(request_id))
         .layer(
@@ -230,6 +244,7 @@ pub fn router_with_usage(
                 ])),
         )
         .with_state(state)
+        .merge(admin.layer(limits))
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response<Body> {
@@ -349,15 +364,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         state.metrics.record_rejection("key_registry_not_ready");
         return client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
     }
-    let key_id = match authenticate(&state, request.headers()) {
-        Authentication::Active(key_id) => key_id,
+    let (key_id, salt) = match authenticate(&state, request.headers()) {
+        Authentication::Active(key_id, salt) => (key_id, salt),
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
     };
     if let Err(rejection) = state.keys.admit(&key_id) {
         return limit_rejected(&state, &key_id, rejection);
     }
-    let client_routing_key = request.headers().get(&routing_key::HEADER).cloned();
     let started = Instant::now();
     let router_request = state.metrics.router_request(&state.router_label);
     let declared = request
@@ -424,6 +438,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         return client_error(StatusCode::UNAUTHORIZED, "model_not_authorized");
     }
     let model = model.as_str();
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove("cache_salt");
+    }
     let prepared = match api.prepare(&mut payload) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -431,7 +448,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             return error.response();
         }
     };
-    let body_changed = prepared.body_changed;
     let exclude_reasoning = prepared.exclude_reasoning;
     // The worker would refuse these only after it tokenizes the whole
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
@@ -444,14 +460,11 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             .record_key_rejection("unsupported_parameter", &key_id);
         return inference_api::unsupported_parameter_response(name);
     }
-    let routing_key = state.routing_keys.as_ref().and_then(|keys| {
-        keys.derive(
-            &key_id,
-            api.upstream_route(),
-            client_routing_key.as_ref(),
-            &payload,
-        )
-    });
+    let routing_key = state
+        .routing_keys
+        .as_ref()
+        .and_then(|keys| keys.derive(&key_id, api.upstream_route(), &payload));
+    payload["cache_salt"] = Value::String(salt);
     let mut usage_request = match &state.usage {
         Some(recorder) => {
             let Some(guard) = recorder.reserve(&key_id, model) else {
@@ -466,25 +479,20 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     };
     let internal_stream_usage = api.stream_usage(&payload, usage_request.is_some());
     let hide_final_usage = api.hide_usage(&payload, internal_stream_usage);
-    let body = if internal_stream_usage || body_changed {
-        if internal_stream_usage {
-            if !payload.get("stream_options").is_some_and(Value::is_object) {
-                payload["stream_options"] = json!({});
-            }
-            payload["stream_options"]["include_usage"] = json!(true);
+    if internal_stream_usage {
+        if !payload.get("stream_options").is_some_and(Value::is_object) {
+            payload["stream_options"] = json!({});
         }
-        // Drop the read body before the new one exists: the parsed value
-        // holds the text.
-        let capacity = body.len().saturating_add(256);
-        drop(body);
-        let mut written = Vec::with_capacity(capacity);
-        match serde_json::to_writer(&mut written, &payload) {
-            Ok(()) => axum::body::Bytes::from(written),
-            Err(_) => return client_error(StatusCode::BAD_REQUEST, "invalid_json"),
-        }
-    } else {
-        body
-    };
+        payload["stream_options"]["include_usage"] = json!(true);
+    }
+    // Drop the read body before serialization. The parsed value holds the text.
+    let capacity = body.len().saturating_add(256);
+    drop(body);
+    let mut written = Vec::with_capacity(capacity);
+    if serde_json::to_writer(&mut written, &payload).is_err() {
+        return client_error(StatusCode::BAD_REQUEST, "invalid_json");
+    }
+    let body = axum::body::Bytes::from(written);
     // Only the body to send stays: the parsed value goes before the queue.
     drop(payload);
     // A shrink cannot fail. A body that grew in the rewrite keeps the parse
@@ -705,7 +713,7 @@ fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> 
 }
 
 enum Authentication {
-    Active(String),
+    Active(String, String),
     Revoked(String),
     Invalid,
 }
@@ -724,7 +732,12 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Authentication {
         return Authentication::Invalid;
     }
     if let Some(key_id) = state.keys.verify_bearer(bearer) {
-        Authentication::Active(key_id)
+        // A domain-specific MAC keyed by the bearer is stable across
+        // gateway replicas and changes when the credential changes.
+        let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
+            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+        mac.update(b"confidential.ai/gateway-cache-salt/v1");
+        Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
     } else if let Some(key_id) = state.keys.verify_revoked_bearer(bearer) {
         Authentication::Revoked(key_id)
     } else {
@@ -924,6 +937,49 @@ mod tests {
 
     fn authorization() -> (&'static str, &'static str) {
         ("authorization", "Bearer accepted")
+    }
+
+    #[tokio::test]
+    async fn admin_and_public_routes_share_request_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let admin_path = "/admin";
+        let admin = Router::new().route(admin_path, get(std::future::pending::<StatusCode>));
+        let app = router_with_admin(
+            GatewayConfig {
+                catalog_model_ids: vec!["deepseek".to_owned()],
+                inference_model_ids: vec!["deepseek".to_owned()],
+                upstream_base_url: "http://127.0.0.1:1".to_owned(),
+                maximum_body_bytes: 1_024,
+                upstream_timeout: Duration::from_secs(1),
+                protection: ProtectionConfig {
+                    global_request_concurrency: 1,
+                    ..ProtectionConfig::default()
+                },
+                unsupported_parameters: Vec::new(),
+            },
+            Arc::new(Keys),
+            Arc::new(Audit),
+            Arc::new(GatewayMetrics::new("test")),
+            reqwest::Client::new(),
+            None,
+            admin,
+        );
+        let mut waiting = Box::pin(
+            app.clone()
+                .oneshot(Request::get(admin_path).body(Body::empty())?),
+        );
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let response = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(waiting);
+        let response = app
+            .oneshot(Request::get("/health").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(())
     }
 
     #[tokio::test]
