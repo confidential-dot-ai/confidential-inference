@@ -92,6 +92,9 @@ PAIR_ROUTER_CHART_FLAGS = ("--pd-disaggregation", "--prefill", "--decode", "--ho
                            "--worker-startup-timeout-secs", "--service-discovery", "--log-dir", "--log-level")
 # Worker env names that sglang-pair sets (confidential-sglang pair_supervisor.py).
 PAIR_ENV = ("CUDA_VISIBLE_DEVICES", "SGLANG_HOST_IP")
+# The worker env of a CED-split plan (confidential-sglang launch.py --ced-split):
+# its prefill runs the encoder layers only and sets no --speculative-algorithm.
+CED_SPLIT_ENV = "SGLANG_OPT_DSV41_CED_SPLIT"
 # The chart's router runs this one routing policy (templates/sglang-router.yaml).
 ROUTING_POLICIES = ("cache_aware",)
 
@@ -300,6 +303,12 @@ def one(items: list[tuple[str, list[str]]], flag: str, where: str) -> str | None
     return found[0][0]
 
 
+def ced_encoder(worker: dict[str, Any]) -> bool:
+    """A CED-split worker of a confidential-sglang plan (launch.py --ced-split sets this env on both)."""
+    env = worker.get("env")
+    return isinstance(env, dict) and env.get(CED_SPLIT_ENV) == "1"
+
+
 def pair_worker(worker: Any, role: str, layout: dict[str, Any], recipe: dict[str, Any]) -> dict[str, Any]:
     """The chart values of one worker of a pair plan."""
     where = f"layout {layout['layout']} worker {role}"
@@ -326,6 +335,10 @@ def pair_worker(worker: Any, role: str, layout: dict[str, Any], recipe: dict[str
                                   ("--speculative-algorithm", spec["speculativeAlgorithm"] or None,
                                    "worker.speculativeAlgorithm")):
         found = one(items, flag, where)
+        if flag == "--speculative-algorithm" and role == "prefill" and found is None and ced_encoder(worker):
+            # A CED-split prefill builds only the encoder layers: no draft model,
+            # no speculative decoding. The decode runs the recipe's algorithm.
+            continue
         require(found == expected, f"{where} sets {flag} {found}; the recipe's {field} is {expected}")
     blocked = ("--log-requests", "--log-dir", "--enable-trace", "--crash-dump-folder", "--debug-tensor-dump-output-folder")
     for flag, _ in items:

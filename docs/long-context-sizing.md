@@ -177,6 +177,26 @@ cut off with no `[DONE]`; a streaming Messages response ends with an
 The gateway waits up to `gateway.shutdownGraceSeconds` (900) for requests in
 flight when it stops. A rollout ends a longer request.
 
+### Prefill admission (deepseek-v41-flash-1m-4xb200)
+
+The plan dsv41-1m-ced refuses a long prompt at the prefill instead of letting
+it queue. On arrival, prefill estimates when the request's first token would
+come: the uncached tokens of the requests ahead of it plus its own, over the
+measured prefill rate scaled by `SGLANG_PREFILL_ADMIT_RATE_SCALE` (0.5). The
+deadline is `SGLANG_PREFILL_ADMIT_CURVE_SLACK` (2) times
+`SGLANG_PREFILL_ADMIT_TTFT_CURVE` at the prompt's size (uncached first-token
+times measured on OpenRouter for this model, from 0.51 s at 1K tokens to
+30.38 s at 1M), held between 2 s and `SGLANG_PREFILL_ADMIT_DEADLINE_S` (30 s).
+A request alone at the prefill (nothing queued or chunking) is always taken.
+A request past its deadline is refused at once. The release pins these values
+in the plan (release/inputs/confidential-sglang/layouts/).
+
+A refused request gets status 429, `Retry-After: 5`, error code
+`prefill_busy` (measured at the pair's router, 2026-12-03). A taken request
+that still waits `SGLANG_REQ_WAITING_TIMEOUT` (60 s) without starting is
+dropped. For long prompts on this plan these two limits act long before
+`firstTokenTimeoutSeconds` (1800), and clients should retry a 429.
+
 ## 7. Example
 
 Two workers (`W = 2`), each with KV cache for 12 requests of 1M tokens

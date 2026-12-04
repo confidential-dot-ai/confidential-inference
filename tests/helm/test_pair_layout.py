@@ -653,5 +653,32 @@ class PairLayoutTests(unittest.TestCase):
         self.assertIn("--selector=app.kubernetes.io/component=inference-worker", router["args"])
 
 
+class CedPairLayoutTests(unittest.TestCase):
+    """The recipe deepseek-v41-flash-1m-4xb200 on the chart: the plan dsv41-1m-ced of the
+    test record (its prefill is a CED encoder with no speculative algorithm), on the C8s model volume."""
+
+    def test_the_ced_pair_renders_one_encoder_prefill_and_one_dspark_decode(self):
+        csr = sys.modules["confidential_sglang_release"]
+        fixtures = ROOT / "tests/release-v1/fixtures/confidential-sglang"
+        layout = csr.read_layout("images-0123456789ab", "dsv41-1m-ced", fixtures)
+        recipe = RV.load(ROOT / "recipes/deepseek-v41-flash-1m-4xb200/recipe.yaml")
+        values = RV.values(recipe, RV.release_image_keys(None), layout)
+        found = documents(render(*VOLUME, values=values))
+        workers = {worker["role"]: worker for worker in pair_config(found)["workers"]}
+        prefill, decode = workers["prefill"]["command"], workers["decode"]["command"]
+        self.assertEqual((workers["prefill"]["gpus"], workers["decode"]["gpus"]), (2, 2))
+        self.assertEqual(prefill[prefill.index("--pp-size") + 1], "2")
+        self.assertNotIn("--speculative-algorithm", prefill)
+        self.assertEqual(decode[decode.index("--speculative-algorithm") + 1], "DSPARK")
+        for command in (prefill, decode):
+            self.assertEqual(command[command.index("--context-length") + 1], "1048576")
+            self.assertIn("--model-path=/mnt/c8s-data/models/persistent", command)
+        self.assertEqual(workers["prefill"]["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+        container = named(found, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["resources"]["limits"]["nvidia.com/gpu"], 4)
+        admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
+        self.assertEqual(admission["refusals"](found), [])
+
+
 if __name__ == "__main__":
     unittest.main()
