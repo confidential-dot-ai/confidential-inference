@@ -24,7 +24,7 @@ use confidential_gateway::{
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
-/// The limit `docs/request-body-limit.md` recommends for a 1M-token context.
+/// The recommended request body limit for a 1M-token context (32 MiB).
 const ONE_MILLION_TOKEN_LIMIT: usize = 32 * 1024 * 1024;
 const CHAT_PREFIX: &[u8] = br#"{"model":"deepseek","messages":[{"role":"user","content":""#;
 const CHAT_SUFFIX: &[u8] = br#""}]}"#;

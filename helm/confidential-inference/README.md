@@ -235,10 +235,13 @@ a worker serve other bytes.
 
 ## Worker image
 
-Every worker runs the one engine image, `images.sglangConfidential`
-(`images/sglang-confidential`, plain upstream SGLang). The image holds no
-model. The values choose the model, its parsers and its source. A model is a
-recipe in values only, for example:
+Production recipes run the engine and router images built by
+`confidential-dot-ai/confidential-sglang` (`images.confidentialSglangEngine`
+and `images.confidentialSglangRouter`, pinned via `release/spec.yaml`). The
+legacy `images.sglangConfidential` (`images/sglang-confidential`) image remains
+for legacy recipes and the GPU-free simulator used in tests. Neither engine
+image holds a model: the recipe and values choose the model, its parsers, and
+its verified source. Examples:
 
 - `tests/fixtures/deployments/production-values.yaml`: DeepSeek-V4.1 on a C8s
   model volume.
@@ -474,20 +477,18 @@ once. The chart default is 48 with no queue.
 
 ## Long requests
 
-For 1M-token requests, size the gateway, the router and the workers from the
-GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.md):
+For 1M-token requests, size the gateway, the router, and the workers from the
+deployment's GPU capacity:
 
 - `gateway.protection.bodyMemoryBytes` bounds the memory of all request
-  bodies together (`docs/request-body-limit.md`).
+  bodies together.
 - `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
   from the router's response headers to the first chunk of a stream: the
   worker's queue and the prefill. A non-streaming response is bounded by
   `upstreamTimeoutSeconds` and the C8s front door's 1 h, not by this value.
-  The default was 3600. A
-  deployment that queues long prompts (context near 1M tokens, or many more
-  requests than run at once) must set it from section 6 of
-  `docs/long-context-sizing.md` before it upgrades, or its streams end after
-  30 minutes without a first chunk.
+  The default was 3600. A deployment that queues long prompts (context near 1M
+  tokens, or many more requests than run at once) must raise it before
+  upgrading, or its streams end after 30 minutes without a first chunk.
   `upstreamTimeoutSeconds` (default 14400) is the whole request.
 - `router.requestTimeoutSeconds` (default 14460) must be at least
   `upstreamTimeoutSeconds`.

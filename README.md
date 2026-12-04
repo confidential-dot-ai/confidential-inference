@@ -4,8 +4,9 @@ This repository contains the public confidential-inference product. It is the
 source for the OCI workloads, Kubernetes chart, C8s policy tools, and release
 inputs. Current releases pin a C8s TDX node image and a C8s Trust Authority guest image.
 
-Before you contribute or create a release, read the
-[developer workflow](docs/runbooks/developer-workflow.md).
+Before you contribute or create a release, read [CONTRIBUTING.md](CONTRIBUTING.md)
+and [release/README.md](release/README.md). For customer security and verification
+documentation, start at [docs/README.md](docs/README.md).
 
 Live environment configuration does not belong here. Operators keep machine
 names, addresses, domains, resource sizes, secret paths, and deployment
@@ -25,15 +26,15 @@ receipts in a separate private deployment repository.
 ## Components
 
 - `services/gateway`: API-key checks, request limits, and routing.
-- `images/sglang-confidential`: the one SGLang engine image (plain upstream
-  SGLang). It holds no model: each worker gets its model from a model server
-  or a C8s model volume, and the chart values choose the model (DeepSeek-V4.1
-  in production, Qwen3.5-0.8B in a staging recipe). It can also run a GPU-free
-  simulator for tests.
-- `images/sglang-router`: the separate router image and build inputs.
+- `confidential-dot-ai/confidential-sglang` (pinned via `release/spec.yaml`):
+  the production SGLang engine and router images. Each worker holds no model
+  and loads its verified model from a C8s model volume or model server
+  according to its recipe in `recipes/`.
+- `images/sglang-confidential` and `images/sglang-router`: legacy engine/router
+  image recipes and the GPU-free simulator used for tests.
 - `services/maintenance-gateway`: the fallback API.
 - `helm/confidential-inference`: the generic Kubernetes application chart.
-- `api`: public API and release schemas.
+- `api`: public API, port, metrics, and release schemas.
 
 ## Build and publish
 
@@ -41,8 +42,7 @@ Use the approved `Release images` workflow on public `main`. It selects
 images changed since a reviewed prior release or commit. Publication requires
 clean rebuild comparisons and recorded evidence. The signed release binds
 each Linux AMD64 platform digest and the selected publication record.
-See [release publication](release/README.md) and
-[the developer workflow](docs/runbooks/developer-workflow.md).
+See [release publication](release/README.md).
 
 Local builds are for development tests. Do not use them for production or
 for a deployment that the `candidate` or `production` alias will point to.
@@ -77,12 +77,11 @@ forwards sensitive data. Online Intel collateral checks are a separate,
 explicit client setting. Direct HTTPS with periodic checks is also possible,
 but does not enforce those pins on each inference connection.
 
-Production uses an operator-managed policy. Current production and its client
-configuration stay unchanged. A client of a Confidential Cloud deployment
-verifies it with the signed framework release, the exact reviewed allowlist,
-and an approved route digest. It does not require trust in an operator key.
-Release manifests do not pin a deployment's mesh CA. Clients can add that pin.
-Do not use historical static-mode instructions for a new release.
+Production uses an operator-managed policy. A client of a Confidential Cloud
+deployment verifies it with the signed framework release, the exact reviewed
+allowlist, and an approved route digest. Release manifests do not pin a
+deployment's mesh CA; clients can add that pin. Do not use historical
+static-mode instructions for a new release.
 
 See [the threat model](docs/threat-model.md) for enforcement, update authority,
 and verification limits.

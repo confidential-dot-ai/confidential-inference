@@ -149,5 +149,5 @@ Without `ENGINE_IMAGE` the image tests are skipped. The `Engine image
 contract` workflow runs the test on demand for a given image, and on a pull
 request that changes the test, `release/spec.yaml` or the
 confidential-sglang record inputs, for the engine of the record that the
-spec pins (docs/confidential-sglang-images.md). The placeholder record
+spec pins (see `release/README.md`). The placeholder record
 `images-000000000000` skips the image tests.

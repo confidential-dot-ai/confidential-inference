@@ -19,9 +19,6 @@
 //! 3. After the gateway drops the parsed value: the size of the body it sends.
 //!    For a non-streaming request the router sends its headers only at the
 //!    end, so this part stays for the whole request.
-//!
-//! `docs/request-body-limit.md` has the measured memory of each body shape
-//! against `parse_cost`, and the sizing rules.
 
 use std::{sync::Arc, time::Duration};
 

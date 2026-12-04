@@ -151,15 +151,14 @@ gateway:
     # The largest request body, in bytes (at most 67108864, 64 MiB). For a
     # 1M-token context, use 33554432 (32 MiB), bodyTimeoutSeconds 60, and
     # a larger bodyMemoryBytes and gateway memory. The C8s front door has its
-    # own limit, which the worker launch file sets. See
-    # docs/request-body-limit.md.
+    # own limit, which the worker launch file sets.
     maximumBodyBytes: 2097152
     # The memory budget of all request bodies in progress together, in
     # bytes. A request reserves 4 x its body before the read, and 1 x after
     # the parse until the router answers; above the budget it waits up to
     # queueTimeoutSeconds, then gets 429 body_memory_capacity. At least
     # 5 x maximumBodyBytes. Set gateway.resources.memory to 256Mi plus this
-    # value or more. See docs/long-context-sizing.md.
+    # value or more.
     bodyMemoryBytes: 268435456
     headerTimeoutSeconds: 5
     bodyTimeoutSeconds: 10
@@ -174,8 +173,7 @@ gateway:
     # a non-streaming response's headers with its whole body, so this value
     # does not bound it. The C8s front door (v0.124.3) ends a request with no
     # data for 3600 seconds. 30 minutes suits a deployment with little worker
-    # queueing; a long-context one sets this from docs/long-context-sizing.md,
-    # section 6.
+    # queueing; a long-context deployment raises this based on prefill/queue time.
     firstTokenTimeoutSeconds: 1800
     # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
@@ -335,7 +333,7 @@ inference:
   # The model worker's --max-running-requests: the requests one worker
   # decodes at the same time. 0 renders no flag: SGLang sizes it from the
   # KV cache. Size gateway.protection.inferenceConcurrency from replicas x
-  # this value (docs/long-context-sizing.md).
+  # this value.
   maxRunningRequests: 0
   simulator:
     # Mount and verify the release model before the CPU simulator starts.
@@ -484,7 +482,7 @@ router:
   queueSize: 100
   queueTimeoutSeconds: 60
   # The router parses each request body: size its memory like the gateway's
-  # bodyMemoryBytes (docs/long-context-sizing.md).
+  # bodyMemoryBytes.
   resources:
     cpu: "1"
     memory: 1Gi

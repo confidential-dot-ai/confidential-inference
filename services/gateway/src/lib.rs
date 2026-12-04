@@ -154,7 +154,7 @@ struct AppState {
 /// realistic worst case, and the recommended limit for a 1M-token context is
 /// 32 MiB. The ceiling leaves room for image input. A request can use about
 /// four times its body size in gateway memory, so size the memory before you
-/// raise the limit. See `docs/request-body-limit.md`.
+/// raise the limit.
 pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 
 pub fn router(

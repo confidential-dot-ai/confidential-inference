@@ -349,7 +349,7 @@ class PairLayoutTests(unittest.TestCase):
         # The second gate keeps labels only; it never removes a series.
         statements = config["processors"]["transform/metrics"]["metric_statements"]
         self.assertTrue(all(item.startswith("keep_keys(datapoint.attributes, ") for item in statements), statements)
-        contract = yaml.safe_load((ROOT / "docs/observability-metrics.yaml").read_text())
+        contract = yaml.safe_load((ROOT / "api/observability-metrics.yaml").read_text())
         sources = {rule["source"] for rule in contract["recordingRules"]}
         self.assertTrue({"ci_router_memory_peak_bytes", "ci_router_memory_current_bytes"} <= sources)
 
