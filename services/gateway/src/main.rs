@@ -28,10 +28,6 @@ use confidential_gateway::{
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
-// The gateway must never dial the router Service directly. The c8s
-// workload-proxy client owns this loopback port and provides the authenticated
-// hop to the named router workload.
-const INFERENCE_UPSTREAM_URL: &str = "http://127.0.0.1:30001";
 // Inside the termination grace the chart leaves after the HTTP drain.
 const USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest total time of one upstream request, its stream included: 24 h.
@@ -79,15 +75,9 @@ struct Args {
     #[arg(
         long,
         env = "GATEWAY_INFERENCE_URL",
-        default_value = "http://127.0.0.1:30001"
+        default_value = "http://sglang-router:30000"
     )]
     inference_url: String,
-    // Named-workload-proxy-off deployments (main-line c8s ships no
-    // workload-proxy binary) point the gateway straight at the in-cluster
-    // router service instead of the loopback proxy hop. Fail-closed default:
-    // only the exact loopback proxy URL is accepted without this flag.
-    #[arg(long, env = "GATEWAY_ALLOW_DIRECT_INFERENCE_URL")]
-    allow_direct_inference_url: bool,
     #[arg(long, env = "GATEWAY_MODEL", default_value = "")]
     model: String,
     #[arg(long, env = "GATEWAY_INSTANCE_ID")]
@@ -454,7 +444,7 @@ fn with_instance_header(app: axum::Router, identity: Option<&str>) -> Result<axu
     )))
 }
 
-fn validate_router_namespace(namespace: Option<&str>, inference_url: &str) -> Result<()> {
+fn validate_router_namespace(namespace: Option<&str>) -> Result<()> {
     if namespace.is_some_and(|name| {
         name.is_empty()
             || name.len() > 63
@@ -466,22 +456,29 @@ fn validate_router_namespace(namespace: Option<&str>, inference_url: &str) -> Re
     }) {
         bail!("GATEWAY_ROUTER_NAMESPACE must be a namespace name");
     }
-    if namespace.is_some() {
-        let origin = url::Url::parse(inference_url).context("parse the fixed router origin")?;
-        if !origin.username().is_empty()
-            || origin.password().is_some()
-            || origin.query().is_some()
-            || origin.fragment().is_some()
-            || origin.path() != "/"
-        {
-            bail!("the fixed router origin must have no credentials, query, fragment, or path");
-        }
-    }
     Ok(())
 }
 
+fn validate_inference_url(inference_url: &str) -> Result<url::Url> {
+    let origin = url::Url::parse(inference_url).context("parse GATEWAY_INFERENCE_URL")?;
+    if !matches!(origin.scheme(), "http" | "https") || origin.host_str().is_none() {
+        bail!("GATEWAY_INFERENCE_URL must be an http(s) URL with a host");
+    }
+    if !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || origin.path() != "/"
+    {
+        bail!(
+            "GATEWAY_INFERENCE_URL must be an origin with no credentials, query, fragment, or path"
+        );
+    }
+    Ok(origin)
+}
+
 fn validate_args(args: &Args) -> Result<()> {
-    validate_router_namespace(args.router_namespace.as_deref(), &args.inference_url)?;
+    validate_router_namespace(args.router_namespace.as_deref())?;
     if args.environment.is_empty()
         || args.environment.len() > 63
         || !args
@@ -496,17 +493,7 @@ fn validate_args(args: &Args) -> Result<()> {
     if args.listen.port() != 9443 || args.metrics_listen.port() != 9090 {
         bail!("the gateway listeners do not match the Kubernetes port contract");
     }
-    if !args.allow_direct_inference_url && args.inference_url != INFERENCE_UPSTREAM_URL {
-        bail!(
-            "GATEWAY_INFERENCE_URL must be the exact loopback proxy URL {INFERENCE_UPSTREAM_URL}              (or set GATEWAY_ALLOW_DIRECT_INFERENCE_URL for a proxy-less deployment)"
-        );
-    }
-    if args.allow_direct_inference_url
-        && !args.inference_url.starts_with("http://")
-        && !args.inference_url.starts_with("https://")
-    {
-        bail!("GATEWAY_INFERENCE_URL must be an http(s) URL");
-    }
+    validate_inference_url(&args.inference_url)?;
     if !(1024..=confidential_gateway::MAXIMUM_BODY_BYTES_CEILING).contains(&args.maximum_body_bytes)
     {
         bail!("GATEWAY_MAXIMUM_BODY_BYTES is outside the safe range");
@@ -551,14 +538,13 @@ fn validate_args(args: &Args) -> Result<()> {
 fn apply_settings(args: &mut Args, settings: &GatewaySettings) -> Result<()> {
     settings.validate().map_err(anyhow::Error::msg)?;
     if let Some(service) = &settings.router_service {
-        let (Some(namespace), true) = (&args.router_namespace, args.allow_direct_inference_url)
-        else {
-            bail!("a router Service needs the fixed namespace and direct-router mode");
+        let Some(namespace) = &args.router_namespace else {
+            bail!("a router Service needs GATEWAY_ROUTER_NAMESPACE");
         };
-        validate_router_namespace(Some(namespace), &args.inference_url)?;
+        validate_router_namespace(Some(namespace))?;
         // The namespace and port are startup trust inputs. The settings can
         // select only a router Service in this namespace.
-        let origin = url::Url::parse(&args.inference_url)?;
+        let origin = validate_inference_url(&args.inference_url)?;
         let port = origin
             .port_or_known_default()
             .context("the fixed router origin has no port")?;
@@ -687,7 +673,6 @@ mod tests {
     fn settings_replace_the_matching_arguments() -> Result<()> {
         let mut value = args();
         value.inference_url = "http://sglang-router:30000".into();
-        value.allow_direct_inference_url = true;
         value.router_namespace = Some("confidential-inference".into());
         apply_settings(&mut value, &settings(Some("router-headless")))?;
         assert_eq!(
@@ -709,8 +694,6 @@ mod tests {
     #[test]
     fn settings_need_a_fixed_router_namespace() {
         let mut value = args();
-        assert!(apply_settings(&mut value, &settings(Some("router-headless"))).is_err());
-        value.allow_direct_inference_url = true;
         value.inference_url = "http://sglang-router:30000".into();
         assert!(apply_settings(&mut value, &settings(Some("router-headless"))).is_err());
         value.router_namespace = Some("confidential-inference".into());
@@ -777,8 +760,7 @@ mod tests {
             runtime_config: None,
             listen: "0.0.0.0:9443".parse().unwrap_or_else(|_| unreachable!()),
             metrics_listen: "0.0.0.0:9090".parse().unwrap_or_else(|_| unreachable!()),
-            inference_url: INFERENCE_UPSTREAM_URL.to_owned(),
-            allow_direct_inference_url: false,
+            inference_url: "http://sglang-router:30000".to_owned(),
             model: "deepseek-ai/DeepSeek-V4-Flash-0731".to_owned(),
             gateway_instance_id: None,
             environment: "production".to_owned(),
@@ -815,16 +797,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_pinned_internal_upstream_is_accepted() {
+    fn inference_url_must_be_a_valid_http_or_https_origin() {
         let mut value = args();
-        for invalid in [
-            "http://attacker.example:30000",
-            "http://sglang-router-alt:30000",
+        for valid in [
+            "http://sglang-router:30000",
+            "https://sglang-router.confidential-inference.svc.cluster.local:30000",
             "http://127.0.0.1:30000",
-            "http://sglang-router:30001",
+        ] {
+            value.inference_url = valid.to_owned();
+            assert!(validate_args(&value).is_ok(), "rejected {valid}");
+        }
+        for invalid in [
+            "",
+            "sglang-router:30000",
+            "ftp://sglang-router:30000",
+            "file:///etc/passwd",
             "http://sglang-router:30000/v1",
             "http://user:credential@sglang-router:30000",
-            "https://sglang-router:30000",
+            "http://user@sglang-router:30000",
+            "http://sglang-router:30000?key=value",
+            "http://sglang-router:30000#fragment",
         ] {
             value.inference_url = invalid.to_owned();
             assert!(validate_args(&value).is_err(), "accepted {invalid}");
@@ -837,17 +829,6 @@ mod tests {
         value.environment = "staging".to_owned();
         value.model = "staging-simulator".to_owned();
         assert!(validate_args(&value).is_ok());
-    }
-
-    #[test]
-    fn non_proxy_inference_url_requires_the_explicit_escape() {
-        let mut value = args();
-        value.inference_url = "http://sglang-router:30000".to_owned();
-        assert!(validate_args(&value).is_err());
-        value.allow_direct_inference_url = true;
-        assert!(validate_args(&value).is_ok());
-        value.inference_url = "sglang-router:30000".to_owned();
-        assert!(validate_args(&value).is_err());
     }
 
     #[test]

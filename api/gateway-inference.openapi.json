@@ -15,7 +15,7 @@
   "x-deployment-contract": {
     "tlsTermination": "c8s-tls-lb",
     "tlsRequirement": "c8s tls-lb terminates public TLS inside the TEE and sends plain HTTP to the gateway process over the cluster network (services/gateway/src/main.rs, GATEWAY_LISTEN 0.0.0.0:9443).",
-    "inferenceUpstream": "The gateway proxies /v1/chat/completions and /v1/completions to the c8s workload-proxy loopback at http://127.0.0.1:30001, which forwards to the sglang-router workload (services/gateway/src/main.rs, INFERENCE_UPSTREAM_URL).",
+    "inferenceUpstream": "The gateway proxies inference requests to the configured sglang-router Service URL over the c8s mesh (services/gateway/src/main.rs, GATEWAY_INFERENCE_URL).",
     "authenticationHeader": "Authorization: Bearer <api-key>",
     "requestIdHeader": "X-Request-ID",
     "routingKeyHeader": "X-SMG-Routing-Key"

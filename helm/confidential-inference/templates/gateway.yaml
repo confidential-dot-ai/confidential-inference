@@ -108,8 +108,6 @@ spec:
               value: 0.0.0.0:{{ .Values.gateway.containerPorts.metrics }}
             - name: GATEWAY_INFERENCE_URL
               value: http://sglang-router:{{ .Values.router.port }}
-            - name: GATEWAY_ALLOW_DIRECT_INFERENCE_URL
-              value: "true"
             - name: GATEWAY_MAXIMUM_HEADERS
               value: {{ printf "%.0f" (float64 .Values.gateway.protection.maximumHeaders) | quote }}
             - name: GATEWAY_MAXIMUM_HEADER_BYTES
