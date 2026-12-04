@@ -783,6 +783,7 @@ def main() -> None:
     assert gateway_environment['GATEWAY_ADMIN_CONFIG_FILE'] == '/run/c8s/secrets/product-usage'
     assert not any(name.startswith('GATEWAY_STATE_') for name in gateway_environment)
     assert gateway_environment['GATEWAY_INFERENCE_URL'] == 'http://sglang-router:30000'
+    assert 'GATEWAY_ALLOW_DIRECT_INFERENCE_URL' not in gateway_environment
     # The router Deployment and Service keep their names across releases, so
     # an upgrade rolls the router behind the same address. Its c8s workload is
     # per release: the old and the new pod each match their own allowlist entry.
