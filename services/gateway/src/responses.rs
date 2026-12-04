@@ -505,11 +505,10 @@ fn status_from_finish_reason(reason: Option<&str>) -> (&'static str, Value) {
 fn responses_usage(observation: Observation) -> Value {
     let input = observation.input.unwrap_or(0);
     let output = observation.output.unwrap_or(0);
-    let cached = observation.cached.unwrap_or(0).min(input);
     let reasoning = observation.reasoning.unwrap_or(0).min(output);
     json!({
         "input_tokens": input,
-        "input_tokens_details": {"cached_tokens": cached},
+        "input_tokens_details": {},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": input.saturating_add(output)

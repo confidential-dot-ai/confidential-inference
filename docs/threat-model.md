@@ -18,6 +18,9 @@ routing key, an HMAC under a secret drawn at gateway start, so the router can
 tell which requests belong to one conversation but cannot recover the API key,
 the caller's own key value, or prompt text from it.
 
+The gateway sets a per-API-key cache salt on inference requests. The router
+applies the salt to text completions. Client responses omit cache-hit counts.
+
 Trust the CPU and GPU hardware security mechanisms, their vendor attestation
 chains, the accepted measured node image, and the software and policies that
 you review. From C8s v0.99.29, the Trust Authority runs as its own confidential VM outside

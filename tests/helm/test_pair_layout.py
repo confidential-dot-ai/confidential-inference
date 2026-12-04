@@ -235,10 +235,10 @@ class PairLayoutTests(unittest.TestCase):
 
     def test_no_control_plane_address_is_in_the_chart_or_the_recipe(self):
         """The router's API server address is a deploy-time value: the render uses the one it is given."""
-        kubeconfig = yaml.safe_load(named(documents(render(
-            "--set", "router.discovery.apiServer.address=192.0.2.77")), "ConfigMap",
-            "sglang-router-kubeconfig")["data"]["kubeconfig"])
-        self.assertEqual(kubeconfig["clusters"][0]["cluster"]["server"], "https://192.0.2.77:6443")
+        router = named(documents(render("--set", "router.discovery.apiServer.address=192.0.2.77")),
+                       "Deployment", "sglang-router")["spec"]["template"]["spec"]
+        self.assertEqual(router["hostAliases"], [{"ip": "192.0.2.77", "hostnames": ["kubernetes-api"]}])
+        self.assertIn("https://kubernetes-api:6443", router["containers"][0]["args"])
         default = yaml.safe_load((CHART / "values.yaml").read_text())["router"]["discovery"]["apiServer"]["address"]
         self.assertTrue(default.startswith("192.0.2."), "the chart default must be a documentation address")
         # No IPv4 address in the pair template or the recipe.

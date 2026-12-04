@@ -7,6 +7,7 @@ import re
 import runpy
 import subprocess
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 import json
@@ -808,16 +809,14 @@ def main() -> None:
                           and item['metadata']['name'] == 'sglang-router')
     router_container = next(item for item in runtime_router['spec']['template']['spec']['containers']
                             if item['name'] == 'sglang-router')
-    assert [item['name'] for item in router_container['env']] == ['CI_ROUTER_MODEL_ROUTES', 'KUBECONFIG']
+    assert [item['name'] for item in router_container['env']] == ['CI_ROUTER_MODEL_ROUTES']
     routes = json.loads(router_container['env'][0]['value'])
     assert routes == {'schemaVersion': 1, 'routes': {'public-a': ['backend-a'], 'public-b': ['backend-b']}}
     assert settings['catalogModelIds'] == settings['inferenceModelIds'] == sorted(routes['routes'])
     assert settings['routerService'] == 'router-headless'
     router_slot = next(item for item in runtime_documents if item['kind'] == 'Service' and item['metadata']['name'] == settings['routerService'])
     assert router_slot['spec']['clusterIP'] == 'None'
-    # The router's one ConfigMap is its Kubernetes client configuration.
-    assert [item['metadata']['name'] for item in runtime_documents if item['kind'] == 'ConfigMap'] == [
-        'sglang-router-kubeconfig']
+    assert not any(item['kind'] == 'ConfigMap' for item in runtime_documents)
     assert [mount['mountPath'] for mount in router_container['volumeMounts']] == ['/mnt/c8s-data/kubernetes']
     for removed in ('GATEWAY_MODEL', 'GATEWAY_INFERENCE_CONCURRENCY',
                     'GATEWAY_MAXIMUM_BODY_BYTES', 'GATEWAY_UPSTREAM_TIMEOUT_SECONDS'):
@@ -1069,10 +1068,9 @@ def main() -> None:
     router_slot = next(item for item in staging_documents if item["kind"] == "Service" and item["metadata"]["name"] == settings["routerService"])
     assert router_slot["spec"]["clusterIP"] == "None"
     assert routes["routes"] == {model: [model]}
-    # The ConfigMaps are the router's Kubernetes client configuration and the
-    # byte manifest of the staging model download.
-    assert sorted(item["metadata"]["name"] for item in staging_documents if item["kind"] == "ConfigMap") == [
-        "model-manifest", "sglang-router-kubeconfig"]
+    # The byte manifest of the staging model download is the only ConfigMap.
+    assert [item["metadata"]["name"] for item in staging_documents if item["kind"] == "ConfigMap"] == [
+        "model-manifest"]
     assert not any(container["name"] == "ta-attest" for document in staging_documents
                    if document["kind"] in {"Deployment", "StatefulSet"}
                    for container in document["spec"]["template"]["spec"]["containers"])
@@ -1246,7 +1244,14 @@ def check_router_discovery(documents: list[dict]) -> None:
     router = one("Deployment", "sglang-router")
     pod = router["spec"]["template"]["spec"]
     container = pod["containers"][0]
-    args = container["args"]
+    flags = container["args"]
+    assert container["command"] == ["python3"]
+    assert flags[:2] == ["-I", "-c"]
+    setup, server, server_name, configured_namespace, credentials, *args = flags[2:]
+    assert setup == (CHART / "files/router-kubeconfig.py").read_text()
+    assert server == "https://kubernetes-api:6443"
+    assert server_name == "kubernetes.default.svc"
+    assert credentials == "/mnt/c8s-data/kubernetes"
     assert not any(arg.startswith("--worker-urls") or "inference-worker-0" in arg for arg in args), args
     namespace = next(arg for arg in args if arg.startswith("--service-discovery-namespace=")).partition("=")[2]
     assert args[:5] == ["--service-discovery", f"--service-discovery-namespace={namespace}",
@@ -1254,19 +1259,44 @@ def check_router_discovery(documents: list[dict]) -> None:
                         "--selector=confidential.ai/traffic-eligible=true"], args
     assert pod["hostAliases"] == [{"ip": "192.0.2.30", "hostnames": ["kubernetes-api"]}]
     assert pod["serviceAccountName"] == "sglang-router"
-    env = {item["name"]: item["value"] for item in container["env"]}
-    assert env["KUBECONFIG"] == "/mnt/c8s-data/kubernetes/kubeconfig"
+    assert namespace == configured_namespace
+    assert "KUBECONFIG" not in {item["name"] for item in container["env"]}
     assert container["volumeMounts"] == [{"name": "kubernetes", "mountPath": "/mnt/c8s-data/kubernetes", "readOnly": True}]
     (volume,) = pod["volumes"]
     sources = volume["projected"]["sources"]
     assert sources[0] == {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}}
-    assert [source["configMap"]["name"] for source in sources[1:]] == ["kube-root-ca.crt", "sglang-router-kubeconfig"]
-    config = yaml.safe_load(one("ConfigMap", "sglang-router-kubeconfig")["data"]["kubeconfig"])
-    cluster = config["clusters"][0]["cluster"]
-    assert cluster == {"server": "https://192.0.2.30:6443", "certificate-authority": "/mnt/c8s-data/kubernetes/ca.crt",
-                       "tls-server-name": "kubernetes.default.svc"}
-    assert config["users"][0]["user"] == {"tokenFile": "/mnt/c8s-data/kubernetes/token"}
-    assert config["contexts"][0]["context"]["namespace"] == namespace
+    assert sources[1:] == [{"configMap": {"name": "kube-root-ca.crt", "items": [
+        {"key": "ca.crt", "path": "ca.crt"}]}}]
+    assert not any(item["kind"] == "ConfigMap" and item["metadata"]["name"] == "sglang-router-kubeconfig"
+                   for item in documents)
+
+    script = {"__name__": "router_setup"}
+    exec(setup, script)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "kubeconfig"
+        with patch("sys.argv", ["-c", *flags[3:]]), patch("os.execv") as launch, \
+                patch("tempfile.mkdtemp", return_value=directory), patch.dict("os.environ", {"KUBECONFIG": "/ignored"}):
+            script["main"]()
+            assert script["os"].environ["KUBECONFIG"] == str(path)
+        launch.assert_called_once_with(script["sys"].executable,
+                                       [script["sys"].executable, "/usr/local/bin/ci-sglang-router", *args])
+        config = json.loads(path.read_text())
+        assert config["clusters"][0]["cluster"] == {
+            "server": server, "certificate-authority": f"{credentials}/ca.crt", "tls-server-name": server_name}
+        assert config["users"][0]["user"] == {"tokenFile": f"{credentials}/token"}
+        assert config["contexts"][0]["context"]["namespace"] == namespace
+        assert config["current-context"] == "discovery"
+        for forbidden in ("exec", "auth-provider"):
+            config["users"][0]["user"][forbidden] = {}
+            rejected_path = Path(directory) / forbidden
+            try:
+                script["write_kubeconfig"](config, rejected_path)
+            except ValueError as error:
+                assert "refuses exec and auth-provider" in str(error)
+            else:
+                raise AssertionError(f"accepted {forbidden} in the router kubeconfig")
+            assert not rejected_path.exists()
+            del config["users"][0]["user"][forbidden]
     # The service account mounts no token of its own; the Role reads pods only.
     account = one("ServiceAccount", "sglang-router")
     assert account["automountServiceAccountToken"] is False
@@ -1316,6 +1346,7 @@ def check_router_exit_ranges() -> None:
         rendered, _ = router(*ranges, "--set", f"router.discovery.apiServer.address={address}")
         assert rendered["spec"]["template"]["spec"]["hostAliases"] == [{"ip": address, "hostnames": ["kubernetes-api"]}]
         assert rendered["metadata"]["annotations"] == {annotation: "10.48.64.0/18,10.50.0.0/16"}
+        assert rendered["spec"]["template"]["spec"]["containers"] == default["spec"]["template"]["spec"]["containers"]
     # An address outside every range: C8s would drop the connection.
     for address in ("10.48.128.1", "10.48.63.255", "10.51.0.1"):
         error = render_values({"router": {"discovery": {"apiServer": {
