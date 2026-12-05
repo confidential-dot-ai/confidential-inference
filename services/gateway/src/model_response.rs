@@ -33,11 +33,15 @@ pub(crate) trait Output {
 #[derive(Default)]
 pub(crate) struct OpenAiOutput {
     exclude_reasoning: bool,
+    streaming: bool,
 }
 
 impl OpenAiOutput {
-    pub(crate) fn new(exclude_reasoning: bool) -> Self {
-        Self { exclude_reasoning }
+    pub(crate) fn new(exclude_reasoning: bool, streaming: bool) -> Self {
+        Self {
+            exclude_reasoning,
+            streaming,
+        }
     }
 }
 
@@ -74,6 +78,25 @@ impl Output for OpenAiOutput {
         serde_json::to_writer(&mut output, &value).map_err(io::Error::other)?;
         output.extend_from_slice(ending);
         Ok(output)
+    }
+
+    // A stream ends with an error event and a clean end of the body, so a
+    // client sees an upstream failure, not a dropped connection.
+    fn failure(&mut self, error: io::Error) -> io::Result<Vec<u8>> {
+        if !self.streaming {
+            return Err(error);
+        }
+        let code = if error.kind() == io::ErrorKind::TimedOut {
+            "upstream_timeout"
+        } else {
+            "upstream_error"
+        };
+        let event = serde_json::json!({"error": {
+            "message": "The inference response failed before it was complete.",
+            "type": "server_error",
+            "code": code,
+        }});
+        Ok(format!("data: {event}\n\n").into_bytes())
     }
 }
 
