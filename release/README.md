@@ -170,7 +170,7 @@ Do those steps by hand. Review the full diff before you commit.
 ## Move a deployment from a release before C8s v0.99.29
 
 A release that pins C8s v0.99.29 or later runs only on workers of the
-pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.124.3.
+pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.132.0.
 From v0.99.38 each GPU worker runs the NVIDIA device plugin and
 dcgm-exporter as static pods (C8s #1700). The old cluster's Trust Authority state does
 not carry over: a new Trust Authority keeps its secrets in process memory, starts empty,

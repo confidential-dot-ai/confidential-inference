@@ -117,7 +117,7 @@ def verify_c8s_tag(tag: str, run: Callable[..., subprocess.CompletedProcess[str]
     return {**result, "releaseSignature": "verified"}
 
 
-STATEMENT_FIELDS = {"repository", "tag", "commit", "allowlistSeeds", "componentSets", "chart", "cli"}
+STATEMENT_FIELDS = {"repository", "tag", "commit", "allowlistSeeds", "componentSets", "chart", "cli", "images"}
 
 
 def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.CompletedProcess[str]],
@@ -145,7 +145,7 @@ def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.Co
     except (OSError, ValueError) as error:
         raise ReleaseError(f"the c8s {tag} release statement is not JSON: {error}") from error
     # Statements from C8s #1070 list the allowlist seed assets; later ones name the chart instead,
-    # and from C8s #1685 the CLI binaries.
+    # from C8s #1685 the CLI binaries, and from C8s #2078 the component image digests.
     if (not isinstance(signed, dict) or set(signed) - STATEMENT_FIELDS
             or signed.get("repository") != C8S_REPOSITORY or signed.get("tag") != tag
             or not isinstance(signed.get("commit"), str)):
