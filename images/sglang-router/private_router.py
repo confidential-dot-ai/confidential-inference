@@ -123,6 +123,8 @@ def supports_json_log():
 def kill_delay(arguments):
     """Seconds from a stop signal to SIGKILL: the router's own shutdown grace
     plus a margin, so running requests can finish, or 30 without one."""
+    delay = 30
+    # argparse takes the last value of a repeated flag, so this does too.
     for index, argument in enumerate(arguments):
         flag, separator, value = argument.partition("=")
         if flag.replace("_", "-") != "--shutdown-grace-period-secs":
@@ -130,10 +132,10 @@ def kill_delay(arguments):
         if not separator and index + 1 < len(arguments):
             value = arguments[index + 1]
         try:
-            return int(value) + 10
+            delay = int(value) + 10
         except ValueError:
-            break
-    return 30
+            delay = 30
+    return delay
 
 
 def main():

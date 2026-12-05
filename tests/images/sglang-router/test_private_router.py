@@ -41,6 +41,8 @@ class PrivateRouterTests(unittest.TestCase):
         self.assertEqual(module.kill_delay(["--port=30000", "--shutdown-grace-period-secs=900"]), 910)
         self.assertEqual(module.kill_delay(["--shutdown-grace-period-secs", "60"]), 70)
         self.assertEqual(module.kill_delay(["--port=30000"]), 30)
+        # The last value wins, as in argparse.
+        self.assertEqual(module.kill_delay(["--shutdown-grace-period-secs=30", "--shutdown-grace-period-secs=900"]), 910)
 
     def fake(self, directory, source, json_log=True):
         package = Path(directory) / "sglang_router"
