@@ -42,6 +42,10 @@ scripts/reproduce-image.sh verify IMAGE_REF@sha256:DIGEST
   `org.opencontainers.image.title` label.
 - `DIGEST` is the published digest in hexadecimal.
 
+The script builds with the flags of your checkout. To verify an image from
+before a change to the release build flags, check out the commit in the
+image's `org.opencontainers.image.revision` label first. See [Limits](#limits).
+
 The script then:
 
 1. Reads the source commit from the image's
@@ -108,6 +112,11 @@ and proxies: `PATH`, `HOME`, `XDG_RUNTIME_DIR`, `DOCKER_HOST`,
 `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`,
 and the `*_PROXY` variables.
 
+`REPRODUCE_IMAGE_REMOTE` replaces the repository that the script fetches
+commits and `main` from. The script reads it before it clears the environment
+and prints a warning when it is set. A match then proves the image against
+that repository, not against the public one. The tests use it.
+
 ## Build inputs
 
 Each recipe pins its inputs, and the build fetches them from the network.
@@ -142,6 +151,8 @@ time.
 The pull request check rebuilds each changed recipe on two runner images at
 the same time and compares the digests. It finds differences between
 machines. It cannot find inputs that change over time.
+The second runner image is `ubuntu-22.04`. When GitHub retires it, replace it
+in `.github/workflows/pr.yml` with another image that differs from the first.
 
 ## What a match proves
 

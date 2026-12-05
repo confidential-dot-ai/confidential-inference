@@ -33,3 +33,15 @@ scripts/reproduce-image.sh build kube-state-metrics
 To check a published image against a rebuild, see [Reproduce a published image](../../docs/verify-images.md).
 
 The build needs network access to Docker Hub, github.com and proxy.golang.org.
+
+## Move the release to this image
+
+The release still runs the upstream image. To move it to this build:
+
+1. Publish this image from a `main` commit with the `release-images` workflow.
+2. Check the published digest with `scripts/reproduce-image.sh verify`.
+3. In `release/spec.yaml`, set `images.kubeStateMetrics` to `ghcr.io/confidential-dot-ai/confidential-inference/kube-state-metrics`, without a digest. The release build takes the digest from the publication.
+4. Remove the `registry.k8s.io/kube-state-metrics` entry from `release/inputs/image-config.json`.
+5. Set the same image, with its digest, as `images.kubeStateMetrics` in `helm/confidential-inference/values.yaml`.
+
+Keep the upstream reference until step 1 has run.
