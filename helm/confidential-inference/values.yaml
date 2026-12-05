@@ -153,20 +153,31 @@ gateway:
   #   pricingUsdPerMillionTokens  {prompt, completion, optional cachedPrompt
   #                               and internalReasoning}: quoted decimal
   #                               strings; the feed states them per token
-  #   maxOutputTokens             the largest completion
+  #   maxOutputTokens             the largest completion, at most
+  #                               maxContextTokens
   #   isReady                     false hides the endpoint at the router
   #   huggingFaceId               default inference.model.name
-  #   maxContextTokens            default inference.contextLength. Not more
-  #                               than the smallest request body limit on the
-  #                               path carries (docs/request-body-limit.md)
+  #   maxContextTokens            default inference.contextLength
   #   quantization                int4, int8, fp4, mxfp4, nvfp4, fp6, fp8,
   #                               mxfp8, fp16, bf16 or fp32
-  #   datacenters                 [{countryCode: US, region: ...}]
+  #   datacenters                 where the GPUs that serve this deployment
+  #                               run: ISO 3166-1 alpha-2 countryCode and an
+  #                               optional region name, e.g. [{countryCode:
+  #                               US}]. The chart does not derive them from
+  #                               the infrastructure; an empty list leaves
+  #                               the field out of the feed.
+  # frontDoorMaxRequestBodyBytes is required with models: the C8s front
+  # door's request body limit, which the worker launch sets
+  # (c8s worker new --router-max-request-body-bytes; 1048576 by default).
+  # The chart cannot read it. The render fails unless both it and
+  # gateway.protection.maximumBodyBytes carry 4 bytes a token of every
+  # maxContextTokens (docs/request-body-limit.md).
   # supportedParameters holds V2 capability descriptors for every model. The
   # gateway leaves out the ones unsupportedParameters names and writes
   # max_tokens from maxOutputTokens.
   providerFeed:
     models: []
+    # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
       temperature: {type: range, min: 0, max: 2}
       top_p: {type: range, min: 0, max: 1}
