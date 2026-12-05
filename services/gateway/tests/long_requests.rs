@@ -13,8 +13,11 @@ use axum::{
     routing::post,
 };
 use confidential_gateway::{
-    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, metrics::GatewayMetrics,
-    protection::ProtectionConfig, request_body, router,
+    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
+    metrics::GatewayMetrics,
+    protection::ProtectionConfig,
+    request_body, router, router_with_usage,
+    usage::{MAX_PENDING_EVENTS, Model, Outcome, Recorder},
 };
 use tower::ServiceExt as _;
 
@@ -534,6 +537,53 @@ async fn a_slow_refusal_after_the_early_200_is_the_api_error_event() {
         assert!(text.contains(event), "{path}: {text}");
         assert!(!text.contains("PRIVATE_UPSTREAM_TEXT"), "{path}: {text}");
     }
+}
+
+#[tokio::test]
+async fn a_slow_refusal_after_the_early_200_is_not_billed() {
+    let upstream = start_slow_upstream(Duration::from_millis(600), StatusCode::BAD_REQUEST).await;
+    let metrics = Arc::new(GatewayMetrics::new("test"));
+    let model = Model {
+        served_model: "backend".into(),
+        model_revision: "revision".into(),
+    };
+    let recorder = Recorder::new(
+        "gateway-test",
+        std::collections::BTreeMap::from([("deepseek".into(), model)]),
+        MAX_PENDING_EVENTS,
+        metrics.clone(),
+    );
+    let app = router_with_usage(
+        GatewayConfig {
+            catalog_model_ids: vec!["deepseek".to_owned()],
+            inference_model_ids: vec!["deepseek".to_owned()],
+            upstream_base_url: upstream,
+            maximum_body_bytes: 1_024,
+            upstream_timeout: Duration::from_secs(30),
+            protection: ProtectionConfig {
+                requests_per_address_per_second: 10_000,
+                stream_header_wait: Duration::from_millis(200),
+                ..ProtectionConfig::default()
+            },
+            unsupported_parameters: Vec::new(),
+            provider_feed: None,
+        },
+        Arc::new(Keys),
+        Arc::new(Audit),
+        metrics,
+        reqwest::Client::new(),
+        Some(recorder.clone()),
+    );
+    let (status, text) = finish(app, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.is_ok_and(|text| text.contains("invalid_request")));
+    let (_, events) = recorder
+        .batch(MAX_PENDING_EVENTS)
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, Outcome::Failed);
+    assert_eq!(events[0].input_tokens, None);
+    assert_eq!(events[0].output_tokens, None);
 }
 
 /// A chat body of `size` bytes, mostly one string.
