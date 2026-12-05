@@ -62,7 +62,8 @@
     "c8s": {
       "type": "object",
       "properties": {
-        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]}
+        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]},
+        "frontDoorIdleTimeoutSeconds": {"type": "integer", "minimum": 60}
       }
     },
     "attestationReceipts": {
@@ -408,6 +409,8 @@
             "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "firstTokenTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 14400},
             "streamIdleTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+            "streamKeepAliveSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
+            "nonStreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "bodyMemoryBytes": {"type": "integer", "minimum": 70656, "maximum": 1099511627776},
             "globalRequestConcurrency": {"type": "integer", "minimum": 1, "maximum": 4096},
             "perAddressConcurrency": {"type": "integer", "minimum": 1, "maximum": 256},
@@ -510,7 +513,9 @@
         "image": {"enum": ["", "sglangRouter", "confidentialSglangRouter"]},
         "maxConcurrentRequests": {"type": "integer", "minimum": 0, "maximum": 65536},
         "queueSize": {"type": "integer", "minimum": 0, "maximum": 65536},
-        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "endpointDrainSeconds": {"type": "integer", "minimum": 0, "maximum": 120},
+        "shutdownGraceSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
       }
     },
     "telemetry": {

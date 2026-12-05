@@ -32,9 +32,11 @@ ones produce:
    refusing a bad request, such as a prompt longer than the context, so the
    worker is healthy. Counted as failures, a few refused requests could open
    the circuit breaker of every worker, and the router then refused all
-   requests until the breakers closed. 408 and 429 still count: they mean the
-   worker is slow or full. The prefill/decode router already ignored 4xx; the
-   patch adds a test for each mode.
+   requests until the breakers closed. 408 still counts: the worker is slow.
+   A 429 is the worker shedding load on purpose: the router passes it to the
+   client with its `Retry-After`, does not retry it, and does not count it.
+   The prefill/decode router already ignored 4xx; the patch adds a test for
+   each mode.
 
 `tests/images/sglang-router` checks each patch against its `source.lock`
 digest, the order the Dockerfile applies them in, and the image labels that
@@ -221,7 +223,10 @@ child output in memory and constructs new records from approved event names,
 fixed roles and numeric status codes. It drops every other line, including all
 plain-text lines. It does not copy messages, request spans, client request
 IDs, URLs, routing keys or credentials. It blocks file logging and raw tracing
-options, disables core files, and passes shutdown signals to the child.
+options, disables core files, and passes shutdown signals to the child. It
+kills the child `--shutdown-grace-period-secs` + 10 seconds after a shutdown
+signal (the router's default 180 + 10 seconds without that flag), so running
+requests can finish.
 
 The launcher writes each record as one JSON line to stdout. It has no other
 output and no network path; the node log agent ships container stdout. Each

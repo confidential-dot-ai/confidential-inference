@@ -434,8 +434,10 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     {
         state
             .metrics
-            .record_key_rejection("model_not_authorized", &key_id);
-        return client_error(StatusCode::UNAUTHORIZED, "model_not_authorized");
+            .record_key_rejection("model_not_found", &key_id);
+        // The served models are the same for every key: an unknown model is
+        // not found, not an authorization failure of the key.
+        return client_error(StatusCode::NOT_FOUND, "model_not_found");
     }
     let model = model.as_str();
     if let Some(fields) = payload.as_object_mut() {
@@ -493,6 +495,16 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         return client_error(StatusCode::BAD_REQUEST, "invalid_json");
     }
     let body = axum::body::Bytes::from(written);
+    // The front door ends a request with no data after an hour. A stream
+    // sends keep-alives; a non-streaming response has no bytes before it is
+    // whole, so it gets its own, shorter limit.
+    let upstream_timeout = if payload.get("stream").and_then(Value::as_bool) == Some(true) {
+        config.upstream_timeout
+    } else {
+        config
+            .upstream_timeout
+            .min(config.protection.non_stream_timeout)
+    };
     // Only the body to send stays: the parsed value goes before the queue.
     drop(payload);
     // A shrink cannot fail. A body that grew in the rewrite keeps the parse
@@ -521,7 +533,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             config.upstream_base_url,
             api.upstream_route()
         ))
-        .timeout(config.upstream_timeout)
+        .timeout(upstream_timeout)
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-request-id", &request_id);
     if let Some(value) = routing_key {
@@ -530,22 +542,41 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let upstream = upstream.body(body).send().await;
     // The router has the whole body once it answers.
     drop(body_reservation);
-    let Ok(upstream) = upstream else {
-        if let Some(usage) = &mut usage_request {
-            usage.finish(usage::Outcome::Failed);
+    let upstream = match upstream {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            if let Some(usage) = &mut usage_request {
+                usage.finish(usage::Outcome::Failed);
+            }
+            // A request that ran out of time after it connected reached the
+            // router; a connect timeout is an unreachable router.
+            let timed_out = error.is_timeout() && !error.is_connect();
+            let status = if timed_out {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                state.metrics.set_upstream_reachable(false);
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            state
+                .metrics
+                .record_request(model, &key_id, status.as_u16());
+            state.metrics.observe_request_duration(
+                model,
+                status.as_u16(),
+                started.elapsed().as_secs_f64(),
+            );
+            state.audit.record(AuditEvent {
+                request_id,
+                route,
+                status: status.as_u16(),
+                key_id: Some(key_id),
+            });
+            return if timed_out {
+                client_error(status, "upstream_timeout")
+            } else {
+                inference_unavailable()
+            };
         }
-        state.metrics.set_upstream_reachable(false);
-        state.metrics.record_request(model, &key_id, 503);
-        state
-            .metrics
-            .observe_request_duration(model, 503, started.elapsed().as_secs_f64());
-        state.audit.record(AuditEvent {
-            request_id,
-            route,
-            status: 503,
-            key_id: Some(key_id),
-        });
-        return inference_unavailable();
     };
     state.metrics.set_upstream_reachable(true);
     let status = upstream.status();
@@ -610,6 +641,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let retry_after = safe_retry_after(upstream.headers());
     let first_token_timeout = config.protection.first_token_timeout;
     let idle_timeout = config.protection.stream_idle_timeout;
+    let keep_alive = config.protection.stream_keep_alive;
     let metrics = Arc::clone(&state.metrics);
     let metric_model = model.to_owned();
     let metric_key_id = key_id.clone();
@@ -627,18 +659,34 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
-        let mut wait = first_token_timeout;
+        let mut deadline = tokio::time::Instant::now() + first_token_timeout;
+        // An event stream gets an SSE comment after each `keep_alive` of
+        // silence. The comment goes only after an empty line, the end of an
+        // event, and does not move the deadline.
+        let (mut event_ended, mut line_open) = (true, false);
         loop {
-            match tokio::time::timeout(wait, upstream_stream.next()).await {
+            let next = if is_event_stream && event_ended {
+                let tick = deadline.min(tokio::time::Instant::now() + keep_alive);
+                match tokio::time::timeout_at(tick, upstream_stream.next()).await {
+                    Err(_) if tick < deadline => { yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n")); continue; }
+                    next => next,
+                }
+            } else {
+                tokio::time::timeout_at(deadline, upstream_stream.next()).await
+            };
+            match next {
                 Ok(Some(Ok(chunk))) => {
-                    wait = idle_timeout;
+                    deadline = tokio::time::Instant::now() + idle_timeout;
                     if rewrite_model {
                         match model_response.push_observed(&chunk, &mut observe) {
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
+                                for &byte in &output {
+                                    match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
+                                }
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield model_response.failure(error).map(axum::body::Bytes::from); break; }
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
                         }
                     } else {
                         yield Ok::<_, std::io::Error>(chunk);
@@ -646,7 +694,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 },
                 Ok(Some(Err(_))) => {
                     if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
-                    yield model_response.failure(std::io::Error::other("upstream response failed")).map(axum::body::Bytes::from);
+                    yield stream_failure(model_response.failure(std::io::Error::other("upstream response failed")), event_ended, line_open);
                     break;
                 }
                 Ok(None) => {
@@ -659,7 +707,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                                 }
                                 if !output.is_empty() { yield Ok(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield model_response.failure(error).map(axum::body::Bytes::from); },
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } yield stream_failure(model_response.failure(error), event_ended, line_open); },
                         }
                     } else if let Some(usage) = &mut usage_request {
                         usage.finish(if status.is_success() { usage::Outcome::Completed } else { usage::Outcome::Failed });
@@ -668,7 +716,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 },
                 Err(_) => {
                     if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
-                    yield model_response.failure(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream timed out")).map(axum::body::Bytes::from);
+                    yield stream_failure(model_response.failure(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream timed out")), event_ended, line_open);
                     break;
                 }
             }
@@ -698,6 +746,23 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         key_id: Some(key_id),
     });
     response
+}
+
+/// The error frame of a failed stream. It starts a new SSE event when the
+/// bytes sent so far stop inside one.
+fn stream_failure(
+    frame: std::io::Result<Vec<u8>>,
+    event_ended: bool,
+    line_open: bool,
+) -> std::io::Result<axum::body::Bytes> {
+    frame.map(|frame| {
+        let start: &[u8] = match (event_ended, line_open) {
+            (true, _) => b"",
+            (false, false) => b"\n",
+            (false, true) => b"\n\n",
+        };
+        axum::body::Bytes::from([start, &frame].concat())
+    })
 }
 
 fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> Response<Body> {
@@ -973,7 +1038,7 @@ mod tests {
             .clone()
             .oneshot(Request::get("/health").body(Body::empty())?)
             .await?;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(waiting);
         let response = app
             .oneshot(Request::get("/health").body(Body::empty())?)
@@ -1011,7 +1076,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_models_are_not_authorized() {
+    async fn unsupported_models_are_not_found() {
         for model in ["minimax-m3", "unknown"] {
             let response = app()
                 .oneshot(
@@ -1025,13 +1090,13 @@ mod tests {
                 )
                 .await
                 .unwrap_or_else(|_| unreachable!());
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
             let body = to_bytes(response.into_body(), 1_024)
                 .await
                 .unwrap_or_else(|_| unreachable!());
             assert_eq!(
                 serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
-                "model_not_authorized"
+                "model_not_found"
             );
         }
     }
@@ -1180,6 +1245,17 @@ mod tests {
             .to_str()
             .unwrap_or_default();
         assert!(allowed.contains("x-smg-routing-key"), "{allowed}");
+    }
+
+    #[test]
+    fn a_stream_error_frame_starts_a_new_event() {
+        let frame = || Ok(b"data: {}\n\n".to_vec());
+        let sent = |event_ended, line_open| {
+            stream_failure(frame(), event_ended, line_open).unwrap_or_default()
+        };
+        assert_eq!(&sent(true, false)[..], b"data: {}\n\n");
+        assert_eq!(&sent(false, false)[..], b"\ndata: {}\n\n");
+        assert_eq!(&sent(false, true)[..], b"\n\ndata: {}\n\n");
     }
 
     #[test]

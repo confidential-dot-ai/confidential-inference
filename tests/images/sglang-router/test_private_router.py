@@ -37,6 +37,15 @@ def check_contract(test, rows):
 
 
 class PrivateRouterTests(unittest.TestCase):
+    def test_the_kill_waits_for_the_router_shutdown_grace(self):
+        self.assertEqual(module.kill_delay(["--port=30000", "--shutdown-grace-period-secs=900"]), 910)
+        self.assertEqual(module.kill_delay(["--shutdown-grace-period-secs", "60"]), 70)
+        # Without the flag the router drains for its default 180 s.
+        self.assertEqual(module.kill_delay(["--port=30000"]), 190)
+        self.assertEqual(module.kill_delay(["--shutdown-grace-period-secs=-5"]), 10)
+        # The last value wins, as in argparse.
+        self.assertEqual(module.kill_delay(["--shutdown-grace-period-secs=30", "--shutdown-grace-period-secs=900"]), 910)
+
     def fake(self, directory, source, json_log=True):
         package = Path(directory) / "sglang_router"
         package.mkdir()

@@ -57,7 +57,12 @@ names, or resource sizes. Keep those values in the operator repository.
 `helm upgrade` and `helm rollback` roll the gateway and the router
 (`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
 and the gateway's router Service (`router-headless`) keep their names across
-releases, so the old router serves until the new one is Ready. A settings
+releases, so the old router serves until the new one is Ready. The old
+router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
+sleep; Kubernetes 1.30 or later) while the gateway moves to the new one, and
+lets running requests finish for `router.shutdownGraceSeconds` (900, raised to at
+least `gateway.protection.upstreamTimeoutSeconds`). A node
+drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
 settings does not roll the gateway.
@@ -486,8 +491,19 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   bodies together (`docs/request-body-limit.md`).
 - `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
   from the router's response headers to the first chunk of a stream: the
-  worker's queue and the prefill. A non-streaming response is bounded by
-  `upstreamTimeoutSeconds` and the C8s front door's 1 h, not by this value.
+  worker's queue and the prefill. It must be below
+  `c8s.frontDoorIdleTimeoutSeconds` (3600, the C8s front door's limit for a
+  request with no data); the chart refuses a value at or above it. A
+  non-streaming response is bounded by `nonStreamTimeoutSeconds` (default
+  3500, also below the front door's limit; the gateway answers 504
+  `upstream_timeout`), not by this value. A stream gets an SSE comment
+  (`: keep-alive`) after each `streamKeepAliveSeconds` (default 15) of
+  silence, and a stream that fails ends with an error event. No byte, and
+  so no keep-alive, can reach the client before the router sends its
+  response headers: the router's own queue counts against
+  `c8s.frontDoorIdleTimeoutSeconds` and `upstreamTimeoutSeconds`.
+  `c8s.frontDoorIdleTimeoutSeconds` must equal the deployed C8s front door's
+  limit: raise both in the same release.
   The default was 3600. A
   deployment that queues long prompts (context near 1M tokens, or many more
   requests than run at once) must set it from section 6 of
@@ -500,6 +516,10 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   `inference.replicas` x the worker's `--max-running-requests`.
 - `inference.contextLength` and `inference.maxRunningRequests` (default 0:
   the model's own value) set the worker flags.
+
+A request whose `model` the deployment does not serve gets 404
+`model_not_found` (before: 401 `model_not_authorized`). The served models are
+the same for every API key.
 
 The gateway sets a per-API-key cache salt on inference requests. The router
 applies the salt to text completions. Client responses omit cache-hit counts.

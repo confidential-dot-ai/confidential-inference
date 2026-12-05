@@ -749,6 +749,8 @@ def main() -> None:
     production_workers = [item for item in production if item['kind'] == 'StatefulSet'
                           and item['metadata']['name'] == 'inference-worker']
     assert len(production_workers) == 1 and production_workers[0]['spec']['replicas'] == 2
+    # A worker roll lets the longest gateway request (14400 s) finish.
+    assert production_workers[0]['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14460
     for worker in production_workers:
         container = worker['spec']['template']['spec']['containers'][0]
         context_args = [arg for arg in container['args'] if arg.startswith('--context-length')]
@@ -797,6 +799,12 @@ def main() -> None:
     assert router['spec']['selector']['matchLabels'] == {'app.kubernetes.io/part-of': 'confidential-inference',
                                                          'app.kubernetes.io/component': 'sglang-router'}
     assert router['spec']['strategy']['rollingUpdate'] == {'maxUnavailable': 0, 'maxSurge': 1}
+    # A roll drains the old router: it stays in service for the preStop sleep,
+    # then running requests get the shutdown grace before the kubelet kills it.
+    assert router_container['lifecycle'] == {'preStop': {'sleep': {'seconds': 35}}}
+    # The grace is at least the gateway's request cap (14400 s).
+    assert '--shutdown-grace-period-secs=14400' in router_container['args']
+    assert router['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14450
     assert router['spec']['template']['metadata']['annotations']['confidential.ai/cw'] == 'sglang-router'
     # One model definition produces both views, each in its pod's pinned
     # environment: the gateway settings and the router routes.
@@ -1138,11 +1146,23 @@ def check_long_request_limits(production: list[dict]) -> None:
     assert accepted.returncode == 0, accepted.stderr
     args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
     assert {'--max-concurrent-requests=32', '--queue-size=64', '--queue-timeout-secs=60'} <= set(args), args
+    # One worker: no circuit breaker, which would only refuse every client.
+    accepted = attempt('--set', 'inference.replicas=1')
+    assert accepted.returncode == 0, accepted.stderr
+    args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
+    assert '--disable-circuit-breaker' in args and '--cb-failure-threshold=2' not in args, args
     # The first token cannot wait longer than the whole request.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
                        '--set', 'router.requestTimeoutSeconds=86400',
                        '--set', 'gateway.protection.upstreamTimeoutSeconds=14400')
     assert rejected.returncode != 0
+    # The gateway's first-token timeout comes before the front door's 504.
+    rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'frontDoorIdleTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'nonStreamTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=1000')
+    assert rejected.returncode != 0 and 'at least gateway.protection.firstTokenTimeoutSeconds' in rejected.stderr
     # The chart's worker values, and their conflict with workerExtraArgs.
     rejected = attempt('--set', 'inference.contextLength=1048576')
     assert rejected.returncode != 0 and '--context-length' in rejected.stderr

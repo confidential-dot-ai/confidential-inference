@@ -7,6 +7,27 @@ pub(crate) const MAXIMUM_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 const MAXIMUM_TOKENS: u64 = 9_007_199_254_740_991;
 
+/// An error object the upstream sent inside a stream, such as a prompt over
+/// the context length found after the stream began. The client gets the
+/// API's own fixed error event; the upstream text never passes.
+#[derive(Debug)]
+pub(crate) struct UpstreamErrorEvent {
+    /// The upstream status was 4xx: the request, not the service, failed.
+    pub(crate) client_error: bool,
+}
+
+impl std::fmt::Display for UpstreamErrorEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("upstream error event")
+    }
+}
+
+impl std::error::Error for UpstreamErrorEvent {}
+
+pub(crate) fn upstream_error_event(error: &io::Error) -> Option<&UpstreamErrorEvent> {
+    error.get_ref()?.downcast_ref()
+}
+
 /// Output consumes parsed values. It does not read or parse response bytes.
 pub(crate) trait Output {
     fn value(
@@ -33,11 +54,15 @@ pub(crate) trait Output {
 #[derive(Default)]
 pub(crate) struct OpenAiOutput {
     exclude_reasoning: bool,
+    streaming: bool,
 }
 
 impl OpenAiOutput {
-    pub(crate) fn new(exclude_reasoning: bool) -> Self {
-        Self { exclude_reasoning }
+    pub(crate) fn new(exclude_reasoning: bool, streaming: bool) -> Self {
+        Self {
+            exclude_reasoning,
+            streaming,
+        }
     }
 }
 
@@ -74,6 +99,27 @@ impl Output for OpenAiOutput {
         serde_json::to_writer(&mut output, &value).map_err(io::Error::other)?;
         output.extend_from_slice(ending);
         Ok(output)
+    }
+
+    // A stream ends with an error event and a clean end of the body, so a
+    // client sees an upstream failure, not a dropped connection.
+    fn failure(&mut self, error: io::Error) -> io::Result<Vec<u8>> {
+        if !self.streaming {
+            return Err(error);
+        }
+        let (code, kind) = if error.kind() == io::ErrorKind::TimedOut {
+            ("upstream_timeout", "server_error")
+        } else if upstream_error_event(&error).is_some_and(|event| event.client_error) {
+            ("invalid_request", "invalid_request_error")
+        } else {
+            ("upstream_error", "server_error")
+        };
+        let event = serde_json::json!({"error": {
+            "message": "The inference response failed before it was complete.",
+            "type": kind,
+            "code": code,
+        }});
+        Ok(format!("data: {event}\n\n").into_bytes())
     }
 }
 
@@ -296,6 +342,12 @@ impl<W: Output> ModelResponse<W> {
         }
         let mut value: Value = serde_json::from_slice(payload)
             .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
+        if value.get("choices").is_none() && value.get("error").is_some_and(Value::is_object) {
+            let client_error = value["error"]["code"]
+                .as_u64()
+                .is_some_and(|code| (400..500).contains(&code));
+            return Err(io::Error::other(UpstreamErrorEvent { client_error }));
+        }
         let final_usage = value
             .get("choices")
             .and_then(Value::as_array)
@@ -330,6 +382,11 @@ impl<W: Output> ModelResponse<W> {
             // Consume the final pending line only once.
             let result = self.line(observe)?;
             self.pending.clear();
+            // A stream that ends before `[DONE]` was cut upstream; the
+            // caller turns this into the API's error event.
+            if !self.stream_done {
+                return Err(io::Error::other("upstream stream ended early"));
+            }
             result
         } else {
             let mut value: Value = serde_json::from_slice(&self.pending)
@@ -419,6 +476,19 @@ mod tests {
         assert!(text.ends_with("data: [DONE]\n\n"));
         assert_eq!(text.matches("\"model\":\"public\"").count(), 2);
         assert!(text.contains("\"completion_tokens\":1"));
+    }
+
+    #[test]
+    fn messages_and_responses_streams_pass_upstream_comments() {
+        let input = b": keep-alive\n\n";
+        let mut messages = ModelResponse::new("public".into(), true)
+            .with_output(crate::messages::MessagesOutput::new(true));
+        let mut responses = ModelResponse::new("public".into(), true)
+            .with_output(crate::responses::ResponsesOutput::new(true));
+        let messages = messages.push(input).unwrap();
+        let responses = responses.push(input).unwrap();
+        assert_eq!(messages, input);
+        assert_eq!(responses, input);
     }
 
     #[test]

@@ -5,7 +5,11 @@ use std::{
     io,
 };
 
-use crate::{inference_api::ErrorCode, model_response::Output, usage::Observation};
+use crate::{
+    inference_api::ErrorCode,
+    model_response::{Output, upstream_error_event},
+    usage::Observation,
+};
 use axum::{
     Json,
     body::Body,
@@ -459,8 +463,14 @@ impl Output for MessagesOutput {
             serde_json::to_vec(&message(&value, observation)?).map_err(io::Error::other)
         }
     }
-    fn raw(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(Vec::new())
+    // An SSE comment, such as an upstream keep-alive, passes as its own
+    // block; other lines outside the converted events do not.
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(if bytes.starts_with(b":") {
+            [bytes, b"\n"].concat()
+        } else {
+            Vec::new()
+        })
     }
     fn done(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
         self.stream.finish()
@@ -471,9 +481,14 @@ impl Output for MessagesOutput {
         }
         Ok(Vec::new())
     }
-    fn failure(&mut self, _: io::Error) -> io::Result<Vec<u8>> {
+    fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            Ok(event("error", &error(StatusCode::BAD_GATEWAY)))
+            let status = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Ok(event("error", &error(status)))
         } else {
             Err(invalid_upstream())
         }

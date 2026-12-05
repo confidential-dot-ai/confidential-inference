@@ -55,6 +55,12 @@ c8s:
   # `c8s-router` from v0.66.0 (c8s #814 runs the router as a mesh member in
   # its own namespace).
   frontDoorNamespace: c8s-system
+  # The C8s front door ends a request that sends no data for this long
+  # (router nginx proxy_read_timeout and ta-attest --backend-timeout, 3600 s
+  # in C8s v0.124.3) with its own 504. The chart keeps
+  # gateway.protection.firstTokenTimeoutSeconds below it, so the gateway's
+  # own timeout comes first. Raise it only with the C8s value.
+  frontDoorIdleTimeoutSeconds: 3600
   # The Trust Authority the injected credential clients dial. It runs as its own VM
   # outside the cluster, on 8443 unless it was started on another port. The
   # Trust Authority address is a deployment value: set it here as a /32. The default is a
@@ -166,6 +172,12 @@ gateway:
     # The total time of one upstream request, its stream included (at most
     # 86400). router.requestTimeoutSeconds must be at least this value.
     upstreamTimeoutSeconds: 14400
+    # The total time of one non-streaming request (the gateway uses the
+    # smaller of this and upstreamTimeoutSeconds). Its response has no bytes until it
+    # is whole, so it must end before c8s.frontDoorIdleTimeoutSeconds: the
+    # gateway then answers 504 upstream_timeout, not the front door. A stream
+    # sends keep-alives and can run up to upstreamTimeoutSeconds.
+    nonStreamTimeoutSeconds: 3500
     # The wait from the router's response headers to the first body chunk
     # (at most 14400, and not more than upstreamTimeoutSeconds). For a stream
     # the worker sends its headers when it takes the request, so this covers
@@ -179,6 +191,11 @@ gateway:
     firstTokenTimeoutSeconds: 1800
     # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
+    # A stream with no data for this long gets an SSE comment line, so the
+    # front door, load balancers, and clients keep the connection during a
+    # long prefill (1 to 60; the gateway default is 15).
+    # It does not extend the two timeouts above.
+    # streamKeepAliveSeconds: 15
     globalRequestConcurrency: 256
     perAddressConcurrency: 256
     inferenceConcurrency: 48
@@ -323,7 +340,9 @@ inference:
   privateServerOutput: false
   gpuMetricsEnabled: true
   # On SIGTERM SGLang answers /health with 503 and finishes its in-flight
-  # requests; Kubernetes kills the pod after this many seconds.
+  # requests; Kubernetes kills the pod after this many seconds. The chart
+  # uses at least gateway.protection.upstreamTimeoutSeconds + 60, so a roll
+  # does not cut a running request.
   terminationGracePeriodSeconds: 600
   resources:
     cpu: "2"
@@ -384,6 +403,9 @@ inference:
     # The model download and check, the Engram lock, and both workers' load
     # and cold-path warmup must finish within this time.
     startupTimeoutSeconds: 10800
+    # After SIGTERM, sglang-pair waits this long for its workers to finish
+    # their requests, then kills them. The chart uses at least
+    # gateway.protection.upstreamTimeoutSeconds.
     shutdownTimeoutSeconds: 30
     # Start prefill and decode together once the model gate is ready, instead
     # of decode after prefill is warm (sglang-pair parallelStart,
@@ -477,7 +499,11 @@ router:
   # --request-timeout-secs: the total time of one request to a worker, its
   # stream included. It must be at least
   # gateway.protection.upstreamTimeoutSeconds, so the gateway, not the
-  # router, ends a long request. The upstream default is 1800.
+  # router, ends a long request. The upstream default is 1800. With
+  # inference.layout pair the PD routers get the same flag after the plan's
+  # router args, so this value overrides the plan's own, and the order
+  # gateway < cluster router = PD router holds. endpointDrainSeconds and
+  # shutdownGraceSeconds below apply to the PD routers too.
   requestTimeoutSeconds: 14460
   # Router admission (images/sglang-router, admission-caps.patch). 0 renders
   # no flag: the router admits every request and the workers queue them.
@@ -487,6 +513,22 @@ router:
   maxConcurrentRequests: 0
   queueSize: 100
   queueTimeoutSeconds: 60
+  # A router roll must not cut streams. The old pod leaves the Service at
+  # once but keeps serving for endpointDrainSeconds (a preStop sleep: C8s
+  # admits a sleep hook, not exec or httpGet), so the gateway's DNS and
+  # pooled connections move to the new pod. Then SIGTERM: the router takes
+  # no new connections and lets running requests finish for up to
+  # shutdownGraceSeconds (--shutdown-grace-period-secs, upstream default 180);
+  # the chart uses at least gateway.protection.upstreamTimeoutSeconds, so a
+  # roll does not cut the longest request. The same applies to the PD
+  # routers. The pod's terminationGracePeriodSeconds is the drain plus that
+  # grace plus 15. A roll
+  # starts a ready router first (maxUnavailable 0); a node drain or
+  # scale-down does not, and any drain still ends a request longer than
+  # both values together (the client gets the stream error event). The
+  # preStop sleep needs Kubernetes 1.30 or later.
+  endpointDrainSeconds: 35
+  shutdownGraceSeconds: 900
   # The router parses each request body: size its memory like the gateway's
   # bodyMemoryBytes (docs/long-context-sizing.md).
   resources:
