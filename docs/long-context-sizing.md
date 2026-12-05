@@ -262,6 +262,8 @@ gateway:
     # Non-streaming requests: at least firstTokenTimeoutSeconds, and they
     # end before the front door's 3600 s.
     nonStreamTimeoutSeconds: 3550
+    # A stream answers 200 and keep-alives after 5 s without router headers.
+    streamHeaderWaitSeconds: 5
 router:
   requestTimeoutSeconds: 14460
   resources:
