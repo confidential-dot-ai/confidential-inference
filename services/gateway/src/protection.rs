@@ -30,6 +30,18 @@ pub struct ProtectionConfig {
     pub first_token_timeout: Duration,
     /// The longest wait for each later chunk of the response body.
     pub stream_idle_timeout: Duration,
+    /// The longest silence on an event stream before the gateway sends an
+    /// SSE comment, so proxies and clients do not time out during a long
+    /// prefill. It does not extend the two timeouts above.
+    pub stream_keep_alive: Duration,
+    /// The total time of a non-streaming request, at most the upstream
+    /// timeout. It stays below the front door's limit for a request that
+    /// sends no data, so the gateway answers 504 before the front door does.
+    pub non_stream_timeout: Duration,
+    /// How long a streaming request waits for the router's response headers
+    /// before the gateway answers 200 itself and sends keep-alives. Zero
+    /// waits for the router, as a non-streaming request does.
+    pub stream_header_wait: Duration,
     /// The memory budget of all request bodies in progress together
     /// (`crate::request_body`).
     pub body_memory_bytes: usize,
@@ -52,6 +64,9 @@ impl Default for ProtectionConfig {
             body_timeout: Duration::from_secs(10),
             first_token_timeout: Duration::from_secs(60),
             stream_idle_timeout: Duration::from_secs(60),
+            stream_keep_alive: Duration::from_secs(15),
+            non_stream_timeout: Duration::from_secs(3_500),
+            stream_header_wait: Duration::from_secs(5),
             body_memory_bytes: 256 << 20,
             global_request_concurrency: 256,
             per_address_concurrency: 16,
@@ -73,9 +88,12 @@ pub struct ProtectionState {
     inference_admission: Arc<Semaphore>,
     public_requests: Arc<Semaphore>,
     address_slots: Arc<Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<BTreeMap<String, Arc<Semaphore>>>>,
+    key_slots: Arc<Mutex<BTreeMap<String, KeySlots>>>,
     addresses: Arc<Mutex<BTreeMap<IpAddr, AddressWindow>>>,
 }
+
+/// A key's slots and the limit they were made with.
+type KeySlots = (usize, Arc<Semaphore>);
 
 #[derive(Clone, Copy)]
 struct AddressWindow {
@@ -112,17 +130,30 @@ impl ProtectionState {
     }
 
     /// Reserve one key slot, one bounded queue slot, and one execution slot.
+    /// `key_concurrency` is the key's own limit (`crate::key_limits`); `None`
+    /// takes `per_key_concurrency`.
     ///
     /// # Errors
     ///
     /// Returns an error when any capacity limit rejects the request.
-    pub async fn inference_permits(&self, key_id: &str) -> Result<InferencePermits, CapacityError> {
+    pub async fn inference_permits(
+        &self,
+        key_id: &str,
+        key_concurrency: Option<usize>,
+    ) -> Result<InferencePermits, CapacityError> {
+        let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
         let key_slots = {
             let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            slots
+            let slot = slots
                 .entry(key_id.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(self.config.per_key_concurrency)))
-                .clone()
+                .or_insert_with(|| (limit, Arc::new(Semaphore::new(limit))));
+            // A changed limit takes new slots. Requests that hold the old
+            // ones finish on them, so the key can briefly exceed the new
+            // limit by those requests.
+            if slot.0 != limit {
+                *slot = (limit, Arc::new(Semaphore::new(limit)));
+            }
+            slot.1.clone()
         };
         let key = key_slots.try_acquire_owned().map_err(|_| CapacityError)?;
         let admission = self
@@ -188,32 +219,38 @@ pub async fn enforce_public_limits(
     if request.headers().len() > config.maximum_headers
         || header_bytes > config.maximum_header_bytes
     {
-        return error(
+        return unread(error(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             "request_headers_too_large",
             None,
-        );
+        ));
     }
     if request.uri().to_string().len() > config.maximum_uri_bytes {
-        return error(StatusCode::URI_TOO_LONG, "request_uri_too_long", None);
+        return unread(error(
+            StatusCode::URI_TOO_LONG,
+            "request_uri_too_long",
+            None,
+        ));
     }
     let Ok(client) = client_address(request.headers(), request.extensions().get(), config) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_forwarding_headers", None);
+        return unread(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_forwarding_headers",
+            None,
+        ));
     };
+    // A full gateway is an overload, not an outage: 429 with Retry-After
+    // tells a client to retry later or elsewhere.
     let Ok(_global_permit) = state.public_requests.clone().try_acquire_owned() else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "request_capacity",
-            Some("1"),
-        );
+        return unread(overload("request_capacity"));
     };
     let address_slots = {
         let Ok(mut slots) = state.address_slots.lock() else {
-            return error(
+            return unread(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "request_capacity",
                 Some("1"),
-            );
+            ));
         };
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
             // Each permit holds a reference, so an entry with no other
@@ -221,7 +258,11 @@ pub async fn enforce_public_limits(
             slots.retain(|_, slot| Arc::strong_count(slot) > 1);
         }
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
-            return error(StatusCode::TOO_MANY_REQUESTS, "address_capacity", Some("1"));
+            return unread(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "address_capacity",
+                Some("1"),
+            ));
         }
         slots
             .entry(client)
@@ -229,16 +270,31 @@ pub async fn enforce_public_limits(
             .clone()
     };
     let Ok(_address_permit) = address_slots.try_acquire_owned() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "address_capacity", Some("1"));
+        return unread(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "address_capacity",
+            Some("1"),
+        ));
     };
     if !state.accept_address(client) {
-        return error(
+        return unread(error(
             StatusCode::TOO_MANY_REQUESTS,
             "address_rate_limited",
             Some("1"),
-        );
+        ));
     }
     next.run(request).await
+}
+
+/// A refusal before the handler reads the request body. hyper then closes the
+/// connection after the response when the body has not fully arrived, so the
+/// response says so: a client that pools connections must not send its next
+/// request on this one.
+fn unread(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 fn client_address(
@@ -448,6 +504,35 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!())
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn early_refusals_close_the_connection() {
+        let config = ProtectionConfig {
+            requests_per_address_per_second: 1,
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, enforce_public_limits),
+        );
+        let peer: IpAddr = "192.0.2.1".parse().unwrap_or_else(|_| unreachable!());
+        let admitted = app
+            .clone()
+            .oneshot(request("/", peer))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(admitted.status(), StatusCode::OK);
+        assert!(admitted.headers().get(header::CONNECTION).is_none());
+        let refused = app
+            .oneshot(request("/", peer))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
         );
     }
 }

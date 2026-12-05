@@ -83,7 +83,7 @@ impl Api {
             Self::Responses => {
                 ClientOutput::Responses(Box::new(responses::ResponsesOutput::new(streaming)))
             }
-            _ => ClientOutput::OpenAi(OpenAiOutput::new(exclude_reasoning)),
+            _ => ClientOutput::OpenAi(OpenAiOutput::new(exclude_reasoning, streaming)),
         }
     }
 

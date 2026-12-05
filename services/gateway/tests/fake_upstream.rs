@@ -181,6 +181,7 @@ fn app_with_audit(
             upstream_timeout: Duration::from_secs(5),
             protection: confidential_gateway::protection::ProtectionConfig::default(),
             unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         audit,
@@ -333,13 +334,13 @@ async fn gateway_does_not_authorize_an_unknown_model_for_forwarding() {
         )
         .await
         .unwrap_or_else(|_| unreachable!());
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 404);
     let body = axum::body::to_bytes(response.into_body(), 1_024)
         .await
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()["error"]["code"],
-        "model_not_authorized"
+        "model_not_found"
     );
     let _ = stop.send(());
 }
@@ -465,8 +466,9 @@ async fn gateway_preserves_public_model_for_both_completion_routes_and_streams()
                 .unwrap_or_else(|_| unreachable!());
             let text = std::str::from_utf8(&bytes).unwrap_or_else(|_| unreachable!());
             assert!(!text.contains("internal-version"));
-            assert!(!text.contains("cached_tokens"));
-            assert!(!text.contains("cache_read_input_tokens"));
+            // The key's cache salt is on every request, so its cache counts
+            // pass through.
+            assert!(text.contains("\"cached_tokens\":4"));
             let json_bytes = if stream {
                 text.lines()
                     .find_map(|line| line.strip_prefix("data: "))

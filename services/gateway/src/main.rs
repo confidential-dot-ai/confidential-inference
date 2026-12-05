@@ -150,6 +150,16 @@ struct Args {
         default_value_t = 60
     )]
     first_token_timeout_seconds: u64,
+    #[arg(long, env = "GATEWAY_STREAM_KEEP_ALIVE_SECONDS", default_value_t = 15)]
+    stream_keep_alive_seconds: u64,
+    #[arg(
+        long,
+        env = "GATEWAY_NON_STREAM_TIMEOUT_SECONDS",
+        default_value_t = 3_500
+    )]
+    non_stream_timeout_seconds: u64,
+    #[arg(long, env = "GATEWAY_STREAM_HEADER_WAIT_SECONDS", default_value_t = 5)]
+    stream_header_wait_seconds: u64,
     #[arg(
         long,
         env = "GATEWAY_GLOBAL_REQUEST_CONCURRENCY",
@@ -204,10 +214,12 @@ async fn main() -> Result<()> {
     let mut catalog_model_ids = vec![args.model.clone()];
     let mut inference_model_ids = vec![args.model.clone()];
     let mut unsupported_parameters = Vec::new();
+    let mut provider_feed = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
         apply_settings(&mut args, &settings).context("load gateway settings")?;
+        provider_feed = settings.provider_feed_document();
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         unsupported_parameters = settings.unsupported_parameters;
@@ -288,6 +300,7 @@ async fn main() -> Result<()> {
             upstream_timeout: timeout,
             protection,
             unsupported_parameters,
+            provider_feed,
         },
         keys,
         Arc::new(TracingAuditSink::new(key_pseudonyms)),
@@ -410,6 +423,9 @@ fn protection_config(args: &Args) -> ProtectionConfig {
         body_timeout: Duration::from_secs(args.body_timeout_seconds),
         first_token_timeout: Duration::from_secs(args.first_token_timeout_seconds),
         stream_idle_timeout: Duration::from_secs(args.stream_idle_timeout_seconds),
+        stream_keep_alive: Duration::from_secs(args.stream_keep_alive_seconds),
+        non_stream_timeout: Duration::from_secs(args.non_stream_timeout_seconds),
+        stream_header_wait: Duration::from_secs(args.stream_header_wait_seconds),
         body_memory_bytes: args.body_memory_bytes,
         global_request_concurrency: args.global_request_concurrency,
         per_address_concurrency: args.per_address_concurrency,
@@ -523,6 +539,9 @@ fn validate_args(args: &Args) -> Result<()> {
         || !(1..=MAXIMUM_FIRST_TOKEN_TIMEOUT_SECONDS).contains(&args.first_token_timeout_seconds)
         || args.first_token_timeout_seconds > args.upstream_timeout_seconds
         || !(1..=300).contains(&args.stream_idle_timeout_seconds)
+        || !(1..=60).contains(&args.stream_keep_alive_seconds)
+        || !(1..=MAXIMUM_UPSTREAM_TIMEOUT_SECONDS).contains(&args.non_stream_timeout_seconds)
+        || args.stream_header_wait_seconds > 60
         || !(1..=4_096).contains(&args.global_request_concurrency)
         || !(1..=256).contains(&args.per_address_concurrency)
         || !(1..=1_024).contains(&args.inference_concurrency)
@@ -579,6 +598,15 @@ fn apply_settings(args: &mut Args, settings: &GatewaySettings) -> Result<()> {
         .unwrap_or(settings.stream_idle_timeout_seconds);
     if let Some(bytes) = settings.body_memory_bytes {
         args.body_memory_bytes = bytes;
+    }
+    if let Some(seconds) = settings.stream_keep_alive_seconds {
+        args.stream_keep_alive_seconds = seconds;
+    }
+    if let Some(seconds) = settings.non_stream_timeout_seconds {
+        args.non_stream_timeout_seconds = seconds;
+    }
+    if let Some(seconds) = settings.stream_header_wait_seconds {
+        args.stream_header_wait_seconds = seconds;
     }
     args.global_request_concurrency = settings.global_request_concurrency;
     args.per_address_concurrency = settings.per_address_concurrency;
@@ -791,6 +819,9 @@ mod tests {
             body_timeout_seconds: 10,
             stream_idle_timeout_seconds: 60,
             first_token_timeout_seconds: 60,
+            stream_keep_alive_seconds: 15,
+            non_stream_timeout_seconds: 3_500,
+            stream_header_wait_seconds: 5,
             body_memory_bytes: 268_435_456,
             global_request_concurrency: 256,
             per_address_concurrency: 16,

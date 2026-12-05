@@ -79,6 +79,32 @@ def check_override_replaces_strategy() -> None:
     assert router["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def check_gateway_slot() -> None:
+    """A slot names the gateway Deployment and its allowlist entry, and keeps overrides of Deployment/gateway."""
+    with tempfile.TemporaryDirectory() as directory:
+        values = Path(directory) / "values.yaml"
+        values.write_text(yaml.safe_dump({"gateway": {"slot": "b"}, "workloadOverridesEnabled": True, "workloadOverrides": {
+            "Deployment/gateway": {"spec": {"template": {"metadata": {"annotations": {"example": "kept"}}}}}}}))
+        documents = render("-f", str(values))
+    deployments = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Deployment"}
+    assert "gateway" not in deployments
+    slot = deployments["gateway-b"]
+    assert slot["spec"]["selector"]["matchLabels"]["confidential.ai/gateway-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["labels"]["confidential.ai/gateway-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"] == "gateway-b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["example"] == "kept"
+    # Outside a cluster (helm template, scripts/render-allowlist.py) the kept
+    # Deployment is not rendered; an upgrade fails when it does not run.
+    kept = ("--set", "gateway.slot=b", "--set", "gateway.previousDeployment=gateway")
+    assert [item["metadata"]["name"] for item in render(*kept) if item["kind"] == "Deployment" and
+            item["metadata"]["name"].startswith("gateway")] == ["gateway-b"]
+    for arguments, error in ((("--is-upgrade",), "does not run"),
+                             (("--set", "gateway.previousDeployment=gateway-b"), "names the Deployment of gateway.slot")):
+        result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
+                                cwd=ROOT, text=True, capture_output=True, check=False)
+        assert result.returncode and error in result.stderr, result.stderr
+
+
 def check_plain_http_behind_the_mesh() -> None:
     """c8s >= v0.64 (C8s #809): the per-pod mesh carries every pod-to-pod hop
     over mutual TLS and refuses its cert directory in app containers. The
@@ -713,6 +739,8 @@ def main() -> None:
     assert production_settings['maximumBodyBytes'] == 2097152
     # No unsupported parameter by default: the settings keep their earlier keys.
     assert 'unsupportedParameters' not in production_settings
+    # No provider feed by default either.
+    assert 'providerFeed' not in production_settings
     # Refuse a chart value that the published gateway cannot start with: the
     # gateway accepts 1024 to 67108864 bytes (64 MiB).
     def render_body_limit(value):
@@ -743,12 +771,15 @@ def main() -> None:
     assert production_settings['firstTokenTimeoutSeconds'] == 1800
     assert production_settings['streamIdleTimeoutSeconds'] == 60
     check_long_request_limits(production)
+    check_provider_feed()
     check_flashinfer_disable_jit(production)
     check_cold_path_warmup(production)
     check_worker_probes(production)
     production_workers = [item for item in production if item['kind'] == 'StatefulSet'
                           and item['metadata']['name'] == 'inference-worker']
     assert len(production_workers) == 1 and production_workers[0]['spec']['replicas'] == 2
+    # A worker roll lets the longest gateway request (14400 s) finish.
+    assert production_workers[0]['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14460
     for worker in production_workers:
         container = worker['spec']['template']['spec']['containers'][0]
         context_args = [arg for arg in container['args'] if arg.startswith('--context-length')]
@@ -797,6 +828,12 @@ def main() -> None:
     assert router['spec']['selector']['matchLabels'] == {'app.kubernetes.io/part-of': 'confidential-inference',
                                                          'app.kubernetes.io/component': 'sglang-router'}
     assert router['spec']['strategy']['rollingUpdate'] == {'maxUnavailable': 0, 'maxSurge': 1}
+    # A roll drains the old router: it stays in service for the preStop sleep,
+    # then running requests get the shutdown grace before the kubelet kills it.
+    assert router_container['lifecycle'] == {'preStop': {'sleep': {'seconds': 35}}}
+    # The grace is at least the gateway's request cap (14400 s).
+    assert '--shutdown-grace-period-secs=14400' in router_container['args']
+    assert router['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14450
     assert router['spec']['template']['metadata']['annotations']['confidential.ai/cw'] == 'sglang-router'
     # One model definition produces both views, each in its pod's pinned
     # environment: the gateway settings and the router routes.
@@ -1096,6 +1133,7 @@ def main() -> None:
 
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
+    check_gateway_slot()
     check_model_cache()
     check_model_download()
     check_model_download_scheme()
@@ -1138,11 +1176,23 @@ def check_long_request_limits(production: list[dict]) -> None:
     assert accepted.returncode == 0, accepted.stderr
     args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
     assert {'--max-concurrent-requests=32', '--queue-size=64', '--queue-timeout-secs=60'} <= set(args), args
+    # One worker: no circuit breaker, which would only refuse every client.
+    accepted = attempt('--set', 'inference.replicas=1')
+    assert accepted.returncode == 0, accepted.stderr
+    args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
+    assert '--disable-circuit-breaker' in args and '--cb-failure-threshold=2' not in args, args
     # The first token cannot wait longer than the whole request.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
                        '--set', 'router.requestTimeoutSeconds=86400',
                        '--set', 'gateway.protection.upstreamTimeoutSeconds=14400')
     assert rejected.returncode != 0
+    # The gateway's first-token timeout comes before the front door's 504.
+    rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'frontDoorIdleTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'nonStreamTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=1000')
+    assert rejected.returncode != 0 and 'at least gateway.protection.firstTokenTimeoutSeconds' in rejected.stderr
     # The chart's worker values, and their conflict with workerExtraArgs.
     rejected = attempt('--set', 'inference.contextLength=1048576')
     assert rejected.returncode != 0 and '--context-length' in rejected.stderr
@@ -1157,6 +1207,52 @@ def check_long_request_limits(production: list[dict]) -> None:
         assert [arg for arg in container_args if arg.startswith('--context-length')] == ['--context-length=1048576']
         assert [arg for arg in container_args if arg.startswith('--max-running-requests')] == [
             '--max-running-requests=8']
+
+
+def check_provider_feed() -> None:
+    """gateway.providerFeed: the chart fills the model's Hugging Face ID and
+    context from the deployment, and refuses a feed the deployment cannot
+    serve: a context that a body limit on the path cannot carry, or an output
+    longer than the context."""
+    feed_fixtures = ROOT / "tests/api/provider-feed"
+    # The settings the gateway test turns into the V2 document that
+    # tests/api/test_provider_feed.py checks against the schema.
+    rendered = Gateway(render("-f", str(feed_fixtures / "values.yaml"))).settings["providerFeed"]
+    assert rendered == json.loads((feed_fixtures / "settings.json").read_text()), rendered
+    model = {"id": "example/model", "name": "Example", "maxOutputTokens": 4096, "isReady": True,
+             "quantization": "fp8", "pricingUsdPerMillionTokens": {"prompt": "0.14", "completion": "0.28"}}
+    feed = {"frontDoorMaxRequestBodyBytes": 1048576, "models": [model]}
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": feed}}
+    [rendered] = Gateway(render_values(values)).settings["providerFeed"]["models"]
+    assert rendered == {**model, "huggingFaceId": "example/model", "maxContextTokens": 131072}, rendered
+    # Explicit values win.
+    explicit = {**model, "huggingFaceId": "org/weights", "maxContextTokens": 65536}
+    values["gateway"]["providerFeed"] = {**feed, "models": [explicit]}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"] == [explicit]
+    # No context to take.
+    assert "set maxContextTokens" in render_values({"gateway": {"providerFeed": feed}}, success=False)
+    # The front door's limit must be stated.
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": {"models": [model]}}}
+    assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
+    # 1M tokens fit neither the 2 MiB gateway default nor the 1 MiB front door default.
+    big_gateway = {"maximumBodyBytes": 33554432, "bodyMemoryBytes": 4294967296}
+    values = {"inference": {"contextLength": 1048576}, "gateway": {"providerFeed": feed}}
+    assert "maximumBodyBytes" in render_values(values, success=False)
+    values["gateway"]["protection"] = big_gateway
+    assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
+    values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"][0]["maxContextTokens"] == 1048576
+    # The output cannot be longer than the context.
+    values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008,
+                                         "models": [{**model, "maxContextTokens": 65536, "maxOutputTokens": 100000}]}
+    assert "maxOutputTokens" in render_values(values, success=False)
+    # A price must be a quoted decimal string, and an integer bound an integer.
+    values["gateway"]["providerFeed"] = {**feed, "models": [
+        {**model, "pricingUsdPerMillionTokens": {"prompt": 0.14, "completion": "0.28"}}]}
+    values["inference"]["contextLength"] = 131072
+    assert "prompt" in render_values(values, success=False)
+    values["gateway"]["providerFeed"] = {**feed, "supportedParameters": {"top_k": {"type": "integer", "min": 1.5}}}
+    assert "min" in render_values(values, success=False)
 
 
 def check_cold_path_warmup(production: list[dict]) -> None:

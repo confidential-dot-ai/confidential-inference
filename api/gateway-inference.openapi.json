@@ -130,6 +130,29 @@
         }
       }
     },
+    "/v1/provider/models": {
+      "get": {
+        "operationId": "listProviderFeedModels",
+        "tags": ["models"],
+        "summary": "The provider models feed",
+        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets them (chart value gateway.providerFeed). The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
+        "responses": {
+          "200": {
+            "description": "The feed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {"data": {"type": "array", "items": {"type": "object"}}}
+                }
+              }
+            }
+          },
+          "404": {"description": "The deployment has no feed."}
+        }
+      }
+    },
     "/v1/chat/completions": {
       "post": {
         "operationId": "createChatCompletion",
@@ -164,7 +187,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event.",
+            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the gateway answers 200 at once and sends keep-alives; a refusal after that comes as the error event below, not as an HTTP status. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\" | \"invalid_request\", ...}}` event and no `[DONE]`: `upstream_timeout` (type `server_error`) when the first-token or idle timeout ends it, `upstream_error` (type `server_error`) when the upstream stream fails or sends a chunk the gateway cannot read, `invalid_request` (type `invalid_request_error`) when the upstream refuses the request inside the stream (such as a prompt over the context length). The upstream text never passes.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ChatCompletionResponse"},
@@ -187,10 +210,12 @@
           },
           "400": {"$ref": "#/components/responses/InvalidJson"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -217,7 +242,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event.",
+            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the gateway answers 200 at once and sends keep-alives; a refusal after that comes as the error event below, not as an HTTP status. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\" | \"invalid_request\", ...}}` event and no `[DONE]`: `upstream_timeout` (type `server_error`) when the first-token or idle timeout ends it, `upstream_error` (type `server_error`) when the upstream stream fails or sends a chunk the gateway cannot read, `invalid_request` (type `invalid_request_error`) when the upstream refuses the request inside the stream (such as a prompt over the context length). The upstream text never passes.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/CompletionResponse"},
@@ -238,10 +263,12 @@
           },
           "400": {"$ref": "#/components/responses/InvalidJson"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -429,7 +456,7 @@
         },
         "responses": {
           "200": {
-            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event.",
+            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status.",
             "content": {
               "application/json": {
                 "schema": {
@@ -581,10 +608,12 @@
           },
           "400": {"$ref": "#/components/responses/InvalidResponsesRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -982,7 +1011,12 @@
           "model": {"type": "string", "description": "The public model name. The gateway replaces an internal backend name."},
           "status": {"type": "string", "enum": ["completed", "incomplete", "failed", "in_progress", "cancelled", "queued"]},
           "output": {"type": "array", "items": {"type": "object"}},
-          "usage": {"$ref": "#/components/schemas/ResponsesUsage"}
+          "usage": {"$ref": "#/components/schemas/ResponsesUsage"},
+          "error": {
+            "type": "object",
+            "description": "Only on a `failed` response: `invalid_request` when the upstream refused the request inside the stream (such as a prompt over the context length), otherwise `server_error`. The message is fixed; the upstream text never passes.",
+            "properties": {"code": {"type": "string", "enum": ["invalid_request", "server_error"]}, "message": {"type": "string"}}
+          }
         }
       },
       "ResponsesUsage": {
@@ -998,7 +1032,7 @@
       },
       "ResponsesEventStream": {
         "type": "string",
-        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event."
+        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event. A `response.failed` event's `response.error.code` is `invalid_request` for a request the upstream refused inside the stream, otherwise `server_error`. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments; a refusal after that is `response.failed`."
       },
       "Usage": {
         "type": "object",
@@ -1007,6 +1041,13 @@
           "prompt_tokens": {"type": "integer"},
           "completion_tokens": {"type": "integer"},
           "total_tokens": {"type": "integer"},
+          "prompt_tokens_details": {
+            "type": ["object", "null"],
+            "description": "`cached_tokens`: the prompt tokens read from the prefix cache. Every request carries its API key's cache salt, so a hit comes only from the same key's earlier requests. Null when the worker does not report the cache (`--enable-cache-report`).",
+            "properties": {
+              "cached_tokens": {"type": "integer"}
+            }
+          },
           "completion_tokens_details": {
             "type": "object",
             "description": "Present when the upstream reports a token breakdown for the completion, including reasoning tokens split out by `--reasoning-parser=deepseek-v4`.",
@@ -1036,7 +1077,7 @@
     },
     "responses": {
       "InvalidJson": {
-        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`), or `model` does not name the one authorized inference model (`model_not_authorized`, also returned with status 401). A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
+        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`). A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
@@ -1062,11 +1103,20 @@
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, revoked (`invalid_api_key`), or names an unauthorized model (`model_not_authorized`).",
+        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "example": {"error": {"code": "invalid_api_key", "message": "Unauthorized"}}
+          }
+        }
+      },
+      "ModelNotFound": {
+        "description": "`model` does not name a model this deployment serves (`model_not_found`). The list is the same for every API key; `GET /v1/models` returns it.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "example": {"error": {"code": "model_not_found", "message": "Not Found"}}
           }
         }
       },
@@ -1089,7 +1139,7 @@
         }
       },
       "InferenceCapacity": {
-        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
+        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
         "headers": {
           "Retry-After": {
             "description": "The number of seconds to wait before a retry: `1` for capacity, the time until the next request is allowed for `rate_limit_exceeded`, and the time until the budget window ends for `insufficient_quota`.",
@@ -1101,10 +1151,20 @@
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "examples": {
               "inferenceCapacity": {"value": {"error": {"code": "inference_capacity", "message": "Too Many Requests"}}},
+              "requestCapacity": {"value": {"error": {"code": "request_capacity", "message": "Too Many Requests"}}},
               "usageCapacity": {"value": {"error": {"code": "usage_capacity", "message": "Too Many Requests"}}},
               "rateLimitExceeded": {"value": {"error": {"code": "rate_limit_exceeded", "message": "The API key sent too many requests. Wait, then try again."}}},
               "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "The API key used its token budget for this period."}}}
             }
+          }
+        }
+      },
+      "UpstreamTimeout": {
+        "description": "A non-streaming request reached the router but got no complete response within the gateway's limit for non-streaming requests (`upstream_timeout`; `gateway.protection.nonStreamTimeoutSeconds`, below the C8s front door's idle limit, or `upstreamTimeoutSeconds` if smaller). A streaming request gets it only when the router sends no response headers within `upstreamTimeoutSeconds`; a stream that has started ends with an error event instead.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "example": {"error": {"code": "upstream_timeout", "message": "Gateway Timeout"}}
           }
         }
       },

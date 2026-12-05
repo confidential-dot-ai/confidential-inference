@@ -55,6 +55,12 @@ c8s:
   # `c8s-router` from v0.66.0 (c8s #814 runs the router as a mesh member in
   # its own namespace).
   frontDoorNamespace: c8s-system
+  # The C8s front door ends a request that sends no data for this long
+  # (router nginx proxy_read_timeout and ta-attest --backend-timeout, 3600 s
+  # in C8s v0.124.3) with its own 504. The chart keeps
+  # gateway.protection.firstTokenTimeoutSeconds below it, so the gateway's
+  # own timeout comes first. Raise it only with the C8s value.
+  frontDoorIdleTimeoutSeconds: 3600
   # The Trust Authority the injected credential clients dial. It runs as its own VM
   # outside the cluster, on 8443 unless it was started on another port. The
   # Trust Authority address is a deployment value: set it here as a /32. The default is a
@@ -100,6 +106,13 @@ runtimeConfig:
 gateway:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: gateway
+  # Upgrade slots (README.md, "Gateway slots"). A slot names the Deployment and
+  # its allowlist entry gateway-<slot>, so a new gateway version gets a new
+  # entry next to the serving one. previousDeployment keeps the serving
+  # Deployment (gateway or gateway-<slot>) exactly as it runs until the route
+  # has moved and it has drained.
+  slot: ""
+  previousDeployment: ""
   # Kubernetes waits longer than the gateway's graceful shutdown deadline.
   shutdownGraceSeconds: 900
   # CoreDNS keeps a removed gateway address for up to 30 seconds. Continue to
@@ -138,6 +151,64 @@ gateway:
   # {name, allowed: [values]}; the gateway answers a request that sets one to
   # any value but null or an allowed one with 400 unsupported_parameter.
   unsupportedParameters: []
+  # The provider models feed, GET /v1/provider/models: strict V2 model
+  # documents for a model router that resells this endpoint
+  # (services/gateway/src/provider_feed.rs). The route is public, with no
+  # API key, like /v1/models: everything listed here is published. No
+  # models: no feed (404).
+  # Each model:
+  #   id                          a served model ID (the client's `model`)
+  #   name                        the display name
+  #   pricingUsdPerMillionTokens  {prompt, completion, optional cachedPrompt
+  #                               and internalReasoning}: quoted decimal
+  #                               strings; the feed states them per token
+  #   maxOutputTokens             the largest completion, at most
+  #                               maxContextTokens
+  #   isReady                     false hides the endpoint at the router.
+  #                               A static statement of the operator, not a
+  #                               live readiness check: keep it false until
+  #                               the model's workers are rolled out
+  #   huggingFaceId               default inference.model.name
+  #   maxContextTokens            default inference.contextLength
+  #   quantization                int4, int8, fp4, mxfp4, nvfp4, fp6, fp8,
+  #                               mxfp8, fp16, bf16 or fp32
+  #   datacenters                 where the GPUs that serve this deployment
+  #                               run: ISO 3166-1 alpha-2 countryCode and an
+  #                               optional region name, e.g. [{countryCode:
+  #                               US}]. The chart does not derive them from
+  #                               the infrastructure; an empty list leaves
+  #                               the field out of the feed.
+  # frontDoorMaxRequestBodyBytes is required with models: the C8s front
+  # door's request body limit, which the worker launch sets
+  # (c8s worker new --router-max-request-body-bytes; 1048576 by default).
+  # The chart cannot read it. The render fails unless both it and
+  # gateway.protection.maximumBodyBytes carry 4 bytes a token of every
+  # maxContextTokens (docs/request-body-limit.md).
+  # supportedParameters holds V2 capability descriptors for every model. The
+  # gateway leaves out the ones unsupportedParameters names and writes
+  # max_tokens from maxOutputTokens.
+  providerFeed:
+    models: []
+    # frontDoorMaxRequestBodyBytes: 1048576
+    supportedParameters:
+      temperature: {type: range, min: 0, max: 2}
+      top_p: {type: range, min: 0, max: 1}
+      top_k: {type: integer, min: 1}
+      min_p: {type: range, min: 0, max: 1}
+      frequency_penalty: {type: range, min: -2, max: 2}
+      presence_penalty: {type: range, min: -2, max: 2}
+      repetition_penalty: {type: range, min: 0, max: 2}
+      seed: {type: integer}
+      stop: {type: array, maxItems: 16}
+      logit_bias: {type: boolean}
+      logprobs: {type: boolean}
+      top_logprobs: {type: integer, min: 0, max: 20}
+      tools: {type: boolean}
+      tool_choice: {type: boolean}
+      response_format: {type: boolean}
+      structured_outputs: {type: boolean}
+      reasoning: {type: boolean}
+      include_reasoning: {type: boolean}
   usage:
     # Send one usage event per request to the admin.
     enabled: false
@@ -166,6 +237,12 @@ gateway:
     # The total time of one upstream request, its stream included (at most
     # 86400). router.requestTimeoutSeconds must be at least this value.
     upstreamTimeoutSeconds: 14400
+    # The total time of one non-streaming request (the gateway uses the
+    # smaller of this and upstreamTimeoutSeconds). Its response has no bytes until it
+    # is whole, so it must end before c8s.frontDoorIdleTimeoutSeconds: the
+    # gateway then answers 504 upstream_timeout, not the front door. A stream
+    # sends keep-alives and can run up to upstreamTimeoutSeconds.
+    nonStreamTimeoutSeconds: 3500
     # The wait from the router's response headers to the first body chunk
     # (at most 14400, and not more than upstreamTimeoutSeconds). For a stream
     # the worker sends its headers when it takes the request, so this covers
@@ -179,6 +256,18 @@ gateway:
     firstTokenTimeoutSeconds: 1800
     # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
+    # A stream with no data for this long gets an SSE comment line, so the
+    # front door, load balancers, and clients keep the connection during a
+    # long prefill (1 to 60; the gateway default is 15).
+    # It does not extend the two timeouts above.
+    # streamKeepAliveSeconds: 15
+    # A streaming request waits this long for the router's response headers
+    # (0 to 60; the gateway default is 5). Then the gateway answers 200
+    # itself and sends keep-alives until they come, so a request in the
+    # router's queue is not silent. A refusal or failure after that is the
+    # API's error event in the stream, and the request is not billed; a fast
+    # refusal keeps its own status. 0 waits for the router's headers.
+    # streamHeaderWaitSeconds: 5
     globalRequestConcurrency: 256
     perAddressConcurrency: 256
     inferenceConcurrency: 48
@@ -323,7 +412,9 @@ inference:
   privateServerOutput: false
   gpuMetricsEnabled: true
   # On SIGTERM SGLang answers /health with 503 and finishes its in-flight
-  # requests; Kubernetes kills the pod after this many seconds.
+  # requests; Kubernetes kills the pod after this many seconds. The chart
+  # uses at least gateway.protection.upstreamTimeoutSeconds + 60, so a roll
+  # does not cut a running request.
   terminationGracePeriodSeconds: 600
   resources:
     cpu: "2"
@@ -369,7 +460,11 @@ inference:
     engramHolder: /opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py
     # prefill: {gpus, port, bootstrapPort, args, env}; decode: {gpus, port,
     # maxRunningRequests, args, env}; router: {port, metricsPort, args}.
+    # A plan with several prefill workers (dsv41-b300-4x-ced: two TP1 encoder
+    # prefills and one TP2 decode) renders them as prefills, a list of prefill
+    # entries in launch order, and leaves prefill empty.
     prefill: {}
+    prefills: []
     decode: {}
     router: {}
     # The pair's status endpoint (sglang-pair /startupz, /readyz, /livez).
@@ -380,6 +475,9 @@ inference:
     # The model download and check, the Engram lock, and both workers' load
     # and cold-path warmup must finish within this time.
     startupTimeoutSeconds: 10800
+    # After SIGTERM, sglang-pair waits this long for its workers to finish
+    # their requests, then kills them. The chart uses at least
+    # gateway.protection.upstreamTimeoutSeconds.
     shutdownTimeoutSeconds: 30
     # Start prefill and decode together once the model gate is ready, instead
     # of decode after prefill is warm (sglang-pair parallelStart,
@@ -473,7 +571,11 @@ router:
   # --request-timeout-secs: the total time of one request to a worker, its
   # stream included. It must be at least
   # gateway.protection.upstreamTimeoutSeconds, so the gateway, not the
-  # router, ends a long request. The upstream default is 1800.
+  # router, ends a long request. The upstream default is 1800. With
+  # inference.layout pair the PD routers get the same flag after the plan's
+  # router args, so this value overrides the plan's own, and the order
+  # gateway < cluster router = PD router holds. endpointDrainSeconds and
+  # shutdownGraceSeconds below apply to the PD routers too.
   requestTimeoutSeconds: 14460
   # Router admission (images/sglang-router, admission-caps.patch). 0 renders
   # no flag: the router admits every request and the workers queue them.
@@ -483,6 +585,22 @@ router:
   maxConcurrentRequests: 0
   queueSize: 100
   queueTimeoutSeconds: 60
+  # A router roll must not cut streams. The old pod leaves the Service at
+  # once but keeps serving for endpointDrainSeconds (a preStop sleep: C8s
+  # admits a sleep hook, not exec or httpGet), so the gateway's DNS and
+  # pooled connections move to the new pod. Then SIGTERM: the router takes
+  # no new connections and lets running requests finish for up to
+  # shutdownGraceSeconds (--shutdown-grace-period-secs, upstream default 180);
+  # the chart uses at least gateway.protection.upstreamTimeoutSeconds, so a
+  # roll does not cut the longest request. The same applies to the PD
+  # routers. The pod's terminationGracePeriodSeconds is the drain plus that
+  # grace plus 15. A roll
+  # starts a ready router first (maxUnavailable 0); a node drain or
+  # scale-down does not, and any drain still ends a request longer than
+  # both values together (the client gets the stream error event). The
+  # preStop sleep needs Kubernetes 1.30 or later.
+  endpointDrainSeconds: 35
+  shutdownGraceSeconds: 900
   # The router parses each request body: size its memory like the gateway's
   # bodyMemoryBytes (docs/long-context-sizing.md).
   resources:

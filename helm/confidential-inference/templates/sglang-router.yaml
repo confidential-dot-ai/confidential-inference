@@ -143,6 +143,7 @@ spec:
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: sglang-router
       serviceAccountName: sglang-router
+      terminationGracePeriodSeconds: {{ add (int .Values.router.endpointDrainSeconds) (int (include "confidential-inference.routerShutdownGraceSeconds" .)) 15 }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -221,12 +222,20 @@ spec:
             - --health-check-interval-secs=2
             - --health-check-timeout-secs=5
             - --health-failure-threshold=3
+            {{- if eq (int .Values.inference.replicas) 1 }}
+            # One worker: an open circuit has no other worker to send to, so
+            # it turns two failures into 10 s of 503 for every client. The
+            # health checks above still take a stalled worker out.
+            - --disable-circuit-breaker
+            {{- else }}
             - --cb-failure-threshold=2
             - --cb-timeout-duration-secs=10
+            {{- end }}
             - --connect-timeout-secs=2
             # The total time of one worker request, its stream included. The
             # gateway's upstreamTimeoutSeconds ends a request first.
             - --request-timeout-secs={{ .Values.router.requestTimeoutSeconds }}
+            - --shutdown-grace-period-secs={{ include "confidential-inference.routerShutdownGraceSeconds" . }}
             {{- if gt (int .Values.router.maxConcurrentRequests) 0 }}
             - --max-concurrent-requests={{ .Values.router.maxConcurrentRequests }}
             - --queue-size={{ .Values.router.queueSize }}
@@ -257,6 +266,12 @@ spec:
             requests:
               cpu: {{ .Values.router.resources.cpu | quote }}
               memory: {{ .Values.router.resources.memory }}
+          {{- if gt (int .Values.router.endpointDrainSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.router.endpointDrainSeconds }}
+          {{- end }}
           # c8s v0.33 seals exec, so the kubelet probes over HTTP.
           readinessProbe:
             httpGet:

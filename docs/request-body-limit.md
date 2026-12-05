@@ -142,21 +142,26 @@ client. Set `bodyTimeoutSeconds: 60` for a 1M-token context. At 60 seconds
 the client needs about 4.5 Mbit/s.
 
 The prefill of a 1M-token prompt and the wait in the worker queue come
-before the first token. Three gateway timeouts apply after the gateway sends
-the body:
+before the first token. These gateway timeouts apply after the gateway sends
+the body (`docs/long-context-sizing.md` section 6 sizes them):
 
 | Value | Default | Maximum | Applies to |
 | --- | --- | --- | --- |
 | `upstreamTimeoutSeconds` | 14400 | 86400 | The whole request, its stream included |
 | `firstTokenTimeoutSeconds` | 1800 | 14400 | From the router's response headers to the first body chunk. A stream's headers come when the worker takes the request; a non-streaming response's come with its whole body, so this value does not bound it. Size a long-context deployment with `docs/long-context-sizing.md` |
 | `streamIdleTimeoutSeconds` | 60 | 300 | Each later chunk |
+| `nonStreamTimeoutSeconds` | 3500 | below `c8s.frontDoorIdleTimeoutSeconds` | The whole of a non-streaming request (the smaller of it and `upstreamTimeoutSeconds`); then 504 `upstream_timeout`. At least `firstTokenTimeoutSeconds` |
+| `streamKeepAliveSeconds` | 15 | 60 | The longest silence on a stream before the gateway sends an SSE comment |
 
 `router.requestTimeoutSeconds` (default 14460) must be at least
 `upstreamTimeoutSeconds`. In C8s v0.124.3 the front door nginx
 (`proxy_read_timeout 3600s`) and the routing listener (`--backend-timeout`,
-1 hour) end a request with no data for 1 hour. Thus the first token of a
-streaming request, and all of a non-streaming request, must come within
-1 hour, whatever the gateway values are.
+1 hour) end a request with no data for 1 hour. A stream gets keep-alive comments from the router's response
+headers on, so only the router's own queue before them counts against that
+hour. A non-streaming request sends nothing before its whole body, so it must
+finish within the hour: the gateway ends it at `nonStreamTimeoutSeconds` with
+its own 504 before the front door does. `c8s.frontDoorIdleTimeoutSeconds`
+must equal the front door's limit: raise both together.
 
 ## Steps for a 1M-token deployment
 

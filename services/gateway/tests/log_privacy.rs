@@ -185,6 +185,7 @@ fn gateway(address: SocketAddr) -> Router {
                 ..confidential_gateway::protection::ProtectionConfig::default()
             },
             unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(TracingAuditSink::new(
@@ -309,10 +310,7 @@ async fn malformed_requests_are_not_echoed_or_logged() {
             StatusCode::BAD_REQUEST,
         ),
         // A model name that is the content.
-        (
-            format!(r#"{{"model":"{CANARY}"}}"#),
-            StatusCode::UNAUTHORIZED,
-        ),
+        (format!(r#"{{"model":"{CANARY}"}}"#), StatusCode::NOT_FOUND),
         // Invalid UTF-8 around the content.
         (
             format!("{{\"model\":\"deepseek\",\"x\":\"\u{fffd}{CANARY}"),

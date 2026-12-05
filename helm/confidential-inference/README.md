@@ -57,7 +57,12 @@ names, or resource sizes. Keep those values in the operator repository.
 `helm upgrade` and `helm rollback` roll the gateway and the router
 (`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
 and the gateway's router Service (`router-headless`) keep their names across
-releases, so the old router serves until the new one is Ready. A settings
+releases, so the old router serves until the new one is Ready. The old
+router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
+sleep; Kubernetes 1.30 or later) while the gateway moves to the new one, and
+lets running requests finish for `router.shutdownGraceSeconds` (900, raised to at
+least `gateway.protection.upstreamTimeoutSeconds`). A node
+drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
 settings does not roll the gateway.
@@ -81,6 +86,42 @@ for index in $(seq 0 $(( $(kubectl -n "$NS" get statefulset inference-worker -o 
   # Send one chat completion through the router before the next worker.
 done
 ```
+
+### Gateway slots
+
+An in-place gateway change is an outage under C8s. The gateway's allowlist
+entry pins its image and its environment, settings included. A write of the
+changed entry makes the C8s front door refuse the serving pod within about
+10 seconds, and the new pod can start only after the node delay (90 s), when
+the node also stops the old pod.
+
+A slot gives the new version its own entry and Deployment, so both run until
+the route moves. `gateway.slot: b` names the Deployment and its entry
+`gateway-b` (no slot: `gateway`) and adds the pod label
+`confidential.ai/gateway-slot: b`. `gateway.previousDeployment` keeps the
+serving Deployment (`gateway` or `gateway-<slot>`) exactly as it runs: Helm
+reads it from the cluster, so its pod template, and its entry, stay the same.
+An upgrade fails when it does not run. `helm template` leaves it out, so
+`scripts/render-allowlist.py` renders the new slot's entry alone; the policy
+keeps naming `gateway` and `Deployment/gateway`.
+
+To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
+
+1. Render the allowlist with `gateway.slot: b` and add the entry `gateway-b`.
+   Keep the serving entry. Wait for the node delay (90 s).
+2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
+   Wait until `gateway-b` is Ready (it has its key snapshot).
+3. Move the route: `c8s routes add --host <host> --path / --workload gateway-b
+   --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
+   To roll back, move the route back to the serving Deployment.
+4. `helm upgrade` without `gateway.previousDeployment`. Helm deletes the old
+   Deployment and its pod drains (`gateway.terminationGracePeriodSeconds`).
+5. Remove the old entry after the old pod is gone. Removing the entry of a
+   running pod stops it.
+
+Two entries with the same content are refused, so a slot must differ from the
+serving one in image or settings. Workload overrides of `Deployment/gateway`
+apply to every slot.
 
 ## Workers and the router
 
@@ -260,15 +301,20 @@ A pair recipe (`recipes/README.md`) sets `inference.layout: pair` and
   Service `inference-pairs`). Its one container runs `sglang-pair` from the
   engine image: the model gate (fetch-model when `inference.model.download`
   is on, wait-for-model, then the Engram holder, which locks about 198 GiB of
-  host memory), then the prefill and the decode worker of the recipe's launch
-  plan, one after the other, each with the cold-path warmup. Prefill writes KV
-  into decode's GPU memory over NVLink. CUDA IPC needs one process namespace
-  that sees both workers' GPUs; C8s gives that only inside one container. The
-  startup, readiness and liveness probes read sglang-pair's status port.
+  host memory), then the prefill workers and the decode worker of the
+  recipe's launch plan, each with the cold-path warmup (together, or one
+  after the other with `inference.pair.parallelStart: false`). A plan has one
+  prefill (`inference.pair.prefill`) or several (`inference.pair.prefills`, in
+  launch order: `dsv41-b300-4x-ced` runs two TP1 prefills on GPUs 0 and 1 and
+  a TP2 decode on GPUs 2-3). A prefill writes KV into decode's GPU memory over
+  NVLink. CUDA IPC needs one process namespace that sees every worker's GPUs;
+  C8s gives that only inside one container. The startup, readiness and
+  liveness probes read sglang-pair's status port.
   Every pair pod claims one allowlist entry (`inference.pair.attestedWorkload`).
 - `pd-router-<i>`, a Deployment of one router pod (router image). It sends
-  each request to `inference-pair-<i>`'s prefill and decode by their
-  headless-Service names, with the plan's router arguments. Decode reaches
+  each request to one of `inference-pair-<i>`'s prefills and its decode by
+  their headless-Service names, with the plan's router arguments (with
+  several prefills, the plan's prefill policy picks one). Decode reaches a
   prefill's KV bootstrap server on loopback inside the pair, whatever address
   the router names. The PD routers differ in the pair they reach, so each has
   its own allowlist entry, `<inference.pair.pdRouter.attestedWorkloadPrefix>-<i>`:
@@ -470,7 +516,19 @@ The gateway admits at most `gateway.protection.inferenceConcurrency`
 inference requests, holds up to `gateway.protection.inferenceQueue` more for
 `queueTimeoutSeconds`, and answers the rest with 429 `inference_capacity` at
 once. The chart default is 48 with no queue.
-`perKeyConcurrency` (128 by default) still bounds one API key.
+`perKeyConcurrency` (128 by default) still bounds one API key. A key row of
+the admin snapshot may set its own `concurrency` in its place
+(`api/README.md`).
+
+## Provider models feed
+
+With `gateway.providerFeed.models` set, the gateway publishes those models,
+their limits and their prices on `GET /v1/provider/models` as V2 model
+documents, to anyone and without an API key, like `/v1/models`. Without
+models the route answers 404. `isReady` is the operator's statement in the
+values, not a live readiness check: publish a model with `isReady: false`
+until its workers are rolled out and serve traffic. The values comment of
+`gateway.providerFeed` lists the fields.
 
 ## Long requests
 
@@ -481,8 +539,22 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   bodies together (`docs/request-body-limit.md`).
 - `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
   from the router's response headers to the first chunk of a stream: the
-  worker's queue and the prefill. A non-streaming response is bounded by
-  `upstreamTimeoutSeconds` and the C8s front door's 1 h, not by this value.
+  worker's queue and the prefill. It must be below
+  `c8s.frontDoorIdleTimeoutSeconds` (3600, the C8s front door's limit for a
+  request with no data); the chart refuses a value at or above it. A
+  non-streaming response is bounded by `nonStreamTimeoutSeconds` (default
+  3500, also below the front door's limit; the gateway answers 504
+  `upstream_timeout`), not by this value. A stream gets an SSE comment
+  (`: keep-alive`) after each `streamKeepAliveSeconds` (default 15) of
+  silence, and a stream that fails ends with an error event. When the
+  router's response headers do not come within `streamHeaderWaitSeconds`
+  (default 5, 0 = off), the gateway answers 200 itself and sends keep-alives
+  until they do; a refusal after that is the API's error event, not an HTTP
+  status, and is not billed. With 0, no byte can reach the client before the
+  router's headers, and the router's queue counts against
+  `c8s.frontDoorIdleTimeoutSeconds` and `upstreamTimeoutSeconds`.
+  `c8s.frontDoorIdleTimeoutSeconds` must equal the deployed C8s front door's
+  limit: raise both in the same release.
   The default was 3600. A
   deployment that queues long prompts (context near 1M tokens, or many more
   requests than run at once) must set it from section 6 of
@@ -496,8 +568,18 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
 - `inference.contextLength` and `inference.maxRunningRequests` (default 0:
   the model's own value) set the worker flags.
 
-The gateway sets a per-API-key cache salt on inference requests. The router
-applies the salt to text completions. Client responses omit cache-hit counts.
+A request whose `model` the deployment does not serve gets 404
+`model_not_found` (before: 401 `model_not_authorized`). The served models are
+the same for every API key.
+
+The gateway sets a per-API-key cache salt on every inference request. The
+worker keys its prefix cache by the salt, so a request can only hit the cache
+of the same key's earlier requests. Responses therefore report cache hits:
+`usage.prompt_tokens_details.cached_tokens` (Chat Completions and
+Completions), `usage.input_tokens_details.cached_tokens` (Responses) and
+`usage.cache_read_input_tokens` (Messages, where `input_tokens` leaves the
+cache reads out). A worker reports them with `--enable-cache-report`; the
+chart sets it on the aggregated worker, and a pair's launch plan must set it.
 
 The gateway derives its own `X-SMG-Routing-Key` when it can identify a
 conversation and ignores the caller's routing header. The aggregated router's

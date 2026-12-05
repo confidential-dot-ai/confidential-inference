@@ -37,6 +37,12 @@ pub struct GatewaySettings {
     pub first_token_timeout_seconds: Option<u64>,
     #[serde(default)]
     pub body_memory_bytes: Option<usize>,
+    #[serde(default)]
+    pub stream_keep_alive_seconds: Option<u64>,
+    #[serde(default)]
+    pub non_stream_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub stream_header_wait_seconds: Option<u64>,
     pub attestation_cache_seconds: u64,
     pub global_request_concurrency: usize,
     pub per_address_concurrency: usize,
@@ -49,6 +55,9 @@ pub struct GatewaySettings {
     // Optional: a chart without the field has none.
     #[serde(default)]
     pub unsupported_parameters: Vec<UnsupportedParameter>,
+    /// The provider models feed (`crate::provider_feed`). Absent: none.
+    #[serde(default)]
+    pub provider_feed: Option<crate::provider_feed::ProviderFeed>,
 }
 
 impl GatewaySettings {
@@ -113,6 +122,24 @@ impl GatewaySettings {
         {
             return Err("invalid gateway settings: unsupportedParameters".into());
         }
+        if let Some(feed) = &self.provider_feed {
+            feed.validate(&self.catalog_model_ids)
+                .map_err(|error| format!("invalid gateway settings: {error}"))?;
+        }
         Ok(())
+    }
+
+    /// The provider feed body, without the parameters the deployment
+    /// refuses. `None` without a feed.
+    #[must_use]
+    pub fn provider_feed_document(&self) -> Option<serde_json::Value> {
+        let refused = self
+            .unsupported_parameters
+            .iter()
+            .map(|parameter| parameter.name.as_str())
+            .collect();
+        self.provider_feed
+            .as_ref()
+            .map(|feed| feed.document(&refused))
     }
 }

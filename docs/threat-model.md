@@ -18,8 +18,14 @@ routing key, an HMAC under a secret drawn at gateway start, so the router can
 tell which requests belong to one conversation but cannot recover the API key,
 the caller's own key value, or prompt text from it.
 
-The gateway sets a per-API-key cache salt on inference requests. The router
-applies the salt to text completions. Client responses omit cache-hit counts.
+The gateway sets a per-API-key cache salt on every inference request. The
+worker keys its prefix cache by the salt, so a request can only hit the cache
+of the same key's earlier requests. Responses therefore report cache hits:
+`usage.prompt_tokens_details.cached_tokens` (Chat Completions and
+Completions), `usage.input_tokens_details.cached_tokens` (Responses) and
+`usage.cache_read_input_tokens` (Messages, where `input_tokens` leaves the
+cache reads out). A worker reports them with `--enable-cache-report`; the
+chart sets it on the aggregated worker, and a pair's launch plan must set it.
 
 Trust the CPU and GPU hardware security mechanisms, their vendor attestation
 chains, the accepted measured node image, and the software and policies that

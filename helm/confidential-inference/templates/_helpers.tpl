@@ -14,6 +14,13 @@ app.kubernetes.io/part-of: {{ include "confidential-inference.name" .root }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
+{{- /* The gateway Deployment and its allowlist entry: `gateway`, or
+`gateway-<slot>` with gateway.slot. The C8s operator names the Deployment's
+route Service c8s-<Deployment>. */}}
+{{- define "confidential-inference.gatewayDeployment" -}}
+gateway{{ with .Values.gateway.slot }}-{{ . }}{{ end }}
+{{- end }}
+
 {{- /* The headless router Service. The gateway accepts `sglang-router` or a
        `router-` name here. */}}
 {{- define "confidential-inference.routerService" -}}
@@ -77,11 +84,12 @@ layer cannot remove a key of a map, but it replaces a list.
 {{/* Apply source-controlled workload changes to the same chart used for release generation and deployment. */}}
 {{- define "confidential-inference.applyWorkloadOverrides" -}}
 {{- $root := .root -}}
+{{- $aliases := .aliases | default dict -}}
 {{- range $fragment := splitList "\n---\n" .body -}}
 {{- $document := fromYaml $fragment -}}
 {{- if hasKey $document "Error" -}}{{- fail (get $document "Error") -}}{{- end -}}
 {{- if hasKey $document "kind" -}}
-{{- $key := printf "%s/%s" $document.kind $document.metadata.name -}}
+{{- $key := printf "%s/%s" $document.kind (get $aliases $document.metadata.name | default $document.metadata.name) -}}
 {{- if and $root.Values.workloadOverridesEnabled (hasKey $root.Values.workloadOverrides $key) -}}
 {{- $override := fromYaml (tpl (toYaml (get $root.Values.workloadOverrides $key)) $root) -}}
 {{- if hasKey $override "Error" -}}{{- fail (get $override "Error") -}}{{- end -}}
@@ -147,6 +155,28 @@ fetch-model keeps the files that already match. */}}
 {{- define "confidential-inference.modelDownloadDirectory" -}}/mnt/c8s-data/model-download{{- end }}
 {{- define "confidential-inference.modelManifestDirectory" -}}/mnt/c8s-data/model-manifest{{- end }}
 {{- define "confidential-inference.kernelCacheManifestDirectory" -}}/mnt/c8s-data/kernel-cache-manifest{{- end }}
+
+{{/* The pair's prefill workers in launch order, as a JSON array: the one
+inference.pair.prefill, or the list inference.pair.prefills (a plan with
+several prefill workers). Each carries `name`, sglang-pair's name for it and
+its port name ("prefill" alone, "prefill<i>" for several), and `where`, its
+values path for error messages. */}}
+{{- define "confidential-inference.pairPrefills" -}}
+{{- $pair := .Values.inference.pair -}}
+{{- $many := $pair.prefills | default list -}}
+{{- if and $many $pair.prefill -}}
+{{- fail "inference.pair sets both prefill and prefills: a recipe renders one of them (scripts/recipe-values.py)" -}}
+{{- end -}}
+{{- $found := list -}}
+{{- range $index, $worker := $many -}}
+{{- $name := ternary "prefill" (printf "prefill%d" $index) (eq (len $many) 1) -}}
+{{- $found = append $found (merge (dict "name" $name "where" (printf "inference.pair.prefills[%d]" $index)) $worker) -}}
+{{- end -}}
+{{- if $pair.prefill -}}
+{{- $found = append $found (merge (dict "name" "prefill" "where" "inference.pair.prefill") $pair.prefill) -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
 
 {{/* Check the download values; return the SHA-256 of the manifest. */}}
 {{- define "confidential-inference.modelDownloadManifestSha256" -}}
@@ -373,4 +403,17 @@ workerExtraArgs. 0 when the worker uses its own default. */}}
 {{- end -}}
 {{- $found -}}
 {{- end -}}
+{{- end }}
+
+{{- /* How long sglang-pair lets its workers finish their requests after
+       SIGTERM before it kills them: at least the longest request the gateway
+       lets run (SGLang drains in-flight requests on SIGTERM). */}}
+{{- define "confidential-inference.pairShutdownSeconds" -}}
+{{- max (int .Values.inference.pair.shutdownTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
+
+{{- /* The router's wait for running requests after SIGTERM: at least the
+       longest request the gateway lets run. */}}
+{{- define "confidential-inference.routerShutdownGraceSeconds" -}}
+{{- max (int .Values.router.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
 {{- end }}

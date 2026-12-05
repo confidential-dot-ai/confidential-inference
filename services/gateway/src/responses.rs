@@ -19,7 +19,11 @@ use axum::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{inference_api::tag_error, model_response::Output, usage::Observation};
+use crate::{
+    inference_api::tag_error,
+    model_response::{Output, upstream_error_event},
+    usage::Observation,
+};
 
 #[derive(Debug)]
 pub(crate) enum ResponsesError {
@@ -506,9 +510,10 @@ fn responses_usage(observation: Observation) -> Value {
     let input = observation.input.unwrap_or(0);
     let output = observation.output.unwrap_or(0);
     let reasoning = observation.reasoning.unwrap_or(0).min(output);
+    let cached = observation.cached.unwrap_or(0).min(input);
     json!({
         "input_tokens": input,
-        "input_tokens_details": {},
+        "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": input.saturating_add(output)
@@ -657,8 +662,14 @@ impl Output for ResponsesOutput {
         }
     }
 
-    fn raw(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(Vec::new())
+    // An SSE comment, such as an upstream keep-alive, passes as its own
+    // block; other lines outside the converted events do not.
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(if bytes.starts_with(b":") {
+            [bytes, b"\n"].concat()
+        } else {
+            Vec::new()
+        })
     }
 
     fn done(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
@@ -673,9 +684,14 @@ impl Output for ResponsesOutput {
         Ok(Vec::new())
     }
 
-    fn failure(&mut self, _: io::Error) -> io::Result<Vec<u8>> {
+    fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            Ok(self.stream.failed_event())
+            let code = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+                "invalid_request"
+            } else {
+                "server_error"
+            };
+            Ok(self.stream.failed_event(code))
         } else {
             Err(invalid_upstream())
         }
@@ -1145,13 +1161,13 @@ impl ResponsesStream {
         Ok(out)
     }
 
-    fn failed_event(&mut self) -> Vec<u8> {
+    fn failed_event(&mut self, code: &str) -> Vec<u8> {
         let id = if self.response_id.is_empty() {
             format!("resp_{}", Uuid::new_v4().simple())
         } else {
             self.response_id.clone()
         };
-        let failed = response_envelope(
+        let mut failed = response_envelope(
             &id,
             if self.created_at == 0 {
                 unix_now()
@@ -1164,6 +1180,8 @@ impl ResponsesStream {
             &[],
             &Value::Null,
         );
+        failed["error"] =
+            json!({"code": code, "message": "The response failed before it was complete."});
         self.emit("response.failed", json!({"response": failed}))
     }
 }

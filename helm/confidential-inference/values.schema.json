@@ -62,7 +62,8 @@
     "c8s": {
       "type": "object",
       "properties": {
-        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]}
+        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]},
+        "frontDoorIdleTimeoutSeconds": {"type": "integer", "minimum": 60}
       }
     },
     "attestationReceipts": {
@@ -254,6 +255,19 @@
                 "args": {"type": "array", "items": {"type": "string"}},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}}
               }}]},
+            "prefills": {
+              "description": "The prefill workers of a plan with several, in launch order (scripts/recipe-values.py). Empty when the plan has one prefill (inference.pair.prefill).",
+              "type": "array", "maxItems": 7,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["gpus", "port", "bootstrapPort", "args", "env"],
+                "properties": {
+                  "gpus": {"type": "integer", "minimum": 1, "maximum": 8},
+                  "port": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                  "bootstrapPort": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                  "args": {"type": "array", "items": {"type": "string"}},
+                  "env": {"type": "object", "additionalProperties": {"type": "string"}}
+                }}},
             "decode": {"anyOf": [{"type": "object", "maxProperties": 0}, {
               "type": "object", "additionalProperties": false,
               "required": ["gpus", "port", "maxRunningRequests", "args", "env"],
@@ -336,6 +350,8 @@
       "required": ["attestedWorkload", "shutdownGraceSeconds", "endpointDrainSeconds", "terminationGracePeriodSeconds", "service", "containerPorts", "protection", "c8sSecrets", "secrets", "admin"],
       "properties": {
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+        "slot": {"type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?$"},
+        "previousDeployment": {"type": "string", "pattern": "^(gateway(-[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?)?$"},
         "shutdownGraceSeconds": {"type": "integer", "minimum": 1},
         "endpointDrainSeconds": {"type": "integer", "minimum": 30},
         "terminationGracePeriodSeconds": {"type": "integer", "minimum": 2},
@@ -395,6 +411,9 @@
             "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "firstTokenTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 14400},
             "streamIdleTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+            "streamKeepAliveSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
+            "streamHeaderWaitSeconds": {"type": "integer", "minimum": 0, "maximum": 60},
+            "nonStreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "bodyMemoryBytes": {"type": "integer", "minimum": 70656, "maximum": 1099511627776},
             "globalRequestConcurrency": {"type": "integer", "minimum": 1, "maximum": 4096},
             "perAddressConcurrency": {"type": "integer", "minimum": 1, "maximum": 256},
@@ -440,6 +459,7 @@
             "address": {"type": "string", "format": "ipv4"}
           }
         },
+        "providerFeed": {"type": "object", "additionalProperties": false, "required": ["models"], "properties": {"frontDoorMaxRequestBodyBytes": {"type": "integer", "minimum": 1}, "models": {"type": "array", "maxItems": 64, "items": {"type": "object", "additionalProperties": false, "required": ["id", "name", "pricingUsdPerMillionTokens", "maxOutputTokens", "isReady"], "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 256}, "name": {"type": "string", "minLength": 1, "maxLength": 256}, "huggingFaceId": {"type": "string", "minLength": 1, "maxLength": 256}, "quantization": {"enum": ["int4", "int8", "fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "fp16", "bf16", "fp32"]}, "maxContextTokens": {"type": "integer", "minimum": 1, "maximum": 16777216}, "maxOutputTokens": {"type": "integer", "minimum": 1, "maximum": 16777216}, "pricingUsdPerMillionTokens": {"type": "object", "additionalProperties": false, "required": ["prompt", "completion"], "properties": {"prompt": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}, "cachedPrompt": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}, "completion": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}, "internalReasoning": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}}}, "datacenters": {"type": "array", "maxItems": 32, "items": {"type": "object", "additionalProperties": false, "required": ["countryCode"], "properties": {"countryCode": {"type": "string", "pattern": "^[A-Z]{2}$"}, "region": {"type": "string", "minLength": 1, "maxLength": 256}}}}, "isReady": {"type": "boolean"}}}}, "supportedParameters": {"type": "object", "maxProperties": 64, "propertyNames": {"pattern": "^[a-z0-9_]{1,64}$"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["type"], "properties": {"type": {"enum": ["range", "integer", "boolean", "enum", "array"]}, "min": {"type": "number"}, "max": {"type": "number"}, "values": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": ["string", "number"]}}, "maxItems": {"type": "integer", "minimum": 1}}, "if": {"properties": {"type": {"const": "integer"}}}, "then": {"properties": {"min": {"type": "integer"}, "max": {"type": "integer"}}}}}}},
         "unsupportedParameters": {
           "type": "array", "maxItems": 64, "uniqueItems": true,
           "items": {
@@ -497,7 +517,9 @@
         "image": {"enum": ["", "sglangRouter", "confidentialSglangRouter"]},
         "maxConcurrentRequests": {"type": "integer", "minimum": 0, "maximum": 65536},
         "queueSize": {"type": "integer", "minimum": 0, "maximum": 65536},
-        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "endpointDrainSeconds": {"type": "integer", "minimum": 0, "maximum": 120},
+        "shutdownGraceSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
       }
     },
     "telemetry": {

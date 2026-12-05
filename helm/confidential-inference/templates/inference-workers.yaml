@@ -139,7 +139,8 @@ spec:
       {{- include "confidential-inference.nodeLossTolerations" $ | nindent 6 }}
       enableServiceLinks: false
       serviceAccountName: confidential-inference
-      terminationGracePeriodSeconds: {{ $.Values.inference.terminationGracePeriodSeconds }}
+      # Long enough for the longest request the gateway lets run.
+      terminationGracePeriodSeconds: {{ max (int $.Values.inference.terminationGracePeriodSeconds) (add (int $.Values.gateway.protection.upstreamTimeoutSeconds) 60) }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -257,6 +258,9 @@ spec:
             - --chunked-prefill-size=4096
             - --swa-full-tokens-ratio=0.1
             - --enable-metrics
+            # Report prompt_tokens_details.cached_tokens. The gateway passes it
+            # to the caller: the key's cache salt keeps each key's cache apart.
+            - --enable-cache-report
             {{- if and $.Values.telemetry.enabled $.Values.telemetry.traces.enabled }}
             - --enable-trace
             - --trace-modules=request

@@ -120,6 +120,26 @@ def supports_json_log():
     return False
 
 
+def kill_delay(arguments):
+    """Seconds from a stop signal to SIGKILL: the router's own shutdown grace
+    plus a margin, so running requests can finish; without the flag, the
+    router's default grace (180 s) plus the margin."""
+    # The router's own default (sglang_router --shutdown-grace-period-secs).
+    delay = 180 + 10
+    # argparse takes the last value of a repeated flag, so this does too.
+    for index, argument in enumerate(arguments):
+        flag, separator, value = argument.partition("=")
+        if flag.replace("_", "-") != "--shutdown-grace-period-secs":
+            continue
+        if not separator and index + 1 < len(arguments):
+            value = arguments[index + 1]
+        try:
+            delay = max(int(value), 0) + 10
+        except ValueError:
+            pass
+    return delay
+
+
 def main():
     global LOG_STDOUT
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -157,7 +177,7 @@ def main():
         except ProcessLookupError:
             pass
         if timer is None:
-            timer = threading.Timer(30, kill_group)
+            timer = threading.Timer(kill_delay(sys.argv[1:]), kill_group)
             timer.daemon = True
             timer.start()
 
