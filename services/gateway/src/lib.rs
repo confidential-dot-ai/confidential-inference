@@ -921,7 +921,7 @@ fn relay_stream<H: Send + 'static>(
             };
             let waited = tokio::select! {
                 biased;
-                _ = ending.wait_for(|ending| *ending), if is_event_stream => None,
+                _ = ending.wait_for(|ending| *ending), if is_event_stream && !model_response.stream_done() => None,
                 next = tokio::time::timeout_at(tick, upstream_stream.next()) => Some(next),
             };
             // The gateway is about to end its graceful shutdown: end the

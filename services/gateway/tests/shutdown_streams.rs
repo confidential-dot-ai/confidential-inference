@@ -90,11 +90,14 @@ async fn start_json_upstream() -> String {
     format!("http://{address}")
 }
 
-async fn open_stream(upstream: String) -> Response<Body> {
-    open(upstream, true).await
+async fn open(upstream: String, stream: bool) -> Response<Body> {
+    let body = format!(
+        r#"{{"model":"deepseek","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    open_api(upstream, "/v1/chat/completions", body).await
 }
 
-async fn open(upstream: String, stream: bool) -> Response<Body> {
+async fn open_api(upstream: String, path: &str, body: String) -> Response<Body> {
     let app = router(
         GatewayConfig {
             catalog_model_ids: vec!["deepseek".to_owned()],
@@ -116,12 +119,10 @@ async fn open(upstream: String, stream: bool) -> Response<Body> {
     );
     let request = Request::builder()
         .method("POST")
-        .uri("/v1/chat/completions")
+        .uri(path)
         .header(header::AUTHORIZATION, "Bearer valid")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(
-            r#"{{"model":"deepseek","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
-        )))
+        .body(Body::from(body))
         .unwrap_or_else(|_| unreachable!());
     app.oneshot(request)
         .await
@@ -135,28 +136,59 @@ async fn body_text(response: Response<Body>) -> String {
     )
 }
 
-// One test: the signal is process-wide, so both streams are open before it.
+// One test: the signal is process-wide, so every stream is open before it.
 #[tokio::test]
 async fn the_shutdown_deadline_ends_open_streams_with_the_error_event() {
-    // A stream with output, and one still waiting for the router's headers
-    // after its early 200.
-    let streaming = open_stream(start_upstream(false).await).await;
-    let waiting = open_stream(start_upstream(true).await).await;
-    assert_eq!(streaming.status(), StatusCode::OK);
-    assert_eq!(waiting.status(), StatusCode::OK);
+    // Per API, a stream with output, and one still waiting for the router's
+    // headers after its early 200.
+    let apis = [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            "\"code\":\"upstream_error\"",
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
+            "\"code\":\"server_error\"",
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            "api_error",
+        ),
+    ];
+    let mut open_streams = Vec::new();
+    for (path, body, event) in apis {
+        for slow in [false, true] {
+            let response = open_api(start_upstream(slow).await, path, body.to_owned()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            open_streams.push((path, slow, event, response));
+        }
+    }
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(600)).await;
         end_streams();
     });
     let started = std::time::Instant::now();
-    let (streaming, waiting) = tokio::join!(body_text(streaming), body_text(waiting));
-    assert!(started.elapsed() < Duration::from_secs(10));
-    for body in [&streaming, &waiting] {
-        assert!(body.ends_with("\"type\":\"server_error\"}}\n\n"), "{body}");
-        assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
+    // Read every body at once, as the server sends them.
+    let bodies =
+        futures_util::future::join_all(open_streams.into_iter().map(
+            |(path, slow, event, response)| async move {
+                (path, slow, event, body_text(response).await)
+            },
+        ))
+        .await;
+    for (path, slow, event, body) in bodies {
+        assert!(body.contains(event), "{path} slow={slow}: {body}");
+        assert!(!body.contains("body error"), "{path} slow={slow}: {body}");
+        if slow {
+            assert!(body.starts_with(": keep-alive\n\n"), "{path}: {body}");
+        } else {
+            assert!(body.contains("hi"), "{path}: {body}");
+        }
     }
-    assert!(streaming.contains("\"content\":\"hi\""), "{streaming}");
-    assert!(waiting.starts_with(": keep-alive\n\n"), "{waiting}");
+    assert!(started.elapsed() < Duration::from_secs(10));
     // A non-streaming response still finishes after the signal.
     let whole = body_text(open(start_json_upstream().await, false).await).await;
     assert!(whole.contains("\"content\":\"whole\""), "{whole}");
