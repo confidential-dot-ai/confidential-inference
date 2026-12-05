@@ -340,7 +340,9 @@ inference:
   privateServerOutput: false
   gpuMetricsEnabled: true
   # On SIGTERM SGLang answers /health with 503 and finishes its in-flight
-  # requests; Kubernetes kills the pod after this many seconds.
+  # requests; Kubernetes kills the pod after this many seconds. The chart
+  # uses at least gateway.protection.upstreamTimeoutSeconds + 60, so a roll
+  # does not cut a running request.
   terminationGracePeriodSeconds: 600
   resources:
     cpu: "2"
@@ -401,6 +403,9 @@ inference:
     # The model download and check, the Engram lock, and both workers' load
     # and cold-path warmup must finish within this time.
     startupTimeoutSeconds: 10800
+    # After SIGTERM, sglang-pair waits this long for its workers to finish
+    # their requests, then kills them. The chart uses at least
+    # gateway.protection.upstreamTimeoutSeconds.
     shutdownTimeoutSeconds: 30
     # Start prefill and decode together once the model gate is ready, instead
     # of decode after prefill is warm (sglang-pair parallelStart,
@@ -494,7 +499,11 @@ router:
   # --request-timeout-secs: the total time of one request to a worker, its
   # stream included. It must be at least
   # gateway.protection.upstreamTimeoutSeconds, so the gateway, not the
-  # router, ends a long request. The upstream default is 1800.
+  # router, ends a long request. The upstream default is 1800. With
+  # inference.layout pair the PD routers get the same flag after the plan's
+  # router args, so this value overrides the plan's own, and the order
+  # gateway < cluster router = PD router holds. endpointDrainSeconds and
+  # shutdownGraceSeconds below apply to the PD routers too.
   requestTimeoutSeconds: 14460
   # Router admission (images/sglang-router, admission-caps.patch). 0 renders
   # no flag: the router admits every request and the workers queue them.

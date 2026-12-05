@@ -223,6 +223,21 @@ class PairLayoutTests(unittest.TestCase):
                                                      "--decode", f"http://{host}:8042"])
             self.assertEqual(container["args"][6:6 + len(router["args"])], router["args"])
             self.assertIn("--port=8040", container["args"])
+            # A roll drains the PD router like the cluster router.
+            self.assertIn("--shutdown-grace-period-secs=900", container["args"])
+            self.assertEqual(container["lifecycle"], {"preStop": {"sleep": {"seconds": 35}}})
+            self.assertEqual(template["spec"]["terminationGracePeriodSeconds"], 950)
+
+    def test_the_pair_drains_for_the_longest_gateway_request(self):
+        gateway = named(self.documents, "Deployment", "gateway")["spec"]["template"]["spec"]["containers"][0]
+        settings = next(item["value"] for item in gateway["env"] if item["name"] == "GATEWAY_RUNTIME_CONFIG")
+        upstream = json.loads(settings)["upstreamTimeoutSeconds"]
+        config = pair_config(self.documents)
+        self.assertGreaterEqual(config["shutdownTimeoutSeconds"], upstream)
+        pair = next(item for item in self.documents if item["kind"] == "StatefulSet"
+                    and item["metadata"]["name"] == "inference-pair")
+        self.assertEqual(pair["spec"]["template"]["spec"]["terminationGracePeriodSeconds"],
+                         config["shutdownTimeoutSeconds"] + 15)
 
     def test_the_cache_aware_router_routes_between_the_pd_routers(self):
         container = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]["containers"][0]

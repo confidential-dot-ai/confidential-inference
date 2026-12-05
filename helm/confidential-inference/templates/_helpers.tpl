@@ -396,3 +396,10 @@ workerExtraArgs. 0 when the worker uses its own default. */}}
 {{- $found -}}
 {{- end -}}
 {{- end }}
+
+{{- /* How long sglang-pair lets its workers finish their requests after
+       SIGTERM before it kills them: at least the longest request the gateway
+       lets run (SGLang drains in-flight requests on SIGTERM). */}}
+{{- define "confidential-inference.pairShutdownSeconds" -}}
+{{- max (int .Values.inference.pair.shutdownTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}

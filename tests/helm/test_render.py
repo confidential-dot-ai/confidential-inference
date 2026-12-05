@@ -749,6 +749,8 @@ def main() -> None:
     production_workers = [item for item in production if item['kind'] == 'StatefulSet'
                           and item['metadata']['name'] == 'inference-worker']
     assert len(production_workers) == 1 and production_workers[0]['spec']['replicas'] == 2
+    # A worker roll lets the longest gateway request (14400 s) finish.
+    assert production_workers[0]['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14460
     for worker in production_workers:
         container = worker['spec']['template']['spec']['containers'][0]
         context_args = [arg for arg in container['args'] if arg.startswith('--context-length')]

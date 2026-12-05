@@ -191,7 +191,7 @@ differ in the pair they reach, so each claims its own entry
       "--warmups=confidential_cold_path") $worker.args }}
 {{- $workers = append $workers (dict "role" $item.role "gpus" (int $worker.gpus) "ranks" (int $worker.gpus) "port" (int $worker.port) "command" $command "env" $env) }}
 {{- end }}
-{{- $config := dict "workers" $workers "modelGate" $gate "statusPort" (int $pair.statusPort) "progressTimeoutSeconds" (int $pair.progressTimeoutSeconds) "startupTimeoutSeconds" (int $pair.startupTimeoutSeconds) "shutdownTimeoutSeconds" (int $pair.shutdownTimeoutSeconds) }}
+{{- $config := dict "workers" $workers "modelGate" $gate "statusPort" (int $pair.statusPort) "progressTimeoutSeconds" (int $pair.progressTimeoutSeconds) "startupTimeoutSeconds" (int $pair.startupTimeoutSeconds) "shutdownTimeoutSeconds" (int (include "confidential-inference.pairShutdownSeconds" .)) }}
 {{- /* Only when set: an sglang-pair before confidential-sglang #30 refuses the key. */}}
 {{- if $pair.parallelStart }}{{ $_ := set $config "parallelStart" true }}{{ end }}
 {{- if $seed.enabled }}
@@ -285,7 +285,7 @@ spec:
       {{- include "confidential-inference.nodeLossTolerations" . | nindent 6 }}
       enableServiceLinks: false
       serviceAccountName: confidential-inference
-      terminationGracePeriodSeconds: {{ max (int .Values.inference.terminationGracePeriodSeconds) (add (int $pair.shutdownTimeoutSeconds) 15) }}
+      terminationGracePeriodSeconds: {{ max (int .Values.inference.terminationGracePeriodSeconds) (add (int (include "confidential-inference.pairShutdownSeconds" .)) 15) }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -422,6 +422,8 @@ spec:
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: {{ $name }}
       serviceAccountName: confidential-inference
+      # The same drain as the cluster router (templates/sglang-router.yaml).
+      terminationGracePeriodSeconds: {{ add (int $.Values.router.endpointDrainSeconds) (int $.Values.router.shutdownGraceSeconds) 15 }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -452,6 +454,7 @@ spec:
             # The total time of one request, its stream included. The
             # gateway's upstreamTimeoutSeconds ends a request first.
             - --request-timeout-secs={{ $.Values.router.requestTimeoutSeconds }}
+            - --shutdown-grace-period-secs={{ $.Values.router.shutdownGraceSeconds }}
             # The pair can take hours to download, check, load and warm.
             - --worker-startup-timeout-secs={{ $pair.startupTimeoutSeconds }}
             - --host=0.0.0.0
@@ -465,6 +468,12 @@ spec:
             requests:
               cpu: {{ $pair.pdRouter.resources.cpu | quote }}
               memory: {{ $pair.pdRouter.resources.memory }}
+          {{- if gt (int $.Values.router.endpointDrainSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ $.Values.router.endpointDrainSeconds }}
+          {{- end }}
           # /readiness is 200 while the router has a healthy prefill and decode:
           # the cache-aware router then adds this pod.
           readinessProbe:
