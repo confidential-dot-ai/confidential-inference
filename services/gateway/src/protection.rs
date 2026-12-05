@@ -214,30 +214,38 @@ pub async fn enforce_public_limits(
     if request.headers().len() > config.maximum_headers
         || header_bytes > config.maximum_header_bytes
     {
-        return error(
+        return unread(error(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             "request_headers_too_large",
             None,
-        );
+        ));
     }
     if request.uri().to_string().len() > config.maximum_uri_bytes {
-        return error(StatusCode::URI_TOO_LONG, "request_uri_too_long", None);
+        return unread(error(
+            StatusCode::URI_TOO_LONG,
+            "request_uri_too_long",
+            None,
+        ));
     }
     let Ok(client) = client_address(request.headers(), request.extensions().get(), config) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_forwarding_headers", None);
+        return unread(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_forwarding_headers",
+            None,
+        ));
     };
     // A full gateway is an overload, not an outage: 429 with Retry-After
     // tells a client to retry later or elsewhere.
     let Ok(_global_permit) = state.public_requests.clone().try_acquire_owned() else {
-        return overload("request_capacity");
+        return unread(overload("request_capacity"));
     };
     let address_slots = {
         let Ok(mut slots) = state.address_slots.lock() else {
-            return error(
+            return unread(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "request_capacity",
                 Some("1"),
-            );
+            ));
         };
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
             // Each permit holds a reference, so an entry with no other
@@ -245,7 +253,11 @@ pub async fn enforce_public_limits(
             slots.retain(|_, slot| Arc::strong_count(slot) > 1);
         }
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
-            return error(StatusCode::TOO_MANY_REQUESTS, "address_capacity", Some("1"));
+            return unread(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "address_capacity",
+                Some("1"),
+            ));
         }
         slots
             .entry(client)
@@ -253,16 +265,31 @@ pub async fn enforce_public_limits(
             .clone()
     };
     let Ok(_address_permit) = address_slots.try_acquire_owned() else {
-        return error(StatusCode::TOO_MANY_REQUESTS, "address_capacity", Some("1"));
+        return unread(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "address_capacity",
+            Some("1"),
+        ));
     };
     if !state.accept_address(client) {
-        return error(
+        return unread(error(
             StatusCode::TOO_MANY_REQUESTS,
             "address_rate_limited",
             Some("1"),
-        );
+        ));
     }
     next.run(request).await
+}
+
+/// A refusal before the handler reads the request body. hyper then closes the
+/// connection after the response when the body has not fully arrived, so the
+/// response says so: a client that pools connections must not send its next
+/// request on this one.
+fn unread(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 fn client_address(
@@ -472,6 +499,35 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!())
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn early_refusals_close_the_connection() {
+        let config = ProtectionConfig {
+            requests_per_address_per_second: 1,
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, enforce_public_limits),
+        );
+        let peer: IpAddr = "192.0.2.1".parse().unwrap_or_else(|_| unreachable!());
+        let admitted = app
+            .clone()
+            .oneshot(request("/", peer))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(admitted.status(), StatusCode::OK);
+        assert!(admitted.headers().get(header::CONNECTION).is_none());
+        let refused = app
+            .oneshot(request("/", peer))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
         );
     }
 }
