@@ -2,11 +2,9 @@
 
 ## Confidential Cloud deployments
 
-This procedure is for a client of a Confidential Cloud deployment. Do not
-apply it to current production or change existing client configurations.
-The current deployment keeps its existing verification policy. Its
-instructions remain available at
-[the current deployment's source commit](https://github.com/confidential-dot-ai/confidential-inference/blob/f127c4747dda30c60e0ebe26fd6b7d0fdd5936c3/docs/verification.md).
+This procedure is for a client of a deployment of framework release v0.20
+or later. Releases v0.16.x used a different profile that is no longer
+maintained; its pins do not match current deployments.
 
 ## What verification proves
 
@@ -63,6 +61,10 @@ Linux (x86-64; for ARM use `linux_arm64`):
 curl -fsSL --remote-name-all https://github.com/confidential-dot-ai/TEErminator/releases/download/v0.0.4/{checksums.txt,teerminator_0.0.4_linux_amd64.tar.gz}
 sha256sum -c --ignore-missing checksums.txt && tar -xzf teerminator_0.0.4_linux_amd64.tar.gz teerminator
 ```
+
+`v0.0.4` does not support front doors on C8s v0.109 or later, which
+framework releases v0.20 and later use. Until a newer TEErminator release is
+published, use the version that the deployment owner names.
 
 The checksum line must print `OK`. `checksums.txt` is not signed, so it only
 catches a damaged download. It does not independently prove who built the
