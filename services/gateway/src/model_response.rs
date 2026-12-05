@@ -422,6 +422,19 @@ mod tests {
     }
 
     #[test]
+    fn messages_and_responses_streams_pass_upstream_comments() {
+        let input = b": keep-alive\n\n";
+        let mut messages = ModelResponse::new("public".into(), true)
+            .with_output(crate::messages::MessagesOutput::new(true));
+        let mut responses = ModelResponse::new("public".into(), true)
+            .with_output(crate::responses::ResponsesOutput::new(true));
+        let messages = messages.push(input).unwrap();
+        let responses = responses.push(input).unwrap();
+        assert_eq!(messages, input);
+        assert_eq!(responses, input);
+    }
+
+    #[test]
     fn bounded_invalid_response_fails() {
         let mut response = ModelResponse::new("public".into(), false);
         assert!(response.push(&vec![0; MAXIMUM_PENDING_BYTES + 1]).is_err());
