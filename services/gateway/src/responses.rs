@@ -657,8 +657,14 @@ impl Output for ResponsesOutput {
         }
     }
 
-    fn raw(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(Vec::new())
+    // An SSE comment, such as an upstream keep-alive, passes as its own
+    // block; other lines outside the converted events do not.
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(if bytes.starts_with(b":") {
+            [bytes, b"\n"].concat()
+        } else {
+            Vec::new()
+        })
     }
 
     fn done(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
