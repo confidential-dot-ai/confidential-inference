@@ -93,7 +93,7 @@ spec:
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: gateway
       serviceAccountName: confidential-inference
-      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ max (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.endpointDrainSeconds) (int (include "confidential-inference.gatewayShutdownGraceSeconds" .)) 15) }}
       securityContext:
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
@@ -135,7 +135,7 @@ spec:
             - name: GATEWAY_HEADER_TIMEOUT_SECONDS
               value: {{ printf "%.0f" (float64 .Values.gateway.protection.headerTimeoutSeconds) | quote }}
             - name: GATEWAY_SHUTDOWN_GRACE_SECONDS
-              value: {{ printf "%.0f" (float64 .Values.gateway.shutdownGraceSeconds) | quote }}
+              value: {{ include "confidential-inference.gatewayShutdownGraceSeconds" . | quote }}
             - name: GATEWAY_ENDPOINT_DRAIN_SECONDS
               value: {{ printf "%.0f" (float64 .Values.gateway.endpointDrainSeconds) | quote }}
             {{- if .Values.gateway.protection.trustedProxyCidrs }}

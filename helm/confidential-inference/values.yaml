@@ -114,6 +114,9 @@ gateway:
   slot: ""
   previousDeployment: ""
   # Kubernetes waits longer than the gateway's graceful shutdown deadline.
+  # The chart uses at least gateway.protection.upstreamTimeoutSeconds, and a
+  # termination grace of at least endpointDrainSeconds + that + 15, so a
+  # restart does not cut the longest request.
   shutdownGraceSeconds: 900
   # CoreDNS keeps a removed gateway address for up to 30 seconds. Continue to
   # serve that address for five additional seconds after SIGTERM.

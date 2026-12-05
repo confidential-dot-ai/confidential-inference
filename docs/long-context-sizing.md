@@ -205,8 +205,11 @@ same way, never with the upstream text: code `invalid_request` (type
 `server_error`; Messages `invalid_request_error` or `api_error` (`services/gateway/src/lib.rs`, `model_response.rs`,
 `responses.rs`, `messages.rs`).
 
-The gateway waits up to `gateway.shutdownGraceSeconds` (900) for requests in
-flight when it stops. A rollout ends a longer request. The router drains the
+The gateway waits for requests in flight when it stops, for
+`gateway.shutdownGraceSeconds` but at least `upstreamTimeoutSeconds` (the
+chart sets the pod's termination grace to match), so a rollout does not cut
+the longest request. Shortly before that deadline it ends a stream still
+open with the API's error event, not a cut connection. The router drains the
 same way on a roll (`router.endpointDrainSeconds`, then
 `router.shutdownGraceSeconds`): the Deployment starts a ready replacement
 first (`maxUnavailable: 0`), so new requests move while running ones finish.
