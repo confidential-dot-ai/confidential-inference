@@ -456,7 +456,7 @@
         },
         "responses": {
           "200": {
-            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status.",
+            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `invalid_request_error` for a 4xx refusal (not 429), `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1032,7 +1032,7 @@
       },
       "ResponsesEventStream": {
         "type": "string",
-        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event. A `response.failed` event's `response.error.code` is `invalid_request` for a request the upstream refused inside the stream, otherwise `server_error`. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments; a refusal after that is `response.failed`."
+        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event. A `response.failed` event's `response.error.code` is `invalid_request` for a request the upstream refused inside the stream, otherwise `server_error`. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments; a refusal after that is `response.failed`. A refusal after the early 200 is `response.failed` with `invalid_request` for a 4xx (not 429), otherwise `server_error`; a stream still open 10 s before the gateway's shutdown deadline also ends with `response.failed` (`server_error`)."
       },
       "Usage": {
         "type": "object",
