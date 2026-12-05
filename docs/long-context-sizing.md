@@ -152,7 +152,9 @@ Measure the router memory in the load test
 
 One rule bounds the wait: the C8s front door ends a request that sends no
 data for 3600 s, so a value above 3600 changes nothing unless the front door
-is raised first. Keep `firstTokenTimeoutSeconds` at or below 3600.
+is raised first. Keep `firstTokenTimeoutSeconds` below 3600
+(`c8s.frontDoorIdleTimeoutSeconds`; the chart refuses a value at or above
+it), so the gateway's own timeout comes before the front door's 504.
 
 The `firstTokenTimeoutSeconds` clock starts at the router's response
 headers. For a stream, the worker sends its headers when it takes the
@@ -216,7 +218,8 @@ gateway:
     inferenceConcurrency: 64
     perKeyConcurrency: 64
     # Above the 1800 default: 40 requests queue behind 24 1M-token prefills.
-    firstTokenTimeoutSeconds: 3600
+    # Below the front door's 3600 s idle limit.
+    firstTokenTimeoutSeconds: 3540
     upstreamTimeoutSeconds: 14400
 router:
   requestTimeoutSeconds: 14460
