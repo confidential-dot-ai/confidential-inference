@@ -33,7 +33,7 @@
     },
     {
       "path": "patches/client-errors.patch",
-      "sha256": "beeb92df439945d48d1a68a51bf853078481846a0fb8b436cacf071ccffa4761"
+      "sha256": "5e280bc5ac5e294208dc4bc7103182885bc34736941f4ad2bd66daa49559526b"
     }
   ],
   "deploymentImage": {
