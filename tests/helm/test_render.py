@@ -1151,6 +1151,8 @@ def check_long_request_limits(production: list[dict]) -> None:
     # The gateway's first-token timeout comes before the front door's 504.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=3600')
     assert rejected.returncode != 0 and 'frontDoorIdleTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'nonStreamTimeoutSeconds' in rejected.stderr
     # The chart's worker values, and their conflict with workerExtraArgs.
     rejected = attempt('--set', 'inference.contextLength=1048576')
     assert rejected.returncode != 0 and '--context-length' in rejected.stderr

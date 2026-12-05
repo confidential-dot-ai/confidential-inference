@@ -493,6 +493,16 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         return client_error(StatusCode::BAD_REQUEST, "invalid_json");
     }
     let body = axum::body::Bytes::from(written);
+    // The front door ends a request with no data after an hour. A stream
+    // sends keep-alives; a non-streaming response has no bytes before it is
+    // whole, so it gets its own, shorter limit.
+    let upstream_timeout = if payload.get("stream").and_then(Value::as_bool) == Some(true) {
+        config.upstream_timeout
+    } else {
+        config
+            .upstream_timeout
+            .min(config.protection.non_stream_timeout)
+    };
     // Only the body to send stays: the parsed value goes before the queue.
     drop(payload);
     // A shrink cannot fail. A body that grew in the rewrite keeps the parse
@@ -521,7 +531,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             config.upstream_base_url,
             api.upstream_route()
         ))
-        .timeout(config.upstream_timeout)
+        .timeout(upstream_timeout)
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-request-id", &request_id);
     if let Some(value) = routing_key {
@@ -530,22 +540,39 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let upstream = upstream.body(body).send().await;
     // The router has the whole body once it answers.
     drop(body_reservation);
-    let Ok(upstream) = upstream else {
-        if let Some(usage) = &mut usage_request {
-            usage.finish(usage::Outcome::Failed);
+    let upstream = match upstream {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            if let Some(usage) = &mut usage_request {
+                usage.finish(usage::Outcome::Failed);
+            }
+            // A request that ran out of time reached the router.
+            let status = if error.is_timeout() {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                state.metrics.set_upstream_reachable(false);
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            state
+                .metrics
+                .record_request(model, &key_id, status.as_u16());
+            state.metrics.observe_request_duration(
+                model,
+                status.as_u16(),
+                started.elapsed().as_secs_f64(),
+            );
+            state.audit.record(AuditEvent {
+                request_id,
+                route,
+                status: status.as_u16(),
+                key_id: Some(key_id),
+            });
+            return if error.is_timeout() {
+                client_error(status, "upstream_timeout")
+            } else {
+                inference_unavailable()
+            };
         }
-        state.metrics.set_upstream_reachable(false);
-        state.metrics.record_request(model, &key_id, 503);
-        state
-            .metrics
-            .observe_request_duration(model, 503, started.elapsed().as_secs_f64());
-        state.audit.record(AuditEvent {
-            request_id,
-            route,
-            status: 503,
-            key_id: Some(key_id),
-        });
-        return inference_unavailable();
     };
     state.metrics.set_upstream_reachable(true);
     let status = upstream.status();

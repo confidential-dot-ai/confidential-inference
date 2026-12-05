@@ -221,6 +221,66 @@ async fn keep_alive_comments_do_not_extend_the_first_token_timeout() {
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 
+/// A router stand-in that answers a non-streaming request after `delay`.
+async fn start_json_upstream(delay: Duration) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let answer = move |_: Bytes| async move {
+        tokio::time::sleep(delay).await;
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"choices":[]}"#))
+            .unwrap_or_else(|_| unreachable!())
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route("/v1/chat/completions", post(answer)),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn a_non_streaming_request_ends_at_its_own_timeout_with_504() {
+    let upstream = start_json_upstream(Duration::from_secs(10)).await;
+    let app = app(
+        upstream,
+        ProtectionConfig {
+            non_stream_timeout: Duration::from_secs(1),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+    );
+    let chat = r#"{"model":"deepseek","messages":[{"role":"user","content":"hi"}]}"#;
+    let started = std::time::Instant::now();
+    let (status, body) = finish(app, request("a", chat, None)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(body.is_ok_and(|text| text.contains("upstream_timeout")));
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn a_stream_is_not_bound_by_the_non_streaming_timeout() {
+    let upstream = start_upstream(Duration::from_millis(1_500), Duration::ZERO).await;
+    let app = app(
+        upstream,
+        ProtectionConfig {
+            first_token_timeout: Duration::from_secs(5),
+            non_stream_timeout: Duration::from_secs(1),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+    );
+    let (status, body) = finish(app, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.is_ok_and(|text| text.contains("[DONE]")));
+}
+
 /// A chat body of `size` bytes, mostly one string.
 fn chat_body(size: usize) -> Vec<u8> {
     let prefix = br#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":""#;

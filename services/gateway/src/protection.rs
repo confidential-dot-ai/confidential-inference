@@ -34,6 +34,10 @@ pub struct ProtectionConfig {
     /// SSE comment, so proxies and clients do not time out during a long
     /// prefill. It does not extend the two timeouts above.
     pub stream_keep_alive: Duration,
+    /// The total time of a non-streaming request, at most the upstream
+    /// timeout. It stays below the front door's limit for a request that
+    /// sends no data, so the gateway answers 504 before the front door does.
+    pub non_stream_timeout: Duration,
     /// The memory budget of all request bodies in progress together
     /// (`crate::request_body`).
     pub body_memory_bytes: usize,
@@ -57,6 +61,7 @@ impl Default for ProtectionConfig {
             first_token_timeout: Duration::from_secs(60),
             stream_idle_timeout: Duration::from_secs(60),
             stream_keep_alive: Duration::from_secs(15),
+            non_stream_timeout: Duration::from_secs(3_500),
             body_memory_bytes: 256 << 20,
             global_request_concurrency: 256,
             per_address_concurrency: 16,

@@ -172,6 +172,12 @@ gateway:
     # The total time of one upstream request, its stream included (at most
     # 86400). router.requestTimeoutSeconds must be at least this value.
     upstreamTimeoutSeconds: 14400
+    # The total time of one non-streaming request (the gateway uses the
+    # smaller of this and upstreamTimeoutSeconds). Its response has no bytes until it
+    # is whole, so it must end before c8s.frontDoorIdleTimeoutSeconds: the
+    # gateway then answers 504 upstream_timeout, not the front door. A stream
+    # sends keep-alives and can run up to upstreamTimeoutSeconds.
+    nonStreamTimeoutSeconds: 3500
     # The wait from the router's response headers to the first body chunk
     # (at most 14400, and not more than upstreamTimeoutSeconds). For a stream
     # the worker sends its headers when it takes the request, so this covers

@@ -154,6 +154,12 @@ struct Args {
     stream_keep_alive_seconds: u64,
     #[arg(
         long,
+        env = "GATEWAY_NON_STREAM_TIMEOUT_SECONDS",
+        default_value_t = 3_500
+    )]
+    non_stream_timeout_seconds: u64,
+    #[arg(
+        long,
         env = "GATEWAY_GLOBAL_REQUEST_CONCURRENCY",
         default_value_t = 256
     )]
@@ -417,6 +423,7 @@ fn protection_config(args: &Args) -> ProtectionConfig {
         first_token_timeout: Duration::from_secs(args.first_token_timeout_seconds),
         stream_idle_timeout: Duration::from_secs(args.stream_idle_timeout_seconds),
         stream_keep_alive: Duration::from_secs(args.stream_keep_alive_seconds),
+        non_stream_timeout: Duration::from_secs(args.non_stream_timeout_seconds),
         body_memory_bytes: args.body_memory_bytes,
         global_request_concurrency: args.global_request_concurrency,
         per_address_concurrency: args.per_address_concurrency,
@@ -531,6 +538,7 @@ fn validate_args(args: &Args) -> Result<()> {
         || args.first_token_timeout_seconds > args.upstream_timeout_seconds
         || !(1..=300).contains(&args.stream_idle_timeout_seconds)
         || !(1..=60).contains(&args.stream_keep_alive_seconds)
+        || !(1..=MAXIMUM_UPSTREAM_TIMEOUT_SECONDS).contains(&args.non_stream_timeout_seconds)
         || !(1..=4_096).contains(&args.global_request_concurrency)
         || !(1..=256).contains(&args.per_address_concurrency)
         || !(1..=1_024).contains(&args.inference_concurrency)
@@ -590,6 +598,9 @@ fn apply_settings(args: &mut Args, settings: &GatewaySettings) -> Result<()> {
     }
     if let Some(seconds) = settings.stream_keep_alive_seconds {
         args.stream_keep_alive_seconds = seconds;
+    }
+    if let Some(seconds) = settings.non_stream_timeout_seconds {
+        args.non_stream_timeout_seconds = seconds;
     }
     args.global_request_concurrency = settings.global_request_concurrency;
     args.per_address_concurrency = settings.per_address_concurrency;
@@ -803,6 +814,7 @@ mod tests {
             stream_idle_timeout_seconds: 60,
             first_token_timeout_seconds: 60,
             stream_keep_alive_seconds: 15,
+            non_stream_timeout_seconds: 3_500,
             body_memory_bytes: 268_435_456,
             global_request_concurrency: 256,
             per_address_concurrency: 16,
