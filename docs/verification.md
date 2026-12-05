@@ -226,6 +226,32 @@ change what the approved code does within its own limits. A release
 signature does not cover them. If a check in this step fails, stop: do not
 start the proxy.
 
+Then pin the reviewed allowlist as the policy history the node may have, and
+check again:
+
+```sh
+./teerminator remote rm 127.0.0.1:8080
+./teerminator remote add 127.0.0.1:8080 "$ENDPOINT" \
+  --mode attest-lb --image-manifest release-bundle.json \
+  --workload "$FRONT_DOOR_WORKLOAD" \
+  --expected-rtmr3 "$RTMR3_SEED" \
+  --route-digest "$APPROVED_ROUTE_DIGEST" \
+  --tdx-tcb-status UpToDate \
+  --allowlist allowlist-live.json \
+  --pin-policy allowlist-live.json
+./teerminator status
+```
+
+The worker measures every allowlist it applies into RTMR[3], and TEErminator
+replays that history from the seed. Without `--pin-policy`, nothing judges
+the history: a policy that ran for a short time and was then replaced leaves
+no other trace, and `status` reports `Partial`. With it, every policy the
+node applied since boot must be one you pinned. Require `Verified` and
+`policy history pinned`. If the check fails with
+`policy_history_not_pinned`, the error names the policy and where the front
+door serves it. Review that document as above and pin it too with another
+`--pin-policy`, or stop. Do the same after each policy change.
+
 > **macOS:** if the TCB check times out (`unable to receive tcbInfo: ...
 > context deadline exceeded`), your system may be missing the Sectigo R46
 > intermediate certificate that Intel's PCS uses. Add it to your login
