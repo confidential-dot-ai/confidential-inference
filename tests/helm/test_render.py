@@ -895,7 +895,9 @@ def main() -> None:
     assert Gateway(local_documents).deployment == Gateway(render()).deployment
     assert gateway.container["readinessProbe"]["httpGet"]["path"] == "/ready"
     assert gateway.container["livenessProbe"]["httpGet"]["path"] == "/health"
-    assert gateway.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 960
+    # The gateway drains for at least its request cap (14400 s), like the routers.
+    assert gateway.env["GATEWAY_SHUTDOWN_GRACE_SECONDS"] == "14400"
+    assert gateway.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 14450
     for workload in workloads:
         for container in workload["spec"]["template"]["spec"]["containers"]:
             assert PINNED.fullmatch(container["image"]), container["image"]
