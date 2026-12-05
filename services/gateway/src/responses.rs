@@ -510,9 +510,10 @@ fn responses_usage(observation: Observation) -> Value {
     let input = observation.input.unwrap_or(0);
     let output = observation.output.unwrap_or(0);
     let reasoning = observation.reasoning.unwrap_or(0).min(output);
+    let cached = observation.cached.unwrap_or(0).min(input);
     json!({
         "input_tokens": input,
-        "input_tokens_details": {},
+        "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": input.saturating_add(output)

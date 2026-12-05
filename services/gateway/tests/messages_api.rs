@@ -254,8 +254,10 @@ async fn sdk_key_json_tools_and_usage() {
         json!({"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}})
     );
     assert_eq!(response["stop_reason"], "tool_use");
-    assert_eq!(response["usage"]["input_tokens"], 10);
-    assert!(response["usage"].get("cache_read_input_tokens").is_none());
+    // Messages counts cache reads apart from input_tokens; the usage record
+    // keeps the Chat Completions totals (assert_usage).
+    assert_eq!(response["usage"]["input_tokens"], 6);
+    assert_eq!(response["usage"]["cache_read_input_tokens"], 4);
     let received = g.received.lock().unwrap();
     assert_eq!(
         received[0].1["messages"][0],
@@ -302,11 +304,8 @@ async fn streaming_text_and_tool_arguments_have_messages_events() {
         .find(|e| e["type"] == "message_delta")
         .unwrap();
     assert_eq!(final_delta["usage"]["output_tokens"], 5);
-    assert!(
-        final_delta["usage"]
-            .get("cache_read_input_tokens")
-            .is_none()
-    );
+    assert_eq!(final_delta["usage"]["input_tokens"], 6);
+    assert_eq!(final_delta["usage"]["cache_read_input_tokens"], 4);
     assert_eq!(final_delta["delta"]["stop_reason"], "tool_use");
     assert_eq!(
         g.received.lock().unwrap()[0].1["stream_options"]["include_usage"],

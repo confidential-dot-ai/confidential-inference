@@ -572,8 +572,14 @@ A request whose `model` the deployment does not serve gets 404
 `model_not_found` (before: 401 `model_not_authorized`). The served models are
 the same for every API key.
 
-The gateway sets a per-API-key cache salt on inference requests. The router
-applies the salt to text completions. Client responses omit cache-hit counts.
+The gateway sets a per-API-key cache salt on every inference request. The
+worker keys its prefix cache by the salt, so a request can only hit the cache
+of the same key's earlier requests. Responses therefore report cache hits:
+`usage.prompt_tokens_details.cached_tokens` (Chat Completions and
+Completions), `usage.input_tokens_details.cached_tokens` (Responses) and
+`usage.cache_read_input_tokens` (Messages, where `input_tokens` leaves the
+cache reads out). A worker reports them with `--enable-cache-report`; the
+chart sets it on the aggregated worker, and a pair's launch plan must set it.
 
 The gateway derives its own `X-SMG-Routing-Key` when it can identify a
 conversation and ignores the caller's routing header. The aggregated router's

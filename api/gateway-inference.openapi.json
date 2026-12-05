@@ -1041,6 +1041,13 @@
           "prompt_tokens": {"type": "integer"},
           "completion_tokens": {"type": "integer"},
           "total_tokens": {"type": "integer"},
+          "prompt_tokens_details": {
+            "type": ["object", "null"],
+            "description": "`cached_tokens`: the prompt tokens read from the prefix cache. Every request carries its API key's cache salt, so a hit comes only from the same key's earlier requests. Null when the worker does not report the cache (`--enable-cache-report`).",
+            "properties": {
+              "cached_tokens": {"type": "integer"}
+            }
+          },
           "completion_tokens_details": {
             "type": "object",
             "description": "Present when the upstream reports a token breakdown for the completion, including reasoning tokens split out by `--reasoning-parser=deepseek-v4`.",
