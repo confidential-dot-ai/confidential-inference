@@ -114,6 +114,12 @@ gateway:
   slot: ""
   previousDeployment: ""
   # Kubernetes waits longer than the gateway's graceful shutdown deadline.
+  # The chart uses at least gateway.protection.upstreamTimeoutSeconds, and a
+  # termination grace of at least endpointDrainSeconds + that + 25 (room for
+  # the 20 s usage flush after the drain), so a restart does not cut the
+  # longest request. 10 s before the deadline, a stream still open ends with
+  # the API's error event; a non-streaming request stays bounded by its own
+  # nonStreamTimeoutSeconds.
   shutdownGraceSeconds: 900
   # CoreDNS keeps a removed gateway address for up to 30 seconds. Continue to
   # serve that address for five additional seconds after SIGTERM.
@@ -597,7 +603,7 @@ router:
   # grace plus 15. A roll
   # starts a ready router first (maxUnavailable 0); a node drain or
   # scale-down does not, and any drain still ends a request longer than
-  # both values together (the client gets the stream error event). The
+  # both values together (a stream then ends with its error event). The
   # preStop sleep needs Kubernetes 1.30 or later.
   endpointDrainSeconds: 35
   shutdownGraceSeconds: 900

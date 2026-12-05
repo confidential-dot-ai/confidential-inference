@@ -152,6 +152,7 @@ Measure the router memory in the load test
 | `gateway.protection.streamKeepAliveSeconds` | The longest silence on a stream before the gateway sends an SSE comment (1 to 60). Unset: the gateway default | 15 |
 | `gateway.protection.streamHeaderWaitSeconds` | How long a stream waits for the router's response headers before the gateway answers 200 itself and sends keep-alives (0 to 60; 0 waits for the router). Unset: the gateway default | 5 |
 | `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60. The PD routers get the same value, after the plan's own, and the same check | 14460 |
+| `gateway.shutdownGraceSeconds`, `gateway.terminationGracePeriodSeconds` | The gateway's wait for running requests when it stops. The chart uses at least `upstreamTimeoutSeconds`, and a termination grace of at least `endpointDrainSeconds` + that + 25 | 900, 960 |
 | `router.endpointDrainSeconds`, `router.shutdownGraceSeconds` | The router's drain on a roll (cluster and PD routers): time in service after it leaves the Service, then the wait for running requests. The chart uses a grace of at least `upstreamTimeoutSeconds`, so a roll does not cut the longest request | 35, 900 |
 
 One rule bounds the wait: the C8s front door ends a request that sends no
@@ -205,14 +206,21 @@ same way, never with the upstream text: code `invalid_request` (type
 `server_error`; Messages `invalid_request_error` or `api_error` (`services/gateway/src/lib.rs`, `model_response.rs`,
 `responses.rs`, `messages.rs`).
 
-The gateway waits up to `gateway.shutdownGraceSeconds` (900) for requests in
-flight when it stops. A rollout ends a longer request. The router drains the
+The gateway waits for requests in flight when it stops, for
+`gateway.shutdownGraceSeconds` but at least `upstreamTimeoutSeconds`, so a
+rollout does not cut the longest request. The chart sets the pod's
+termination grace to at least `endpointDrainSeconds` + that grace + 25 s: the
+margin leaves room for the 20 s flush of usage records after the drain,
+before the kubelet kills the pod. 10 s before the deadline, a stream still
+open ends with the API's error event, so the client gets it before the
+connection closes; a non-streaming request stays bounded by its own
+`nonStreamTimeoutSeconds` (or `upstreamTimeoutSeconds` if smaller). The router drains the
 same way on a roll (`router.endpointDrainSeconds`, then
 `router.shutdownGraceSeconds`): the Deployment starts a ready replacement
 first (`maxUnavailable: 0`), so new requests move while running ones finish.
 A node drain or scale-down has no replacement first, and any drain still ends
-a request longer than the two values together; the client then gets the
-stream error event.
+a request longer than the two values together; a stream then gets its
+error event.
 
 ### Prefill admission (deepseek-v41-flash-1m-4xb200)
 
@@ -259,6 +267,8 @@ gateway:
     # Non-streaming requests: at least firstTokenTimeoutSeconds, and they
     # end before the front door's 3600 s.
     nonStreamTimeoutSeconds: 3550
+    # A stream answers 200 and keep-alives after 5 s without router headers.
+    streamHeaderWaitSeconds: 5
 router:
   requestTimeoutSeconds: 14460
   resources:
