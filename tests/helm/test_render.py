@@ -797,6 +797,11 @@ def main() -> None:
     assert router['spec']['selector']['matchLabels'] == {'app.kubernetes.io/part-of': 'confidential-inference',
                                                          'app.kubernetes.io/component': 'sglang-router'}
     assert router['spec']['strategy']['rollingUpdate'] == {'maxUnavailable': 0, 'maxSurge': 1}
+    # A roll drains the old router: it stays in service for the preStop sleep,
+    # then running requests get the shutdown grace before the kubelet kills it.
+    assert router_container['lifecycle'] == {'preStop': {'sleep': {'seconds': 35}}}
+    assert '--shutdown-grace-period-secs=900' in router_container['args']
+    assert router['spec']['template']['spec']['terminationGracePeriodSeconds'] == 950
     assert router['spec']['template']['metadata']['annotations']['confidential.ai/cw'] == 'sglang-router'
     # One model definition produces both views, each in its pod's pinned
     # environment: the gateway settings and the router routes.

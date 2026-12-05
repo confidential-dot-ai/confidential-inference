@@ -143,6 +143,7 @@ spec:
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: sglang-router
       serviceAccountName: sglang-router
+      terminationGracePeriodSeconds: {{ add (int .Values.router.endpointDrainSeconds) (int .Values.router.shutdownGraceSeconds) 15 }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -227,6 +228,7 @@ spec:
             # The total time of one worker request, its stream included. The
             # gateway's upstreamTimeoutSeconds ends a request first.
             - --request-timeout-secs={{ .Values.router.requestTimeoutSeconds }}
+            - --shutdown-grace-period-secs={{ .Values.router.shutdownGraceSeconds }}
             {{- if gt (int .Values.router.maxConcurrentRequests) 0 }}
             - --max-concurrent-requests={{ .Values.router.maxConcurrentRequests }}
             - --queue-size={{ .Values.router.queueSize }}
@@ -257,6 +259,12 @@ spec:
             requests:
               cpu: {{ .Values.router.resources.cpu | quote }}
               memory: {{ .Values.router.resources.memory }}
+          {{- if gt (int .Values.router.endpointDrainSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.router.endpointDrainSeconds }}
+          {{- end }}
           # c8s v0.33 seals exec, so the kubelet probes over HTTP.
           readinessProbe:
             httpGet:
