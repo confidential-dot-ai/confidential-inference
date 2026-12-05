@@ -171,6 +171,30 @@ def controllers(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     }
 
 
+def slot_workloads(workloads: list[dict[str, Any]], rendered: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The policy workloads, with each one that the chart renders in a slot renamed to it.
+
+    A chart slot (gateway.slot) renders the controller `<controller>-<slot>`
+    whose pods claim the entry `<name>-<slot>` (confidential.ai/cw), so a new
+    version gets an entry next to the serving one. The policy names the
+    workload without the slot.
+    """
+    named = {item["controller"] for item in workloads}
+    resolved = []
+    for item in workloads:
+        if item["controller"] not in rendered:
+            slots = [
+                (controller, entry) for controller, document in rendered.items()
+                if controller not in named and controller.startswith(item["controller"] + "-")
+                and (entry := document["spec"]["template"]["metadata"].get("annotations", {})
+                     .get("confidential.ai/cw")) == item["name"] + controller[len(item["controller"]):]
+            ]
+            if len(slots) == 1:
+                item = {**item, "controller": slots[0][0], "name": slots[0][1]}
+        resolved.append(item)
+    return resolved
+
+
 def image_env_list(values: list[str]) -> dict[str, str]:
     """Return the image environment. The runtime keeps the last value of a name."""
     env: dict[str, str] = {}
@@ -762,6 +786,7 @@ def generate(
     verify_c8s_binary(executable, c8s["sourceCommit"], c8s["release"])
     node_image = f"{c8s['nodeImage']['reference']}@{c8s['nodeImage']['digest']}"
     rendered = controllers(render_chart(policy, deployment, overlay))
+    policy["workloads"] = slot_workloads(policy["workloads"], rendered)
     expected = {item["controller"] for item in policy["workloads"]}
     if set(rendered) != expected:
         raise GenerationError(

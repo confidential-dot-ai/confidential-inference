@@ -87,6 +87,42 @@ for index in $(seq 0 $(( $(kubectl -n "$NS" get statefulset inference-worker -o 
 done
 ```
 
+### Gateway slots
+
+An in-place gateway change is an outage under C8s. The gateway's allowlist
+entry pins its image and its environment, settings included. A write of the
+changed entry makes the C8s front door refuse the serving pod within about
+10 seconds, and the new pod can start only after the node delay (90 s), when
+the node also stops the old pod.
+
+A slot gives the new version its own entry and Deployment, so both run until
+the route moves. `gateway.slot: b` names the Deployment and its entry
+`gateway-b` (no slot: `gateway`) and adds the pod label
+`confidential.ai/gateway-slot: b`. `gateway.previousDeployment` keeps the
+serving Deployment (`gateway` or `gateway-<slot>`) exactly as it runs: Helm
+reads it from the cluster, so its pod template, and its entry, stay the same.
+An upgrade fails when it does not run. `helm template` leaves it out, so
+`scripts/render-allowlist.py` renders the new slot's entry alone; the policy
+keeps naming `gateway` and `Deployment/gateway`.
+
+To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
+
+1. Render the allowlist with `gateway.slot: b` and add the entry `gateway-b`.
+   Keep the serving entry. Wait for the node delay (90 s).
+2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
+   Wait until `gateway-b` is Ready (it has its key snapshot).
+3. Move the route: `c8s routes add --host <host> --path / --workload gateway-b
+   --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
+   To roll back, move the route back to the serving Deployment.
+4. `helm upgrade` without `gateway.previousDeployment`. Helm deletes the old
+   Deployment and its pod drains (`gateway.terminationGracePeriodSeconds`).
+5. Remove the old entry after the old pod is gone. Removing the entry of a
+   running pod stops it.
+
+Two entries with the same content are refused, so a slot must differ from the
+serving one in image or settings. Workload overrides of `Deployment/gateway`
+apply to every slot.
+
 ## Workers and the router
 
 All worker pods are one C8s workload: the `confidential.ai/cw` annotation

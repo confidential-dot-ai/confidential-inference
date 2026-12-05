@@ -14,6 +14,13 @@ app.kubernetes.io/part-of: {{ include "confidential-inference.name" .root }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
+{{- /* The gateway Deployment and its allowlist entry: `gateway`, or
+`gateway-<slot>` with gateway.slot. The C8s operator names the Deployment's
+route Service c8s-<Deployment>. */}}
+{{- define "confidential-inference.gatewayDeployment" -}}
+gateway{{ with .Values.gateway.slot }}-{{ . }}{{ end }}
+{{- end }}
+
 {{- /* The headless router Service. The gateway accepts `sglang-router` or a
        `router-` name here. */}}
 {{- define "confidential-inference.routerService" -}}
@@ -77,11 +84,12 @@ layer cannot remove a key of a map, but it replaces a list.
 {{/* Apply source-controlled workload changes to the same chart used for release generation and deployment. */}}
 {{- define "confidential-inference.applyWorkloadOverrides" -}}
 {{- $root := .root -}}
+{{- $aliases := .aliases | default dict -}}
 {{- range $fragment := splitList "\n---\n" .body -}}
 {{- $document := fromYaml $fragment -}}
 {{- if hasKey $document "Error" -}}{{- fail (get $document "Error") -}}{{- end -}}
 {{- if hasKey $document "kind" -}}
-{{- $key := printf "%s/%s" $document.kind $document.metadata.name -}}
+{{- $key := printf "%s/%s" $document.kind (get $aliases $document.metadata.name | default $document.metadata.name) -}}
 {{- if and $root.Values.workloadOverridesEnabled (hasKey $root.Values.workloadOverrides $key) -}}
 {{- $override := fromYaml (tpl (toYaml (get $root.Values.workloadOverrides $key)) $root) -}}
 {{- if hasKey $override "Error" -}}{{- fail (get $override "Error") -}}{{- end -}}

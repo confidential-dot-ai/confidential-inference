@@ -358,6 +358,24 @@ class MountTests(unittest.TestCase):
                          [{"destination": "/host/proc", "kind": "host", "source": "/proc", "readOnly": True}])
 
 
+class GatewaySlotTests(unittest.TestCase):
+    def test_a_slot_names_the_gateway_entry_and_controller(self):
+        policy = REN.read_allowlist_policy(STAGING.policy)
+        unslotted = GEN.controllers(rendered(STAGING))
+        self.assertEqual(GEN.slot_workloads(policy["workloads"], unslotted), policy["workloads"])
+        with tempfile.TemporaryDirectory() as temporary:
+            values = Path(temporary) / "slot.yaml"
+            values.write_text(yaml.safe_dump({"gateway": {"slot": "b"}}))
+            slotted = SPEC.Deployment((*STAGING.values_files, values), STAGING.policy, STAGING.accepted_findings)
+            with mock.patch.dict(ENVIRONMENTS, {slotted: "staging"}):
+                documents = GEN.controllers(rendered(slotted))
+        workloads = {item["name"]: item["controller"] for item in GEN.slot_workloads(policy["workloads"], documents)}
+        self.assertEqual(workloads["gateway-b"], "Deployment/gateway-b")
+        self.assertNotIn("gateway", workloads)
+        self.assertEqual(workloads["gateway-update-agent"], "Deployment/gateway-update-agent")
+        self.assertEqual(set(workloads.values()), set(documents))
+
+
 class StagingValidationTests(unittest.TestCase):
     def test_fixed_client_has_exact_process_environment_and_certificate_mounts(self):
         pod = next(item for item in rendered(STAGING) if item.get("kind") == "Deployment"

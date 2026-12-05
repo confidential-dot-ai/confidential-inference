@@ -3,7 +3,7 @@
 {{- fail "The validation client is permitted only in the staging profile." }}
 {{- end }}
 {{- $name := "gateway-update-agent" }}
-{{- $gateway := printf "c8s-gateway.%s.svc.cluster.local" .Release.Namespace }}
+{{- $gateway := printf "c8s-%s.%s.svc.cluster.local" (include "confidential-inference.gatewayDeployment" .) .Release.Namespace }}
 {{- $router := printf "%s.%s.svc.cluster.local" (include "confidential-inference.routerService" .) .Release.Namespace }}
 apiVersion: v1
 kind: ServiceAccount

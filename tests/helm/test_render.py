@@ -79,6 +79,32 @@ def check_override_replaces_strategy() -> None:
     assert router["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def check_gateway_slot() -> None:
+    """A slot names the gateway Deployment and its allowlist entry, and keeps overrides of Deployment/gateway."""
+    with tempfile.TemporaryDirectory() as directory:
+        values = Path(directory) / "values.yaml"
+        values.write_text(yaml.safe_dump({"gateway": {"slot": "b"}, "workloadOverridesEnabled": True, "workloadOverrides": {
+            "Deployment/gateway": {"spec": {"template": {"metadata": {"annotations": {"example": "kept"}}}}}}}))
+        documents = render("-f", str(values))
+    deployments = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Deployment"}
+    assert "gateway" not in deployments
+    slot = deployments["gateway-b"]
+    assert slot["spec"]["selector"]["matchLabels"]["confidential.ai/gateway-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["labels"]["confidential.ai/gateway-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"] == "gateway-b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["example"] == "kept"
+    # Outside a cluster (helm template, scripts/render-allowlist.py) the kept
+    # Deployment is not rendered; an upgrade fails when it does not run.
+    kept = ("--set", "gateway.slot=b", "--set", "gateway.previousDeployment=gateway")
+    assert [item["metadata"]["name"] for item in render(*kept) if item["kind"] == "Deployment" and
+            item["metadata"]["name"].startswith("gateway")] == ["gateway-b"]
+    for arguments, error in ((("--is-upgrade",), "does not run"),
+                             (("--set", "gateway.previousDeployment=gateway-b"), "names the Deployment of gateway.slot")):
+        result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
+                                cwd=ROOT, text=True, capture_output=True, check=False)
+        assert result.returncode and error in result.stderr, result.stderr
+
+
 def check_plain_http_behind_the_mesh() -> None:
     """c8s >= v0.64 (C8s #809): the per-pod mesh carries every pod-to-pod hop
     over mutual TLS and refuses its cert directory in app containers. The
@@ -1107,6 +1133,7 @@ def main() -> None:
 
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
+    check_gateway_slot()
     check_model_cache()
     check_model_download()
     check_model_download_scheme()

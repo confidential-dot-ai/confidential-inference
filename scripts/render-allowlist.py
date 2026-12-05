@@ -263,6 +263,7 @@ def require_allowlist_contract(
     core_seed: dict[str, Any] | None = None,
 ) -> None:
     rendered = ALLOWLIST_GENERATOR["controllers"](documents)
+    policy = {**policy, "workloads": ALLOWLIST_GENERATOR["slot_workloads"](policy["workloads"], rendered)}
     policy_controllers = {item["controller"] for item in policy["workloads"]}
     require(set(rendered) == policy_controllers,
             f"rendered controllers differ from allowlist policy: rendered={sorted(rendered)} policy={sorted(policy_controllers)}")
