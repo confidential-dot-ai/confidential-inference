@@ -281,6 +281,88 @@ async fn a_stream_is_not_bound_by_the_non_streaming_timeout() {
     assert!(body.is_ok_and(|text| text.contains("[DONE]")));
 }
 
+/// How a router stand-in ends a stream after its first chunk, as a router
+/// that stops mid-stream does.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// The body fails.
+    Abort,
+    /// The body ends cleanly, with no `[DONE]`.
+    End,
+    /// An error object, then the end of the body.
+    ErrorData,
+    /// An error object and `[DONE]`.
+    ErrorDone,
+}
+
+async fn start_cut_upstream(cut: Cut) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let stream = move |_: Bytes| async move {
+        let chunks = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match cut {
+                Cut::Abort => yield Err(std::io::Error::other("cut")),
+                Cut::End => {}
+                Cut::ErrorData => yield Ok(Bytes::from_static(b"data: {\"error\":{\"message\":\"x\",\"code\":503}}\n\n")),
+                Cut::ErrorDone => yield Ok(Bytes::from_static(b"data: {\"error\":{\"message\":\"x\",\"code\":503}}\n\ndata: [DONE]\n\n")),
+            }
+        };
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(chunks))
+            .unwrap_or_else(|_| unreachable!())
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route("/v1/chat/completions", post(stream)),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test]
+async fn a_cut_upstream_stream_ends_with_the_error_event_of_each_api() {
+    let mut failures = Vec::new();
+    for cut in [Cut::Abort, Cut::End, Cut::ErrorData, Cut::ErrorDone] {
+        for (path, body, event) in [
+            ("/v1/chat/completions", CHAT, "\"error\""),
+            (
+                "/v1/responses",
+                r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
+                "event: response.failed",
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                "event: error",
+            ),
+        ] {
+            let app = app(
+                start_cut_upstream(cut).await,
+                ProtectionConfig::default(),
+                1_024,
+            );
+            let mut request = request("a", body, None);
+            *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
+            let (status, text) = finish(app, request).await;
+            let text = text.unwrap_or_else(|error| format!("body error: {error}"));
+            if status != StatusCode::OK || !text.contains(event) {
+                failures.push(format!("{cut:?} {path} {status}: {text}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A chat body of `size` bytes, mostly one string.
 fn chat_body(size: usize) -> Vec<u8> {
     let prefix = br#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":""#;
