@@ -680,5 +680,117 @@ class CedPairLayoutTests(unittest.TestCase):
         self.assertEqual(admission["refusals"](found), [])
 
 
+B300_RECIPE = ROOT / "recipes/deepseek-v41-flash-1m-4xb300/recipe.yaml"
+TELEMETRY = ("--set", "telemetry.enabled=true", "--set", "telemetry.deployment=test-deployment",
+             "--set", "telemetry.relay.serverName=relay.example.com", "--set", "telemetry.relay.address=203.0.113.7",
+             "--set", "telemetry.metrics.tenantId=00000000-0000-0000-0000-000000000001",
+             "--set", "telemetry.metrics.clientId=00000000-0000-0000-0000-000000000002",
+             "--set", "telemetry.metrics.dataCollectionRule=dcr-" + "0" * 32)
+
+
+class TwoPrefillPairLayoutTests(unittest.TestCase):
+    """The recipe deepseek-v41-flash-1m-4xb300 on the chart: the plan dsv41-b300-4x-ced of the pinned
+    release, two TP1 CED encoder prefills (GPUs 0 and 1) and one TP2 DSpark decode (GPUs 2-3) in one
+    sglang-pair container, and a PD router that sends each request to one of the two prefills."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.values = RV.recipe_values(RV.load(B300_RECIPE), RV.release_image_keys(None))
+        cls.documents = documents(render(values=cls.values))
+        cls.two = documents(render("--set", "inference.replicas=2", *TELEMETRY, values=cls.values))
+
+    def test_the_recipe_renders_the_prefills_as_a_list(self):
+        pair = self.values["inference"]["pair"]
+        self.assertNotIn("prefill", pair)
+        self.assertEqual([(p["gpus"], p["port"], p["bootstrapPort"]) for p in pair["prefills"]],
+                         [(1, 8041, 8999), (1, 8042, 9000)])
+        self.assertEqual((pair["decode"]["gpus"], pair["decode"]["port"]), (2, 8043))
+        self.assertEqual(pair["plan"], "dsv41-b300-4x-ced")
+
+    def test_sglang_pair_runs_two_prefills_then_the_decode(self):
+        workers = pair_config(self.documents)["workers"]
+        self.assertEqual([(w["role"], w["gpus"], w["ranks"], w["port"]) for w in workers],
+                         [("prefill", 1, 1, 8041), ("prefill", 1, 1, 8042), ("decode", 2, 2, 8043)])
+        plans = [*self.values["inference"]["pair"]["prefills"], self.values["inference"]["pair"]["decode"]]
+        for worker, plan in zip(workers, plans):
+            self.assertEqual(worker["command"], [
+                "/opt/dsv41/bin/python", "-m", "sglang.launch_server", f"--model-path={MODEL_PATH}",
+                f"--served-model-name={MODEL}", "--host=0.0.0.0", "--warmups=confidential_cold_path", *plan["args"]])
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", worker["env"])
+            self.assertEqual(worker["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+        first, second, decode = (w["command"] for w in workers)
+        for prefill, bootstrap in ((first, "8999"), (second, "9000")):
+            self.assertNotIn("--speculative-algorithm", prefill)
+            self.assertEqual(prefill[prefill.index("--disaggregation-bootstrap-port") + 1], bootstrap)
+        self.assertEqual(decode[decode.index("--speculative-algorithm") + 1], "DSPARK")
+        container = named(self.documents, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["resources"]["limits"]["nvidia.com/gpu"], 4)
+        self.assertEqual([(p["name"], p["containerPort"]) for p in container["ports"]][:3],
+                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
+        service = named(self.documents, "Service", "inference-pairs")
+        self.assertEqual([(p["name"], p["port"]) for p in service["spec"]["ports"]],
+                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
+
+    def test_each_pd_router_sends_to_both_prefills_of_its_own_pair(self):
+        router = self.values["inference"]["pair"]["router"]
+        for index in range(2):
+            container = named(self.two, "Deployment", f"pd-router-{index}")["spec"]["template"]["spec"]["containers"][0]
+            host = f"inference-pair-{index}.inference-pairs.{NAMESPACE}.svc.cluster.local"
+            self.assertEqual(container["args"][:9], [
+                "--pd-disaggregation", "--prefill", f"http://{host}:8041", "8999", "--prefill", f"http://{host}:8042",
+                "9000", "--decode", f"http://{host}:8043"])
+            self.assertEqual(container["args"][9:9 + len(router["args"])], router["args"])
+            self.assertIn("--prefill-policy", router["args"])
+
+    def test_network_policies_and_scrapes_cover_every_worker(self):
+        policies = {item["metadata"]["name"]: item["spec"] for item in self.documents if item["kind"] == "NetworkPolicy"}
+        ports = lambda rule: sorted(port["port"] for port in rule["ports"])  # noqa: E731
+        self.assertEqual(ports(policies["pd-router-paths"]["egress"][0]), [8041, 8042, 8043])
+        self.assertEqual(ports(policies["pair-ingress"]["ingress"][0]), [8041, 8042, 8043])
+        # The KV bootstrap ports stay inside the pod (loopback).
+        opened = {port["port"] for spec in policies.values() for rule in spec.get("ingress", []) + spec.get("egress", [])
+                  for port in rule.get("ports", [])}
+        self.assertFalse({8999, 9000} & opened)
+        collector = named(self.two, "Deployment", "telemetry-collector")
+        (argument,) = collector["spec"]["template"]["spec"]["containers"][0]["args"]
+        config = json.loads(argument.removeprefix("--config=yaml:"))
+        jobs = {job["job_name"]: job for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]}
+        for index in range(2):
+            host = f"inference-pair-{index}.inference-pairs.{NAMESPACE}.svc.cluster.local"
+            for name, port, component in (("prefill0", 8041, "inference-prefill"), ("prefill1", 8042, "inference-prefill"),
+                                          ("decode", 8043, "inference-decode")):
+                [target] = jobs[f"inference-pair-{index}-{name}"]["static_configs"]
+                self.assertEqual(target["targets"], [f"{host}:{port}"])
+                self.assertEqual(target["labels"]["component"], component)
+        collector_policies = {item["metadata"]["name"]: item["spec"] for item in self.two if item["kind"] == "NetworkPolicy"}
+        egress = {port["port"] for rule in collector_policies["telemetry-collector-paths"]["egress"]
+                  for port in rule.get("ports", [])}
+        self.assertTrue({8041, 8042, 8043} <= egress)
+
+    def test_c8s_admission_accepts_every_pod(self):
+        admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
+        self.assertEqual(admission["refusals"](self.documents), [])
+        self.assertEqual(admission["refusals"](self.two), [])
+
+    def test_the_chart_refuses_two_prefills_it_cannot_run(self):
+        single = recipe_values()["inference"]["pair"]["prefill"]
+        cases = {
+            "sets both prefill and prefills": lambda pair: pair.update(prefill=single),
+            "ports must differ": lambda pair: pair["prefills"][1].update(port=8041),
+            "inference.pair.prefills[1].env sets CUDA_VISIBLE_DEVICES, which sglang-pair sets":
+                lambda pair: pair["prefills"][1]["env"].update(CUDA_VISIBLE_DEVICES="1"),
+            "inference.pair.prefills[0].args sets --host, which the chart sets":
+                lambda pair: pair["prefills"][0]["args"].append("--host=1.2.3.4"),
+            "not the pair's 5 GPUs": lambda pair: pair["prefills"][1].update(gpus=2),
+        }
+        for message, edit in cases.items():
+            with self.subTest(message=message):
+                changed = json.loads(json.dumps(self.values))
+                edit(changed["inference"]["pair"])
+                result = render(values=changed, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

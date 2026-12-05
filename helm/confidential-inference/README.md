@@ -260,15 +260,20 @@ A pair recipe (`recipes/README.md`) sets `inference.layout: pair` and
   Service `inference-pairs`). Its one container runs `sglang-pair` from the
   engine image: the model gate (fetch-model when `inference.model.download`
   is on, wait-for-model, then the Engram holder, which locks about 198 GiB of
-  host memory), then the prefill and the decode worker of the recipe's launch
-  plan, one after the other, each with the cold-path warmup. Prefill writes KV
-  into decode's GPU memory over NVLink. CUDA IPC needs one process namespace
-  that sees both workers' GPUs; C8s gives that only inside one container. The
-  startup, readiness and liveness probes read sglang-pair's status port.
+  host memory), then the prefill workers and the decode worker of the
+  recipe's launch plan, each with the cold-path warmup (together, or one
+  after the other with `inference.pair.parallelStart: false`). A plan has one
+  prefill (`inference.pair.prefill`) or several (`inference.pair.prefills`, in
+  launch order: `dsv41-b300-4x-ced` runs two TP1 prefills on GPUs 0 and 1 and
+  a TP2 decode on GPUs 2-3). A prefill writes KV into decode's GPU memory over
+  NVLink. CUDA IPC needs one process namespace that sees every worker's GPUs;
+  C8s gives that only inside one container. The startup, readiness and
+  liveness probes read sglang-pair's status port.
   Every pair pod claims one allowlist entry (`inference.pair.attestedWorkload`).
 - `pd-router-<i>`, a Deployment of one router pod (router image). It sends
-  each request to `inference-pair-<i>`'s prefill and decode by their
-  headless-Service names, with the plan's router arguments. Decode reaches
+  each request to one of `inference-pair-<i>`'s prefills and its decode by
+  their headless-Service names, with the plan's router arguments (with
+  several prefills, the plan's prefill policy picks one). Decode reaches a
   prefill's KV bootstrap server on loopback inside the pair, whatever address
   the router names. The PD routers differ in the pair they reach, so each has
   its own allowlist entry, `<inference.pair.pdRouter.attestedWorkloadPrefix>-<i>`:

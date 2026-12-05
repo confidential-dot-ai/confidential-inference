@@ -148,6 +148,28 @@ fetch-model keeps the files that already match. */}}
 {{- define "confidential-inference.modelManifestDirectory" -}}/mnt/c8s-data/model-manifest{{- end }}
 {{- define "confidential-inference.kernelCacheManifestDirectory" -}}/mnt/c8s-data/kernel-cache-manifest{{- end }}
 
+{{/* The pair's prefill workers in launch order, as a JSON array: the one
+inference.pair.prefill, or the list inference.pair.prefills (a plan with
+several prefill workers). Each carries `name`, sglang-pair's name for it and
+its port name ("prefill" alone, "prefill<i>" for several), and `where`, its
+values path for error messages. */}}
+{{- define "confidential-inference.pairPrefills" -}}
+{{- $pair := .Values.inference.pair -}}
+{{- $many := $pair.prefills | default list -}}
+{{- if and $many $pair.prefill -}}
+{{- fail "inference.pair sets both prefill and prefills: a recipe renders one of them (scripts/recipe-values.py)" -}}
+{{- end -}}
+{{- $found := list -}}
+{{- range $index, $worker := $many -}}
+{{- $name := ternary "prefill" (printf "prefill%d" $index) (eq (len $many) 1) -}}
+{{- $found = append $found (merge (dict "name" $name "where" (printf "inference.pair.prefills[%d]" $index)) $worker) -}}
+{{- end -}}
+{{- if $pair.prefill -}}
+{{- $found = append $found (merge (dict "name" "prefill" "where" "inference.pair.prefill") $pair.prefill) -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
+
 {{/* Check the download values; return the SHA-256 of the manifest. */}}
 {{- define "confidential-inference.modelDownloadManifestSha256" -}}
 {{- $download := .Values.inference.model.download -}}

@@ -1,0 +1,97 @@
+# DeepSeek-V4.1-Flash-1017 at 1,048,576 tokens: each replica is two prefill
+# workers and one decode worker on one 4x B300 VM, with the CED split.
+# recipes/README.md describes the fields.
+#
+# The replica runs confidential-sglang's launch plan dsv41-b300-4x-ced, which
+# the engine image bakes at /opt/sglang/layouts/dsv41-b300-4x-ced.json
+# (confidential-sglang recipes/deepseek-v41/container/dsv41-b300-4x-ced.env): two
+# CED-split prefills that each run only the encoder (layers 0-20) on one GPU
+# (TP1, GPUs 0 and 1), and a TP2 decode with DSpark on GPUs 2-3 that replays
+# each prompt's tail (layers 20-39), in one sglang-pair container, KV over
+# NVLink, with the Engram holder and the plan's PD router. The PD router routes
+# a conversation to one prefill by its routing key, so it keeps that prefill's
+# prefix cache. The plan turns on prefill admission as
+# deepseek-v41-flash-1m-4xb200 does (docs/long-context-sizing.md, "Prefill
+# admission"). The release pins the plan's bytes
+# (release/inputs/confidential-sglang/layouts/); the recipe copies none of its
+# flags.
+#
+# Runs so far, all on one g1x-b300.4x (4x B300, ~1.36 TB RAM) with NVIDIA's
+# MXFP4 Engram tables:
+# - 2026-12-01, the confidential-sglang docker recipe of this layout (its
+#   launcher, an earlier engine build): realmix 128 sessions 4.83M client
+#   TPM/GPU, TTFT p50 0.67 s; 256 sessions 5.17M; 0 errors, no 429.
+# - 2026-12-04, release images-b642a75963fb under sglang-pair with this plan's
+#   workers and router, as this chart starts them (docker, not a cluster):
+#   ready in 86 min from a cold kernel cache, workers started one at a time;
+#   functional 168/168, needles 64/64, realmix 128 sessions 4.1M client
+#   TPM/GPU with TTFT p50/p99 0.65/1.69 s, overload 429 only, 30 min soak
+#   19,897 requests 0 failed (134 refused with 429).
+# This recipe uses the official checkpoint instead, with FP8 Engram tables:
+# 189 GiB (203 GB) locked by the holder, which the B300's RAM holds. The
+# chart's default parallelStart starts the three workers together; the runs
+# above started them one at a time.
+#
+# Status: unqualified until the first chart deploy of this recipe passes the
+# cluster-stress suite (confidential-sglang recipes/deepseek-v41/loadtest/
+# CLUSTER-STRESS.md): functional suite, needles, a realmix load with 1M prompts
+# injected, overload (429 only) and a 30 min soak, all with 0 errors.
+schema: confidential.ai/recipe/v2
+name: deepseek-v41-flash-1m-4xb300
+description: DeepSeek-V4.1-Flash-1017 at 1M context; each replica is two TP1 CED encoder prefills and one TP2 decode (NVLink KV) on one 4x B300; cache-aware routing between replicas.
+engine:
+  # The confidential-sglang engine image (release/spec.yaml confidentialSglang).
+  image: confidentialSglangEngine
+  # As deepseek-v41-flash-1m-4xb200: FlashInfer may compile a kernel that the
+  # image lacks for 1M prompts. Set true once a run of this plan shows no
+  # MissingJITCacheError with FLASHINFER_DISABLE_JIT=1.
+  flashinferDisableJit: false
+replica:
+  layout: pair
+  plan: dsv41-b300-4x-ced
+  gpus: 4
+  gpuArchitectures: [BLACKWELL]
+  # The pod's GPU evidence shows its four devices.
+  attestedGpuCount: 4
+model:
+  # The official checkpoint with its FP8 Engram tables, as
+  # deepseek-v41-flash-1m-4xb200 (same bytes, same byte manifest).
+  repository: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  revision: 1bae0e1088993b9b82de08f59de5be5a34e42170
+  # 83 files, 475 GiB.
+  manifest: model-manifest.json
+  manifestSha256: eb73a3749d5c99994b018a6063068c2ca28871900415fc364fbbfe1b07300629
+  # The Engram holder reads the index first.
+  checkFiles: [config.json, tokenizer_config.json, model.safetensors.index.json]
+  contextLength: 1048576
+worker:
+  # What the plan must set; recipe-values.py checks every worker. The CED
+  # prefills run the encoder only, so they set no speculative algorithm; the
+  # decode runs DSPARK.
+  toolCallParser: deepseekv41
+  reasoningParser: deepseek-v41
+  speculativeAlgorithm: DSPARK
+routing:
+  kind: sglang-router
+  policy: cache_aware
+  # The confidential-sglang router image: the cache-aware router between
+  # replicas and each replica's PD router.
+  image: confidentialSglangRouter
+behavior:
+  apis:
+    chat: {}
+    completions: {}
+    # A reasoning model can spend short outputs on reasoning.
+    responses: {minOutputTokens: 16}
+    messages: {}
+  # As deepseek-v41-flash-1m-4xb200, the same engine stack.
+  unsupportedParameters:
+    # Quoted: in YAML 1.1 a bare n is false.
+    - {name: "n", allowed: [1]}
+    # Completions only.
+    - {name: best_of, allowed: [1]}
+    - {name: min_p, allowed: [0]}
+    # Chat: a boolean. Completions: a count, where 0 still returns logprobs.
+    # Responses: an include of message.output_text.logprobs counts as true.
+    - {name: logprobs, allowed: [false]}
+    - {name: top_logprobs, allowed: [0]}

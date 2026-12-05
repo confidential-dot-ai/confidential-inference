@@ -254,6 +254,19 @@
                 "args": {"type": "array", "items": {"type": "string"}},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}}
               }}]},
+            "prefills": {
+              "description": "The prefill workers of a plan with several, in launch order (scripts/recipe-values.py). Empty when the plan has one prefill (inference.pair.prefill).",
+              "type": "array", "maxItems": 7,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["gpus", "port", "bootstrapPort", "args", "env"],
+                "properties": {
+                  "gpus": {"type": "integer", "minimum": 1, "maximum": 8},
+                  "port": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                  "bootstrapPort": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                  "args": {"type": "array", "items": {"type": "string"}},
+                  "env": {"type": "object", "additionalProperties": {"type": "string"}}
+                }}},
             "decode": {"anyOf": [{"type": "object", "maxProperties": 0}, {
               "type": "object", "additionalProperties": false,
               "required": ["gpus", "port", "maxRunningRequests", "args", "env"],
