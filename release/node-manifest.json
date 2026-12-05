@@ -1,7 +1,7 @@
 {
   "version": 3,
   "build": {
-    "timestamp": "2026-12-04T14:03:03Z",
+    "timestamp": "2026-12-05T10:34:22Z",
     "memory": "16G",
     "format": "raw",
     "platform": "tdx"
@@ -26,23 +26,23 @@
     },
     "base_image": {
       "path": "image.raw",
-      "sha256": "ea4cb01cebb341626836525327a20c4327cdec60c87f14aaf9e1d466ae735c2e"
+      "sha256": "24fe834c9b6aeac4f75eaa9b51f1ffda69e98fe88c9fd5a5d9ab04e5e2ecd8ad"
     }
   },
   "outputs": {
     "disk_image": {
       "path": "disk.raw",
-      "sha256": "ea4cb01cebb341626836525327a20c4327cdec60c87f14aaf9e1d466ae735c2e"
+      "sha256": "24fe834c9b6aeac4f75eaa9b51f1ffda69e98fe88c9fd5a5d9ab04e5e2ecd8ad"
     },
     "uki": {
       "path": "uki.efi",
-      "sha256": "cee8c29241df7420c5aa8d3b69b044f3200803dbd4247950d64f245e025d644b"
+      "sha256": "cf008d962112ec1780833f36f0c7f0869ce59b95e1c6646e5e8640669ea77da1"
     }
   },
   "tdx": {
     "mrtd": "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
-    "rtmr1": "241c0c30ea53f35e84886416867c576d53375036a57a88dab65d18dd6e84758848de9c7962f26fea722d7bc74b9eedae",
-    "rtmr2": "afd1ac42b8111119c6de04db1b2953ad281f003e4e96cebc99e4f3632df1ce9ab0df2e352281ae5c670f2e005c70ba92",
+    "rtmr1": "c5992ba7261d71b09df862b14f791920f7bf54c2ce815c93f1e0f84d330266406f0efbc2e01bddf653b4fbc910a9bfe2",
+    "rtmr2": "1c455eb292942262a6f85f9f238f35363c49812a454c34dd4a595281a52b6ae1307b6da4ff69db980b4c9ff56f64775a",
     "firmware": {
       "path": "OVMF.tdx.fd",
       "sha256": "a7edaeff6fc4bef8924461cb0fb68a194c3595d08ccad2720cca926dea12f7cf"
