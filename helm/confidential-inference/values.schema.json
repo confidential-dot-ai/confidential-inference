@@ -62,7 +62,8 @@
     "c8s": {
       "type": "object",
       "properties": {
-        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]}
+        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]},
+        "frontDoorIdleTimeoutSeconds": {"type": "integer", "minimum": 60}
       }
     },
     "attestationReceipts": {

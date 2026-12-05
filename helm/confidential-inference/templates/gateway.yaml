@@ -6,6 +6,9 @@
 {{- if gt (int64 $protection.firstTokenTimeoutSeconds) (int64 $protection.upstreamTimeoutSeconds) }}
 {{- fail "gateway.protection.firstTokenTimeoutSeconds must not exceed gateway.protection.upstreamTimeoutSeconds" }}
 {{- end }}
+{{- if ge (int64 $protection.firstTokenTimeoutSeconds) (int64 .Values.c8s.frontDoorIdleTimeoutSeconds) }}
+{{- fail "gateway.protection.firstTokenTimeoutSeconds must be below c8s.frontDoorIdleTimeoutSeconds: the front door would end a silent request with 504 first" }}
+{{- end }}
 {{- /* services/gateway/src/request_body.rs minimum_budget: one request of the largest body. */}}
 {{- if lt (int64 $protection.bodyMemoryBytes) (add (mul 5 (int64 $protection.maximumBodyBytes)) 65536) }}
 {{- fail "gateway.protection.bodyMemoryBytes must be at least 5 x maximumBodyBytes + 65536: the gateway refuses to start below it" }}
