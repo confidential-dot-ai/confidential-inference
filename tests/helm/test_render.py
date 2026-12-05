@@ -1161,6 +1161,8 @@ def check_long_request_limits(production: list[dict]) -> None:
     assert rejected.returncode != 0 and 'frontDoorIdleTimeoutSeconds' in rejected.stderr
     rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=3600')
     assert rejected.returncode != 0 and 'nonStreamTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=1000')
+    assert rejected.returncode != 0 and 'at least gateway.protection.firstTokenTimeoutSeconds' in rejected.stderr
     # The chart's worker values, and their conflict with workerExtraArgs.
     rejected = attempt('--set', 'inference.contextLength=1048576')
     assert rejected.returncode != 0 and '--context-length' in rejected.stderr

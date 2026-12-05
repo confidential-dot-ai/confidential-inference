@@ -12,6 +12,9 @@
 {{- if ge (int64 $protection.nonStreamTimeoutSeconds) (int64 .Values.c8s.frontDoorIdleTimeoutSeconds) }}
 {{- fail "gateway.protection.nonStreamTimeoutSeconds must be below c8s.frontDoorIdleTimeoutSeconds: the front door would end a non-streaming request with 504 first" }}
 {{- end }}
+{{- if lt (int64 $protection.nonStreamTimeoutSeconds) (int64 $protection.firstTokenTimeoutSeconds) }}
+{{- fail "gateway.protection.nonStreamTimeoutSeconds must be at least gateway.protection.firstTokenTimeoutSeconds: a non-streaming request waits for the same queue and prefill as a stream's first token" }}
+{{- end }}
 {{- /* services/gateway/src/request_body.rs minimum_budget: one request of the largest body. */}}
 {{- if lt (int64 $protection.bodyMemoryBytes) (add (mul 5 (int64 $protection.maximumBodyBytes)) 65536) }}
 {{- fail "gateway.protection.bodyMemoryBytes must be at least 5 x maximumBodyBytes + 65536: the gateway refuses to start below it" }}

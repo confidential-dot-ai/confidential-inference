@@ -148,10 +148,10 @@ Measure the router memory in the load test
 | `gateway.protection.firstTokenTimeoutSeconds` | The longest queue wait plus `P`: `ceil((N - C) / C) x (P + D) + P`, with a margin; see the ceiling below. The default suits a small, lightly queued deployment | 1800 |
 | `gateway.protection.upstreamTimeoutSeconds` | `firstTokenTimeoutSeconds + D`, with a margin | 14400 |
 | `gateway.protection.streamIdleTimeoutSeconds` | The longest gap between two output chunks under full load. The chunked prefill of other requests runs between the decode steps | 60 |
-| `gateway.protection.nonStreamTimeoutSeconds` | The longest non-streaming request, below `c8s.frontDoorIdleTimeoutSeconds` (the chart refuses a value at or above it) | 3500 |
+| `gateway.protection.nonStreamTimeoutSeconds` | The longest non-streaming request: at least `firstTokenTimeoutSeconds` and below `c8s.frontDoorIdleTimeoutSeconds` (the chart refuses other values) | 3500 |
 | `gateway.protection.streamKeepAliveSeconds` | The longest silence on a stream before the gateway sends an SSE comment (1 to 60). Unset: the gateway default | 15 |
 | `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60 | 14460 |
-| `router.endpointDrainSeconds`, `router.shutdownGraceSeconds` | The router's drain on a roll: time in service after it leaves the Service, then the wait for running requests. Set the grace to the longest request a roll must not cut | 35, 900 |
+| `router.endpointDrainSeconds`, `router.shutdownGraceSeconds` | The router's drain on a roll (cluster and PD routers): time in service after it leaves the Service, then the wait for running requests. The chart uses a grace of at least `upstreamTimeoutSeconds`, so a roll does not cut the longest request | 35, 900 |
 
 One rule bounds the wait: the C8s front door ends a request that sends no
 data for 3600 s, so a value above 3600 changes nothing unless the front door
@@ -241,8 +241,9 @@ gateway:
     # Below the front door's 3600 s idle limit.
     firstTokenTimeoutSeconds: 3540
     upstreamTimeoutSeconds: 14400
-    # Non-streaming requests end before the front door's 3600 s.
-    nonStreamTimeoutSeconds: 3500
+    # Non-streaming requests: at least firstTokenTimeoutSeconds, and they
+    # end before the front door's 3600 s.
+    nonStreamTimeoutSeconds: 3550
 router:
   requestTimeoutSeconds: 14460
   resources:

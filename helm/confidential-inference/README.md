@@ -60,7 +60,8 @@ and the gateway's router Service (`router-headless`) keep their names across
 releases, so the old router serves until the new one is Ready. The old
 router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
 sleep; Kubernetes 1.30 or later) while the gateway moves to the new one, and
-lets running requests finish for `router.shutdownGraceSeconds` (900). A node
+lets running requests finish for `router.shutdownGraceSeconds` (900, raised to at
+least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
