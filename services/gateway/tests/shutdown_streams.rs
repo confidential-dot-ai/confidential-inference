@@ -64,7 +64,37 @@ async fn start_upstream(slow: bool) -> String {
     format!("http://{address}")
 }
 
+/// A router stand-in that answers a non-streaming request after a moment.
+async fn start_json_upstream() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let answer = |_: Bytes| async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"id":"chatcmpl-1","object":"chat.completion","created":0,"model":"backend","choices":[{"index":0,"message":{"role":"assistant","content":"whole"},"finish_reason":"stop"}]}"#,
+            ))
+            .unwrap_or_else(|_| unreachable!())
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route("/v1/chat/completions", post(answer)),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    });
+    format!("http://{address}")
+}
+
 async fn open_stream(upstream: String) -> Response<Body> {
+    open(upstream, true).await
+}
+
+async fn open(upstream: String, stream: bool) -> Response<Body> {
     let app = router(
         GatewayConfig {
             catalog_model_ids: vec!["deepseek".to_owned()],
@@ -89,9 +119,9 @@ async fn open_stream(upstream: String) -> Response<Body> {
         .uri("/v1/chat/completions")
         .header(header::AUTHORIZATION, "Bearer valid")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            r#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
-        ))
+        .body(Body::from(format!(
+            r#"{{"model":"deepseek","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+        )))
         .unwrap_or_else(|_| unreachable!());
     app.oneshot(request)
         .await
@@ -127,4 +157,7 @@ async fn the_shutdown_deadline_ends_open_streams_with_the_error_event() {
     }
     assert!(streaming.contains("\"content\":\"hi\""), "{streaming}");
     assert!(waiting.starts_with(": keep-alive\n\n"), "{waiting}");
+    // A non-streaming response still finishes after the signal.
+    let whole = body_text(open(start_json_upstream().await, false).await).await;
+    assert!(whole.contains("\"content\":\"whole\""), "{whole}");
 }
