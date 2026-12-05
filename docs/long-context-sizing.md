@@ -150,6 +150,7 @@ Measure the router memory in the load test
 | `gateway.protection.streamIdleTimeoutSeconds` | The longest gap between two output chunks under full load. The chunked prefill of other requests runs between the decode steps | 60 |
 | `gateway.protection.nonStreamTimeoutSeconds` | The longest non-streaming request: at least `firstTokenTimeoutSeconds` and below `c8s.frontDoorIdleTimeoutSeconds` (the chart refuses other values) | 3500 |
 | `gateway.protection.streamKeepAliveSeconds` | The longest silence on a stream before the gateway sends an SSE comment (1 to 60). Unset: the gateway default | 15 |
+| `gateway.protection.streamHeaderWaitSeconds` | How long a stream waits for the router's response headers before the gateway answers 200 itself and sends keep-alives (0 to 60; 0 waits for the router). Unset: the gateway default | 5 |
 | `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60. The PD routers get the same value, after the plan's own, and the same check | 14460 |
 | `router.endpointDrainSeconds`, `router.shutdownGraceSeconds` | The router's drain on a roll (cluster and PD routers): time in service after it leaves the Service, then the wait for running requests. The chart uses a grace of at least `upstreamTimeoutSeconds`, so a roll does not cut the longest request | 35, 900 |
 
@@ -180,9 +181,14 @@ gateway ends it after `nonStreamTimeoutSeconds` (3500, or
 C8s front door's own 504 at 3600 s. Use streaming for long requests: a
 stream gets an SSE comment (`: keep-alive`) after each
 `streamKeepAliveSeconds` of silence, so the front door and proxies keep it,
-and it can run up to `upstreamTimeoutSeconds`. Keep-alives start only with
-the router's response headers: no byte can reach the client before them, so
-the router's own queue must stay below `c8s.frontDoorIdleTimeoutSeconds`.
+and it can run up to `upstreamTimeoutSeconds`. If the router's response headers do not come within
+`streamHeaderWaitSeconds` (5 s), the gateway answers 200 itself and sends
+keep-alives until they do, so the router's own queue is not silent either. A
+refusal or failure after that early 200 comes as the API's error event, not
+as an HTTP status, and the request is not billed; a refusal within the 5 s
+keeps its status. With `streamHeaderWaitSeconds: 0` no byte reaches the client
+before the router's headers, and the router's queue must stay below
+`c8s.frontDoorIdleTimeoutSeconds`.
 The gateway sends a keep-alive only between two events, never inside one:
 an event is written as soon as its last line arrives, so this adds no wait.
 

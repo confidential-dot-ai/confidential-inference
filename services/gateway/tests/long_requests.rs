@@ -13,8 +13,11 @@ use axum::{
     routing::post,
 };
 use confidential_gateway::{
-    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, metrics::GatewayMetrics,
-    protection::ProtectionConfig, request_body, router,
+    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
+    metrics::GatewayMetrics,
+    protection::ProtectionConfig,
+    request_body, router, router_with_usage,
+    usage::{MAX_PENDING_EVENTS, Model, Outcome, Recorder},
 };
 use tower::ServiceExt as _;
 
@@ -422,6 +425,165 @@ async fn an_upstream_request_error_becomes_the_api_error_event_without_its_text(
             );
         }
     }
+}
+
+/// A router stand-in that answers after `delay`: a stream with one chunk, or
+/// the refusal `status`.
+async fn start_slow_upstream(delay: Duration, status: StatusCode) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let answer = move |_: Bytes| async move {
+        tokio::time::sleep(delay).await;
+        if status != StatusCode::OK {
+            return Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"error":{"message":"PRIVATE_UPSTREAM_TEXT","code":400}}"#,
+                ))
+                .unwrap_or_else(|_| unreachable!());
+        }
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(
+                "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ))
+            .unwrap_or_else(|_| unreachable!())
+    };
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route("/v1/chat/completions", post(answer)),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    });
+    format!("http://{address}")
+}
+
+const API_STREAMS: [(&str, &str); 3] = [
+    ("/v1/chat/completions", CHAT),
+    (
+        "/v1/responses",
+        r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
+    ),
+    (
+        "/v1/messages",
+        r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+    ),
+];
+
+async fn send_stream(upstream: String, path: &str, body: &'static str) -> (StatusCode, String) {
+    let app = app(
+        upstream,
+        ProtectionConfig {
+            stream_header_wait: Duration::from_millis(200),
+            stream_keep_alive: Duration::from_millis(300),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+    );
+    let mut request = request("a", body, None);
+    *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
+    let (status, text) = finish(app, request).await;
+    (
+        status,
+        text.unwrap_or_else(|error| format!("body error: {error}")),
+    )
+}
+
+#[tokio::test]
+async fn a_fast_refusal_keeps_its_status() {
+    for (path, body) in API_STREAMS {
+        let upstream = start_slow_upstream(Duration::ZERO, StatusCode::BAD_REQUEST).await;
+        let (status, text) = send_stream(upstream, path, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
+        assert!(!text.contains("PRIVATE_UPSTREAM_TEXT"), "{path}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_router_gets_an_early_200_with_keep_alives_then_the_stream() {
+    for ((path, body), end) in API_STREAMS.into_iter().zip([
+        "data: [DONE]",
+        "event: response.completed",
+        "event: message_stop",
+    ]) {
+        let upstream = start_slow_upstream(Duration::from_millis(900), StatusCode::OK).await;
+        let (status, text) = send_stream(upstream, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        assert!(
+            text.starts_with(": keep-alive\n\n: keep-alive\n\n"),
+            "{path}: {text}"
+        );
+        assert!(text.contains(end), "{path}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_refusal_after_the_early_200_is_the_api_error_event() {
+    for ((path, body), event) in API_STREAMS.into_iter().zip([
+        "\"code\":\"invalid_request\"",
+        "\"code\":\"invalid_request\"",
+        "invalid_request_error",
+    ]) {
+        let upstream =
+            start_slow_upstream(Duration::from_millis(600), StatusCode::BAD_REQUEST).await;
+        let (status, text) = send_stream(upstream, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {text}");
+        assert!(text.starts_with(": keep-alive\n\n"), "{path}: {text}");
+        assert!(text.contains(event), "{path}: {text}");
+        assert!(!text.contains("PRIVATE_UPSTREAM_TEXT"), "{path}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_refusal_after_the_early_200_is_not_billed() {
+    let upstream = start_slow_upstream(Duration::from_millis(600), StatusCode::BAD_REQUEST).await;
+    let metrics = Arc::new(GatewayMetrics::new("test"));
+    let model = Model {
+        served_model: "backend".into(),
+        model_revision: "revision".into(),
+    };
+    let recorder = Recorder::new(
+        "gateway-test",
+        std::collections::BTreeMap::from([("deepseek".into(), model)]),
+        MAX_PENDING_EVENTS,
+        metrics.clone(),
+    );
+    let app = router_with_usage(
+        GatewayConfig {
+            catalog_model_ids: vec!["deepseek".to_owned()],
+            inference_model_ids: vec!["deepseek".to_owned()],
+            upstream_base_url: upstream,
+            maximum_body_bytes: 1_024,
+            upstream_timeout: Duration::from_secs(30),
+            protection: ProtectionConfig {
+                requests_per_address_per_second: 10_000,
+                stream_header_wait: Duration::from_millis(200),
+                ..ProtectionConfig::default()
+            },
+            unsupported_parameters: Vec::new(),
+            provider_feed: None,
+        },
+        Arc::new(Keys),
+        Arc::new(Audit),
+        metrics,
+        reqwest::Client::new(),
+        Some(recorder.clone()),
+    );
+    let (status, text) = finish(app, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.is_ok_and(|text| text.contains("invalid_request")));
+    let (_, events) = recorder
+        .batch(MAX_PENDING_EVENTS)
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, Outcome::Failed);
+    assert_eq!(events[0].input_tokens, None);
+    assert_eq!(events[0].output_tokens, None);
 }
 
 /// A chat body of `size` bytes, mostly one string.

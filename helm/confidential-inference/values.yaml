@@ -261,6 +261,13 @@ gateway:
     # long prefill (1 to 60; the gateway default is 15).
     # It does not extend the two timeouts above.
     # streamKeepAliveSeconds: 15
+    # A streaming request waits this long for the router's response headers
+    # (0 to 60; the gateway default is 5). Then the gateway answers 200
+    # itself and sends keep-alives until they come, so a request in the
+    # router's queue is not silent. A refusal or failure after that is the
+    # API's error event in the stream, and the request is not billed; a fast
+    # refusal keeps its own status. 0 waits for the router's headers.
+    # streamHeaderWaitSeconds: 5
     globalRequestConcurrency: 256
     perAddressConcurrency: 256
     inferenceConcurrency: 48
