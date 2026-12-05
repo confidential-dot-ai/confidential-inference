@@ -164,7 +164,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\", ...}}` event and no `[DONE]`.",
+            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\", ...}}` event and no `[DONE]`: `upstream_timeout` when the first-token or idle timeout ends it, `upstream_error` when the upstream stream fails or sends a chunk the gateway cannot read.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ChatCompletionResponse"},
@@ -219,7 +219,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\", ...}}` event and no `[DONE]`.",
+            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\", ...}}` event and no `[DONE]`: `upstream_timeout` when the first-token or idle timeout ends it, `upstream_error` when the upstream stream fails or sends a chunk the gateway cannot read.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/CompletionResponse"},
@@ -1042,7 +1042,7 @@
     },
     "responses": {
       "InvalidJson": {
-        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`),. A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
+        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`). A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
@@ -1068,7 +1068,7 @@
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, revoked (`invalid_api_key`).",
+        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},

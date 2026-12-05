@@ -497,7 +497,10 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   3500, also below the front door's limit; the gateway answers 504
   `upstream_timeout`), not by this value. A stream gets an SSE comment
   (`: keep-alive`) after each `streamKeepAliveSeconds` (default 15) of
-  silence, and a stream that fails ends with an error event.
+  silence, and a stream that fails ends with an error event. No byte, and
+  so no keep-alive, can reach the client before the router sends its
+  response headers: the router's own queue counts against
+  `c8s.frontDoorIdleTimeoutSeconds` and `upstreamTimeoutSeconds`.
   The default was 3600. A
   deployment that queues long prompts (context near 1M tokens, or many more
   requests than run at once) must set it from section 6 of
@@ -510,6 +513,10 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   `inference.replicas` x the worker's `--max-running-requests`.
 - `inference.contextLength` and `inference.maxRunningRequests` (default 0:
   the model's own value) set the worker flags.
+
+A request whose `model` the deployment does not serve gets 404
+`model_not_found` (before: 401 `model_not_authorized`). The served models are
+the same for every API key.
 
 The gateway sets a per-API-key cache salt on inference requests. The router
 applies the salt to text completions. Client responses omit cache-hit counts.

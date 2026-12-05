@@ -176,7 +176,11 @@ gateway ends it after `nonStreamTimeoutSeconds` (3500, or
 C8s front door's own 504 at 3600 s. Use streaming for long requests: a
 stream gets an SSE comment (`: keep-alive`) after each
 `streamKeepAliveSeconds` of silence, so the front door and proxies keep it,
-and it can run up to `upstreamTimeoutSeconds`.
+and it can run up to `upstreamTimeoutSeconds`. Keep-alives start only with
+the router's response headers: no byte can reach the client before them, so
+the router's own queue must stay below `c8s.frontDoorIdleTimeoutSeconds`.
+The gateway sends a keep-alive only between two events, never inside one:
+an event is written as soon as its last line arrives, so this adds no wait.
 
 A stream that misses `firstTokenTimeoutSeconds` or `streamIdleTimeoutSeconds`,
 or whose upstream fails, ends after its headers (status 200) with an error
