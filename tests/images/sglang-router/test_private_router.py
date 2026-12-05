@@ -37,6 +37,11 @@ def check_contract(test, rows):
 
 
 class PrivateRouterTests(unittest.TestCase):
+    def test_the_kill_waits_for_the_router_shutdown_grace(self):
+        self.assertEqual(module.kill_delay(["--port=30000", "--shutdown-grace-period-secs=900"]), 910)
+        self.assertEqual(module.kill_delay(["--shutdown-grace-period-secs", "60"]), 70)
+        self.assertEqual(module.kill_delay(["--port=30000"]), 30)
+
     def fake(self, directory, source, json_log=True):
         package = Path(directory) / "sglang_router"
         package.mkdir()

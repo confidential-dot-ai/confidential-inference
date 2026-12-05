@@ -120,6 +120,22 @@ def supports_json_log():
     return False
 
 
+def kill_delay(arguments):
+    """Seconds from a stop signal to SIGKILL: the router's own shutdown grace
+    plus a margin, so running requests can finish, or 30 without one."""
+    for index, argument in enumerate(arguments):
+        flag, separator, value = argument.partition("=")
+        if flag.replace("_", "-") != "--shutdown-grace-period-secs":
+            continue
+        if not separator and index + 1 < len(arguments):
+            value = arguments[index + 1]
+        try:
+            return int(value) + 10
+        except ValueError:
+            break
+    return 30
+
+
 def main():
     global LOG_STDOUT
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -157,7 +173,7 @@ def main():
         except ProcessLookupError:
             pass
         if timer is None:
-            timer = threading.Timer(30, kill_group)
+            timer = threading.Timer(kill_delay(sys.argv[1:]), kill_group)
             timer.daemon = True
             timer.start()
 
