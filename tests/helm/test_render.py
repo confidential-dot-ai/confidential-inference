@@ -713,6 +713,8 @@ def main() -> None:
     assert production_settings['maximumBodyBytes'] == 2097152
     # No unsupported parameter by default: the settings keep their earlier keys.
     assert 'unsupportedParameters' not in production_settings
+    # No provider feed by default either.
+    assert 'providerFeed' not in production_settings
     # Refuse a chart value that the published gateway cannot start with: the
     # gateway accepts 1024 to 67108864 bytes (64 MiB).
     def render_body_limit(value):
@@ -743,6 +745,7 @@ def main() -> None:
     assert production_settings['firstTokenTimeoutSeconds'] == 1800
     assert production_settings['streamIdleTimeoutSeconds'] == 60
     check_long_request_limits(production)
+    check_provider_feed()
     check_flashinfer_disable_jit(production)
     check_cold_path_warmup(production)
     check_worker_probes(production)
@@ -1177,6 +1180,35 @@ def check_long_request_limits(production: list[dict]) -> None:
         assert [arg for arg in container_args if arg.startswith('--context-length')] == ['--context-length=1048576']
         assert [arg for arg in container_args if arg.startswith('--max-running-requests')] == [
             '--max-running-requests=8']
+
+
+def check_provider_feed() -> None:
+    """gateway.providerFeed: the chart fills the model's Hugging Face ID and
+    context from the deployment, and refuses a context its body limit cannot
+    carry."""
+    model = {"id": "example/model", "name": "Example", "maxOutputTokens": 4096, "isReady": True,
+             "quantization": "fp8", "pricingUsdPerMillionTokens": {"prompt": "0.14", "completion": "0.28"}}
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": {"models": [model]}}}
+    feed = Gateway(render_values(values)).settings["providerFeed"]
+    [rendered] = feed["models"]
+    assert rendered == {**model, "huggingFaceId": "example/model", "maxContextTokens": 131072}, rendered
+    assert feed["supportedParameters"]["temperature"] == {"type": "range", "min": 0, "max": 2}
+    # Explicit values win.
+    explicit = {**model, "huggingFaceId": "org/weights", "maxContextTokens": 65536}
+    values["gateway"]["providerFeed"]["models"] = [explicit]
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"] == [explicit]
+    # No context to take.
+    values = {"gateway": {"providerFeed": {"models": [model]}}}
+    assert "set maxContextTokens" in render_values(values, success=False)
+    # 1M tokens do not fit the 2 MiB default body limit.
+    values = {"inference": {"contextLength": 1048576}, "gateway": {"providerFeed": {"models": [model]}}}
+    assert "maximumBodyBytes" in render_values(values, success=False)
+    values["gateway"]["protection"] = {"maximumBodyBytes": 33554432, "bodyMemoryBytes": 4294967296}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"][0]["maxContextTokens"] == 1048576
+    # A price must be a quoted decimal string.
+    values["gateway"]["providerFeed"]["models"] = [
+        {**model, "pricingUsdPerMillionTokens": {"prompt": 0.14, "completion": "0.28"}}]
+    assert "prompt" in render_values(values, success=False)
 
 
 def check_cold_path_warmup(production: list[dict]) -> None:

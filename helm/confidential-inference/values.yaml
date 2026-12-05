@@ -144,6 +144,48 @@ gateway:
   # {name, allowed: [values]}; the gateway answers a request that sets one to
   # any value but null or an allowed one with 400 unsupported_parameter.
   unsupportedParameters: []
+  # The provider models feed, GET /v1/provider/models: strict V2 model
+  # documents for a model router that resells this endpoint
+  # (services/gateway/src/provider_feed.rs). No models: no feed (404).
+  # Each model:
+  #   id                          a served model ID (the client's `model`)
+  #   name                        the display name
+  #   pricingUsdPerMillionTokens  {prompt, completion, optional cachedPrompt
+  #                               and internalReasoning}: quoted decimal
+  #                               strings; the feed states them per token
+  #   maxOutputTokens             the largest completion
+  #   isReady                     false hides the endpoint at the router
+  #   huggingFaceId               default inference.model.name
+  #   maxContextTokens            default inference.contextLength. Not more
+  #                               than the smallest request body limit on the
+  #                               path carries (docs/request-body-limit.md)
+  #   quantization                int4, int8, fp4, mxfp4, nvfp4, fp6, fp8,
+  #                               mxfp8, fp16, bf16 or fp32
+  #   datacenters                 [{countryCode: US, region: ...}]
+  # supportedParameters holds V2 capability descriptors for every model. The
+  # gateway leaves out the ones unsupportedParameters names and writes
+  # max_tokens from maxOutputTokens.
+  providerFeed:
+    models: []
+    supportedParameters:
+      temperature: {type: range, min: 0, max: 2}
+      top_p: {type: range, min: 0, max: 1}
+      top_k: {type: integer, min: 1}
+      min_p: {type: range, min: 0, max: 1}
+      frequency_penalty: {type: range, min: -2, max: 2}
+      presence_penalty: {type: range, min: -2, max: 2}
+      repetition_penalty: {type: range, min: 0, max: 2}
+      seed: {type: integer}
+      stop: {type: array, maxItems: 16}
+      logit_bias: {type: boolean}
+      logprobs: {type: boolean}
+      top_logprobs: {type: integer, min: 0, max: 20}
+      tools: {type: boolean}
+      tool_choice: {type: boolean}
+      response_format: {type: boolean}
+      structured_outputs: {type: boolean}
+      reasoning: {type: boolean}
+      include_reasoning: {type: boolean}
   usage:
     # Send one usage event per request to the admin.
     enabled: false
