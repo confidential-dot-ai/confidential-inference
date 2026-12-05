@@ -408,6 +408,7 @@
             "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "firstTokenTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 14400},
             "streamIdleTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+            "streamKeepAliveSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
             "bodyMemoryBytes": {"type": "integer", "minimum": 70656, "maximum": 1099511627776},
             "globalRequestConcurrency": {"type": "integer", "minimum": 1, "maximum": 4096},
             "perAddressConcurrency": {"type": "integer", "minimum": 1, "maximum": 256},

@@ -30,6 +30,10 @@ pub struct ProtectionConfig {
     pub first_token_timeout: Duration,
     /// The longest wait for each later chunk of the response body.
     pub stream_idle_timeout: Duration,
+    /// The longest silence on an event stream before the gateway sends an
+    /// SSE comment, so proxies and clients do not time out during a long
+    /// prefill. It does not extend the two timeouts above.
+    pub stream_keep_alive: Duration,
     /// The memory budget of all request bodies in progress together
     /// (`crate::request_body`).
     pub body_memory_bytes: usize,
@@ -52,6 +56,7 @@ impl Default for ProtectionConfig {
             body_timeout: Duration::from_secs(10),
             first_token_timeout: Duration::from_secs(60),
             stream_idle_timeout: Duration::from_secs(60),
+            stream_keep_alive: Duration::from_secs(15),
             body_memory_bytes: 256 << 20,
             global_request_concurrency: 256,
             per_address_concurrency: 16,
