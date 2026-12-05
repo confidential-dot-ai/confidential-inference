@@ -353,6 +353,11 @@ impl<W: Output> ModelResponse<W> {
             // Consume the final pending line only once.
             let result = self.line(observe)?;
             self.pending.clear();
+            // A stream that ends before `[DONE]` was cut upstream; the
+            // caller turns this into the API's error event.
+            if !self.stream_done {
+                return Err(io::Error::other("upstream stream ended early"));
+            }
             result
         } else {
             let mut value: Value = serde_json::from_slice(&self.pending)
