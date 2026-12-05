@@ -187,6 +187,7 @@
           },
           "400": {"$ref": "#/components/responses/InvalidJson"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
@@ -239,6 +240,7 @@
           },
           "400": {"$ref": "#/components/responses/InvalidJson"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
@@ -583,6 +585,7 @@
           },
           "400": {"$ref": "#/components/responses/InvalidResponsesRequest"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
@@ -1039,7 +1042,7 @@
     },
     "responses": {
       "InvalidJson": {
-        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`), or `model` does not name the one authorized inference model (`model_not_authorized`, also returned with status 401). A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
+        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`),. A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
@@ -1065,11 +1068,20 @@
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, revoked (`invalid_api_key`), or names an unauthorized model (`model_not_authorized`).",
+        "description": "The bearer token is missing, malformed, unknown, revoked (`invalid_api_key`).",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "example": {"error": {"code": "invalid_api_key", "message": "Unauthorized"}}
+          }
+        }
+      },
+      "ModelNotFound": {
+        "description": "`model` does not name a model this deployment serves (`model_not_found`). The list is the same for every API key; `GET /v1/models` returns it.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "example": {"error": {"code": "model_not_found", "message": "Not Found"}}
           }
         }
       },

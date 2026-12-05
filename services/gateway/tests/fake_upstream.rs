@@ -333,13 +333,13 @@ async fn gateway_does_not_authorize_an_unknown_model_for_forwarding() {
         )
         .await
         .unwrap_or_else(|_| unreachable!());
-    assert_eq!(response.status(), 401);
+    assert_eq!(response.status(), 404);
     let body = axum::body::to_bytes(response.into_body(), 1_024)
         .await
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()["error"]["code"],
-        "model_not_authorized"
+        "model_not_found"
     );
     let _ = stop.send(());
 }

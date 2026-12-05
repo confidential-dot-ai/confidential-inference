@@ -442,9 +442,9 @@ async fn the_body_limit_and_model_check_apply() {
         &json!({"model": "other", "input": "hello"}),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-    assert_eq!(body["error"]["code"], "model_not_authorized");
+    assert_eq!(body["error"]["code"], "model_not_found");
     assert!(
         gateway
             .received
@@ -454,7 +454,7 @@ async fn the_body_limit_and_model_check_apply() {
     );
     let rendered = gateway.metrics.render_prometheus();
     assert!(
-        rendered.contains("key_id=\"key_record_1\",reason=\"model_not_authorized\""),
+        rendered.contains("key_id=\"key_record_1\",reason=\"model_not_found\""),
         "{rendered}"
     );
 }

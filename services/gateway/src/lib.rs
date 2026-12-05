@@ -434,8 +434,10 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     {
         state
             .metrics
-            .record_key_rejection("model_not_authorized", &key_id);
-        return client_error(StatusCode::UNAUTHORIZED, "model_not_authorized");
+            .record_key_rejection("model_not_found", &key_id);
+        // The served models are the same for every key: an unknown model is
+        // not found, not an authorization failure of the key.
+        return client_error(StatusCode::NOT_FOUND, "model_not_found");
     }
     let model = model.as_str();
     if let Some(fields) = payload.as_object_mut() {
@@ -1074,7 +1076,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsupported_models_are_not_authorized() {
+    async fn unsupported_models_are_not_found() {
         for model in ["minimax-m3", "unknown"] {
             let response = app()
                 .oneshot(
@@ -1088,13 +1090,13 @@ mod tests {
                 )
                 .await
                 .unwrap_or_else(|_| unreachable!());
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
             let body = to_bytes(response.into_body(), 1_024)
                 .await
                 .unwrap_or_else(|_| unreachable!());
             assert_eq!(
                 serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
-                "model_not_authorized"
+                "model_not_found"
             );
         }
     }

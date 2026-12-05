@@ -335,7 +335,7 @@ async fn authentication_model_and_body_limits_apply() {
     body["model"] = json!("other");
     assert_eq!(
         send(&g, &body, &[("x-api-key", "accepted")]).await.0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::NOT_FOUND
     );
     body = payload();
     body["system"] = json!("x".repeat(8192));
