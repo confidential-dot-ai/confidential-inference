@@ -423,7 +423,7 @@ spec:
       hostname: {{ $name }}
       serviceAccountName: confidential-inference
       # The same drain as the cluster router (templates/sglang-router.yaml).
-      terminationGracePeriodSeconds: {{ add (int $.Values.router.endpointDrainSeconds) (int $.Values.router.shutdownGraceSeconds) 15 }}
+      terminationGracePeriodSeconds: {{ add (int $.Values.router.endpointDrainSeconds) (int (include "confidential-inference.routerShutdownGraceSeconds" $)) 15 }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
@@ -454,7 +454,7 @@ spec:
             # The total time of one request, its stream included. The
             # gateway's upstreamTimeoutSeconds ends a request first.
             - --request-timeout-secs={{ $.Values.router.requestTimeoutSeconds }}
-            - --shutdown-grace-period-secs={{ $.Values.router.shutdownGraceSeconds }}
+            - --shutdown-grace-period-secs={{ include "confidential-inference.routerShutdownGraceSeconds" $ }}
             # The pair can take hours to download, check, load and warm.
             - --worker-startup-timeout-secs={{ $pair.startupTimeoutSeconds }}
             - --host=0.0.0.0

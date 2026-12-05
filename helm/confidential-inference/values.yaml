@@ -518,8 +518,11 @@ router:
   # admits a sleep hook, not exec or httpGet), so the gateway's DNS and
   # pooled connections move to the new pod. Then SIGTERM: the router takes
   # no new connections and lets running requests finish for up to
-  # shutdownGraceSeconds (--shutdown-grace-period-secs, upstream default 180).
-  # The pod's terminationGracePeriodSeconds is their sum plus 15. A roll
+  # shutdownGraceSeconds (--shutdown-grace-period-secs, upstream default 180);
+  # the chart uses at least gateway.protection.upstreamTimeoutSeconds, so a
+  # roll does not cut the longest request. The same applies to the PD
+  # routers. The pod's terminationGracePeriodSeconds is the drain plus that
+  # grace plus 15. A roll
   # starts a ready router first (maxUnavailable 0); a node drain or
   # scale-down does not, and any drain still ends a request longer than
   # both values together (the client gets the stream error event). The

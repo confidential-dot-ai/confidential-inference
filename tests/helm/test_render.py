@@ -802,8 +802,9 @@ def main() -> None:
     # A roll drains the old router: it stays in service for the preStop sleep,
     # then running requests get the shutdown grace before the kubelet kills it.
     assert router_container['lifecycle'] == {'preStop': {'sleep': {'seconds': 35}}}
-    assert '--shutdown-grace-period-secs=900' in router_container['args']
-    assert router['spec']['template']['spec']['terminationGracePeriodSeconds'] == 950
+    # The grace is at least the gateway's request cap (14400 s).
+    assert '--shutdown-grace-period-secs=14400' in router_container['args']
+    assert router['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14450
     assert router['spec']['template']['metadata']['annotations']['confidential.ai/cw'] == 'sglang-router'
     # One model definition produces both views, each in its pod's pinned
     # environment: the gateway settings and the router routes.

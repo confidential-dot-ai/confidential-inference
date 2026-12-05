@@ -223,10 +223,14 @@ class PairLayoutTests(unittest.TestCase):
                                                      "--decode", f"http://{host}:8042"])
             self.assertEqual(container["args"][6:6 + len(router["args"])], router["args"])
             self.assertIn("--port=8040", container["args"])
-            # A roll drains the PD router like the cluster router.
-            self.assertIn("--shutdown-grace-period-secs=900", container["args"])
+            # A roll drains the PD router like the cluster router, for at
+            # least the gateway's request cap.
+            gateway = named(self.two, "Deployment", "gateway")["spec"]["template"]["spec"]["containers"][0]
+            settings = next(item["value"] for item in gateway["env"] if item["name"] == "GATEWAY_RUNTIME_CONFIG")
+            grace = max(900, json.loads(settings)["upstreamTimeoutSeconds"])
+            self.assertIn(f"--shutdown-grace-period-secs={grace}", container["args"])
             self.assertEqual(container["lifecycle"], {"preStop": {"sleep": {"seconds": 35}}})
-            self.assertEqual(template["spec"]["terminationGracePeriodSeconds"], 950)
+            self.assertEqual(template["spec"]["terminationGracePeriodSeconds"], 35 + grace + 15)
 
     def test_the_pair_drains_for_the_longest_gateway_request(self):
         gateway = named(self.documents, "Deployment", "gateway")["spec"]["template"]["spec"]["containers"][0]

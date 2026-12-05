@@ -403,3 +403,9 @@ workerExtraArgs. 0 when the worker uses its own default. */}}
 {{- define "confidential-inference.pairShutdownSeconds" -}}
 {{- max (int .Values.inference.pair.shutdownTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
 {{- end }}
+
+{{- /* The router's wait for running requests after SIGTERM: at least the
+       longest request the gateway lets run. */}}
+{{- define "confidential-inference.routerShutdownGraceSeconds" -}}
+{{- max (int .Values.router.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
