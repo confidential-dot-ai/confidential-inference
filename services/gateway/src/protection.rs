@@ -205,12 +205,11 @@ pub async fn enforce_public_limits(
     let Ok(client) = client_address(request.headers(), request.extensions().get(), config) else {
         return error(StatusCode::BAD_REQUEST, "invalid_forwarding_headers", None);
     };
+    // A full gateway is a client-visible overload, not an outage: 429 with
+    // Retry-After lets a client such as OpenRouter retry or fall back
+    // without counting it against the provider's uptime.
     let Ok(_global_permit) = state.public_requests.clone().try_acquire_owned() else {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "request_capacity",
-            Some("1"),
-        );
+        return overload("request_capacity");
     };
     let address_slots = {
         let Ok(mut slots) = state.address_slots.lock() else {

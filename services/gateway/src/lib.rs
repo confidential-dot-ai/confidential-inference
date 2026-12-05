@@ -990,7 +990,7 @@ mod tests {
             .clone()
             .oneshot(Request::get("/health").body(Body::empty())?)
             .await?;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(waiting);
         let response = app
             .oneshot(Request::get("/health").body(Body::empty())?)
