@@ -1143,6 +1143,11 @@ def check_long_request_limits(production: list[dict]) -> None:
     assert accepted.returncode == 0, accepted.stderr
     args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
     assert {'--max-concurrent-requests=32', '--queue-size=64', '--queue-timeout-secs=60'} <= set(args), args
+    # One worker: no circuit breaker, which would only refuse every client.
+    accepted = attempt('--set', 'inference.replicas=1')
+    assert accepted.returncode == 0, accepted.stderr
+    args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
+    assert '--disable-circuit-breaker' in args and '--cb-failure-threshold=2' not in args, args
     # The first token cannot wait longer than the whole request.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
                        '--set', 'router.requestTimeoutSeconds=86400',
