@@ -106,6 +106,13 @@ runtimeConfig:
 gateway:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: gateway
+  # Upgrade slots (README.md, "Gateway slots"). A slot names the Deployment and
+  # its allowlist entry gateway-<slot>, so a new gateway version gets a new
+  # entry next to the serving one. previousDeployment keeps the serving
+  # Deployment (gateway or gateway-<slot>) exactly as it runs until the route
+  # has moved and it has drained.
+  slot: ""
+  previousDeployment: ""
   # Kubernetes waits longer than the gateway's graceful shutdown deadline.
   shutdownGraceSeconds: 900
   # CoreDNS keeps a removed gateway address for up to 30 seconds. Continue to

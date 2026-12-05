@@ -1,4 +1,5 @@
 {{- define "confidential-inference.source.gateway" -}}
+{{- $deployment := include "confidential-inference.gatewayDeployment" . }}
 {{- if le (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.endpointDrainSeconds)) }}
 {{- fail "gateway.terminationGracePeriodSeconds must exceed gateway.shutdownGraceSeconds plus gateway.endpointDrainSeconds" }}
 {{- end }}
@@ -38,7 +39,7 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gateway
+  name: {{ $deployment }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
@@ -54,13 +55,19 @@ spec:
   selector:
     matchLabels:
       {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 6 }}
+      {{- with .Values.gateway.slot }}
+      confidential.ai/gateway-slot: {{ . }}
+      {{- end }}
   template:
     metadata:
       labels:
         {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 8 }}
+        {{- with .Values.gateway.slot }}
+        confidential.ai/gateway-slot: {{ . }}
+        {{- end }}
         confidential.ai/environment: {{ .Values.environment | quote }}
       annotations:
-        confidential.ai/cw: gateway
+        confidential.ai/cw: {{ include "confidential-inference.gatewayDeployment" . }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.gateway.containerPorts.metrics | quote }}
         # c8s releases the pepper and the admin client configuration only
@@ -219,4 +226,22 @@ spec:
           emptyDir: {}
 
 {{- end -}}
-{{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.gateway" .)) }}
+{{- $deployment := include "confidential-inference.gatewayDeployment" . }}
+{{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.gateway" .) "aliases" (dict $deployment "gateway")) }}
+{{- /* The slot that still serves while the new one starts (README.md, "Gateway
+slots"). Helm keeps the live Deployment as it runs: a changed pod template
+would restart it, and its allowlist entry would no longer match. */}}
+{{- with .Values.gateway.previousDeployment }}
+{{- if eq . $deployment }}
+{{- fail "gateway.previousDeployment names the Deployment of gateway.slot" }}
+{{- end }}
+{{- $live := lookup "apps/v1" "Deployment" $.Release.Namespace . }}
+{{- if $live }}
+{{- $metadata := pick $live.metadata "name" "namespace" "labels" }}
+{{- $_ := set $metadata "annotations" (omit ($live.metadata.annotations | default dict) "deployment.kubernetes.io/revision" "kubectl.kubernetes.io/last-applied-configuration") }}
+---
+{{ toYaml (dict "apiVersion" "apps/v1" "kind" "Deployment" "metadata" $metadata "spec" $live.spec) }}
+{{- else if $.Release.IsUpgrade }}
+{{- fail (printf "gateway.previousDeployment %s does not run in namespace %s" . $.Release.Namespace) }}
+{{- end }}
+{{- end }}
