@@ -1,5 +1,10 @@
 //! The provider models feed: settings to V2 documents, and its route.
-use std::{sync::Arc, time::Duration};
+//!
+//! `tests/api/provider-feed/settings.json` is what the chart renders, and
+//! `document.json` the feed this gateway must write for it.
+//! `tests/api/test_provider_feed.py` checks that document against the V2
+//! schema.
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
@@ -24,87 +29,44 @@ impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
 }
 
+fn fixture(name: &str) -> Result<Value, Box<dyn std::error::Error>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/api/provider-feed")
+        .join(name);
+    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+}
+
 fn settings(feed: &Value) -> Result<GatewaySettings, serde_json::Error> {
     serde_json::from_value(json!({
         "schemaVersion": 1,
-        "catalogModelIds": ["deepseek-ai/DeepSeek-V4.1-Flash"],
-        "inferenceModelIds": ["deepseek-ai/DeepSeek-V4.1-Flash"],
+        "catalogModelIds": ["example/model"],
+        "inferenceModelIds": ["example/model"],
         "maximumBodyBytes": 33_554_432, "upstreamTimeoutSeconds": 1800, "bodyTimeoutSeconds": 60,
         "streamIdleTimeoutSeconds": 60, "attestationCacheSeconds": 10,
         "globalRequestConcurrency": 512, "perAddressConcurrency": 256, "inferenceConcurrency": 32,
         "inferenceQueue": 0, "queueTimeoutSeconds": 30, "perKeyConcurrency": 128,
         "attestationConcurrency": 4, "requestsPerAddressPerSecond": 256,
-        "unsupportedParameters": [{"name": "min_p", "allowed": [0]}],
+        "unsupportedParameters": [
+            {"name": "min_p", "allowed": [0]},
+            {"name": "logprobs", "allowed": [false]},
+            {"name": "top_logprobs", "allowed": [0]},
+        ],
         "providerFeed": feed,
     }))
 }
 
-fn feed() -> Value {
-    json!({
-        "models": [{
-            "id": "deepseek-ai/DeepSeek-V4.1-Flash",
-            "name": "DeepSeek V4.1 Flash",
-            "huggingFaceId": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "quantization": "fp8",
-            "maxContextTokens": 1_048_576,
-            "maxOutputTokens": 65_536,
-            "pricingUsdPerMillionTokens": {"prompt": "0.14", "cachedPrompt": "0.07", "completion": "0.28"},
-            "datacenters": [{"countryCode": "US"}],
-            "isReady": true,
-        }],
-        "supportedParameters": {
-            "temperature": {"type": "range", "min": 0, "max": 2},
-            "min_p": {"type": "range", "min": 0, "max": 1},
-            "stop": {"type": "array", "maxItems": 16},
-            "tools": {"type": "boolean"},
-        },
-    })
-}
-
 #[test]
-fn the_feed_is_a_strict_v2_document() -> Result<(), Box<dyn std::error::Error>> {
-    let settings = settings(&feed())?;
+fn the_feed_is_the_expected_v2_document() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = settings(&fixture("settings.json")?)?;
     settings.validate()?;
     let document = settings.provider_feed_document().ok_or("no feed")?;
-    assert_eq!(
-        document,
-        json!({"data": [{
-            "schema_version": "2.4",
-            "id": "deepseek-ai/DeepSeek-V4.1-Flash",
-            "hugging_face_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "name": "DeepSeek V4.1 Flash",
-            "quantization": "fp8",
-            "input_modalities": [{
-                "type": "text",
-                "supported_inputs": {"max_context_length": {"value": 1_048_576, "unit": "token"}},
-                "pricing": [
-                    {"type": "prompt", "unit": "token", "cost_usd": "0.00000014"},
-                    {"type": "cached_prompt", "unit": "token", "cost_usd": "0.00000007"},
-                ],
-            }],
-            "output_modalities": [{
-                "type": "text",
-                "max_length": {"value": 65_536, "unit": "token"},
-                "streaming": true,
-                // min_p is refused by the deployment, so it is left out.
-                "supported_parameters": {
-                    "temperature": {"type": "range", "min": 0.0, "max": 2.0},
-                    "stop": {"type": "array", "max_items": 16},
-                    "tools": {"type": "boolean"},
-                    "max_tokens": {"type": "integer", "min": 1, "max": 65_536, "unit": "token"},
-                },
-                "pricing": [{"type": "completion", "unit": "token", "cost_usd": "0.00000028"}],
-            }],
-            "is_ready": true,
-            "datacenters": [{"country_code": "US"}],
-        }]})
-    );
+    assert_eq!(document, fixture("document.json")?);
     Ok(())
 }
 
 #[test]
 fn an_invalid_feed_refuses_the_settings() -> Result<(), Box<dyn std::error::Error>> {
-    let cases: [(&str, Value); 9] = [
+    let cases: [(&str, Value); 11] = [
         ("/models/0/id", json!("not-served")),
         ("/models/0/quantization", json!("fp7")),
         ("/models/0/pricingUsdPerMillionTokens/prompt", json!("0")),
@@ -126,9 +88,18 @@ fn an_invalid_feed_refuses_the_settings() -> Result<(), Box<dyn std::error::Erro
             "/supportedParameters/tools",
             json!({"type": "boolean", "max": 1}),
         ),
+        (
+            "/supportedParameters/top_k",
+            json!({"type": "integer", "min": 1.5}),
+        ),
+        (
+            "/supportedParameters/temperature",
+            json!({"type": "range", "min": 2, "max": 0}),
+        ),
     ];
+    let feed = fixture("settings.json")?;
     for (pointer, value) in cases {
-        let mut feed = feed();
+        let mut feed = feed.clone();
         let (parent, key) = pointer.rsplit_once('/').ok_or("pointer")?;
         feed.pointer_mut(parent)
             .and_then(Value::as_object_mut)
@@ -138,17 +109,17 @@ fn an_invalid_feed_refuses_the_settings() -> Result<(), Box<dyn std::error::Erro
         assert!(refused, "{pointer}");
     }
     // An unknown key is a typo, not an extension.
-    let mut feed = feed();
-    feed["models"][0]["owned_by"] = json!("us");
-    assert!(settings(&feed).is_err());
+    let mut unknown = feed;
+    unknown["models"][0]["owned_by"] = json!("us");
+    assert!(settings(&unknown).is_err());
     Ok(())
 }
 
 fn app(provider_feed: Option<Value>) -> axum::Router {
     router(
         GatewayConfig {
-            catalog_model_ids: vec!["deepseek-ai/DeepSeek-V4.1-Flash".to_owned()],
-            inference_model_ids: vec!["deepseek-ai/DeepSeek-V4.1-Flash".to_owned()],
+            catalog_model_ids: vec!["example/model".to_owned()],
+            inference_model_ids: vec!["example/model".to_owned()],
             upstream_base_url: "http://127.0.0.1:9".to_owned(),
             maximum_body_bytes: 1_024,
             upstream_timeout: Duration::from_secs(2),
@@ -177,9 +148,7 @@ async fn get(
 
 #[tokio::test]
 async fn the_route_serves_the_feed_without_a_key() -> Result<(), Box<dyn std::error::Error>> {
-    let document = settings(&feed())?
-        .provider_feed_document()
-        .ok_or("no feed")?;
+    let document = fixture("document.json")?;
     let (status, body) = get(app(Some(document.clone())), "/v1/provider/models").await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, document);

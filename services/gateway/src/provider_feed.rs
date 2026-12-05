@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 /// The V2 document version this gateway writes.
 pub const SCHEMA_VERSION: &str = "2.4";
@@ -120,16 +120,17 @@ pub enum DescriptorType {
     Array,
 }
 
-/// A V2 capability descriptor, without the nested kinds.
+/// A V2 capability descriptor, without the nested kinds. The bounds keep
+/// their JSON number, so an integer bound stays an integer.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ParameterDescriptor {
     #[serde(rename = "type")]
     pub kind: DescriptorType,
     #[serde(default)]
-    pub min: Option<f64>,
+    pub min: Option<Number>,
     #[serde(default)]
-    pub max: Option<f64>,
+    pub max: Option<Number>,
     #[serde(default)]
     pub values: Option<Vec<Value>>,
     #[serde(default)]
@@ -138,11 +139,16 @@ pub struct ParameterDescriptor {
 
 impl ParameterDescriptor {
     fn is_valid(&self) -> bool {
-        let bounds = self.min.is_some() || self.max.is_some();
-        let ordered = match (self.min, self.max) {
-            (Some(min), Some(max)) => min.is_finite() && max.is_finite() && min <= max,
-            (Some(bound), None) | (None, Some(bound)) => bound.is_finite(),
-            (None, None) => true,
+        let bounds = [&self.min, &self.max];
+        let has_bounds = bounds.iter().any(|bound| bound.is_some());
+        let integers = bounds
+            .iter()
+            .copied()
+            .flatten()
+            .all(|bound| bound.is_i64() || bound.is_u64());
+        let ordered = match (&self.min, &self.max) {
+            (Some(min), Some(max)) => min.as_f64() <= max.as_f64(),
+            _ => true,
         };
         let values_valid = self.values.as_ref().is_none_or(|values| {
             !values.is_empty()
@@ -154,17 +160,18 @@ impl ParameterDescriptor {
         ordered
             && values_valid
             && match self.kind {
-                DescriptorType::Range | DescriptorType::Integer => {
-                    self.values.is_none() && self.max_items.is_none()
+                DescriptorType::Range => self.values.is_none() && self.max_items.is_none(),
+                DescriptorType::Integer => {
+                    integers && self.values.is_none() && self.max_items.is_none()
                 }
                 DescriptorType::Boolean => {
-                    !bounds && self.values.is_none() && self.max_items.is_none()
+                    !has_bounds && self.values.is_none() && self.max_items.is_none()
                 }
                 DescriptorType::Enum => {
-                    !bounds && self.values.is_some() && self.max_items.is_none()
+                    !has_bounds && self.values.is_some() && self.max_items.is_none()
                 }
                 DescriptorType::Array => {
-                    !bounds && self.values.is_none() && self.max_items.is_none_or(|n| n >= 1)
+                    !has_bounds && self.values.is_none() && self.max_items.is_none_or(|n| n >= 1)
                 }
             }
     }
@@ -179,11 +186,11 @@ impl ParameterDescriptor {
             DescriptorType::Array => "array",
         };
         fields.insert("type".into(), kind.into());
-        if let Some(min) = self.min {
-            fields.insert("min".into(), json!(min));
+        if let Some(min) = &self.min {
+            fields.insert("min".into(), Value::Number(min.clone()));
         }
-        if let Some(max) = self.max {
-            fields.insert("max".into(), json!(max));
+        if let Some(max) = &self.max {
+            fields.insert("max".into(), Value::Number(max.clone()));
         }
         if let Some(values) = &self.values {
             fields.insert("values".into(), Value::Array(values.clone()));

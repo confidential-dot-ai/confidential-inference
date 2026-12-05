@@ -59,8 +59,10 @@ no limits.
   still within `inferenceConcurrency`. A full key gets `429
   inference_capacity` and `Retry-After: 1` at once; nothing waits in a queue.
 
-The gateway checks both limits after authentication and before it reads the
-request body or forwards anything upstream. The error body has only `code`
+The gateway checks `rateLimit` and `tokenBudget` after authentication and
+before it reads the request body. It checks `concurrency` after it reads and
+checks the body, just before it forwards the request upstream. Nothing goes
+upstream before all three admit the request. The error body has only `code`
 and `message`. It never names the key, a limit value, or the spend.
 
 The gateway learns the spend from the admin. The envelope field
