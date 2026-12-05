@@ -83,9 +83,12 @@ pub struct ProtectionState {
     inference_admission: Arc<Semaphore>,
     public_requests: Arc<Semaphore>,
     address_slots: Arc<Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<BTreeMap<String, Arc<Semaphore>>>>,
+    key_slots: Arc<Mutex<BTreeMap<String, KeySlots>>>,
     addresses: Arc<Mutex<BTreeMap<IpAddr, AddressWindow>>>,
 }
+
+/// A key's slots and the limit they were made with.
+type KeySlots = (usize, Arc<Semaphore>);
 
 #[derive(Clone, Copy)]
 struct AddressWindow {
@@ -122,17 +125,30 @@ impl ProtectionState {
     }
 
     /// Reserve one key slot, one bounded queue slot, and one execution slot.
+    /// `key_concurrency` is the key's own limit (`crate::key_limits`); `None`
+    /// takes `per_key_concurrency`.
     ///
     /// # Errors
     ///
     /// Returns an error when any capacity limit rejects the request.
-    pub async fn inference_permits(&self, key_id: &str) -> Result<InferencePermits, CapacityError> {
+    pub async fn inference_permits(
+        &self,
+        key_id: &str,
+        key_concurrency: Option<usize>,
+    ) -> Result<InferencePermits, CapacityError> {
+        let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
         let key_slots = {
             let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            slots
+            let slot = slots
                 .entry(key_id.to_owned())
-                .or_insert_with(|| Arc::new(Semaphore::new(self.config.per_key_concurrency)))
-                .clone()
+                .or_insert_with(|| (limit, Arc::new(Semaphore::new(limit))));
+            // A changed limit takes new slots. Requests that hold the old
+            // ones finish on them, so the key can briefly exceed the new
+            // limit by those requests.
+            if slot.0 != limit {
+                *slot = (limit, Arc::new(Semaphore::new(limit)));
+            }
+            slot.1.clone()
         };
         let key = key_slots.try_acquire_owned().map_err(|_| CapacityError)?;
         let admission = self

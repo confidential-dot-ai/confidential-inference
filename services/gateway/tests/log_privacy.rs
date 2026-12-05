@@ -185,6 +185,7 @@ fn gateway(address: SocketAddr) -> Router {
                 ..confidential_gateway::protection::ProtectionConfig::default()
             },
             unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(TracingAuditSink::new(

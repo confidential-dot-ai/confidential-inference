@@ -79,6 +79,7 @@ fn app(upstream: String, protection: ProtectionConfig, maximum_body_bytes: usize
                 ..protection
             },
             unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(Audit),

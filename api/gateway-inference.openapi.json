@@ -130,6 +130,29 @@
         }
       }
     },
+    "/v1/provider/models": {
+      "get": {
+        "operationId": "listProviderFeedModels",
+        "tags": ["models"],
+        "summary": "The provider models feed",
+        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets them (chart value gateway.providerFeed). The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
+        "responses": {
+          "200": {
+            "description": "The feed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {"data": {"type": "array", "items": {"type": "object"}}}
+                }
+              }
+            }
+          },
+          "404": {"description": "The deployment has no feed."}
+        }
+      }
+    },
     "/v1/chat/completions": {
       "post": {
         "operationId": "createChatCompletion",

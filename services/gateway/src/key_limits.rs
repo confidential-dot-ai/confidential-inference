@@ -12,6 +12,14 @@
 //! has no shared state, so `N` replicas admit up to `N` times the limit. A
 //! restart refills the bucket.
 //!
+//! ## Concurrency (`concurrency`)
+//!
+//! The largest number of requests of the key in flight on each gateway
+//! replica. It replaces the deployment's `perKeyConcurrency` for this key,
+//! higher or lower, so one high-volume key can get more room than the
+//! others. A full key gets `429 inference_capacity` with `Retry-After`, like
+//! any other full slot (`crate::protection`).
+//!
 //! ## Token budget (`tokenBudget`)
 //!
 //! The largest number of tokens (input plus output, as the usage events
@@ -49,6 +57,8 @@ use serde::{Deserialize, Serialize};
 
 /// The largest `requestsPerMinute` and `burst` the gateway accepts.
 pub const MAX_REQUESTS_PER_MINUTE: u32 = 1_000_000;
+/// The largest per-key `concurrency` the gateway accepts.
+pub const MAX_KEY_CONCURRENCY: u32 = 65_536;
 /// The largest token budget: it stays a safe integer in JavaScript.
 pub const MAX_BUDGET_TOKENS: u64 = 1_000_000_000_000_000;
 /// Local tokens recorded up to this many seconds before the admin's `asOf`
@@ -109,6 +119,7 @@ pub struct KeyTokenUsage {
 pub struct KeyPolicy {
     pub rate_limit: Option<RateLimit>,
     pub token_budget: Option<TokenBudget>,
+    pub concurrency: Option<u32>,
 }
 
 impl KeyPolicy {
@@ -124,11 +135,14 @@ impl KeyPolicy {
         let budget = self
             .token_budget
             .is_none_or(|budget| (1..=MAX_BUDGET_TOKENS).contains(&budget.tokens));
-        rate && budget
+        let concurrency = self
+            .concurrency
+            .is_none_or(|limit| (1..=MAX_KEY_CONCURRENCY).contains(&limit));
+        rate && budget && concurrency
     }
 
     fn is_unlimited(&self) -> bool {
-        self.rate_limit.is_none() && self.token_budget.is_none()
+        self.rate_limit.is_none() && self.token_budget.is_none() && self.concurrency.is_none()
     }
 }
 
@@ -287,6 +301,12 @@ impl KeyLimits {
         Ok(())
     }
 
+    /// The concurrency of `key_id` when its row sets one.
+    #[must_use]
+    pub fn concurrency(&self, key_id: &str) -> Option<u32> {
+        self.lock().policies.get(key_id)?.concurrency
+    }
+
     /// Count the tokens of one finished request of `key_id`.
     pub fn record_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
         if tokens == 0 {
@@ -417,6 +437,7 @@ mod tests {
                 burst,
             }),
             token_budget: None,
+            concurrency: None,
         }
     }
 
@@ -424,6 +445,29 @@ mod tests {
         KeyPolicy {
             rate_limit: None,
             token_budget: Some(TokenBudget { tokens, window }),
+            concurrency: None,
+        }
+    }
+
+    #[test]
+    fn a_concurrency_is_kept_and_checked() {
+        let policy = KeyPolicy {
+            concurrency: Some(512),
+            ..KeyPolicy::default()
+        };
+        assert!(policy.is_valid());
+        let limits = limits(policy);
+        assert_eq!(limits.concurrency(KEY), Some(512));
+        assert_eq!(limits.concurrency("key_other"), None);
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        for concurrency in [0, MAX_KEY_CONCURRENCY + 1] {
+            assert!(
+                !KeyPolicy {
+                    concurrency: Some(concurrency),
+                    ..KeyPolicy::default()
+                }
+                .is_valid()
+            );
         }
     }
 
@@ -542,6 +586,7 @@ mod tests {
                 tokens: 1,
                 window: BudgetWindow::Day,
             }),
+            concurrency: None,
         });
         limits.record_tokens(KEY, 5, NOON);
         assert!(matches!(

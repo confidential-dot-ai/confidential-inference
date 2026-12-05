@@ -212,10 +212,12 @@ async fn main() -> Result<()> {
     let mut catalog_model_ids = vec![args.model.clone()];
     let mut inference_model_ids = vec![args.model.clone()];
     let mut unsupported_parameters = Vec::new();
+    let mut provider_feed = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
         apply_settings(&mut args, &settings).context("load gateway settings")?;
+        provider_feed = settings.provider_feed_document();
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         unsupported_parameters = settings.unsupported_parameters;
@@ -300,6 +302,7 @@ async fn main() -> Result<()> {
             upstream_timeout: timeout,
             protection,
             unsupported_parameters,
+            provider_feed,
         },
         keys,
         Arc::new(TracingAuditSink::new(key_pseudonyms)),

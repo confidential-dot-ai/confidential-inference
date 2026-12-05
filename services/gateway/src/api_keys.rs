@@ -231,6 +231,7 @@ impl KeyStore {
             let policy = KeyPolicy {
                 rate_limit: key.rate_limit,
                 token_budget: key.token_budget,
+                concurrency: key.concurrency,
             };
             if !policy.is_valid() {
                 return Err(SnapshotError::Invalid);
@@ -381,6 +382,12 @@ impl ApiKeyVerifier for KeyStore {
     fn record_tokens(&self, key_id: &str, tokens: u64) {
         self.limits
             .record_tokens(key_id, tokens, crate::usage::now_ms());
+    }
+
+    fn concurrency(&self, key_id: &str) -> Option<usize> {
+        self.limits
+            .concurrency(key_id)
+            .and_then(|limit| usize::try_from(limit).ok())
     }
 }
 

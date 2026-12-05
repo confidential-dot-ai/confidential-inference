@@ -99,6 +99,7 @@ async fn gateway() -> Gateway {
             upstream_timeout: Duration::from_secs(5),
             protection: confidential_gateway::protection::ProtectionConfig::default(),
             unsupported_parameters: parameters(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(Audit),
