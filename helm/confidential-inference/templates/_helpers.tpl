@@ -146,7 +146,6 @@ model, not in an init container. The volume outlives a container restart, so
 fetch-model keeps the files that already match. */}}
 {{- define "confidential-inference.modelDownloadDirectory" -}}/mnt/c8s-data/model-download{{- end }}
 {{- define "confidential-inference.modelManifestDirectory" -}}/mnt/c8s-data/model-manifest{{- end }}
-{{- define "confidential-inference.kernelCacheManifestDirectory" -}}/mnt/c8s-data/kernel-cache-manifest{{- end }}
 
 {{/* The pair's prefill workers in launch order, as a JSON array: the one
 inference.pair.prefill, or the list inference.pair.prefills (a plan with
