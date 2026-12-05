@@ -293,6 +293,9 @@ enum Cut {
     ErrorData,
     /// An error object and `[DONE]`.
     ErrorDone,
+    /// No content: a keep-alive, a request error with private text, a usage
+    /// chunk and `[DONE]`, as the engine sends an over-context prompt.
+    ErrorFirst,
 }
 
 async fn start_cut_upstream(cut: Cut) -> String {
@@ -302,11 +305,16 @@ async fn start_cut_upstream(cut: Cut) -> String {
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     let stream = move |_: Bytes| async move {
         let chunks = async_stream::stream! {
-            yield Ok::<_, std::io::Error>(Bytes::from_static(
-                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
-            ));
+            if !matches!(cut, Cut::ErrorFirst) {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(
+                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                ));
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
             match cut {
+                Cut::ErrorFirst => yield Ok(Bytes::from_static(
+                    b": keep-alive\n\ndata: {\"error\":{\"object\":\"error\",\"message\":\"PRIVATE_UPSTREAM_TEXT\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n",
+                )),
                 Cut::Abort => yield Err(std::io::Error::other("cut")),
                 Cut::End => {}
                 Cut::ErrorData => yield Ok(Bytes::from_static(b"data: {\"error\":{\"message\":\"x\",\"code\":503}}\n\n")),
@@ -361,6 +369,38 @@ async fn a_cut_upstream_stream_ends_with_the_error_event_of_each_api() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn an_upstream_request_error_becomes_the_api_error_event_without_its_text() {
+    for (path, body, event) in [
+        ("/v1/chat/completions", CHAT, "\"code\":\"invalid_request\""),
+        (
+            "/v1/responses",
+            r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
+            "\"code\":\"invalid_request\"",
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            "invalid_request_error",
+        ),
+    ] {
+        let app = app(
+            start_cut_upstream(Cut::ErrorFirst).await,
+            ProtectionConfig::default(),
+            1_024,
+        );
+        let mut request = request("a", body, None);
+        *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
+        let (status, text) = finish(app, request).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let text = text.unwrap_or_else(|error| format!("body error: {error}"));
+        assert!(text.contains(event), "{path}: {text}");
+        assert!(!text.contains("PRIVATE_UPSTREAM_TEXT"), "{path}: {text}");
+        assert!(!text.contains("prompt_tokens"), "{path}: {text}");
+        assert!(!text.contains("[DONE]"), "{path}: {text}");
+    }
 }
 
 /// A chat body of `size` bytes, mostly one string.

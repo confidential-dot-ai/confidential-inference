@@ -686,7 +686,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                                 }
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
                         }
                     } else {
                         yield Ok::<_, std::io::Error>(chunk);
@@ -707,7 +707,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                                 }
                                 if !output.is_empty() { yield Ok(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield stream_failure(model_response.failure(error), event_ended, line_open); },
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } yield stream_failure(model_response.failure(error), event_ended, line_open); },
                         }
                     } else if let Some(usage) = &mut usage_request {
                         usage.finish(if status.is_success() { usage::Outcome::Completed } else { usage::Outcome::Failed });

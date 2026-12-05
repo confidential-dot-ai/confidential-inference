@@ -7,6 +7,27 @@ pub(crate) const MAXIMUM_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 const MAXIMUM_TOKENS: u64 = 9_007_199_254_740_991;
 
+/// An error object the upstream sent inside a stream, such as a prompt over
+/// the context length found after the stream began. The client gets the
+/// API's own fixed error event; the upstream text never passes.
+#[derive(Debug)]
+pub(crate) struct UpstreamErrorEvent {
+    /// The upstream status was 4xx: the request, not the service, failed.
+    pub(crate) client_error: bool,
+}
+
+impl std::fmt::Display for UpstreamErrorEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("upstream error event")
+    }
+}
+
+impl std::error::Error for UpstreamErrorEvent {}
+
+pub(crate) fn upstream_error_event(error: &io::Error) -> Option<&UpstreamErrorEvent> {
+    error.get_ref()?.downcast_ref()
+}
+
 /// Output consumes parsed values. It does not read or parse response bytes.
 pub(crate) trait Output {
     fn value(
@@ -88,6 +109,8 @@ impl Output for OpenAiOutput {
         }
         let code = if error.kind() == io::ErrorKind::TimedOut {
             "upstream_timeout"
+        } else if upstream_error_event(&error).is_some_and(|event| event.client_error) {
+            "invalid_request"
         } else {
             "upstream_error"
         };
@@ -319,6 +342,12 @@ impl<W: Output> ModelResponse<W> {
         }
         let mut value: Value = serde_json::from_slice(payload)
             .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
+        if value.get("choices").is_none() && value.get("error").is_some_and(Value::is_object) {
+            let client_error = value["error"]["code"]
+                .as_u64()
+                .is_some_and(|code| (400..500).contains(&code));
+            return Err(io::Error::other(UpstreamErrorEvent { client_error }));
+        }
         let final_usage = value
             .get("choices")
             .and_then(Value::as_array)

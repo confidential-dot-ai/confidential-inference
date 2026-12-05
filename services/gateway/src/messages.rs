@@ -5,7 +5,11 @@ use std::{
     io,
 };
 
-use crate::{inference_api::ErrorCode, model_response::Output, usage::Observation};
+use crate::{
+    inference_api::ErrorCode,
+    model_response::{Output, upstream_error_event},
+    usage::Observation,
+};
 use axum::{
     Json,
     body::Body,
@@ -477,9 +481,14 @@ impl Output for MessagesOutput {
         }
         Ok(Vec::new())
     }
-    fn failure(&mut self, _: io::Error) -> io::Result<Vec<u8>> {
+    fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            Ok(event("error", &error(StatusCode::BAD_GATEWAY)))
+            let status = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Ok(event("error", &error(status)))
         } else {
             Err(invalid_upstream())
         }

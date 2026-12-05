@@ -19,7 +19,11 @@ use axum::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{inference_api::tag_error, model_response::Output, usage::Observation};
+use crate::{
+    inference_api::tag_error,
+    model_response::{Output, upstream_error_event},
+    usage::Observation,
+};
 
 #[derive(Debug)]
 pub(crate) enum ResponsesError {
@@ -679,9 +683,14 @@ impl Output for ResponsesOutput {
         Ok(Vec::new())
     }
 
-    fn failure(&mut self, _: io::Error) -> io::Result<Vec<u8>> {
+    fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            Ok(self.stream.failed_event())
+            let code = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+                "invalid_request"
+            } else {
+                "server_error"
+            };
+            Ok(self.stream.failed_event(code))
         } else {
             Err(invalid_upstream())
         }
@@ -1151,13 +1160,13 @@ impl ResponsesStream {
         Ok(out)
     }
 
-    fn failed_event(&mut self) -> Vec<u8> {
+    fn failed_event(&mut self, code: &str) -> Vec<u8> {
         let id = if self.response_id.is_empty() {
             format!("resp_{}", Uuid::new_v4().simple())
         } else {
             self.response_id.clone()
         };
-        let failed = response_envelope(
+        let mut failed = response_envelope(
             &id,
             if self.created_at == 0 {
                 unix_now()
@@ -1170,6 +1179,8 @@ impl ResponsesStream {
             &[],
             &Value::Null,
         );
+        failed["error"] =
+            json!({"code": code, "message": "The response failed before it was complete."});
         self.emit("response.failed", json!({"response": failed}))
     }
 }
