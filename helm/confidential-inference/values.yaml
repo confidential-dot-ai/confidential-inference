@@ -179,6 +179,11 @@ gateway:
     firstTokenTimeoutSeconds: 1800
     # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
+    # A stream with no data for this long gets an SSE comment line, so the
+    # front door, load balancers, and clients such as OpenRouter keep the
+    # connection during a long prefill (1 to 60; the gateway default is 15).
+    # It does not extend the two timeouts above.
+    # streamKeepAliveSeconds: 15
     globalRequestConcurrency: 256
     perAddressConcurrency: 256
     inferenceConcurrency: 48

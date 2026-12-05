@@ -170,6 +170,48 @@ async fn after_the_first_chunk_the_idle_timeout_applies() {
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 
+#[tokio::test]
+async fn a_silent_stream_gets_keep_alive_comments_between_whole_events() {
+    let upstream = start_upstream(Duration::from_millis(2_500), Duration::from_millis(1_500)).await;
+    let app = app(
+        upstream,
+        ProtectionConfig {
+            first_token_timeout: Duration::from_secs(5),
+            stream_idle_timeout: Duration::from_secs(5),
+            stream_keep_alive: Duration::from_secs(1),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+    );
+    let (status, body) = finish(app, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = body.unwrap_or_default();
+    let (prefill, rest) = text.split_once("data: {").unwrap_or_default();
+    assert_eq!(prefill, ": keep-alive\n\n: keep-alive\n\n");
+    assert!(
+        rest.contains("}\n\n: keep-alive\n\ndata: [DONE]\n\n"),
+        "{rest}"
+    );
+}
+
+#[tokio::test]
+async fn keep_alive_comments_do_not_extend_the_first_token_timeout() {
+    let upstream = start_upstream(Duration::from_secs(10), Duration::ZERO).await;
+    let app = app(
+        upstream,
+        ProtectionConfig {
+            first_token_timeout: Duration::from_secs(2),
+            stream_keep_alive: Duration::from_millis(500),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+    );
+    let started = std::time::Instant::now();
+    let (_, body) = finish(app, request("a", CHAT, None)).await;
+    assert!(body.is_err());
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
 /// A chat body of `size` bytes, mostly one string.
 fn chat_body(size: usize) -> Vec<u8> {
     let prefix = br#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":""#;

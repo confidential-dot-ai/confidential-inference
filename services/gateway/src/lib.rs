@@ -610,6 +610,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let retry_after = safe_retry_after(upstream.headers());
     let first_token_timeout = config.protection.first_token_timeout;
     let idle_timeout = config.protection.stream_idle_timeout;
+    let keep_alive = config.protection.stream_keep_alive;
     let metrics = Arc::clone(&state.metrics);
     let metric_model = model.to_owned();
     let metric_key_id = key_id.clone();
@@ -627,15 +628,31 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
-        let mut wait = first_token_timeout;
+        let mut deadline = tokio::time::Instant::now() + first_token_timeout;
+        // An event stream gets an SSE comment after each `keep_alive` of
+        // silence. The comment goes only after an empty line, the end of an
+        // event, and does not move the deadline.
+        let (mut event_ended, mut line_open) = (true, false);
         loop {
-            match tokio::time::timeout(wait, upstream_stream.next()).await {
+            let next = if is_event_stream && event_ended {
+                let tick = deadline.min(tokio::time::Instant::now() + keep_alive);
+                match tokio::time::timeout_at(tick, upstream_stream.next()).await {
+                    Err(_) if tick < deadline => { yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n")); continue; }
+                    next => next,
+                }
+            } else {
+                tokio::time::timeout_at(deadline, upstream_stream.next()).await
+            };
+            match next {
                 Ok(Some(Ok(chunk))) => {
-                    wait = idle_timeout;
+                    deadline = tokio::time::Instant::now() + idle_timeout;
                     if rewrite_model {
                         match model_response.push_observed(&chunk, &mut observe) {
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
+                                for &byte in &output {
+                                    match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
+                                }
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
                             Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield model_response.failure(error).map(axum::body::Bytes::from); break; }
