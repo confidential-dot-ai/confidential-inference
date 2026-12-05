@@ -511,7 +511,9 @@
         "image": {"enum": ["", "sglangRouter", "confidentialSglangRouter"]},
         "maxConcurrentRequests": {"type": "integer", "minimum": 0, "maximum": 65536},
         "queueSize": {"type": "integer", "minimum": 0, "maximum": 65536},
-        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600}
+        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "endpointDrainSeconds": {"type": "integer", "minimum": 0, "maximum": 120},
+        "shutdownGraceSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
       }
     },
     "telemetry": {
