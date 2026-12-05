@@ -546,8 +546,10 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             if let Some(usage) = &mut usage_request {
                 usage.finish(usage::Outcome::Failed);
             }
-            // A request that ran out of time reached the router.
-            let status = if error.is_timeout() {
+            // A request that ran out of time after it connected reached the
+            // router; a connect timeout is an unreachable router.
+            let timed_out = error.is_timeout() && !error.is_connect();
+            let status = if timed_out {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
                 state.metrics.set_upstream_reachable(false);
@@ -567,7 +569,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 status: status.as_u16(),
                 key_id: Some(key_id),
             });
-            return if error.is_timeout() {
+            return if timed_out {
                 client_error(status, "upstream_timeout")
             } else {
                 inference_unavailable()
@@ -682,7 +684,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                                 }
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield model_response.failure(error).map(axum::body::Bytes::from); break; }
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
                         }
                     } else {
                         yield Ok::<_, std::io::Error>(chunk);
@@ -690,7 +692,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 },
                 Ok(Some(Err(_))) => {
                     if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
-                    yield model_response.failure(std::io::Error::other("upstream response failed")).map(axum::body::Bytes::from);
+                    yield stream_failure(model_response.failure(std::io::Error::other("upstream response failed")), event_ended, line_open);
                     break;
                 }
                 Ok(None) => {
@@ -703,7 +705,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                                 }
                                 if !output.is_empty() { yield Ok(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield model_response.failure(error).map(axum::body::Bytes::from); },
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); } yield stream_failure(model_response.failure(error), event_ended, line_open); },
                         }
                     } else if let Some(usage) = &mut usage_request {
                         usage.finish(if status.is_success() { usage::Outcome::Completed } else { usage::Outcome::Failed });
@@ -712,7 +714,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 },
                 Err(_) => {
                     if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
-                    yield model_response.failure(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream timed out")).map(axum::body::Bytes::from);
+                    yield stream_failure(model_response.failure(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream timed out")), event_ended, line_open);
                     break;
                 }
             }
@@ -742,6 +744,23 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         key_id: Some(key_id),
     });
     response
+}
+
+/// The error frame of a failed stream. It starts a new SSE event when the
+/// bytes sent so far stop inside one.
+fn stream_failure(
+    frame: std::io::Result<Vec<u8>>,
+    event_ended: bool,
+    line_open: bool,
+) -> std::io::Result<axum::body::Bytes> {
+    frame.map(|frame| {
+        let start: &[u8] = match (event_ended, line_open) {
+            (true, _) => b"",
+            (false, false) => b"\n",
+            (false, true) => b"\n\n",
+        };
+        axum::body::Bytes::from([start, &frame].concat())
+    })
 }
 
 fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> Response<Body> {
@@ -1224,6 +1243,17 @@ mod tests {
             .to_str()
             .unwrap_or_default();
         assert!(allowed.contains("x-smg-routing-key"), "{allowed}");
+    }
+
+    #[test]
+    fn a_stream_error_frame_starts_a_new_event() {
+        let frame = || Ok(b"data: {}\n\n".to_vec());
+        let sent = |event_ended, line_open| {
+            stream_failure(frame(), event_ended, line_open).unwrap_or_default()
+        };
+        assert_eq!(&sent(true, false)[..], b"data: {}\n\n");
+        assert_eq!(&sent(false, false)[..], b"\ndata: {}\n\n");
+        assert_eq!(&sent(false, true)[..], b"\n\ndata: {}\n\n");
     }
 
     #[test]
