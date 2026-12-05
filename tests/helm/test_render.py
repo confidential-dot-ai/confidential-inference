@@ -713,6 +713,8 @@ def main() -> None:
     assert production_settings['maximumBodyBytes'] == 2097152
     # No unsupported parameter by default: the settings keep their earlier keys.
     assert 'unsupportedParameters' not in production_settings
+    # No provider feed by default either.
+    assert 'providerFeed' not in production_settings
     # Refuse a chart value that the published gateway cannot start with: the
     # gateway accepts 1024 to 67108864 bytes (64 MiB).
     def render_body_limit(value):
@@ -743,6 +745,7 @@ def main() -> None:
     assert production_settings['firstTokenTimeoutSeconds'] == 1800
     assert production_settings['streamIdleTimeoutSeconds'] == 60
     check_long_request_limits(production)
+    check_provider_feed()
     check_flashinfer_disable_jit(production)
     check_cold_path_warmup(production)
     check_worker_probes(production)
@@ -1177,6 +1180,52 @@ def check_long_request_limits(production: list[dict]) -> None:
         assert [arg for arg in container_args if arg.startswith('--context-length')] == ['--context-length=1048576']
         assert [arg for arg in container_args if arg.startswith('--max-running-requests')] == [
             '--max-running-requests=8']
+
+
+def check_provider_feed() -> None:
+    """gateway.providerFeed: the chart fills the model's Hugging Face ID and
+    context from the deployment, and refuses a feed the deployment cannot
+    serve: a context that a body limit on the path cannot carry, or an output
+    longer than the context."""
+    feed_fixtures = ROOT / "tests/api/provider-feed"
+    # The settings the gateway test turns into the V2 document that
+    # tests/api/test_provider_feed.py checks against the schema.
+    rendered = Gateway(render("-f", str(feed_fixtures / "values.yaml"))).settings["providerFeed"]
+    assert rendered == json.loads((feed_fixtures / "settings.json").read_text()), rendered
+    model = {"id": "example/model", "name": "Example", "maxOutputTokens": 4096, "isReady": True,
+             "quantization": "fp8", "pricingUsdPerMillionTokens": {"prompt": "0.14", "completion": "0.28"}}
+    feed = {"frontDoorMaxRequestBodyBytes": 1048576, "models": [model]}
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": feed}}
+    [rendered] = Gateway(render_values(values)).settings["providerFeed"]["models"]
+    assert rendered == {**model, "huggingFaceId": "example/model", "maxContextTokens": 131072}, rendered
+    # Explicit values win.
+    explicit = {**model, "huggingFaceId": "org/weights", "maxContextTokens": 65536}
+    values["gateway"]["providerFeed"] = {**feed, "models": [explicit]}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"] == [explicit]
+    # No context to take.
+    assert "set maxContextTokens" in render_values({"gateway": {"providerFeed": feed}}, success=False)
+    # The front door's limit must be stated.
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": {"models": [model]}}}
+    assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
+    # 1M tokens fit neither the 2 MiB gateway default nor the 1 MiB front door default.
+    big_gateway = {"maximumBodyBytes": 33554432, "bodyMemoryBytes": 4294967296}
+    values = {"inference": {"contextLength": 1048576}, "gateway": {"providerFeed": feed}}
+    assert "maximumBodyBytes" in render_values(values, success=False)
+    values["gateway"]["protection"] = big_gateway
+    assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
+    values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"][0]["maxContextTokens"] == 1048576
+    # The output cannot be longer than the context.
+    values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008,
+                                         "models": [{**model, "maxContextTokens": 65536, "maxOutputTokens": 100000}]}
+    assert "maxOutputTokens" in render_values(values, success=False)
+    # A price must be a quoted decimal string, and an integer bound an integer.
+    values["gateway"]["providerFeed"] = {**feed, "models": [
+        {**model, "pricingUsdPerMillionTokens": {"prompt": 0.14, "completion": "0.28"}}]}
+    values["inference"]["contextLength"] = 131072
+    assert "prompt" in render_values(values, success=False)
+    values["gateway"]["providerFeed"] = {**feed, "supportedParameters": {"top_k": {"type": "integer", "min": 1.5}}}
+    assert "min" in render_values(values, success=False)
 
 
 def check_cold_path_warmup(production: list[dict]) -> None:

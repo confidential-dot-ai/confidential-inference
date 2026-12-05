@@ -130,6 +130,7 @@ fn app(keys: Arc<KeyStore>, upstream: SocketAddr, metrics: Arc<GatewayMetrics>) 
             upstream_timeout: Duration::from_secs(5),
             protection: ProtectionConfig::default(),
             unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         keys,
         Arc::new(Audit),
@@ -350,5 +351,86 @@ async fn a_snapshot_without_the_limit_fields_applies_and_sets_no_limit()
         assert_eq!(send(&app, "limited-key").await?.0, StatusCode::OK);
     }
     assert_eq!(received.load(Ordering::SeqCst), 20);
+    Ok(())
+}
+
+/// An upstream that holds each request for a while, so requests overlap.
+async fn start_slow_upstream() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(_): Json<Value>| async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Json(
+                    json!({"model":"model-a","choices":[{"message":{"content":"ok"}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+                )
+            }),
+        );
+        axum::serve(listener, app).await
+    });
+    Ok(address)
+}
+
+/// Statuses and `Retry-After` of `count` requests of `bearer` sent at once.
+async fn burst(
+    app: &Router,
+    bearer: &str,
+    count: usize,
+) -> Vec<(StatusCode, Option<String>, Value)> {
+    let sends = (0..count).map(|_| send(app, bearer));
+    futures_util::future::join_all(sends)
+        .await
+        .into_iter()
+        .map(|answer| answer.unwrap_or_else(|error| panic!("{error}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_key_concurrency_replaces_the_deployment_value() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut high = row(LIMITED_ID, "high-volume-key", &Value::Null, &Value::Null);
+    high["concurrency"] = json!(12);
+    let keys = store()?;
+    keys.apply(&snapshot(
+        1,
+        vec![high, row(OTHER_ID, "other-key", &Value::Null, &Value::Null)],
+        None,
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    let app = app(
+        keys.clone(),
+        start_slow_upstream().await?,
+        Arc::new(GatewayMetrics::new("staging")),
+    );
+    // ProtectionConfig::default() allows 4 requests of a key at once.
+    let answers = burst(&app, "high-volume-key", 13).await;
+    let ok = answers
+        .iter()
+        .filter(|(status, ..)| *status == StatusCode::OK)
+        .count();
+    assert_eq!(ok, 12, "{answers:?}");
+    let (status, retry_after, body) = answers
+        .iter()
+        .find(|(status, ..)| *status != StatusCode::OK)
+        .ok_or("no refusal")?;
+    assert_eq!(*status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(retry_after.as_deref(), Some("1"));
+    assert_eq!(body["error"]["code"], "inference_capacity");
+
+    let answers = burst(&app, "other-key", 5).await;
+    let ok = answers
+        .iter()
+        .filter(|(status, ..)| *status == StatusCode::OK)
+        .count();
+    assert_eq!(ok, 4, "{answers:?}");
+
+    // Out of range refuses the whole snapshot.
+    let mut zero = row(LIMITED_ID, "high-volume-key", &Value::Null, &Value::Null);
+    zero["concurrency"] = json!(0);
+    assert!(keys.apply(&snapshot(2, vec![zero], None)).is_err());
+    assert_eq!(keys.cached_revision(), Some(1));
     Ok(())
 }

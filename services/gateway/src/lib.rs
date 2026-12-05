@@ -36,6 +36,7 @@ mod messages;
 pub mod metrics;
 mod model_response;
 pub mod protection;
+pub mod provider_feed;
 pub mod request_body;
 mod response_metrics;
 mod responses;
@@ -77,6 +78,12 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
 
     /// Count the tokens of one finished request against the key's budget.
     fn record_tokens(&self, _key_id: &str, _tokens: u64) {}
+
+    /// The key's own limit of requests in flight, in place of
+    /// `perKeyConcurrency`. The default has none.
+    fn concurrency(&self, _key_id: &str) -> Option<usize> {
+        None
+    }
 }
 
 pub trait AuditSink: Send + Sync + 'static {
@@ -133,6 +140,9 @@ pub struct GatewayConfig {
     /// The request parameters the served model does not support
     /// (`GATEWAY_RUNTIME_CONFIG` `unsupportedParameters`).
     pub unsupported_parameters: Vec<settings::UnsupportedParameter>,
+    /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
+    /// `None`: the route answers 404.
+    pub provider_feed: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -217,6 +227,7 @@ pub fn router_with_admin(
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/models", get(models))
+        .route("/v1/provider/models", get(provider_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
@@ -308,6 +319,19 @@ async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         key_id: None,
     });
     (StatusCode::OK, Json(json!({"object":"list","data":models}))).into_response()
+}
+
+async fn provider_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
+    let Some(feed) = &state.config.provider_feed else {
+        return client_error(StatusCode::NOT_FOUND, "not_found");
+    };
+    state.audit.record(AuditEvent {
+        request_id: request_id_from(&headers),
+        route: "/v1/provider/models",
+        status: 200,
+        key_id: None,
+    });
+    (StatusCode::OK, Json(feed.clone())).into_response()
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
@@ -512,7 +536,10 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let _ = body_reservation.resize(body.len(), body_memory);
     let queue_started = Instant::now();
     state.metrics.enter_queue();
-    let permits = state.protection.inference_permits(&key_id).await;
+    let permits = state
+        .protection
+        .inference_permits(&key_id, state.keys.concurrency(&key_id))
+        .await;
     state
         .metrics
         .leave_queue(queue_started.elapsed().as_secs_f64());
@@ -992,6 +1019,7 @@ mod tests {
                 upstream_timeout: Duration::from_secs(1),
                 protection: ProtectionConfig::default(),
                 unsupported_parameters: Vec::new(),
+                provider_feed: None,
             },
             keys,
             Arc::new(Audit),
@@ -1021,6 +1049,7 @@ mod tests {
                     ..ProtectionConfig::default()
                 },
                 unsupported_parameters: Vec::new(),
+                provider_feed: None,
             },
             Arc::new(Keys),
             Arc::new(Audit),

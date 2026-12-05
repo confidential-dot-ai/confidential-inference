@@ -51,6 +51,7 @@ class GatewayInferenceContractTests(unittest.TestCase):
         "/health",
         "/ready",
         "/v1/models",
+        "/v1/provider/models",
         "/v1/chat/completions",
         "/v1/completions",
         "/v1/responses",

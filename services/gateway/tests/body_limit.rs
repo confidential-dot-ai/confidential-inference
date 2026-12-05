@@ -91,6 +91,7 @@ async fn app(maximum_body_bytes: usize, received: Arc<AtomicUsize>) -> Router {
                 ..ProtectionConfig::default()
             },
             unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(Audit),

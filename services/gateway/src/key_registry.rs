@@ -26,7 +26,7 @@
 //!
 //! ## Per-key limits
 //!
-//! A row may carry `rateLimit` and `tokenBudget`; the envelope may carry
+//! A row may carry `rateLimit`, `tokenBudget` and `concurrency`; the envelope may carry
 //! `tokenUsage`, the spend the admin measured. Each is optional and an
 //! absent or `null` value means "no limit", so an older snapshot stays
 //! valid. A value out of range refuses the whole snapshot. The gateway
@@ -90,6 +90,11 @@ pub struct RegistrySnapshotKey {
     /// `null`: no limit.
     #[serde(default)]
     pub token_budget: Option<TokenBudget>,
+    /// The requests of this key in flight on each gateway replica, in place
+    /// of the deployment's `perKeyConcurrency`. Absent or `null`: the
+    /// deployment's value.
+    #[serde(default)]
+    pub concurrency: Option<u32>,
     pub created_at: String,
     pub created_by: String,
     #[serde(default)]
