@@ -522,7 +522,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     // The front door ends a request with no data after an hour. A stream
     // sends keep-alives; a non-streaming response has no bytes before it is
     // whole, so it gets its own, shorter limit.
-    let upstream_timeout = if payload.get("stream").and_then(Value::as_bool) == Some(true) {
+    let streaming = payload.get("stream").and_then(Value::as_bool) == Some(true);
+    let upstream_timeout = if streaming {
         config.upstream_timeout
     } else {
         config
@@ -566,7 +567,52 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if let Some(value) = routing_key {
         upstream = upstream.header(routing_key::HEADER.clone(), value);
     }
-    let upstream = upstream.body(body).send().await;
+    let mut send = Box::pin(upstream.body(body).send());
+    let header_wait = config.protection.stream_header_wait;
+    let upstream = if streaming && !header_wait.is_zero() {
+        let waited = tokio::time::timeout(header_wait, &mut send).await;
+        // The router has not answered yet: answer 200 now and send
+        // keep-alives, so the client and the proxies before it do not time
+        // out a silent request.
+        let Ok(upstream) = waited else {
+            let relay = Relay {
+                usage_request,
+                metrics: Arc::clone(&state.metrics),
+                model: model.to_owned(),
+                key_id: key_id.clone(),
+                started,
+                api,
+                exclude_reasoning,
+                hide_final_usage,
+                first_token_timeout: config.protection.first_token_timeout,
+                idle_timeout: config.protection.stream_idle_timeout,
+                keep_alive: config.protection.stream_keep_alive,
+            };
+            let held = (permits, active_request, router_request, body_reservation);
+            let mut response = Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from_stream(early_stream(send, relay, held)))
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            state.metrics.record_request(model, &key_id, 200);
+            state
+                .metrics
+                .observe_request_duration(model, 200, started.elapsed().as_secs_f64());
+            state.audit.record(AuditEvent {
+                request_id,
+                route,
+                status: 200,
+                key_id: Some(key_id),
+            });
+            return response;
+        };
+        upstream
+    } else {
+        send.await
+    };
     // The router has the whole body once it answers.
     drop(body_reservation);
     let upstream = match upstream {
@@ -666,17 +712,93 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.starts_with("application/json")));
     let retry_after = safe_retry_after(upstream.headers());
-    let first_token_timeout = config.protection.first_token_timeout;
-    let idle_timeout = config.protection.stream_idle_timeout;
-    let keep_alive = config.protection.stream_keep_alive;
-    let metrics = Arc::clone(&state.metrics);
-    let metric_model = model.to_owned();
-    let metric_key_id = key_id.clone();
-    let stream = async_stream::stream! {
-        let mut usage_request = usage_request;
-        let _permits = permits;
-        let _active_request = active_request;
-        let _router_request = router_request;
+    let relay = Relay {
+        usage_request,
+        metrics: Arc::clone(&state.metrics),
+        model: model.to_owned(),
+        key_id: key_id.clone(),
+        started,
+        api,
+        exclude_reasoning,
+        hide_final_usage,
+        first_token_timeout: config.protection.first_token_timeout,
+        idle_timeout: config.protection.stream_idle_timeout,
+        keep_alive: config.protection.stream_keep_alive,
+    };
+    let stream = relay_stream(
+        upstream,
+        status,
+        is_event_stream,
+        rewrite_model,
+        relay,
+        (permits, active_request, router_request),
+    );
+    let mut response = Response::builder()
+        .status(status)
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    if let Some(value) = content_type {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    if let Some(value) = retry_after {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    state
+        .metrics
+        .record_request(model, &key_id, status.as_u16());
+    state
+        .metrics
+        .observe_request_duration(model, status.as_u16(), started.elapsed().as_secs_f64());
+    state.audit.record(AuditEvent {
+        request_id,
+        route,
+        status: status.as_u16(),
+        key_id: Some(key_id),
+    });
+    response
+}
+
+/// What a streamed response needs from its request.
+struct Relay {
+    usage_request: Option<usage::RequestUsage>,
+    metrics: Arc<GatewayMetrics>,
+    model: String,
+    key_id: String,
+    started: Instant,
+    api: Api,
+    exclude_reasoning: bool,
+    hide_final_usage: bool,
+    first_token_timeout: Duration,
+    idle_timeout: Duration,
+    keep_alive: Duration,
+}
+
+/// The client's body of a router response: the converted chunks, SSE
+/// keep-alives while the router is silent, and the API's error event when it
+/// fails. `held` lives as long as the body: capacity permits and gauges.
+fn relay_stream<H: Send + 'static>(
+    upstream: reqwest::Response,
+    status: StatusCode,
+    is_event_stream: bool,
+    rewrite_model: bool,
+    relay: Relay,
+    held: H,
+) -> impl futures_util::Stream<Item = std::io::Result<axum::body::Bytes>> + Send {
+    async_stream::stream! {
+        let Relay {
+            mut usage_request,
+            metrics,
+            model: metric_model,
+            key_id: metric_key_id,
+            started,
+            api,
+            exclude_reasoning,
+            hide_final_usage,
+            first_token_timeout,
+            idle_timeout,
+            keep_alive,
+        } = relay;
+        let _held = held;
         let mut upstream_stream = upstream.bytes_stream();
         let mut response_metrics = ResponseMetrics::new();
         let mut observe = |value: &Value, observation| {
@@ -749,30 +871,73 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             }
         }
         response_metrics.finish(&metrics, &metric_model, &metric_key_id);
-    };
-    let mut response = Response::builder()
-        .status(status)
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| Response::new(Body::empty()));
-    if let Some(value) = content_type {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
     }
-    if let Some(value) = retry_after {
-        response.headers_mut().insert(header::RETRY_AFTER, value);
+}
+
+/// The body of a stream that answered 200 before the router's response
+/// headers: keep-alives until they come, then the relay. A router failure or
+/// refusal after that is the API's error event, and the request is not billed.
+fn early_stream<F, H>(
+    send: std::pin::Pin<Box<F>>,
+    relay: Relay,
+    held: H,
+) -> impl futures_util::Stream<Item = std::io::Result<axum::body::Bytes>> + Send
+where
+    F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
+    H: Send + 'static,
+{
+    async_stream::stream! {
+        let mut send = send;
+        let mut relay = relay;
+        yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n"));
+        let result = loop {
+            match tokio::time::timeout(relay.keep_alive, &mut send).await {
+                Ok(result) => break result,
+                Err(_) => yield Ok(axum::body::Bytes::from_static(b": keep-alive\n\n")),
+            }
+        };
+        let failure = match result {
+            Ok(upstream)
+                if upstream.status().is_success()
+                    && upstream
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.starts_with("text/event-stream")) =>
+            {
+                relay.metrics.set_upstream_reachable(true);
+                let status = upstream.status();
+                let mut stream = std::pin::pin!(relay_stream(upstream, status, true, true, relay, held));
+                while let Some(chunk) = stream.next().await {
+                    yield chunk;
+                }
+                return;
+            }
+            Ok(upstream) => {
+                let status = upstream.status();
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    relay.metrics.set_upstream_reachable(false);
+                }
+                // A 4xx refusal is the request's fault; a 429 or 5xx is not.
+                let client_error = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
+                std::io::Error::other(model_response::UpstreamErrorEvent { client_error })
+            }
+            Err(error) if error.is_timeout() && !error.is_connect() => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out")
+            }
+            Err(_) => {
+                relay.metrics.set_upstream_reachable(false);
+                std::io::Error::other("upstream unreachable")
+            }
+        };
+        if let Some(usage) = &mut relay.usage_request {
+            usage.finish(usage::Outcome::Failed);
+        }
+        let mut model_response = model_response::ModelResponse::new(relay.model.clone(), true)
+            .with_output(relay.api.output(true, relay.exclude_reasoning));
+        yield stream_failure(model_response.failure(failure), true, false);
+        drop(held);
     }
-    state
-        .metrics
-        .record_request(model, &key_id, status.as_u16());
-    state
-        .metrics
-        .observe_request_duration(model, status.as_u16(), started.elapsed().as_secs_f64());
-    state.audit.record(AuditEvent {
-        request_id,
-        route,
-        status: status.as_u16(),
-        key_id: Some(key_id),
-    });
-    response
 }
 
 /// The error frame of a failed stream. It starts a new SSE event when the

@@ -38,6 +38,10 @@ pub struct ProtectionConfig {
     /// timeout. It stays below the front door's limit for a request that
     /// sends no data, so the gateway answers 504 before the front door does.
     pub non_stream_timeout: Duration,
+    /// How long a streaming request waits for the router's response headers
+    /// before the gateway answers 200 itself and sends keep-alives. Zero
+    /// waits for the router, as a non-streaming request does.
+    pub stream_header_wait: Duration,
     /// The memory budget of all request bodies in progress together
     /// (`crate::request_body`).
     pub body_memory_bytes: usize,
@@ -62,6 +66,7 @@ impl Default for ProtectionConfig {
             stream_idle_timeout: Duration::from_secs(60),
             stream_keep_alive: Duration::from_secs(15),
             non_stream_timeout: Duration::from_secs(3_500),
+            stream_header_wait: Duration::from_secs(5),
             body_memory_bytes: 256 << 20,
             global_request_concurrency: 256,
             per_address_concurrency: 16,

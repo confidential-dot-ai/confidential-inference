@@ -41,6 +41,8 @@ pub struct GatewaySettings {
     pub stream_keep_alive_seconds: Option<u64>,
     #[serde(default)]
     pub non_stream_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub stream_header_wait_seconds: Option<u64>,
     pub attestation_cache_seconds: u64,
     pub global_request_concurrency: usize,
     pub per_address_concurrency: usize,
