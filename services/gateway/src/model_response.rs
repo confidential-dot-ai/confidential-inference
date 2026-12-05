@@ -107,16 +107,16 @@ impl Output for OpenAiOutput {
         if !self.streaming {
             return Err(error);
         }
-        let code = if error.kind() == io::ErrorKind::TimedOut {
-            "upstream_timeout"
+        let (code, kind) = if error.kind() == io::ErrorKind::TimedOut {
+            ("upstream_timeout", "server_error")
         } else if upstream_error_event(&error).is_some_and(|event| event.client_error) {
-            "invalid_request"
+            ("invalid_request", "invalid_request_error")
         } else {
-            "upstream_error"
+            ("upstream_error", "server_error")
         };
         let event = serde_json::json!({"error": {
             "message": "The inference response failed before it was complete.",
-            "type": "server_error",
+            "type": kind,
             "code": code,
         }});
         Ok(format!("data: {event}\n\n").into_bytes())

@@ -374,7 +374,11 @@ async fn a_cut_upstream_stream_ends_with_the_error_event_of_each_api() {
 #[tokio::test]
 async fn an_upstream_request_error_becomes_the_api_error_event_without_its_text() {
     for (path, body, event) in [
-        ("/v1/chat/completions", CHAT, "\"code\":\"invalid_request\""),
+        (
+            "/v1/chat/completions",
+            CHAT,
+            "\"code\":\"invalid_request\",\"message\":\"The inference response failed before it was complete.\",\"type\":\"invalid_request_error\"",
+        ),
         (
             "/v1/responses",
             r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
