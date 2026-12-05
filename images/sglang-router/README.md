@@ -225,7 +225,8 @@ plain-text lines. It does not copy messages, request spans, client request
 IDs, URLs, routing keys or credentials. It blocks file logging and raw tracing
 options, disables core files, and passes shutdown signals to the child. It
 kills the child `--shutdown-grace-period-secs` + 10 seconds after a shutdown
-signal (30 seconds without that flag), so running requests can finish.
+signal (the router's default 180 + 10 seconds without that flag), so running
+requests can finish.
 
 The launcher writes each record as one JSON line to stdout. It has no other
 output and no network path; the node log agent ships container stdout. Each
