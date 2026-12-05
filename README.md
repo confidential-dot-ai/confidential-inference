@@ -44,6 +44,9 @@ each Linux AMD64 platform digest and the selected publication record.
 See [release publication](release/README.md) and
 [the developer workflow](docs/runbooks/developer-workflow.md).
 
+To rebuild a published image on your own machine and compare its digest, see
+[Reproduce a published image](docs/verify-images.md).
+
 Local builds are for development tests. Do not use them for production or
 for a deployment that the `candidate` or `production` alias will point to.
 
@@ -121,11 +124,21 @@ model and application-secret flow.
 
 ## Continuous integration
 
-`.github/workflows/pr.yml` runs one required check on each pull request. It
-tests and lints only changed Rust components, checks Python syntax only after a
-Python change, tests release rules only after a release-tooling change, lints
-only changed Helm charts, and parses only changed configuration. Documentation
-changes do not start documentation checks.
+`.github/workflows/pr.yml` reports one required check, `pr`, on each pull
+request. It passes only when both of these pass:
+
+- the component checks: they test and lint only changed Rust components, check
+  Python syntax only after a Python change, lint only changed Helm charts, and
+  parse only changed configuration;
+- the image reproducibility check: when a change affects a standard image
+  recipe, it rebuilds that image with `scripts/reproduce-image.sh` on
+  `ubuntu-24.04` and `ubuntu-22.04` and requires equal digests. A change to
+  the rebuild tooling rebuilds `kube-state-metrics`. When no image is
+  affected, the rebuild is skipped and the check passes.
+
+The test suites and the router tests in the same workflow report their own
+checks; branch rules do not require them. Documentation changes do not start
+documentation checks.
 
 `.github/workflows/release-images.yml` is manual. It selects affected images for
 an intended release candidate. It does not run on pull requests or pushes to

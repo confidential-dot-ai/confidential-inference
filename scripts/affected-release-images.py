@@ -101,6 +101,13 @@ IMAGES = (
          "images/sglang-router/private_router.py"),
     ),
     Image(
+        "kube-state-metrics",
+        "images/kube-state-metrics",
+        "images/kube-state-metrics/Dockerfile",
+        "Confidential Inference kube-state metrics",
+        ("images/kube-state-metrics/Dockerfile", "images/kube-state-metrics/source.lock"),
+    ),
+    Image(
         "rollout-client",
         "images/rollout-client",
         "images/rollout-client/Dockerfile",
