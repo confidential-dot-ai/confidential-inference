@@ -148,7 +148,10 @@ Measure the router memory in the load test
 | `gateway.protection.firstTokenTimeoutSeconds` | The longest queue wait plus `P`: `ceil((N - C) / C) x (P + D) + P`, with a margin; see the ceiling below. The default suits a small, lightly queued deployment | 1800 |
 | `gateway.protection.upstreamTimeoutSeconds` | `firstTokenTimeoutSeconds + D`, with a margin | 14400 |
 | `gateway.protection.streamIdleTimeoutSeconds` | The longest gap between two output chunks under full load. The chunked prefill of other requests runs between the decode steps | 60 |
+| `gateway.protection.nonStreamTimeoutSeconds` | The longest non-streaming request, below `c8s.frontDoorIdleTimeoutSeconds` (the chart refuses a value at or above it) | 3500 |
+| `gateway.protection.streamKeepAliveSeconds` | The longest silence on a stream before the gateway sends an SSE comment (1 to 60). Unset: the gateway default | 15 |
 | `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60 | 14460 |
+| `router.endpointDrainSeconds`, `router.shutdownGraceSeconds` | The router's drain on a roll: time in service after it leaves the Service, then the wait for running requests. Set the grace to the longest request a roll must not cut | 35, 900 |
 
 One rule bounds the wait: the C8s front door ends a request that sends no
 data for 3600 s, so a value above 3600 changes nothing unless the front door
@@ -167,17 +170,30 @@ With `N > C`, apply the formula: for example `P = 600`, `N = 64` and
 
 The router (sgl-model-gateway `pd_router.rs`) sends a non-streaming
 response's headers only with its whole body, so `firstTokenTimeoutSeconds`
-does not bound it. `upstreamTimeoutSeconds` does, and the C8s front door
-ends it after 1 h with no data. Use streaming for long requests.
+does not bound it, and no byte can reach the client before it is whole. The
+gateway ends it after `nonStreamTimeoutSeconds` (3500, or
+`upstreamTimeoutSeconds` if smaller) with 504 `upstream_timeout`, before the
+C8s front door's own 504 at 3600 s. Use streaming for long requests: a
+stream gets an SSE comment (`: keep-alive`) after each
+`streamKeepAliveSeconds` of silence, so the front door and proxies keep it,
+and it can run up to `upstreamTimeoutSeconds`.
 
-A stream that misses `firstTokenTimeoutSeconds` is ended after its headers
-(status 200), with no partial body. An OpenAI-format or Responses stream is
-cut off with no `[DONE]`; a streaming Messages response ends with an
-`event: error` frame (`services/gateway/src/lib.rs`, `model_response.rs`,
-`messages.rs`).
+A stream that misses `firstTokenTimeoutSeconds` or `streamIdleTimeoutSeconds`,
+or whose upstream fails, ends after its headers (status 200) with an error
+event and a clean end of the body, not a cut connection: Chat Completions and
+Completions with `data: {"error": {"code": "upstream_timeout" | "upstream_error", ...}}`
+and no `[DONE]`, Responses with `response.failed`, Messages with
+`event: error` (`services/gateway/src/lib.rs`, `model_response.rs`,
+`responses.rs`, `messages.rs`).
 
 The gateway waits up to `gateway.shutdownGraceSeconds` (900) for requests in
-flight when it stops. A rollout ends a longer request.
+flight when it stops. A rollout ends a longer request. The router drains the
+same way on a roll (`router.endpointDrainSeconds`, then
+`router.shutdownGraceSeconds`): the Deployment starts a ready replacement
+first (`maxUnavailable: 0`), so new requests move while running ones finish.
+A node drain or scale-down has no replacement first, and any drain still ends
+a request longer than the two values together; the client then gets the
+stream error event.
 
 ### Prefill admission (deepseek-v41-flash-1m-4xb200)
 
@@ -221,6 +237,8 @@ gateway:
     # Below the front door's 3600 s idle limit.
     firstTokenTimeoutSeconds: 3540
     upstreamTimeoutSeconds: 14400
+    # Non-streaming requests end before the front door's 3600 s.
+    nonStreamTimeoutSeconds: 3500
 router:
   requestTimeoutSeconds: 14460
   resources:
