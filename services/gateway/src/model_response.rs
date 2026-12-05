@@ -123,23 +123,13 @@ impl Output for OpenAiOutput {
     }
 }
 
-fn strip_cache_counts(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            fields.remove("cached_tokens");
-            fields.remove("cache_read_input_tokens");
-            fields.values_mut().for_each(strip_cache_counts);
-        }
-        Value::Array(values) => values.iter_mut().for_each(strip_cache_counts),
-        _ => {}
-    }
-}
-
+// The cache counts (`prompt_tokens_details.cached_tokens`) pass through:
+// every inference request carries the key's cache salt (`crate::proxy_inference`),
+// so a cache hit can only come from the same key's earlier requests.
 fn rewrite_value(value: &mut Value, model: &str) {
     if let Some(name) = value.get_mut("model") {
         *name = Value::String(model.to_owned());
     }
-    strip_cache_counts(value);
 }
 
 // These flags describe independent wire-format and accounting state.
