@@ -369,7 +369,11 @@ inference:
     engramHolder: /opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py
     # prefill: {gpus, port, bootstrapPort, args, env}; decode: {gpus, port,
     # maxRunningRequests, args, env}; router: {port, metricsPort, args}.
+    # A plan with several prefill workers (dsv41-b300-4x-ced: two TP1 encoder
+    # prefills and one TP2 decode) renders them as prefills, a list of prefill
+    # entries in launch order, and leaves prefill empty.
     prefill: {}
+    prefills: []
     decode: {}
     router: {}
     # The pair's status endpoint (sglang-pair /startupz, /readyz, /livez).

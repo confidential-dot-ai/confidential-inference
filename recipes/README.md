@@ -48,9 +48,11 @@ also match its launch plan, whose SHA-256 the manifest binds
 - `worker`: one replica is one aggregated SGLang worker pod
   (`templates/inference-workers.yaml`). The recipe gives its flags (`worker`).
 - `pair`: one replica is one prefill/decode pair pod and its own PD router pod
-  (`templates/inference-pairs.yaml`). The pair pod runs the prefill and the
-  decode worker in one `sglang-pair` container, so prefill writes KV into
-  decode's GPU memory over NVLink. The recipe names a launch plan that the
+  (`templates/inference-pairs.yaml`). The pair pod runs the plan's prefill
+  workers (one, or several such as `dsv41-b300-4x-ced`'s two) and its one
+  decode worker in one `sglang-pair` container, so a prefill writes KV into
+  decode's GPU memory over NVLink. One prefill renders as `inference.pair.prefill`,
+  several as the list `inference.pair.prefills`. The recipe names a launch plan that the
   engine image bakes (`/opt/sglang/layouts/<plan>.json`, confidential-sglang
   `confidential/layouts/README.md`) and copies none of its flags.
   `scripts/confidential_sglang_release.py pin` commits the plans of the pinned
