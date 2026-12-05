@@ -546,9 +546,12 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   3500, also below the front door's limit; the gateway answers 504
   `upstream_timeout`), not by this value. A stream gets an SSE comment
   (`: keep-alive`) after each `streamKeepAliveSeconds` (default 15) of
-  silence, and a stream that fails ends with an error event. No byte, and
-  so no keep-alive, can reach the client before the router sends its
-  response headers: the router's own queue counts against
+  silence, and a stream that fails ends with an error event. When the
+  router's response headers do not come within `streamHeaderWaitSeconds`
+  (default 5, 0 = off), the gateway answers 200 itself and sends keep-alives
+  until they do; a refusal after that is the API's error event, not an HTTP
+  status, and is not billed. With 0, no byte can reach the client before the
+  router's headers, and the router's queue counts against
   `c8s.frontDoorIdleTimeoutSeconds` and `upstreamTimeoutSeconds`.
   `c8s.frontDoorIdleTimeoutSeconds` must equal the deployed C8s front door's
   limit: raise both in the same release.
