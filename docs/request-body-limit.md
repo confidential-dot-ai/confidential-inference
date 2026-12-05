@@ -152,13 +152,14 @@ the body (`docs/long-context-sizing.md` section 6 sizes them):
 | `streamIdleTimeoutSeconds` | 60 | 300 | Each later chunk |
 | `nonStreamTimeoutSeconds` | 3500 | below `c8s.frontDoorIdleTimeoutSeconds` | The whole of a non-streaming request (the smaller of it and `upstreamTimeoutSeconds`); then 504 `upstream_timeout`. At least `firstTokenTimeoutSeconds` |
 | `streamKeepAliveSeconds` | 15 | 60 | The longest silence on a stream before the gateway sends an SSE comment |
+| `streamHeaderWaitSeconds` | 5 | 60 | How long a stream waits for the router's response headers before the gateway answers 200 itself and sends keep-alives (0: wait for the router) |
 
 `router.requestTimeoutSeconds` (default 14460) must be at least
 `upstreamTimeoutSeconds`. In C8s v0.124.3 the front door nginx
 (`proxy_read_timeout 3600s`) and the routing listener (`--backend-timeout`,
-1 hour) end a request with no data for 1 hour. A stream gets keep-alive comments from the router's response
-headers on, so only the router's own queue before them counts against that
-hour. A non-streaming request sends nothing before its whole body, so it must
+1 hour) end a request with no data for 1 hour. A stream gets an early 200 and keep-alive comments after
+`streamHeaderWaitSeconds` (5 s) without router headers, so the router's own
+queue is not silent either (with 0, that queue counts against the hour). A non-streaming request sends nothing before its whole body, so it must
 finish within the hour: the gateway ends it at `nonStreamTimeoutSeconds` with
 its own 504 before the front door does. `c8s.frontDoorIdleTimeoutSeconds`
 must equal the front door's limit: raise both together.
