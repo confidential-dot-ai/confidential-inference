@@ -164,7 +164,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event.",
+            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\", ...}}` event and no `[DONE]`.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ChatCompletionResponse"},
@@ -190,7 +190,8 @@
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -217,7 +218,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event.",
+            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\", ...}}` event and no `[DONE]`.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/CompletionResponse"},
@@ -241,7 +242,8 @@
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -584,7 +586,8 @@
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -1089,7 +1092,7 @@
         }
       },
       "InferenceCapacity": {
-        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
+        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
         "headers": {
           "Retry-After": {
             "description": "The number of seconds to wait before a retry: `1` for capacity, the time until the next request is allowed for `rate_limit_exceeded`, and the time until the budget window ends for `insufficient_quota`.",
@@ -1101,10 +1104,20 @@
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "examples": {
               "inferenceCapacity": {"value": {"error": {"code": "inference_capacity", "message": "Too Many Requests"}}},
+              "requestCapacity": {"value": {"error": {"code": "request_capacity", "message": "Too Many Requests"}}},
               "usageCapacity": {"value": {"error": {"code": "usage_capacity", "message": "Too Many Requests"}}},
               "rateLimitExceeded": {"value": {"error": {"code": "rate_limit_exceeded", "message": "The API key sent too many requests. Wait, then try again."}}},
               "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "The API key used its token budget for this period."}}}
             }
+          }
+        }
+      },
+      "UpstreamTimeout": {
+        "description": "A non-streaming request reached the router but got no complete response within the gateway's limit for non-streaming requests (`upstream_timeout`; `gateway.protection.nonStreamTimeoutSeconds`, below the C8s front door's idle limit, or `upstreamTimeoutSeconds` if smaller). A streaming request gets it only when the router sends no response headers within `upstreamTimeoutSeconds`; a stream that has started ends with an error event instead.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "example": {"error": {"code": "upstream_timeout", "message": "Gateway Timeout"}}
           }
         }
       },
