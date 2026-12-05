@@ -502,6 +502,8 @@ GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.m
   so no keep-alive, can reach the client before the router sends its
   response headers: the router's own queue counts against
   `c8s.frontDoorIdleTimeoutSeconds` and `upstreamTimeoutSeconds`.
+  `c8s.frontDoorIdleTimeoutSeconds` must equal the deployed C8s front door's
+  limit: raise both in the same release.
   The default was 3600. A
   deployment that queues long prompts (context near 1M tokens, or many more
   requests than run at once) must set it from section 6 of

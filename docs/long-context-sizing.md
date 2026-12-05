@@ -150,7 +150,7 @@ Measure the router memory in the load test
 | `gateway.protection.streamIdleTimeoutSeconds` | The longest gap between two output chunks under full load. The chunked prefill of other requests runs between the decode steps | 60 |
 | `gateway.protection.nonStreamTimeoutSeconds` | The longest non-streaming request: at least `firstTokenTimeoutSeconds` and below `c8s.frontDoorIdleTimeoutSeconds` (the chart refuses other values) | 3500 |
 | `gateway.protection.streamKeepAliveSeconds` | The longest silence on a stream before the gateway sends an SSE comment (1 to 60). Unset: the gateway default | 15 |
-| `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60 | 14460 |
+| `router.requestTimeoutSeconds` | `upstreamTimeoutSeconds` + 60. The PD routers get the same value, after the plan's own, and the same check | 14460 |
 | `router.endpointDrainSeconds`, `router.shutdownGraceSeconds` | The router's drain on a roll (cluster and PD routers): time in service after it leaves the Service, then the wait for running requests. The chart uses a grace of at least `upstreamTimeoutSeconds`, so a roll does not cut the longest request | 35, 900 |
 
 One rule bounds the wait: the C8s front door ends a request that sends no
@@ -158,6 +158,10 @@ data for 3600 s, so a value above 3600 changes nothing unless the front door
 is raised first. Keep `firstTokenTimeoutSeconds` below 3600
 (`c8s.frontDoorIdleTimeoutSeconds`; the chart refuses a value at or above
 it), so the gateway's own timeout comes before the front door's 504.
+`c8s.frontDoorIdleTimeoutSeconds` must equal the deployed front door's limit
+(router nginx `proxy_read_timeout`, ta-attest `--backend-timeout`): raising
+the C8s value needs the chart value raised in the same release, and the
+other way round.
 
 The `firstTokenTimeoutSeconds` clock starts at the router's response
 headers. For a stream, the worker sends its headers when it takes the
@@ -187,7 +191,12 @@ or whose upstream fails, ends after its headers (status 200) with an error
 event and a clean end of the body, not a cut connection: Chat Completions and
 Completions with `data: {"error": {"code": "upstream_timeout" | "upstream_error", ...}}`
 and no `[DONE]`, Responses with `response.failed`, Messages with
-`event: error` (`services/gateway/src/lib.rs`, `model_response.rs`,
+`event: error`. An error object the upstream sends inside the stream (such as
+a prompt over the context length found after the stream began) ends it the
+same way, never with the upstream text: code `invalid_request` (type
+`invalid_request_error`) for a 4xx-class upstream code, otherwise
+`upstream_error`; Responses `response.error.code` `invalid_request` or
+`server_error`; Messages `invalid_request_error` or `api_error` (`services/gateway/src/lib.rs`, `model_response.rs`,
 `responses.rs`, `messages.rs`).
 
 The gateway waits up to `gateway.shutdownGraceSeconds` (900) for requests in

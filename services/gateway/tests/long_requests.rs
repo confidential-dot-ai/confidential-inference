@@ -296,6 +296,8 @@ enum Cut {
     /// No content: a keep-alive, a request error with private text, a usage
     /// chunk and `[DONE]`, as the engine sends an over-context prompt.
     ErrorFirst,
+    /// The same after one content chunk.
+    ErrorAfterChunk,
 }
 
 async fn start_cut_upstream(cut: Cut) -> String {
@@ -307,12 +309,12 @@ async fn start_cut_upstream(cut: Cut) -> String {
         let chunks = async_stream::stream! {
             if !matches!(cut, Cut::ErrorFirst) {
                 yield Ok::<_, std::io::Error>(Bytes::from_static(
-                    b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                    b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             match cut {
-                Cut::ErrorFirst => yield Ok(Bytes::from_static(
+                Cut::ErrorFirst | Cut::ErrorAfterChunk => yield Ok(Bytes::from_static(
                     b": keep-alive\n\ndata: {\"error\":{\"object\":\"error\",\"message\":\"PRIVATE_UPSTREAM_TEXT\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n",
                 )),
                 Cut::Abort => yield Err(std::io::Error::other("cut")),
@@ -373,37 +375,51 @@ async fn a_cut_upstream_stream_ends_with_the_error_event_of_each_api() {
 
 #[tokio::test]
 async fn an_upstream_request_error_becomes_the_api_error_event_without_its_text() {
-    for (path, body, event) in [
-        (
-            "/v1/chat/completions",
-            CHAT,
-            "\"code\":\"invalid_request\",\"message\":\"The inference response failed before it was complete.\",\"type\":\"invalid_request_error\"",
-        ),
-        (
-            "/v1/responses",
-            r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
-            "\"code\":\"invalid_request\"",
-        ),
-        (
-            "/v1/messages",
-            r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
-            "invalid_request_error",
-        ),
-    ] {
-        let app = app(
-            start_cut_upstream(Cut::ErrorFirst).await,
-            ProtectionConfig::default(),
-            1_024,
-        );
-        let mut request = request("a", body, None);
-        *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
-        let (status, text) = finish(app, request).await;
-        assert_eq!(status, StatusCode::OK, "{path}");
-        let text = text.unwrap_or_else(|error| format!("body error: {error}"));
-        assert!(text.contains(event), "{path}: {text}");
-        assert!(!text.contains("PRIVATE_UPSTREAM_TEXT"), "{path}: {text}");
-        assert!(!text.contains("prompt_tokens"), "{path}: {text}");
-        assert!(!text.contains("[DONE]"), "{path}: {text}");
+    for cut in [Cut::ErrorFirst, Cut::ErrorAfterChunk] {
+        for (path, body, event) in [
+            (
+                "/v1/chat/completions",
+                CHAT,
+                "\"code\":\"invalid_request\",\"message\":\"The inference response failed before it was complete.\",\"type\":\"invalid_request_error\"",
+            ),
+            (
+                "/v1/responses",
+                r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
+                "\"code\":\"invalid_request\"",
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+                "invalid_request_error",
+            ),
+        ] {
+            let app = app(
+                start_cut_upstream(cut).await,
+                ProtectionConfig::default(),
+                1_024,
+            );
+            let mut request = request("a", body, None);
+            *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
+            let (status, text) = finish(app, request).await;
+            assert_eq!(status, StatusCode::OK, "{cut:?} {path}");
+            let text = text.unwrap_or_else(|error| format!("body error: {error}"));
+            assert!(text.contains(event), "{cut:?} {path}: {text}");
+            assert!(
+                !text.contains("PRIVATE_UPSTREAM_TEXT"),
+                "{cut:?} {path}: {text}"
+            );
+            assert!(!text.contains("prompt_tokens"), "{cut:?} {path}: {text}");
+            assert!(!text.contains("[DONE]"), "{cut:?} {path}: {text}");
+            // The error is its own event, not joined to the one before it.
+            let start = text
+                .find("event: error")
+                .or_else(|| text.find("event: response.failed"))
+                .or_else(|| text.find("data: {\"error\""));
+            assert!(
+                start.is_some_and(|at| at == 0 || text[..at].ends_with("\n\n")),
+                "{cut:?} {path}: {text}"
+            );
+        }
     }
 }
 
