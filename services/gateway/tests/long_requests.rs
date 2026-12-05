@@ -148,7 +148,10 @@ async fn the_first_token_timeout_ends_a_stream_without_a_first_chunk() {
     let started = std::time::Instant::now();
     let (status, body) = finish(app, request("a", CHAT, None)).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.is_err());
+    assert!(
+        body.is_ok_and(|text| text.ends_with("\"type\":\"server_error\"}}\n\n")
+            && text.contains("upstream_timeout"))
+    );
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 
@@ -166,7 +169,10 @@ async fn after_the_first_chunk_the_idle_timeout_applies() {
     );
     let started = std::time::Instant::now();
     let (_, body) = finish(app, request("a", CHAT, None)).await;
-    assert!(body.is_err());
+    assert!(
+        body.is_ok_and(|text| text.ends_with("\"type\":\"server_error\"}}\n\n")
+            && text.contains("upstream_timeout"))
+    );
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 
@@ -208,7 +214,10 @@ async fn keep_alive_comments_do_not_extend_the_first_token_timeout() {
     );
     let started = std::time::Instant::now();
     let (_, body) = finish(app, request("a", CHAT, None)).await;
-    assert!(body.is_err());
+    assert!(
+        body.is_ok_and(|text| text.ends_with("\"type\":\"server_error\"}}\n\n")
+            && text.contains("upstream_timeout"))
+    );
     assert!(started.elapsed() < Duration::from_secs(4));
 }
 
