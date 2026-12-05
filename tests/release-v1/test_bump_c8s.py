@@ -625,6 +625,10 @@ class BetaCompatibilityTests(unittest.TestCase):
         self.assertEqual(release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)['releaseSignature'],
                          'verified')
         del statement['cli']
+        statement['images'] = {'c8s-operator': {'asset': 'c8s-operator', 'digest': 'sha256:' + 'f' * 64}}
+        self.assertEqual(release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)['releaseSignature'],
+                         'verified')
+        del statement['images']
         statement['extra'] = True
         with self.assertRaisesRegex(release.ReleaseError, 'does not name'):
             release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)
