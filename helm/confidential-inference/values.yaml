@@ -146,7 +146,9 @@ gateway:
   unsupportedParameters: []
   # The provider models feed, GET /v1/provider/models: strict V2 model
   # documents for a model router that resells this endpoint
-  # (services/gateway/src/provider_feed.rs). No models: no feed (404).
+  # (services/gateway/src/provider_feed.rs). The route is public, with no
+  # API key, like /v1/models: everything listed here is published. No
+  # models: no feed (404).
   # Each model:
   #   id                          a served model ID (the client's `model`)
   #   name                        the display name
@@ -155,7 +157,10 @@ gateway:
   #                               strings; the feed states them per token
   #   maxOutputTokens             the largest completion, at most
   #                               maxContextTokens
-  #   isReady                     false hides the endpoint at the router
+  #   isReady                     false hides the endpoint at the router.
+  #                               A static statement of the operator, not a
+  #                               live readiness check: keep it false until
+  #                               the model's workers are rolled out
   #   huggingFaceId               default inference.model.name
   #   maxContextTokens            default inference.contextLength
   #   quantization                int4, int8, fp4, mxfp4, nvfp4, fp6, fp8,

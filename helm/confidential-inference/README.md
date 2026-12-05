@@ -480,7 +480,19 @@ The gateway admits at most `gateway.protection.inferenceConcurrency`
 inference requests, holds up to `gateway.protection.inferenceQueue` more for
 `queueTimeoutSeconds`, and answers the rest with 429 `inference_capacity` at
 once. The chart default is 48 with no queue.
-`perKeyConcurrency` (128 by default) still bounds one API key.
+`perKeyConcurrency` (128 by default) still bounds one API key. A key row of
+the admin snapshot may set its own `concurrency` in its place
+(`api/README.md`).
+
+## Provider models feed
+
+With `gateway.providerFeed.models` set, the gateway publishes those models,
+their limits and their prices on `GET /v1/provider/models` as V2 model
+documents, to anyone and without an API key, like `/v1/models`. Without
+models the route answers 404. `isReady` is the operator's statement in the
+values, not a live readiness check: publish a model with `isReady: false`
+until its workers are rolled out and serve traffic. The values comment of
+`gateway.providerFeed` lists the fields.
 
 ## Long requests
 
