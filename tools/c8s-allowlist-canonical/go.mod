@@ -2,7 +2,7 @@ module github.com/confidential-dot-ai/confidential-inference/tools/c8s-allowlist
 
 go 1.27.3
 
-require github.com/confidential-dot-ai/confidential-kubernetes v0.132.3
+require github.com/confidential-dot-ai/confidential-kubernetes v0.134.0
 
 require (
 	github.com/confidential-dot-ai/attestation-go v0.8.4 // indirect
