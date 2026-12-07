@@ -68,7 +68,7 @@ stdout or disk, and writes only fixed events (`wait-for-model` in
 | Maintenance gateway | The same HTTP library filter and panic hook. It sends no telemetry. | `services/maintenance-gateway/src/main.rs` |
 | Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | `images/sglang-confidential/wait_for_model.py`, `tests/images/sglang-confidential/test_server_output.py` |
 | Router | The launcher keeps the router's output in memory and writes only the reviewed events. | `images/sglang-router/private_router.py` |
-| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields, checks each one against its pattern, and drops the others. A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
+| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend` and `error_class`); `msg` is instead bounded by the next row (token and address replacement and the 256-character cut). A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
 | Node log agent | In a message of a text source, replaces Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses, and cuts it to 256 characters. | `transform/classify` |
 | Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. | `count` connector |
 | Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. | `transform/logs` |
@@ -222,18 +222,29 @@ in `msg` and cuts it to 256 characters.
 
 The c8s source also carries the router's backend-failure diagnostic fields
 (confidential-kubernetes#2115), so the cause of a 502 `backend unavailable` is
-readable, with no client-controlled byte by construction:
+readable. The two shipped fields carry no raw client byte — only a fixed code
+and a manifest/discovery address; the raw client-controlled error text is
+parsed in the agent for classification only and never leaves:
 
 - `backend`: the matched route's upstream address (`route.Backend.Address`,
-  from the route manifest or agent discovery). A client cannot set it; the
-  checked `host[:port]` shape rejects a path, query, space or quote, and an
-  address is replaced at egress.
+  from the route manifest or agent discovery). It is client-independent because
+  the router writes it from the route, not the request, and the node agent
+  captures `backend` only after the slog-quoted `host` and `path` groups, so
+  client bytes in those fields cannot resync into the `backend` capture; the
+  checked `host[:port]` shape is a second gate. The collector's generic IP
+  replacement runs over the whole body, so an IP-literal upstream ships as
+  `backend=[ip]:443` (still attributable by port and `error_class`); a DNS-name
+  upstream (e.g. `agent.c8s.svc:8443`) is unaffected.
 - `error_class`: a fixed code (`connection_refused`, `connection_reset`,
   `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, else
   `unknown`). The router's error is a net/http `*url.Error` that embeds the
   outbound URL, i.e. the client's path AND query, so the raw error is
   client-controlled and never leaves. The node agent matches the error text to
   a code and ships only the code; the matched text never reaches the body.
+  Classification is best-effort: the patterns are substring matches on the raw
+  error text (which can embed client path/query bytes), so an ambiguous error
+  resolves to the first matching code in the order listed in `errorClasses`
+  (`templates/_log-policy.tpl`).
 
 Left out on purpose: the request path, the Host header (a client controls
 both) and the raw error string.

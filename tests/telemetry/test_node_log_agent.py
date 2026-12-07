@@ -69,6 +69,11 @@ def j(**fields) -> str:
     return json.dumps(fields, separators=(",", ":"))
 
 
+def sq(value: str) -> str:
+    """Quote a string value the way slog's TextHandler does (escape \\ and ")."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"' 
+
+
 # A pod UID, as the kubelet writes it in the path (the container parser requires one).
 UID = "0b5f3c9e-7a1d-4e2b-9c8f-00000000000"
 AUDIT = ('{"event":"gateway_request_completed","key_ref":null,'
@@ -143,12 +148,60 @@ FILES = {
         # The router backend-failure warn (confidential-kubernetes#2115): backend
         # and a fixed error_class leave. The Host header, the request path and
         # the raw error (a *url.Error embedding the client path and query, here
-        # carrying the marker) do NOT leave.
+        # carrying the marker) do NOT leave. error values are slog-quoted (sq),
+        # so the parser sees the escaped quotes a real TextHandler writes.
         (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
          f'host={MARK}.model.example.com path=/v1/chat/completions?q={MARK} '
-         f'backend=agent.c8s.svc:8443 '
-         f'error="Get \"https://agent.c8s.svc:8443/v1/chat/completions?q={MARK}\": '
-         f'dial tcp {CLIENT}:8443: connect: connection refused"'),
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'Get "https://agent.c8s.svc:8443/v1/chat/completions?q={MARK}": '
+              f'dial tcp {CLIENT}:8443: connect: connection refused')),
+        # slog quotes a path with spaces (a percent-decoded path can hold them),
+        # so the host/path groups must consume the whole quoted value. The real
+        # backend and a non-first error_class (timeout) still ship; the marker in
+        # the quoted path does not leave.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=' + sq(f'/v1/chat/completions foo {MARK}')
+         + f' backend=agent.c8s.svc:8443 error='
+         + sq(f'Get "https://agent.c8s.svc:8443/v1/chat/completions foo": '
+              f'dial tcp {CLIENT}:8443: i/o timeout')),
+        # A crafted quoted path embedding backend=/error= bytes: the whole quoted
+        # value is consumed, so the real backend and error_class (connection_reset)
+        # ship and the marker never leaks into backend or spoofs error_class as tls.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=' + sq(f'/a backend={MARK}.example.com:443 error=tls: b')
+         + f' backend=agent.c8s.svc:8443 error='
+         + sq(f'Get "https://agent.c8s.svc:8443/a": '
+              f'read tcp {CLIENT}:8443: read: connection reset by peer')),
+        # A slog-quoted path truncated before its closing quote (filelog
+        # max_log_size, or a containerd line split) must not fall back to the
+        # unquoted branch: the embedded backend=/error= bytes stay in the
+        # dropped path, so no backend/error_class is emitted and the marker
+        # never leaves.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc '
+         f'path="/a backend={MARK}.example.com:443 error=tls: ' + "x" * 64),
+        # Client-controlled host/path bytes cannot resync the optional groups
+        # onto a later backend=/error=: slog quotes any value with a space or
+        # '=', so these embeds arrive quoted and are consumed whole. net/http
+        # keeps the Host header's literal %20 (no decode) but slog still quotes
+        # it for the '='; a percent-decoded path's space forces quoting too.
+        # The real backend and error_class ship; the marker never leaves.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=' + sq(f'x%20backend={MARK}.example.com:443')
+         + f' path=/v1/chat/completions backend=agent.c8s.svc:8443 error='
+         + sq(f'Get "https://agent.c8s.svc:8443/v1/chat/completions": '
+              f'dial tcp {CLIENT}:8443: connect: connection refused')),
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=' + sq(f'/v1/x error=tls: {MARK}')
+         + f' backend=agent.c8s.svc:8443 error='
+         + sq(f'Get "https://agent.c8s.svc:8443/v1/x": '
+              f'dial tcp {CLIENT}:8443: i/o timeout')),
+        # An error that matches no code ships as unknown.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=/v1/chat/completions '
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'Get "https://agent.c8s.svc:8443/v1/chat/completions": '
+              f'net/http: transport connection anomaly')),
         'time=2026-11-16T10:00:00Z level=INFO msg="certificate obtained"',
     ],
     (f"c8s-router_router-5f6-q1w2e_{UID}4", "router"): [
@@ -223,6 +276,19 @@ EXPECTED = {
             {"msg": "upstream [ip] slow; Authorization=[REDACTED]", "level": "warn"},
             {"msg": "backend request failed", "level": "warn",
              "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "timeout"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "connection_reset"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "unknown"},
+            # host/path embeds arrive quoted (slog), so the real backend/error_class ship.
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "timeout"},
+            # truncated unclosed quoted path: no backend/error_class, marker dropped.
+            {"msg": "backend request failed", "level": "warn"},
             {"msg": "certificate obtained", "level": "info"}],
     "telemetry-collector": [{"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"}],
 }

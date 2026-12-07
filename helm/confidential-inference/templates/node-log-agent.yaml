@@ -69,10 +69,19 @@ receivers:
       - type: regex_parser
         if: 'attributes["record"] == nil and body matches "level=[A-Z]+ msg="'
         # The router's backend-failure warn adds host, path, backend and
-        # error (confidential-kubernetes#2115). Capture host, backend and
-        # error; skip path (a client controls it). The trailing groups are
-        # optional, so every other c8s slog line still parses as level+msg.
-        regex: 'level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|\S+)(?: host=\S+)?(?: path=\S+)?(?: backend=(?P<backend>\S+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|\S+))?'
+        # error (confidential-kubernetes#2115). Capture backend and error;
+        # skip host and path (a client controls both). host and path are
+        # matched with the quoted-or-unquoted slog value pattern: slog's
+        # TextHandler double-quotes any value holding a space, and a
+        # percent-decoded path can hold spaces, so a plain unquoted match
+        # would stop inside the quotes and let later client bytes land in
+        # backend/error. The unquoted branch is [^\s"]+ (not \S+): slog
+        # never leaves an unquoted value starting with ", so a quoted value
+        # truncated before its closing quote (filelog max_log_size, or a
+        # containerd line split) cannot fall back to the unquoted branch and
+        # leak client bytes. The trailing groups are optional, so every other
+        # c8s slog line still parses as level+msg.
+        regex: 'level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|[^\s"]+)(?: host=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: path=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: backend=(?P<backend>[^\s"]+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|[^\s"]+))?'
         parse_to: attributes.record
         on_error: send_quiet
   # The agent's own otelcol_* metrics, from its loopback listener.

@@ -91,6 +91,10 @@ OTHER_BODIES = [
              '"backend":"10.48.1.9:443","error_class":"connection_refused"}'}),
     ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
              '"backend":"agent.c8s.svc:8443","error_class":"not a class %s"}' % SECRET}),
+    # A backend that fails the host[:port] shape (a path and query carrying the
+    # marker) is dropped by the collector's second c8sTextFields check.
+    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
+             '"backend":"agent.c8s.svc:8443/x?q=%s","error_class":"timeout"}' % SECRET}),
 ]
 METRICS = (
     "# TYPE gateway_requests counter\n"
@@ -289,7 +293,9 @@ class CollectorTests(unittest.TestCase):
                                                  kept('{"msg":"backend request failed","level":"warn",'
                                                       '"backend":"[ip]:443","error_class":"connection_refused"}'),
                                                  kept('{"msg":"backend request failed","level":"warn",'
-                                                      '"backend":"agent.c8s.svc:8443"}')])
+                                                      '"backend":"agent.c8s.svc:8443"}'),
+                                                 kept('{"msg":"backend request failed","level":"warn",'
+                                                      '"error_class":"timeout"}')])
         self.assertEqual(parsed(bodies["sglang-router"]),
                          [kept(ROUTER_RECORD), kept('{"event":"worker_request_failed","role":"router"}')])
         self.assertEqual(parsed(bodies["inference-worker"]), [kept('{"event":"worker_ready"}')])

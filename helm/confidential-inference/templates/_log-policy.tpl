@@ -18,7 +18,10 @@ container name from the log file path (no Kubernetes API access):
 - text sources (c8s, telemetry-collector, node-log-agent): the level and the
   message of a JSON or slog text line, with Bearer tokens, addresses and user
   agents replaced and the message cut to 256 characters. These components
-  never read request content.
+  never read request content. The c8s source additionally keeps the router's
+  backend (the upstream host[:port], pattern-checked by c8sTextFields) and
+  error_class (a fixed code derived from the raw error via errorClasses; the
+  raw error text never leaves) — see errorClasses and c8sTextFields below.
 
 Every other record, and every other field, is dropped and counted
 (node_log_agent.records{kept="false"}).
@@ -200,16 +203,23 @@ structured:
 # Left out on purpose: the request path and the Host header (a client controls
 # both) and the raw error string.
 errorClasses:
-  # code -> RE2 pattern matched (case-insensitive) against the raw error text.
-  # First match wins; an error that matches none ships as "unknown".
-  connection_refused: 'connection refused'
-  connection_reset: 'connection reset|broken pipe'
-  timeout: 'timeout|timed out|deadline exceeded'
-  dns: 'no such host|server misbehaving|lookup '
-  tls: 'tls:|handshake|x509|certificate'
-  eof: '\bEOF\b'
-  protocol: 'switched protocols'
-  response_too_large: 'response exceeds'
+  # Ordered list of {code, pattern}. First match wins: the rendered OTTL
+  # sets error_class in this order while it is still nil, so a list is
+  # required (text/template sorts map keys, which would silently reorder
+  # precedence). pattern is an RE2 pattern matched (case-insensitive)
+  # against the raw error text. Classification is best-effort: the patterns
+  # are substring matches on the raw *url.Error text (which can embed client
+  # path/query bytes), so an ambiguous error resolves to the first matching
+  # code in this listed order; an error that matches none ships as
+  # "unknown". Only the fixed code leaves; the matched text never does.
+  - {code: connection_refused, pattern: 'connection refused'}
+  - {code: connection_reset, pattern: 'connection reset|broken pipe'}
+  - {code: timeout, pattern: 'timeout|timed out|deadline exceeded'}
+  - {code: dns, pattern: 'no such host|server misbehaving|lookup '}
+  - {code: tls, pattern: 'tls:|handshake|x509|certificate'}
+  - {code: eof, pattern: '\bEOF\b'}
+  - {code: protocol, pattern: 'switched protocols'}
+  - {code: response_too_large, pattern: 'response exceeds'}
 c8sTextFields:
   backend: {string: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$'}
   error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|unknown)$'}
@@ -273,8 +283,8 @@ the body. */ -}}
 {{- $ec := printf "%s[\"error_class\"]" $out -}}
 {{- $err := printf "%s[\"error\"]" $rec -}}
 - {{ printf "set(%s[\"backend\"], %s[\"backend\"]) where %s and IsString(%s[\"backend\"]) and %s[\"backend\"] != \"\"" $out $rec $when $rec $rec | toJson }}
-{{- range $code, $pattern := $p.errorClasses }}
-- {{ printf "set(%s, %s) where %s and %s == nil and IsString(%s) and IsMatch(%s, %s)" $ec (toJson $code) $when $ec $err $err (toJson (printf "(?i)%s" $pattern)) | toJson }}
+{{- range $entry := $p.errorClasses }}
+- {{ printf "set(%s, %s) where %s and %s == nil and IsString(%s) and IsMatch(%s, %s)" $ec (toJson $entry.code) $when $ec $err $err (toJson (printf "(?i)%s" $entry.pattern)) | toJson }}
 {{- end }}
 - {{ printf "set(%s, \"unknown\") where %s and %s == nil and IsString(%s) and %s != \"\"" $ec $when $ec $err $err | toJson }}
 {{- end -}}
