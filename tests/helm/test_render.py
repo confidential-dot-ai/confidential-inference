@@ -846,7 +846,9 @@ def main() -> None:
                           and item['metadata']['name'] == 'sglang-router')
     router_container = next(item for item in runtime_router['spec']['template']['spec']['containers']
                             if item['name'] == 'sglang-router')
-    assert [item['name'] for item in router_container['env']] == ['CI_ROUTER_MODEL_ROUTES']
+    assert [item['name'] for item in router_container['env']] == [
+        'CI_ROUTER_MODEL_ROUTES', 'CI_ROUTER_KUBE_API_SERVER', 'CI_ROUTER_KUBE_TLS_SERVER_NAME',
+        'CI_ROUTER_KUBE_CA_FILE', 'CI_ROUTER_KUBE_TOKEN_FILE']
     routes = json.loads(router_container['env'][0]['value'])
     assert routes == {'schemaVersion': 1, 'routes': {'public-a': ['backend-a'], 'public-b': ['backend-b']}}
     assert settings['catalogModelIds'] == settings['inferenceModelIds'] == sorted(routes['routes'])
@@ -1337,7 +1339,9 @@ def check_router_discovery(documents: list[dict]) -> None:
 
     One StatefulSet runs every worker under one C8s entry. The router watches
     its pods through the API server's own address (its allowlist exit), with
-    a kubeconfig, a projected token and a Role that reads pods only.
+    a projected token and a Role that reads pods only. The router image of
+    images/sglang-router takes its client settings from CI_ROUTER_KUBE_*;
+    other router images read the kubeconfig that the setup script writes.
     """
     def one(kind, name):
         (item,) = [item for item in documents if item["kind"] == kind and item["metadata"]["name"] == name]
@@ -1361,7 +1365,12 @@ def check_router_discovery(documents: list[dict]) -> None:
     assert pod["hostAliases"] == [{"ip": "192.0.2.30", "hostnames": ["kubernetes-api"]}]
     assert pod["serviceAccountName"] == "sglang-router"
     assert namespace == configured_namespace
-    assert "KUBECONFIG" not in {item["name"] for item in container["env"]}
+    env = {item["name"]: item["value"] for item in container["env"]}
+    assert "KUBECONFIG" not in env
+    assert env["CI_ROUTER_KUBE_API_SERVER"] == server
+    assert env["CI_ROUTER_KUBE_TLS_SERVER_NAME"] == server_name
+    assert env["CI_ROUTER_KUBE_CA_FILE"] == f"{credentials}/ca.crt"
+    assert env["CI_ROUTER_KUBE_TOKEN_FILE"] == f"{credentials}/token"
     assert container["volumeMounts"] == [{"name": "kubernetes", "mountPath": "/mnt/c8s-data/kubernetes", "readOnly": True}]
     (volume,) = pod["volumes"]
     sources = volume["projected"]["sources"]
