@@ -182,13 +182,13 @@ limits the address.
 The router reads its service account token and the cluster CA from one
 projected volume below `/mnt/c8s-data/kubernetes`, and checks the API server
 certificate for `router.discovery.apiServer.serverName`
-(`kubernetes.default.svc`). The `images/sglang-router` router takes the API
-server and these two files from its environment, without a kubeconfig
-(`images/sglang-router/README.md`). The confidential-sglang router image and
-the engine image's router read the kubeconfig that
-`files/router-kubeconfig.py` writes to a private `/tmp` directory before it
-starts the router. The Role `sglang-router-pods` lets it get, list and watch
-pods in its namespace only.
+(`kubernetes.default.svc`). The `images/sglang-router` router and the pinned
+confidential-sglang router take the API server and these two files from their
+environment, without a kubeconfig (`images/sglang-router/README.md`). The
+engine image's router, used when no router image is set, reads the kubeconfig
+that `files/router-kubeconfig.py` writes to a private `/tmp` directory before
+it starts the router. The Role `sglang-router-pods` lets it get, list and
+watch pods in its namespace only.
 
 The API server is outside the trust boundary, as DNS is: it only selects
 the worker addresses. The mesh authenticates every worker connection.

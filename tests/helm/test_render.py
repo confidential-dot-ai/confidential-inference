@@ -1339,9 +1339,10 @@ def check_router_discovery(documents: list[dict]) -> None:
 
     One StatefulSet runs every worker under one C8s entry. The router watches
     its pods through the API server's own address (its allowlist exit), with
-    a projected token and a Role that reads pods only. The router image of
-    images/sglang-router takes its client settings from CI_ROUTER_KUBE_*;
-    other router images read the kubeconfig that the setup script writes.
+    a projected token and a Role that reads pods only. The images/sglang-router
+    and confidential-sglang routers take their client settings from
+    CI_ROUTER_KUBE_*; the engine image's router reads the kubeconfig that the
+    setup script writes.
     """
     def one(kind, name):
         (item,) = [item for item in documents if item["kind"] == kind and item["metadata"]["name"] == name]
