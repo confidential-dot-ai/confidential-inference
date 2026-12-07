@@ -3,30 +3,30 @@
 # (scripts/build-release-manifest.py) gives each repository image without a
 # digest its published digest. Deployment values do not set images.
 c8s:
-  release: v0.124.3
-  sourceCommit: 4bcbc40b7489adc246aa5c634240bd8d2d049940
+  release: v0.134.0
+  sourceCommit: 85049342dfb67d1a7256d8c35c0e8f22521e8e39
   nodeImage:
     reference: ghcr.io/confidential-dot-ai/guests/worker
-    tag: v0.124.3-tdx-kubevirt
-    digest: sha256:988fe6ef97180e9158e58006f0f3a449bac22553d09b17fabdb17cdc2376048c
+    tag: v0.134.0-tdx-kubevirt
+    digest: sha256:7df21f5d6e06cc6276fa116170a087d0a2e7d58e5bc6655b08b4beb11442712b
   coreImages:
-  - ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c
-  - ghcr.io/confidential-dot-ai/armtls-mesh@sha256:a3c59c1fddb2233f6174b3f7007b11ca1e01170f75fa2b6b9f501f4f4f9d64df
-  - ghcr.io/confidential-dot-ai/nri-image-policy@sha256:7f75285503414094ac8fad8ec064bc7288d197366280b394afa98e2b5b97afbf
-  - ghcr.io/confidential-dot-ai/volumed@sha256:e67caffdbcf7723e28c7a96f2c0d312b9db9ee09bb3ad75b54d4b38cbd73fc12
+  - ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2
+  - ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d
+  - ghcr.io/confidential-dot-ai/nri-image-policy@sha256:a1fd6b146b8f8f28798e71dd1a5102a17d821e3ae8eaa8cd908458cc61561ae8
+  - ghcr.io/confidential-dot-ai/volumed@sha256:05cb77bdcdeca2b88b9adea4a11ba455506e1c711cbf3410e61b793afdf4bdc2
   - nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61
   nodeManifestArtifact:
-    tag: v0.124.3-tdx
-    digest: sha256:12d3c49c29cc18f907acda18c265b3ffb8e8b097f68880c60e58206058416cb5
-    manifestJson: sha256:de9f2d7ce47461758f8393deb14310c796459a466504f5150b05d189e886b31f
+    tag: v0.134.0-tdx
+    digest: sha256:bf130bceabab79b89da48121de80937b7bf0fd0757701f5764e33dbd88c6db55
+    manifestJson: sha256:4314c77d5f4841751b0839c7aa96055d535fe111a86d9fe59adb115ee14335c9
   taImage:
     reference: ghcr.io/confidential-dot-ai/guests/trust-authority
-    tag: v0.124.3-kubevirt
-    digest: sha256:f321069f0a766838b0b6799646e6394f87d09d1a2943ba0fa5073a031e080ee1
+    tag: v0.134.0-kubevirt
+    digest: sha256:111d580785dd4fc9f79637be6c3b5976434628317995a1571572452cd6764e4a
   taManifestArtifact:
-    tag: v0.124.3
-    digest: sha256:fe3710f46e0103f3a8203eca85edad95f11aa0c13e1a4318f4bebd60a9d83ff4
-    manifestJson: sha256:c7a392d42537eb34f315d06fd3ffda7a7dab0e83c8c876a7fb8bfc8143d8fcd3
+    tag: v0.134.0
+    digest: sha256:5edb11dd040854c4569e13f2d62d179bdbfb722c9519132c8c6d4cca530a6996
+    manifestJson: sha256:aaadc7835eed981ca54687be74a626c5b3a8e922047221a84663531cd53000ab
 images:
   rolloutClient: ghcr.io/confidential-dot-ai/confidential-inference/rollout-client
   gateway: ghcr.io/confidential-dot-ai/confidential-inference/gateway
@@ -37,7 +37,7 @@ images:
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849
   nodeExporter: quay.io/prometheus/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a
   kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:44cfc22900bf545fb9a073adea2132b80558b7e9b6a6f687a8f23b4d7fc438c9
-  c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:5daacd939d43c24981285befd6b2863f3dcf23653bd0094bcff67e321b93107c
+  c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2
 # The engine and router images of confidential-dot-ai/confidential-sglang,
 # pinned like C8s: by the confidential-sglang release record, not by our own
 # image publication. `record` names the record (images-<first 12 hex of its
@@ -49,4 +49,4 @@ images:
 # images-000000000000 is the PLACEHOLDER until confidential-sglang publishes
 # its first record. The release build refuses to build a release with it.
 confidentialSglang:
-  record: images-49c0c7d99e8b
+  record: images-5c7af36169a3

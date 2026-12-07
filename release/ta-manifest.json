@@ -1,7 +1,7 @@
 {
   "version": 3,
   "build": {
-    "timestamp": "2026-12-02T07:50:19Z",
+    "timestamp": "2026-12-06T06:30:07Z",
     "memory": "4G",
     "format": "raw",
     "platform": "multi"
@@ -30,17 +30,17 @@
     },
     "base_image": {
       "path": "image.raw",
-      "sha256": "d6cfec451c3c91bcda08e0e7dda6db95506d9ffe9c3a02346569f5014d574fdc"
+      "sha256": "52b9f31247f626652e7806cfca45e26fabda54fdafd2f16f4612bd05e06da610"
     }
   },
   "outputs": {
     "disk_image": {
       "path": "disk.raw",
-      "sha256": "d6cfec451c3c91bcda08e0e7dda6db95506d9ffe9c3a02346569f5014d574fdc"
+      "sha256": "52b9f31247f626652e7806cfca45e26fabda54fdafd2f16f4612bd05e06da610"
     },
     "uki": {
       "path": "uki.efi",
-      "sha256": "1a5a03f19b59bfd50f1d55862c78832f067ff2ae98772f799399534443c10fde"
+      "sha256": "a89d71476110d1e87c51d9fcf8f4c0743f30e4e880e246041f8b125aa6e4a345"
     }
   },
   "snp_variants": [
@@ -48,10 +48,10 @@
       "smp": 2,
       "igvm": {
         "path": "guest-smp2.igvm",
-        "sha256": "2bd5522e1d9bed3f9a33d6fcb322dbac3833ac7823d12dad4bb6d444c86b134a"
+        "sha256": "cd1f107c6a684b6f09d0d91f3151099953f6e43b3a918dfd3f2218070a373d44"
       },
       "measurement": {
-        "snp_launch_digest": "477d1b3933df4c04f0625c165ebeddf1968d2cd24c06712931c46c57cf0e2b4dc1491dd3d1e7bf9593a2b606baa02fcd",
+        "snp_launch_digest": "2d4b017cd758975b36a684a1ec1c1a37082466f6980970d2bc0ecfb9bd4164a5ab3753fdf0e355c0425b7629326af6e5",
         "algorithm": "sha384",
         "page_count": 12066,
         "vmsa_count": 2
@@ -61,10 +61,10 @@
       "smp": 4,
       "igvm": {
         "path": "guest-smp4.igvm",
-        "sha256": "41c11244567d8f31b2c955f1916aebb567a20ca8103bc7e1286de0c61411da80"
+        "sha256": "5dc4b008704fda15e17257e2bafce1dab518e16adfffb2c79dcd7fc1db9a1db4"
       },
       "measurement": {
-        "snp_launch_digest": "6c700a5f86bd26f4d2d25b1b5e2558ae73db9c48548d7dbbedd8a7c798e0ba22416c2c6a744c2c6a467f331ceaaacf9b",
+        "snp_launch_digest": "2f12ff276cecc112b4c852009ce083051a71bcff1685a047908a53c89ed30908619755bb26f2d8028322200b7e6866c6",
         "algorithm": "sha384",
         "page_count": 12068,
         "vmsa_count": 4
@@ -74,10 +74,10 @@
       "smp": 8,
       "igvm": {
         "path": "guest-smp8.igvm",
-        "sha256": "8254f7575466ab2ef72fc3c770b12a5852928f97e9547365481fec73581dfea9"
+        "sha256": "f6a12b2655be8f083ecfefd14e3da2901316276ba9677b16d983ad77c3ed0d0e"
       },
       "measurement": {
-        "snp_launch_digest": "d69f7b86bbbb687f837a1242c7b0365c6aaa684c86c991dd573b42c1849dd3f539967b27645b16083c251960355f7be7",
+        "snp_launch_digest": "7f2526ce7ed21b648c49d7c6756b22c3d365ad9d3be0003263ee2f6f67e5534d679e6d201e5ef4d2178d2693e3e02c27",
         "algorithm": "sha384",
         "page_count": 12072,
         "vmsa_count": 8
@@ -87,10 +87,10 @@
       "smp": 16,
       "igvm": {
         "path": "guest-smp16.igvm",
-        "sha256": "e8867a836f0b9caab58072e6fba618b252a2d2dcd67b19b3a40ae863cd2457c2"
+        "sha256": "ef6e9124313be8779e7a8e3f9250ce82b6000a32699167a158d122a6983a0b01"
       },
       "measurement": {
-        "snp_launch_digest": "9aee02cedb22c53f4c971c3a40188fb2d4b2c6ba0cb58d66df3c2c99cd5887ad55151e4915ec52da2c5bc3a4d7666b82",
+        "snp_launch_digest": "50687549765b718ab90fad0332c74e7fba19cbfdacb29d2998c4472af3e94b9564ffc5f7a5b5e34913f674ca5eb462be",
         "algorithm": "sha384",
         "page_count": 12080,
         "vmsa_count": 16
@@ -99,8 +99,8 @@
   ],
   "tdx": {
     "mrtd": "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
-    "rtmr1": "1b8a7a3b50d91ed301a74d8e0ce5460c786ad25004e820cd7f792c210923915081c30d15f643c8fa1dedc56afac80c7a",
-    "rtmr2": "6abb4979f1afcf492a854ee6b87ff9b2215ae0ac4c7ca4915302b28da101e5a7a1381652efbc8565acc3c26bb32d26db",
+    "rtmr1": "e8c6c73c4fac1979d7f718f684b14a701110555ed39a3fb8db39d84f3a435c96f3f4cb6bda55533f48703ffa28b0506b",
+    "rtmr2": "d39c23d0e8ad1b60c371feabba9f79f7aaad3e756d493231635e8e1696e47061878e522787842bc255e39448bf3c4b90",
     "firmware": {
       "path": "OVMF.tdx.fd",
       "sha256": "a7edaeff6fc4bef8924461cb0fb68a194c3595d08ccad2720cca926dea12f7cf"

@@ -207,6 +207,19 @@ pub async fn enforce_public_limits(
     request: Request,
     next: Next,
 ) -> Response<Body> {
+    match admit(&state, &request) {
+        // The permits are held until the response is returned.
+        Ok(_permits) => next.run(request).await,
+        Err(refusal) => refuse_unread(request, *refusal).await,
+    }
+}
+
+/// The permits of an admitted request, or the refusal of one the limits turn
+/// away before its body is read.
+fn admit(
+    state: &ProtectionState,
+    request: &Request,
+) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Box<Response<Body>>> {
     let config = &state.config;
     let header_bytes = request
         .headers()
@@ -219,38 +232,38 @@ pub async fn enforce_public_limits(
     if request.headers().len() > config.maximum_headers
         || header_bytes > config.maximum_header_bytes
     {
-        return unread(error(
+        return Err(Box::new(error(
             StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
             "request_headers_too_large",
             None,
-        ));
+        )));
     }
     if request.uri().to_string().len() > config.maximum_uri_bytes {
-        return unread(error(
+        return Err(Box::new(error(
             StatusCode::URI_TOO_LONG,
             "request_uri_too_long",
             None,
-        ));
+        )));
     }
     let Ok(client) = client_address(request.headers(), request.extensions().get(), config) else {
-        return unread(error(
+        return Err(Box::new(error(
             StatusCode::BAD_REQUEST,
             "invalid_forwarding_headers",
             None,
-        ));
+        )));
     };
     // A full gateway is an overload, not an outage: 429 with Retry-After
     // tells a client to retry later or elsewhere.
-    let Ok(_global_permit) = state.public_requests.clone().try_acquire_owned() else {
-        return unread(overload("request_capacity"));
+    let Ok(global_permit) = state.public_requests.clone().try_acquire_owned() else {
+        return Err(Box::new(overload("request_capacity")));
     };
     let address_slots = {
         let Ok(mut slots) = state.address_slots.lock() else {
-            return unread(error(
+            return Err(Box::new(error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "request_capacity",
                 Some("1"),
-            ));
+            )));
         };
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
             // Each permit holds a reference, so an entry with no other
@@ -258,43 +271,85 @@ pub async fn enforce_public_limits(
             slots.retain(|_, slot| Arc::strong_count(slot) > 1);
         }
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
-            return unread(error(
+            return Err(Box::new(error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "address_capacity",
                 Some("1"),
-            ));
+            )));
         }
         slots
             .entry(client)
             .or_insert_with(|| Arc::new(Semaphore::new(config.per_address_concurrency)))
             .clone()
     };
-    let Ok(_address_permit) = address_slots.try_acquire_owned() else {
-        return unread(error(
+    let Ok(address_permit) = address_slots.try_acquire_owned() else {
+        return Err(Box::new(error(
             StatusCode::TOO_MANY_REQUESTS,
             "address_capacity",
             Some("1"),
-        ));
+        )));
     };
     if !state.accept_address(client) {
-        return unread(error(
+        return Err(Box::new(error(
             StatusCode::TOO_MANY_REQUESTS,
             "address_rate_limited",
             Some("1"),
-        ));
+        )));
     }
-    next.run(request).await
+    Ok((global_permit, address_permit))
 }
 
-/// A refusal before the handler reads the request body. hyper then closes the
-/// connection after the response when the body has not fully arrived, so the
-/// response says so: a client that pools connections must not send its next
-/// request on this one.
-fn unread(mut response: Response<Body>) -> Response<Body> {
-    response
-        .headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("close"));
-    response
+/// The largest request body a refusal reads before it answers.
+const REFUSAL_DRAIN_BYTES: usize = 64 * 1024;
+
+/// How long a refusal waits for that body.
+const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Answers a request refused before its body was read. hyper closes the
+/// connection after the response when the body has not fully arrived, and
+/// closing it with request bytes unread resets it, which can cut off the
+/// client's write and the refusal itself. So a small body is read first and
+/// the connection stays open; a larger, chunked or late one is not read, and
+/// the response says the connection closes, so a client that pools
+/// connections does not send its next request on it.
+async fn refuse_unread(request: Request, mut refusal: Response<Body>) -> Response<Body> {
+    if !drain_small_body(request).await {
+        refusal
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    refusal
+}
+
+/// Reads and drops a body of at most `REFUSAL_DRAIN_BYTES` that arrives within
+/// `REFUSAL_DRAIN_TIMEOUT`, and reports whether it did.
+async fn drain_small_body(request: Request) -> bool {
+    let headers = request.headers();
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return false;
+    }
+    let length = match headers.get(header::CONTENT_LENGTH) {
+        None => 0,
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .and_then(|text| text.parse::<usize>().ok())
+        {
+            Some(length) => length,
+            None => return false,
+        },
+    };
+    if length > REFUSAL_DRAIN_BYTES {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(
+            REFUSAL_DRAIN_TIMEOUT,
+            axum::body::to_bytes(request.into_body(), REFUSAL_DRAIN_BYTES),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 fn client_address(
@@ -508,31 +563,164 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn early_refusals_close_the_connection() {
+    async fn early_refusals_close_the_connection_only_when_the_body_is_left_unread() {
         let config = ProtectionConfig {
             requests_per_address_per_second: 1,
             ..ProtectionConfig::default()
         };
         let state = Arc::new(ProtectionState::new(config));
-        let app = Router::new().route("/", get(|| async { "ok" })).layer(
-            axum::middleware::from_fn_with_state(state, enforce_public_limits),
-        );
+        let app = Router::new()
+            .route("/", axum::routing::post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                enforce_public_limits,
+            ));
         let peer: IpAddr = "192.0.2.1".parse().unwrap_or_else(|_| unreachable!());
+        let post = |body: Body, length: Option<usize>| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(body)
+                .unwrap_or_else(|_| unreachable!());
+            if let Some(length) = length {
+                request.headers_mut().insert(
+                    header::CONTENT_LENGTH,
+                    HeaderValue::from_str(&length.to_string()).unwrap_or_else(|_| unreachable!()),
+                );
+            }
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer, 1234)));
+            request
+        };
         let admitted = app
             .clone()
-            .oneshot(request("/", peer))
+            .oneshot(post(Body::from("{}"), Some(2)))
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(admitted.status(), StatusCode::OK);
         assert!(admitted.headers().get(header::CONNECTION).is_none());
+
+        let small = vec![b'x'; 8 * 1024];
         let refused = app
-            .oneshot(request("/", peer))
+            .clone()
+            .oneshot(post(Body::from(small.clone()), Some(small.len())))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            refused.headers().get(header::CONNECTION).is_none(),
+            "a refusal that read the whole small body keeps the connection"
+        );
+
+        let large = vec![b'x'; REFUSAL_DRAIN_BYTES + 1];
+        let refused = app
+            .oneshot(post(Body::from(large.clone()), Some(large.len())))
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             refused.headers().get(header::CONNECTION),
             Some(&HeaderValue::from_static("close"))
+        );
+    }
+
+    /// Sends one request on stream and reads its whole response head and
+    /// body; an empty answer means the server closed the connection.
+    async fn exchange(stream: &mut tokio::net::TcpStream, body: &[u8], split: bool) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let (first, rest) = body.split_at(if split { body.len() / 2 } else { body.len() });
+        stream
+            .write_all(first)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        if split {
+            // The rest arrives after the refusal decided, as a body behind
+            // its headers does.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if stream.write_all(rest).await.is_err() {
+            return String::new();
+        }
+        let mut answer = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                .await
+            {
+                Ok(Ok(read)) => read,
+                _ => 0,
+            };
+            if read == 0 {
+                break;
+            }
+            answer.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&answer);
+            if let Some(end) = text.find("\r\n\r\n") {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if answer.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_with_a_body_leaves_the_connection_reusable() {
+        let config = ProtectionConfig {
+            requests_per_address_per_second: 1,
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new()
+            .route("/", axum::routing::post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                enforce_public_limits,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let body = vec![b'x'; 8 * 1024];
+        let admitted = exchange(&mut stream, b"{}", false).await;
+        assert!(admitted.starts_with("HTTP/1.1 200"), "{admitted}");
+        let refused = exchange(&mut stream, &body, true).await;
+        assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+        assert!(
+            !refused.to_ascii_lowercase().contains("connection: close"),
+            "{refused}"
+        );
+        let again = exchange(&mut stream, &body, true).await;
+        assert!(
+            again.starts_with("HTTP/1.1 429"),
+            "the connection did not carry a request after a refusal: {again:?}"
         );
     }
 }

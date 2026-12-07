@@ -37,7 +37,7 @@ scheduling:
 
 images:
   gateway: ghcr.io/confidential-dot-ai/confidential-inference/gateway@sha256:13334810afe09f9ec722eed6fc19c4a64e87b406e926ce383a54dd2ede01fea1
-  sglangConfidential: ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential@sha256:2c9d540bd0b61648fb2e50d3a0ec244d0671f7314a8f9b43c51e91135739f81b
+  sglangConfidential: ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential@sha256:89ae64d326ca7f81232ea05e878375f8dca6ac4f24e134c51bf43efd1b727114
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849  # 0.163.2
   nodeExporter: quay.io/prometheus/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a
   kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:44cfc22900bf545fb9a073adea2132b80558b7e9b6a6f687a8f23b4d7fc438c9
@@ -114,6 +114,12 @@ gateway:
   slot: ""
   previousDeployment: ""
   # Kubernetes waits longer than the gateway's graceful shutdown deadline.
+  # The chart uses at least gateway.protection.upstreamTimeoutSeconds, and a
+  # termination grace of at least endpointDrainSeconds + that + 25 (room for
+  # the 20 s usage flush after the drain), so a restart does not cut the
+  # longest request. 10 s before the deadline, a stream still open ends with
+  # the API's error event; a non-streaming request stays bounded by its own
+  # nonStreamTimeoutSeconds.
   shutdownGraceSeconds: 900
   # CoreDNS keeps a removed gateway address for up to 30 seconds. Continue to
   # serve that address for five additional seconds after SIGTERM.
@@ -597,7 +603,7 @@ router:
   # grace plus 15. A roll
   # starts a ready router first (maxUnavailable 0); a node drain or
   # scale-down does not, and any drain still ends a request longer than
-  # both values together (the client gets the stream error event). The
+  # both values together (a stream then ends with its error event). The
   # preStop sleep needs Kubernetes 1.30 or later.
   endpointDrainSeconds: 35
   shutdownGraceSeconds: 900

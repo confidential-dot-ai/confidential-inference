@@ -338,6 +338,10 @@ async fn main() -> Result<()> {
             "the gateway started graceful shutdown"
         );
         signal_handle.graceful_shutdown(Some(shutdown_grace));
+        // Shortly before the deadline cuts the connections, end the streams
+        // still open with their API's error event.
+        tokio::time::sleep(shutdown_grace.saturating_sub(Duration::from_secs(10))).await;
+        confidential_gateway::end_streams();
     });
 
     let mut public_server = axum_server::bind(args.listen).handle(shutdown_handle);

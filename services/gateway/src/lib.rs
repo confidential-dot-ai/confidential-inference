@@ -602,10 +602,15 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 idle_timeout: config.protection.stream_idle_timeout,
                 keep_alive: config.protection.stream_keep_alive,
             };
-            let held = (permits, active_request, router_request, body_reservation);
+            let held = (permits, active_request, router_request);
             let mut response = Response::builder()
                 .status(StatusCode::OK)
-                .body(Body::from_stream(early_stream(send, relay, held)))
+                .body(Body::from_stream(early_stream(
+                    send,
+                    body_reservation,
+                    relay,
+                    held,
+                )))
                 .unwrap_or_else(|_| Response::new(Body::empty()));
             response.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -772,6 +777,16 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     response
 }
 
+/// Set shortly before the gateway's graceful shutdown deadline: every open
+/// stream then ends with its API's error event instead of a cut connection.
+static STREAMS_ENDING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
+
+/// End every open stream with its API's error event (`STREAMS_ENDING`).
+pub fn end_streams() {
+    STREAMS_ENDING.send_replace(true);
+}
+
 /// What a streamed response needs from its request.
 struct Relay {
     usage_request: Option<usage::RequestUsage>,
@@ -827,15 +842,28 @@ fn relay_stream<H: Send + 'static>(
         // silence. The comment goes only after an empty line, the end of an
         // event, and does not move the deadline.
         let (mut event_ended, mut line_open) = (true, false);
+        let mut ending = STREAMS_ENDING.subscribe();
         loop {
-            let next = if is_event_stream && event_ended {
-                let tick = deadline.min(tokio::time::Instant::now() + keep_alive);
-                match tokio::time::timeout_at(tick, upstream_stream.next()).await {
-                    Err(_) if tick < deadline => { yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n")); continue; }
-                    next => next,
-                }
+            let tick = if is_event_stream && event_ended {
+                deadline.min(tokio::time::Instant::now() + keep_alive)
             } else {
-                tokio::time::timeout_at(deadline, upstream_stream.next()).await
+                deadline
+            };
+            let waited = tokio::select! {
+                biased;
+                _ = ending.wait_for(|ending| *ending), if is_event_stream => None,
+                next = tokio::time::timeout_at(tick, upstream_stream.next()) => Some(next),
+            };
+            // The gateway is about to end its graceful shutdown: end the
+            // stream with the API's error event, not a cut connection.
+            let Some(next) = waited else {
+                if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
+                yield stream_failure(model_response.failure(std::io::Error::other("gateway stopping")), event_ended, line_open);
+                break;
+            };
+            let next = match next {
+                Err(_) if tick < deadline => { yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n")); continue; }
+                next => next,
             };
             match next {
                 Ok(Some(Ok(chunk))) => {
@@ -891,25 +919,38 @@ fn relay_stream<H: Send + 'static>(
 /// The body of a stream that answered 200 before the router's response
 /// headers: keep-alives until they come, then the relay. A router failure or
 /// refusal after that is the API's error event, and the request is not billed.
-fn early_stream<F, H>(
+fn early_stream<F, B, H>(
     send: std::pin::Pin<Box<F>>,
+    body_reservation: B,
     relay: Relay,
     held: H,
 ) -> impl futures_util::Stream<Item = std::io::Result<axum::body::Bytes>> + Send
 where
     F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
+    B: Send + 'static,
     H: Send + 'static,
 {
     async_stream::stream! {
         let mut send = send;
         let mut relay = relay;
+        let mut ending = STREAMS_ENDING.subscribe();
         yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n"));
         let result = loop {
-            match tokio::time::timeout(relay.keep_alive, &mut send).await {
-                Ok(result) => break result,
-                Err(_) => yield Ok(axum::body::Bytes::from_static(b": keep-alive\n\n")),
+            let waited = tokio::select! {
+                biased;
+                _ = ending.wait_for(|ending| *ending) => None,
+                result = tokio::time::timeout(relay.keep_alive, &mut send) => Some(result),
+            };
+            match waited {
+                // The gateway is about to end its graceful shutdown.
+                None => break Err(None),
+                Some(Ok(result)) => break result.map_err(Some),
+                Some(Err(_)) => yield Ok(axum::body::Bytes::from_static(b": keep-alive\n\n")),
             }
         };
+        // The router has the whole body once it answers.
+        drop(send);
+        drop(body_reservation);
         let failure = match result {
             Ok(upstream)
                 if upstream.status().is_success()
@@ -936,10 +977,11 @@ where
                 let client_error = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
                 std::io::Error::other(model_response::UpstreamErrorEvent { client_error })
             }
-            Err(error) if error.is_timeout() && !error.is_connect() => {
+            Err(None) => std::io::Error::other("gateway stopping"),
+            Err(Some(error)) if error.is_timeout() && !error.is_connect() => {
                 std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out")
             }
-            Err(_) => {
+            Err(Some(_)) => {
                 relay.metrics.set_upstream_reachable(false);
                 std::io::Error::other("upstream unreachable")
             }

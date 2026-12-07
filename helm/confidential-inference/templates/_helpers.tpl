@@ -417,3 +417,9 @@ workerExtraArgs. 0 when the worker uses its own default. */}}
 {{- define "confidential-inference.routerShutdownGraceSeconds" -}}
 {{- max (int .Values.router.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
 {{- end }}
+
+{{- /* The gateway's wait for running requests after its endpoint drain: at
+       least the longest request it lets run. */}}
+{{- define "confidential-inference.gatewayShutdownGraceSeconds" -}}
+{{- max (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
