@@ -980,7 +980,7 @@ where
                 let client_error = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
                 (
                     std::io::Error::other(model_response::UpstreamErrorEvent { client_error }),
-                    "upstream_error",
+                    "upstream_refused",
                 )
             }
             Err(None) => (std::io::Error::other("gateway stopping"), "gateway_stopping"),

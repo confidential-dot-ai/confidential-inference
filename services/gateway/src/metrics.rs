@@ -147,7 +147,7 @@ impl GatewayMetrics {
             stream_errors: counter(
                 r,
                 "gateway_stream_errors",
-                "Streams that failed after their 200 response, by API and reason",
+                "200 responses that failed after the gateway sent its 200 (a pre-relay refusal, or a mid-stream or body-rewrite error), by API and reason",
                 &["api", "reason"],
             ),
             upstream_reachable: gauge(
