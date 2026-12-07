@@ -49,6 +49,16 @@ while read -r patch; do
   git -C "${SRC}" apply --check "${patch}"
   git -C "${SRC}" apply "${patch}"
 done < "${WORK}/patches.txt"
+
+# Only sgl-model-gateway depends on kube; experimental/sgl-router is not built.
+echo "==> the router loads no kubeconfig"
+kubeconfig_loaders='try_default|\binfer\(|from_kubeconfig|from_custom_kubeconfig|incluster|apply_debug_overrides|KubeConfigOptions|ConfigLoader|\bKubeconfig\b'
+loader_calls="$(grep -rnE "${kubeconfig_loaders}" --exclude-dir=target "${SRC}/sgl-model-gateway")" || [ $? -eq 1 ]
+if [ -n "${loader_calls}" ]; then
+  echo "${loader_calls}" >&2
+  echo "the router must build its Kubernetes client from CI_ROUTER_KUBE_* (images/sglang-router/README.md)" >&2
+  exit 1
+fi
 cp "${RECIPE}/Cargo.lock" "${SRC}/sgl-model-gateway/Cargo.lock"
 
 echo "==> cargo test in ${image}"
