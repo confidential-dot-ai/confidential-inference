@@ -34,6 +34,10 @@
     {
       "path": "patches/client-errors.patch",
       "sha256": "5e280bc5ac5e294208dc4bc7103182885bc34736941f4ad2bd66daa49559526b"
+    },
+    {
+      "path": "patches/explicit-kube-config.patch",
+      "sha256": "35f661957224a955276770c5becafcb4be905f2e53ddb2350125b235c43b909d"
     }
   ],
   "deploymentImage": {

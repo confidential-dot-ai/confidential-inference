@@ -21,8 +21,8 @@ DOCKERIGNORE = (RECIPE / "Dockerfile.dockerignore").read_text(encoding="utf-8")
 
 BUILD_IMAGE = "docker.io/library/rust"
 BUILD_DIGEST = "sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55"
-RUNTIME_IMAGE = "gcr.io/distroless/cc-debian12"
-RUNTIME_DIGEST = "sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f"
+RUNTIME_IMAGE = "gcr.io/distroless/cc-debian13"
+RUNTIME_DIGEST = "sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0"
 
 
 def instructions() -> list[str]:
