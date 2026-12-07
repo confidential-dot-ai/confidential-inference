@@ -75,6 +75,16 @@ impl Api {
         }
     }
 
+    /// A fixed, bounded metric label. Never caller data.
+    pub(crate) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Completions => "completions",
+            Self::ChatCompletions => "chat_completions",
+            Self::Responses => "responses",
+            Self::Messages => "messages",
+        }
+    }
+
     pub(crate) fn output(self, streaming: bool, exclude_reasoning: bool) -> ClientOutput {
         match self {
             Self::Messages => {

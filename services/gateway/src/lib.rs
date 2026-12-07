@@ -844,6 +844,7 @@ fn relay_stream<H: Send + 'static>(
             // stream with the API's error event, not a cut connection.
             let Some(next) = waited else {
                 if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
+                metrics.record_stream_error(api.metric_label(), "gateway_stopping");
                 yield stream_failure(model_response.failure(std::io::Error::other("gateway stopping")), event_ended, line_open);
                 break;
             };
@@ -863,7 +864,7 @@ fn relay_stream<H: Send + 'static>(
                                 }
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } let reason = if model_response::upstream_error_event(&error).is_some() { "upstream_error" } else { "interrupted" }; metrics.record_stream_error(api.metric_label(), reason); yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
                         }
                     } else {
                         yield Ok::<_, std::io::Error>(chunk);
@@ -871,6 +872,7 @@ fn relay_stream<H: Send + 'static>(
                 },
                 Ok(Some(Err(_))) => {
                     if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
+                    metrics.record_stream_error(api.metric_label(), "upstream_failed");
                     yield stream_failure(model_response.failure(std::io::Error::other("upstream response failed")), event_ended, line_open);
                     break;
                 }
@@ -884,7 +886,7 @@ fn relay_stream<H: Send + 'static>(
                                 }
                                 if !output.is_empty() { yield Ok(axum::body::Bytes::from(output)); }
                             },
-                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } yield stream_failure(model_response.failure(error), event_ended, line_open); },
+                            Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } let reason = if model_response::upstream_error_event(&error).is_some() { "upstream_error" } else { "interrupted" }; metrics.record_stream_error(api.metric_label(), reason); yield stream_failure(model_response.failure(error), event_ended, line_open); },
                         }
                     } else if let Some(usage) = &mut usage_request {
                         usage.finish(if status.is_success() { usage::Outcome::Completed } else { usage::Outcome::Failed });
@@ -893,6 +895,7 @@ fn relay_stream<H: Send + 'static>(
                 },
                 Err(_) => {
                     if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
+                    metrics.record_stream_error(api.metric_label(), "timeout");
                     yield stream_failure(model_response.failure(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream stream timed out")), event_ended, line_open);
                     break;
                 }
@@ -937,7 +940,7 @@ where
         // The router has the whole body once it answers.
         drop(send);
         drop(body_reservation);
-        let failure = match result {
+        let (failure, reason) = match result {
             Ok(upstream)
                 if upstream.status().is_success()
                     && upstream
@@ -961,15 +964,21 @@ where
                 }
                 // A 4xx refusal is the request's fault; a 429 or 5xx is not.
                 let client_error = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
-                std::io::Error::other(model_response::UpstreamErrorEvent { client_error })
+                (
+                    std::io::Error::other(model_response::UpstreamErrorEvent { client_error }),
+                    "upstream_error",
+                )
             }
-            Err(None) => std::io::Error::other("gateway stopping"),
+            Err(None) => (std::io::Error::other("gateway stopping"), "gateway_stopping"),
             Err(Some(error)) if error.is_timeout() && !error.is_connect() => {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out")
+                (
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out"),
+                    "timeout",
+                )
             }
             Err(Some(_)) => {
                 relay.metrics.set_upstream_reachable(false);
-                std::io::Error::other("upstream unreachable")
+                (std::io::Error::other("upstream unreachable"), "upstream_unreachable")
             }
         };
         if let Some(usage) = &mut relay.usage_request {
@@ -977,6 +986,7 @@ where
         }
         let mut model_response = model_response::ModelResponse::new(relay.model.clone(), true)
             .with_output(relay.api.output(true, relay.exclude_reasoning));
+        relay.metrics.record_stream_error(relay.api.metric_label(), reason);
         yield stream_failure(model_response.failure(failure), true, false);
         drop(held);
     }

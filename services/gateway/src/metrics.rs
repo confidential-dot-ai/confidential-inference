@@ -39,6 +39,7 @@ pub struct GatewayMetrics {
     registry: Registry,
     requests: IntCounterVec,
     rejections: IntCounterVec,
+    stream_errors: IntCounterVec,
     upstream_reachable: IntGauge,
     active_requests: IntGauge,
     router_requests: IntGaugeVec,
@@ -142,6 +143,12 @@ impl GatewayMetrics {
                 "gateway_rejections",
                 "Requests rejected before forwarding",
                 &["reason", "key_id"],
+            ),
+            stream_errors: counter(
+                r,
+                "gateway_stream_errors",
+                "Streams that failed after their 200 response, by API and reason",
+                &["api", "reason"],
             ),
             upstream_reachable: gauge(
                 r,
@@ -320,6 +327,12 @@ impl GatewayMetrics {
     /// Record a rejection for an already known opaque key record ID.
     pub fn record_key_rejection(&self, reason: &'static str, key_id: &str) {
         self.rejections.with_label_values(&[reason, key_id]).inc();
+    }
+
+    /// Count one stream that failed after its 200 response was sent, by
+    /// API and a fixed reason code. Never caller data.
+    pub fn record_stream_error(&self, api: &'static str, reason: &'static str) {
+        self.stream_errors.with_label_values(&[api, reason]).inc();
     }
 
     /// Reflect the outcome of the most recent connection to the model node.
@@ -599,6 +612,7 @@ mod tests {
         metrics.add_cache_read_input_tokens("deepseek", "key_opaque_01", 3);
         metrics.record_finish_reason("deepseek", "stop");
         metrics.record_finish_reason("deepseek", "unbounded-value");
+        metrics.record_stream_error("chat_completions", "upstream_error");
         metrics.enter_queue();
         metrics.leave_queue(0.02);
         let active = metrics.active_request();
@@ -616,6 +630,7 @@ mod tests {
             "gen_ai_response_finish_reasons",
             "gateway_requests",
             "gateway_rejections",
+            "gateway_stream_errors",
             "gateway_upstream_reachable",
             "gateway_inference_active",
             "gateway_inference_queue_depth",
@@ -632,6 +647,9 @@ mod tests {
         assert!(rendered.contains("key_id=\"key_opaque_02\",reason=\"revoked_api_key\""));
         assert!(rendered.contains(
             "gateway_requests{key_id=\"key_opaque_01\",model=\"deepseek\",status=\"200\",env=\"staging\"} 1\n"
+        ));
+        assert!(rendered.contains(
+            "gateway_stream_errors{api=\"chat_completions\",reason=\"upstream_error\",env=\"staging\"} 1\n"
         ));
         assert!(rendered.contains(
             "gateway_request_duration_bucket{model=\"deepseek\",status=\"200\",env=\"staging\",le=\"1\"} 1\n"
