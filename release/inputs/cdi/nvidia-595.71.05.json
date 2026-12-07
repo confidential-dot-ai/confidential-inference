@@ -14,7 +14,8 @@
     "ghcr.io/confidential-dot-ai/guests/worker@sha256:988fe6ef97180e9158e58006f0f3a449bac22553d09b17fabdb17cdc2376048c",
     "ghcr.io/confidential-dot-ai/guests/worker@sha256:0856cd83251484737788ad51c1d1660360db862ed47df8b389cc402fa15f9d64",
     "ghcr.io/confidential-dot-ai/guests/worker@sha256:97d0e7427239764c072bcb2ce874355fe83ecae69dc2eace2c22d5298c91c281",
-    "ghcr.io/confidential-dot-ai/guests/worker@sha256:7df21f5d6e06cc6276fa116170a087d0a2e7d58e5bc6655b08b4beb11442712b"
+    "ghcr.io/confidential-dot-ai/guests/worker@sha256:7df21f5d6e06cc6276fa116170a087d0a2e7d58e5bc6655b08b4beb11442712b",
+    "ghcr.io/confidential-dot-ai/guests/worker@sha256:24f8f9bbdc764985d5bfe2d723e79c4b49baddb8af35bc678f6c350465393e92"
   ],
   "driverInputs": {
     "confosFetchGpuSha256": "sha256:004956a003792b42017ea2933ddf558dcef43ab28534553b5e0cfa2a84397f87"
