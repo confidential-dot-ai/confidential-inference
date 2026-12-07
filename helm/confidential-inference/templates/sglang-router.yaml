@@ -253,6 +253,15 @@ spec:
             # Environment, so the exact allowlist pins the routes.
             - name: CI_ROUTER_MODEL_ROUTES
               value: {{ include "confidential-inference.routerRoutes" . | quote }}
+            # The images/sglang-router router builds its API client from these alone.
+            - name: CI_ROUTER_KUBE_API_SERVER
+              value: {{ printf "https://kubernetes-api:%d" (int $api.port) | quote }}
+            - name: CI_ROUTER_KUBE_TLS_SERVER_NAME
+              value: {{ $api.serverName | quote }}
+            - name: CI_ROUTER_KUBE_CA_FILE
+              value: {{ printf "%s/ca.crt" (include "confidential-inference.routerKubernetesDirectory" .) | quote }}
+            - name: CI_ROUTER_KUBE_TOKEN_FILE
+              value: {{ printf "%s/token" (include "confidential-inference.routerKubernetesDirectory" .) | quote }}
           volumeMounts:
             - name: kubernetes
               mountPath: {{ include "confidential-inference.routerKubernetesDirectory" . }}

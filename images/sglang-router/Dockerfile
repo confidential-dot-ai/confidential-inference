@@ -33,7 +33,9 @@ RUN python3 -c 'import json,hashlib,pathlib; d=json.load(open("/inputs/source.lo
     && git apply --check /inputs/patches/private-errors.patch \
     && git apply /inputs/patches/private-errors.patch \
     && git apply --check /inputs/patches/client-errors.patch \
-    && git apply /inputs/patches/client-errors.patch
+    && git apply /inputs/patches/client-errors.patch \
+    && git apply --check /inputs/patches/explicit-kube-config.patch \
+    && git apply /inputs/patches/explicit-kube-config.patch
 COPY Cargo.lock /src/sgl-model-gateway/Cargo.lock
 RUN python3 -c 'import json,hashlib,pathlib; d=json.load(open("/inputs/source.lock")); assert hashlib.sha256(pathlib.Path("/src/sgl-model-gateway/Cargo.lock").read_bytes()).hexdigest()==d["cargoLockSha256"]'
 COPY canonicalize_wheel.py /inputs/canonicalize_wheel.py
@@ -64,6 +66,7 @@ LABEL ai.confidential.sglang-router.http-no-tokenizer-patch.sha256="85e982bf2bf2
 LABEL ai.confidential.sglang-router.pd-pairs-patch.sha256="3d6c2f8e9a337e5dec42157b93437a7d9ab5fb6ab2b723ce603a0023c8273eab"
 LABEL ai.confidential.sglang-router.private-errors-patch.sha256="645f17a966d2476663052cf7be423eba06d55571abfbf47726217ca7494f6aa8"
 LABEL ai.confidential.sglang-router.client-errors-patch.sha256="5e280bc5ac5e294208dc4bc7103182885bc34736941f4ad2bd66daa49559526b"
+LABEL ai.confidential.sglang-router.explicit-kube-config-patch.sha256="35f661957224a955276770c5becafcb4be905f2e53ddb2350125b235c43b909d"
 LABEL ai.confidential.sglang-router.cargo-lock.sha256="4a20619832eeabce83651c4cd7eb9cf4d9038ffafca81bf3ee64b9032a4ce880"
 COPY requirements.lock /router-requirements.lock
 RUN python3 -m pip install --no-cache-dir --require-hashes -r /router-requirements.lock
