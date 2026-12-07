@@ -84,6 +84,13 @@ OTHER_BODIES = [
     ("sglang-router", {"stringValue": '{"event":"worker_request_failed","role":"router","url":"%s"}' % SECRET}),
     ("inference-worker", {"stringValue": '{"event":"worker_ready","prompt":"%s"}' % SECRET}),
     ("c8s", {"stringValue": '{"msg":"auth Bearer %s done"}' % SECRET}),
+    # The router backend-failure record (confidential-kubernetes#2115): backend
+    # and the fixed error_class are kept; an address in backend is replaced; an
+    # error_class outside the enum is dropped.
+    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
+             '"backend":"10.48.1.9:443","error_class":"connection_refused"}'}),
+    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
+             '"backend":"agent.c8s.svc:8443","error_class":"not a class %s"}' % SECRET}),
 ]
 METRICS = (
     "# TYPE gateway_requests counter\n"
@@ -278,7 +285,11 @@ class CollectorTests(unittest.TestCase):
         # service.name sglang is no reviewed source.
         self.assertEqual(bodies["sglang"], [dropped])
         self.assertEqual(parsed(bodies["c8s"]), [kept('{"msg":"peer [ip] and [ip] and [ip] failed"}'), dropped,
-                                                 kept('{"msg":"auth Bearer [REDACTED] done"}')])
+                                                 kept('{"msg":"auth Bearer [REDACTED] done"}'),
+                                                 kept('{"msg":"backend request failed","level":"warn",'
+                                                      '"backend":"[ip]:443","error_class":"connection_refused"}'),
+                                                 kept('{"msg":"backend request failed","level":"warn",'
+                                                      '"backend":"agent.c8s.svc:8443"}')])
         self.assertEqual(parsed(bodies["sglang-router"]),
                          [kept(ROUTER_RECORD), kept('{"event":"worker_request_failed","role":"router"}')])
         self.assertEqual(parsed(bodies["inference-worker"]), [kept('{"event":"worker_ready"}')])

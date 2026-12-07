@@ -139,6 +139,18 @@ FILES = {
     (f"{NAMESPACE}_inference-worker-0_{UID}3", "c8s-cert"): [
         f'time=2026-11-16T10:00:00Z level=INFO msg="certificate issued to {CLIENT}" workload={MARK}',
     ],
+    (f"c8s-router_c8s-router-5f6-ta_{UID}7", "ta-attest"): [
+        # The router backend-failure warn (confidential-kubernetes#2115): backend
+        # and a fixed error_class leave. The Host header, the request path and
+        # the raw error (a *url.Error embedding the client path and query, here
+        # carrying the marker) do NOT leave.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host={MARK}.model.example.com path=/v1/chat/completions?q={MARK} '
+         f'backend=agent.c8s.svc:8443 '
+         f'error="Get \"https://agent.c8s.svc:8443/v1/chat/completions?q={MARK}\": '
+         f'dial tcp {CLIENT}:8443: connect: connection refused"'),
+        'time=2026-11-16T10:00:00Z level=INFO msg="certificate obtained"',
+    ],
     (f"c8s-router_router-5f6-q1w2e_{UID}4", "router"): [
         j(time="t", level="WARN", msg=f"upstream {CLIENT} slow; Authorization: Bearer {TOKEN}", path=f"/{MARK}"),
         f'{CLIENT} - - [16/Nov/2026:10:00:00 +0000] "POST /v1/chat/completions?q={MARK} HTTP/1.1" 200 5 "-" "{AGENT}"',
@@ -208,7 +220,10 @@ EXPECTED = {
          "duration_ms": 120000},
     ],
     "c8s": [{"msg": "certificate issued to [ip]", "level": "info"},
-            {"msg": "upstream [ip] slow; Authorization=[REDACTED]", "level": "warn"}],
+            {"msg": "upstream [ip] slow; Authorization=[REDACTED]", "level": "warn"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
+            {"msg": "certificate obtained", "level": "info"}],
     "telemetry-collector": [{"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"}],
 }
 IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "framework_release": "v0.0.0",

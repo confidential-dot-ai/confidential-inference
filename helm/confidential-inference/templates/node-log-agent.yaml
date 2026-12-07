@@ -68,7 +68,11 @@ receivers:
       # slog text (the C8s credential clients): level and message only.
       - type: regex_parser
         if: 'attributes["record"] == nil and body matches "level=[A-Z]+ msg="'
-        regex: 'level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|\S+)'
+        # The router's backend-failure warn adds host, path, backend and
+        # error (confidential-kubernetes#2115). Capture host, backend and
+        # error; skip path (a client controls it). The trailing groups are
+        # optional, so every other c8s slog line still parses as level+msg.
+        regex: 'level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|\S+)(?: host=\S+)?(?: path=\S+)?(?: backend=(?P<backend>\S+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|\S+))?'
         parse_to: attributes.record
         on_error: send_quiet
   # The agent's own otelcol_* metrics, from its loopback listener.
@@ -127,6 +131,11 @@ processors:
       - {{ printf "replace_pattern(%s, \"(?i)\\\\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,7}\\\\b\", \"[ip]\")" $msg | toJson }}
       - {{ printf "set(%s, Substring(%s, 0, 256)) where %s != nil and Len(%s) > 256" $msg $msg $msg $msg | toJson }}
       - {{ printf "set(%s, {\"msg\": %s}) where %s and %s != nil" $out $msg $isText $msg | toJson }}
+      # The c8s router's backend-failure diagnostic fields: backend and a fixed
+      # error_class derived from the raw error text (the raw error never leaves).
+      {{- $c8sWhen := printf "%s == \"c8s\" and %s != nil" $src $out }}
+      {{- include "confidential-inference.logPolicy.c8sTextFields.classify" (dict "out" $out "record" $r "when" $c8sWhen "policy" $p) | nindent 6 }}
+      {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $out "when" $c8sWhen "fields" $p.c8sTextFields) | nindent 6 }}
       - {{ printf "set(%s[\"level\"], ToLowerCase(%s[\"level\"])) where (%s or %s == \"gateway\") and %s != nil and IsString(%s[\"level\"]) and IsMatch(%s[\"level\"], \"^(?i)(trace|debug|info|warn|warning|error|dpanic|panic|fatal)$\")" $out $r $isText $src $out $r $r | toJson }}
       # Identity. The node name comes from spec.nodeName (NODE_NAME).
       - 'set(log.cache["node"], "${env:NODE_NAME}")'

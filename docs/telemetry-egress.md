@@ -220,6 +220,24 @@ C8s, collector and agent bodies: `level` and `msg`. These components do not
 read request content. The agent replaces tokens, header values and addresses
 in `msg` and cuts it to 256 characters.
 
+The c8s source also carries the router's backend-failure diagnostic fields
+(confidential-kubernetes#2115), so the cause of a 502 `backend unavailable` is
+readable, with no client-controlled byte by construction:
+
+- `backend`: the matched route's upstream address (`route.Backend.Address`,
+  from the route manifest or agent discovery). A client cannot set it; the
+  checked `host[:port]` shape rejects a path, query, space or quote, and an
+  address is replaced at egress.
+- `error_class`: a fixed code (`connection_refused`, `connection_reset`,
+  `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, else
+  `unknown`). The router's error is a net/http `*url.Error` that embeds the
+  outbound URL, i.e. the client's path AND query, so the raw error is
+  client-controlled and never leaves. The node agent matches the error text to
+  a code and ships only the code; the matched text never reaches the body.
+
+Left out on purpose: the request path, the Host header (a client controls
+both) and the raw error string.
+
 ### 3.2a Node log agent metrics (OTLP to the collector, then 3.1)
 
 The agents send `node_log_agent.records{source, kept, node}` and their own
@@ -249,7 +267,9 @@ names and these labels.
 
 ## 4. What does not leave
 
-- Request bodies, response bodies, and upstream error texts.
+- Request bodies, response bodies, and error texts (the router's transport
+  error is a `*url.Error` carrying the client path and query; only its fixed
+  `error_class` leaves, never the text).
 - Prompts, completions, tool calls, and model output.
 - HTTP headers, API keys, and the caller `x-request-id`.
 - Client IP addresses and forwarding headers.
