@@ -79,6 +79,32 @@ jobs:
         if: steps.changes.outputs.gateway == 'true' || steps.changes.outputs.maintenance == 'true'
         run: cargo fmt --all -- --check
 
+      # The ring provider has no post-quantum key exchange, and with both
+      # providers enabled rustls cannot pick a process default. The feature
+      # names are those of rustls 0.23 (docs/threat-model.md).
+      - name: rustls uses aws-lc-rs only
+        if: steps.changes.outputs.gateway == 'true' || steps.changes.outputs.maintenance == 'true'
+        run: |
+          features() {
+            cargo tree --locked --target all --package "$1" --edges features,normal \
+              --invert rustls --prefix none | sed -E 's/ \(\*\)$//' | grep '^rustls feature '
+          }
+          for package in confidential-gateway maintenance-gateway; do
+            found="$(features "$package")"
+            if ! grep -Eqx 'rustls feature "(aws-lc-rs|ring)"' <<<"$found"; then
+              echo "::error::$package: no known rustls provider feature; recheck the names for the rustls version in Cargo.lock:"$'\n'"$found"
+              exit 1
+            fi
+            if grep -qx 'rustls feature "ring"' <<<"$found" || ! grep -qx 'rustls feature "aws-lc-rs"' <<<"$found"; then
+              echo "::error::$package: rustls features are not aws-lc-rs only:"$'\n'"$found"
+              exit 1
+            fi
+          done
+          if ! grep -qx 'rustls feature "prefer-post-quantum"' <<<"$(features confidential-gateway)"; then
+            echo "::error::confidential-gateway: rustls feature prefer-post-quantum is off"
+            exit 1
+          fi
+
       - name: test gateway
         if: steps.changes.outputs.gateway == 'true'
         run: |
