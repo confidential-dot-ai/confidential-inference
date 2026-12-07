@@ -1,6 +1,24 @@
 {{- define "confidential-inference.source.gateway" -}}
+{{- $deployment := include "confidential-inference.gatewayDeployment" . }}
 {{- if le (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.endpointDrainSeconds)) }}
 {{- fail "gateway.terminationGracePeriodSeconds must exceed gateway.shutdownGraceSeconds plus gateway.endpointDrainSeconds" }}
+{{- end }}
+{{- $protection := .Values.gateway.protection }}
+{{- if gt (int64 $protection.firstTokenTimeoutSeconds) (int64 $protection.upstreamTimeoutSeconds) }}
+{{- fail "gateway.protection.firstTokenTimeoutSeconds must not exceed gateway.protection.upstreamTimeoutSeconds" }}
+{{- end }}
+{{- if ge (int64 $protection.firstTokenTimeoutSeconds) (int64 .Values.c8s.frontDoorIdleTimeoutSeconds) }}
+{{- fail "gateway.protection.firstTokenTimeoutSeconds must be below c8s.frontDoorIdleTimeoutSeconds: the front door would end a silent request with 504 first" }}
+{{- end }}
+{{- if ge (int64 $protection.nonStreamTimeoutSeconds) (int64 .Values.c8s.frontDoorIdleTimeoutSeconds) }}
+{{- fail "gateway.protection.nonStreamTimeoutSeconds must be below c8s.frontDoorIdleTimeoutSeconds: the front door would end a non-streaming request with 504 first" }}
+{{- end }}
+{{- if lt (int64 $protection.nonStreamTimeoutSeconds) (int64 $protection.firstTokenTimeoutSeconds) }}
+{{- fail "gateway.protection.nonStreamTimeoutSeconds must be at least gateway.protection.firstTokenTimeoutSeconds: a non-streaming request waits for the same queue and prefill as a stream's first token" }}
+{{- end }}
+{{- /* services/gateway/src/request_body.rs minimum_budget: one request of the largest body. */}}
+{{- if lt (int64 $protection.bodyMemoryBytes) (add (mul 5 (int64 $protection.maximumBodyBytes)) 65536) }}
+{{- fail "gateway.protection.bodyMemoryBytes must be at least 5 x maximumBodyBytes + 65536: the gateway refuses to start below it" }}
 {{- end }}
 apiVersion: v1
 kind: Service
@@ -21,7 +39,7 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gateway
+  name: {{ $deployment }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: gateway
@@ -37,13 +55,19 @@ spec:
   selector:
     matchLabels:
       {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 6 }}
+      {{- with .Values.gateway.slot }}
+      confidential.ai/gateway-slot: {{ . }}
+      {{- end }}
   template:
     metadata:
       labels:
         {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 8 }}
+        {{- with .Values.gateway.slot }}
+        confidential.ai/gateway-slot: {{ . }}
+        {{- end }}
         confidential.ai/environment: {{ .Values.environment | quote }}
       annotations:
-        confidential.ai/cw: gateway
+        confidential.ai/cw: {{ include "confidential-inference.gatewayDeployment" . }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.gateway.containerPorts.metrics | quote }}
         # c8s releases the pepper and the admin client configuration only
@@ -69,7 +93,7 @@ spec:
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: gateway
       serviceAccountName: confidential-inference
-      terminationGracePeriodSeconds: {{ .Values.gateway.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ max (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.endpointDrainSeconds) (int (include "confidential-inference.gatewayShutdownGraceSeconds" .)) 25) }}
       securityContext:
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
@@ -111,7 +135,7 @@ spec:
             - name: GATEWAY_HEADER_TIMEOUT_SECONDS
               value: {{ printf "%.0f" (float64 .Values.gateway.protection.headerTimeoutSeconds) | quote }}
             - name: GATEWAY_SHUTDOWN_GRACE_SECONDS
-              value: {{ printf "%.0f" (float64 .Values.gateway.shutdownGraceSeconds) | quote }}
+              value: {{ include "confidential-inference.gatewayShutdownGraceSeconds" . | quote }}
             - name: GATEWAY_ENDPOINT_DRAIN_SECONDS
               value: {{ printf "%.0f" (float64 .Values.gateway.endpointDrainSeconds) | quote }}
             {{- if .Values.gateway.protection.trustedProxyCidrs }}
@@ -143,13 +167,6 @@ spec:
               value: /mnt/c8s-data/admin-api-key/..data/sha256
             - name: DEPLOYMENT_ENVIRONMENT
               value: {{ .Values.environment | quote }}
-            {{- if .Values.telemetry.enabled }}
-            # OTLP log export to the telemetry collector (standard SDK variables).
-            - name: OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
-              value: {{ printf "http://telemetry-collector.%s.svc.cluster.local:%v/v1/logs" .Release.Namespace .Values.telemetry.otlpHttpPort | quote }}
-            - name: OTEL_SERVICE_NAME
-              value: gateway
-            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.gateway.containerPorts.public }}
@@ -209,4 +226,22 @@ spec:
           emptyDir: {}
 
 {{- end -}}
-{{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.gateway" .)) }}
+{{- $deployment := include "confidential-inference.gatewayDeployment" . }}
+{{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.gateway" .) "aliases" (dict $deployment "gateway")) }}
+{{- /* The slot that still serves while the new one starts (README.md, "Gateway
+slots"). Helm keeps the live Deployment as it runs: a changed pod template
+would restart it, and its allowlist entry would no longer match. */}}
+{{- with .Values.gateway.previousDeployment }}
+{{- if eq . $deployment }}
+{{- fail "gateway.previousDeployment names the Deployment of gateway.slot" }}
+{{- end }}
+{{- $live := lookup "apps/v1" "Deployment" $.Release.Namespace . }}
+{{- if $live }}
+{{- $metadata := pick $live.metadata "name" "namespace" "labels" }}
+{{- $_ := set $metadata "annotations" (omit ($live.metadata.annotations | default dict) "deployment.kubernetes.io/revision" "kubectl.kubernetes.io/last-applied-configuration") }}
+---
+{{ toYaml (dict "apiVersion" "apps/v1" "kind" "Deployment" "metadata" $metadata "spec" $live.spec) }}
+{{- else if $.Release.IsUpgrade }}
+{{- fail (printf "gateway.previousDeployment %s does not run in namespace %s" . $.Release.Namespace) }}
+{{- end }}
+{{- end }}

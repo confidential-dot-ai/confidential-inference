@@ -56,16 +56,16 @@ class ImagePublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             records = []
-            for name, character in (("gateway", "a"), ("sglang", "c")):
+            for name, character in (("gateway", "a"), ("sglang-confidential", "c")):
                 path = root / f"{name}.json"
                 path.write_text(json.dumps(self.record(name, "sha256:" + character * 64)))
                 records.append(path)
-            merged = MODULE.merge(records, ["gateway", "sglang"])
+            merged = MODULE.merge(records, ["gateway", "sglang-confidential"])
             self.assertEqual(
                 [entry["name"] for entry in merged["images"]],
                 [
                     "ghcr.io/confidential-dot-ai/confidential-inference/gateway",
-                    "ghcr.io/confidential-dot-ai/confidential-inference/sglang",
+                    "ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential",
                 ],
             )
             with self.assertRaisesRegex(MODULE.PublicationError, "image set"):
@@ -96,8 +96,8 @@ class ImagePublicationTests(unittest.TestCase):
         self.assertIn("dist/image-publication-manifest.json#Image publication evidence", bundle)
         self.assertNotIn("allowlist.json", bundle)
         self.assertNotIn("release-values.yaml", bundle)
-        self.assertIn('"dist/cds-manifest.json#CDS guest image manifest"', bundle)
-        self.assertIn("            dist/cds-manifest.json\n", bundle)
+        self.assertIn('"dist/ta-manifest.json#Trust Authority guest image manifest"', bundle)
+        self.assertIn("            dist/ta-manifest.json\n", bundle)
         self.assertNotIn("--base-release", bundle)
         build = bundle[bundle.index("- name: build release"):]
         self.assertIn("GH_TOKEN: ${{ github.token }}", build[:build.index("run: |")])
@@ -129,6 +129,27 @@ class ImagePublicationTests(unittest.TestCase):
         self.assertIn("sha256sum --check --strict", standard)
         self.assertNotIn("docker/build-push-action", standard)
         self.assertNotIn("reproducibility-sglang", standard)
+
+    def test_sglang_publishes_the_audited_archive_without_a_third_build(self):
+        images = (ROOT / ".github/workflows/release-images.yml").read_text()
+        audit = images[images.index("  reproducibility-sglang-build:"):
+                       images.index("  reproducibility-sglang-compare:")]
+        self.assertEqual(audit.count("docker/build-push-action"), 1)
+        self.assertIn("if: inputs.publish && matrix.pass == 1", audit)
+        self.assertIn("name: release-oci-${{ matrix.image }}", audit)
+        self.assertIn("path: /mnt/release-oci/${{ matrix.image }}-1.tar", audit)
+        publish = images[images.index("  publish-sglang:"):images.index("  publication-manifest:")]
+        self.assertNotIn("docker/build-push-action", publish)
+        self.assertNotIn("setup-buildx-action", publish)
+        self.assertIn("needs: [select-images, reproducibility-sglang-compare]\n", publish)
+        self.assertIn("name: release-oci-${{ matrix.image }}", publish)
+        self.assertIn("name: release-platform-digest-${{ matrix.image }}", publish)
+        self.assertIn("sha256sum --check --strict", publish)
+        # The archive must be the audited manifest before any byte is pushed.
+        check = publish.index('if [[ "$archived" != "$verified" ]]')
+        self.assertLess(check, publish.index("crane push /mnt/layout"))
+        self.assertIn("--pushed-digest", publish)
+        self.assertIn("--reproducibility-digest", publish)
 
     def test_publication_schema_is_valid(self):
         import jsonschema

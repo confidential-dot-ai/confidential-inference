@@ -10,7 +10,8 @@ from a checkout of this repository at the framework release's source commit:
 
     python3 scripts/render-allowlist.py \\
       --release release-bundle.json --signature release-bundle.sigstore.json \\
-      --environment staging --values values.yaml --policy allowlist-policy.json \\
+      --environment staging --deployment staging-0123456789ab \\
+      --values values.yaml --policy allowlist-policy.json \\
       --c8s ./c8s --canonical-tool ./c8s-allowlist-canonical --output-dir out
 
 It refuses to render when:
@@ -20,12 +21,18 @@ It refuses to render when:
   source lock differ from the release;
 - a values file sets `images` or `frameworkRelease`: the framework release
   supplies them;
-- a values file sets `environment`: the render sets it from --environment;
-- the --environment name is not lowercase letters, digits, and hyphens;
+- a values file sets `environment` or `deployment`: the render sets them
+  from --environment and --deployment;
+- the --environment or --deployment name is not lowercase letters, digits,
+  and hyphens (at most 63 characters);
 - the chart renders an image that the framework release does not name;
-- the C8s seed record of the pinned commit (release/inputs/c8s-seeds/) is
-  not what `c8s node-image render` of the --c8s CLI writes. The render runs
-  the Helm version that the record names, so put it first on PATH;
+- the C8s seed record of the pinned commit (release/inputs/c8s-seeds/), its
+  seed or its component set, is not what `c8s node-image render` of the
+  --c8s CLI writes. The render runs the Helm version that the record names,
+  so put it first on PATH;
+- the allowlist has a section other than the schema, the workloads, and the
+  component set of the pinned C8s release, or a workload that has the name
+  of a component set entry and differs from it;
 - `c8s allowlist lint --strict` finds a problem that the deployment did not
   accept (--accepted-findings).
 
@@ -36,9 +43,11 @@ signed framework release, and reviews the rest.
 It writes to --output-dir:
 
 - allowlist.json: the canonical C8s allowlist of the deployment;
-- release-values.yaml: the framework image digests, the release ID, and the
-  environment name as a Helm values file. Apply it after the deployment
-  values files;
+- release-values.yaml: the framework image digests, the release ID, the
+  environment name, and the deployment name as a Helm values file. Apply it
+  after the deployment values files. The telemetry collector labels every
+  log record with the environment, the deployment, and the framework release
+  (docs/telemetry-egress.md);
 - render.json: what it rendered from, by SHA-256.
 """
 
@@ -58,6 +67,7 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import confidential_sglang_release
 import release_signature
 import release_spec
 
@@ -65,6 +75,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "helm/confidential-inference"
 MAN = runpy.run_path(str(ROOT / "scripts/build-release-manifest.py"))
 ALLOWLIST_GENERATOR = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
+CONFIDENTIAL_SGLANG_IMAGES = confidential_sglang_release.IMAGE_PREFIX
 ManifestError = MAN["ManifestError"]
 require = MAN["require"]
 sha256 = MAN["sha256"]
@@ -73,6 +84,8 @@ OCI = MAN["OCI"]
 FRAMEWORK_VALUES = ("images", "frameworkRelease")
 # The value that the render sets from --environment. A deployment cannot set it.
 ENVIRONMENT_VALUE = "environment"
+# The value that the render sets from --deployment. A deployment cannot set it.
+DEPLOYMENT_VALUE = "deployment"
 # The environment name: a DNS label, as values.schema.json and the gateway require.
 ENVIRONMENT_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 # The gateway environment that names the framework release in the live allowlist.
@@ -135,6 +148,8 @@ def require_deployment_values(deployment: release_spec.Deployment) -> None:
             require(current is None, f"{path} sets {'.'.join(keys)}; the framework release supplies it")
         require(ENVIRONMENT_VALUE not in values,
                 f"{path} sets {ENVIRONMENT_VALUE}; the render sets it from the environment name (--environment)")
+        require(DEPLOYMENT_VALUE not in values,
+                f"{path} sets {DEPLOYMENT_VALUE}; the render sets it from the deployment name (--deployment)")
 
 
 def require_environment_name(environment: str) -> None:
@@ -142,10 +157,16 @@ def require_environment_name(environment: str) -> None:
             f"the environment name {environment!r} is not lowercase letters, digits, and hyphens")
 
 
-def release_overlay(manifest: dict[str, Any], bundle_sha256: str, environment: str) -> bytes:
-    """The Helm values that the framework release and the environment name supply."""
+def require_deployment_name(deployment: str) -> None:
+    require(isinstance(deployment, str) and ENVIRONMENT_NAME.fullmatch(deployment) is not None,
+            f"the deployment name {deployment!r} is not lowercase letters, digits, and hyphens")
+
+
+def release_overlay(manifest: dict[str, Any], bundle_sha256: str, environment: str, deployment: str) -> bytes:
+    """The Helm values that the framework release, the environment name, and the deployment name supply."""
     require_environment_name(environment)
-    overlay = {"environment": environment, "images": manifest["images"],
+    require_deployment_name(deployment)
+    overlay = {"environment": environment, "deployment": deployment, "images": manifest["images"],
                "frameworkRelease": {"name": manifest["release"]["name"], "bundleSha256": bundle_sha256}}
     return yaml.safe_dump(overlay, sort_keys=True).encode()
 
@@ -212,8 +233,10 @@ def rendered_images(documents: list[dict[str, Any]]) -> list[str]:
 def image_configs(images: list[str]) -> dict[str, Any]:
     """Return the image configuration of every rendered image.
 
-    release/inputs/image-config.json records each image that this repository
-    does not build. A repository image is read from the registry by digest.
+    release/inputs/image-config.json records each image that neither this
+    repository nor confidential-sglang builds. A repository image and a
+    confidential-sglang image (scripts/confidential_sglang_release.py) are
+    read from the registry by digest.
     """
     record = MAN["read_json"](release_spec.IMAGE_CONFIG)
     require(isinstance(record, dict), "release image configuration is not a mapping")
@@ -221,7 +244,7 @@ def image_configs(images: list[str]) -> dict[str, Any]:
             "release/inputs/image-config.json must not record a repository image")
     for image in images:
         if image not in record:
-            require(image.startswith(release_spec.REPOSITORY_IMAGES),
+            require(image.startswith((release_spec.REPOSITORY_IMAGES, CONFIDENTIAL_SGLANG_IMAGES)),
                     f"release/inputs/image-config.json has no record for {image}")
             try:
                 record[image] = ALLOWLIST_GENERATOR["image_config"](image)
@@ -240,6 +263,7 @@ def require_allowlist_contract(
     core_seed: dict[str, Any] | None = None,
 ) -> None:
     rendered = ALLOWLIST_GENERATOR["controllers"](documents)
+    policy = {**policy, "workloads": ALLOWLIST_GENERATOR["slot_workloads"](policy["workloads"], rendered)}
     policy_controllers = {item["controller"] for item in policy["workloads"]}
     require(set(rendered) == policy_controllers,
             f"rendered controllers differ from allowlist policy: rendered={sorted(rendered)} policy={sorted(policy_controllers)}")
@@ -268,7 +292,7 @@ def require_allowlist_contract(
             expected_processes.append((match.group(2), command, args))
         actual_processes = []
         entry = workloads[item["name"]]
-        for container in entry.get("initContainers", []) + entry.get("containers", []):
+        for container in ALLOWLIST_GENERATOR["entry_containers"](entry):
             command_policy = container.get("command", {})
             args_policy = container.get("args", {})
             require(command_policy.get("policy") == "exact",
@@ -296,6 +320,47 @@ def pinned_env(container: dict[str, Any]) -> dict[str, str]:
             if isinstance(rule, dict) and "exact" in rule}
 
 
+def require_allowlist_sections(allowlist: dict[str, Any], components: dict[str, Any]) -> None:
+    """Require the schema, the workloads, and the components section of the pinned C8s release, and no other section."""
+    require(allowlist.get("schema") == "c8s.allowlist/v1", "the allowlist has the wrong schema")
+    extra = sorted(set(allowlist) - {"schema", "workloads", "components"})
+    require(not extra, f"the allowlist has sections that the release does not pin: {extra}")
+    require(allowlist.get("components") == components,
+            "the allowlist does not carry the component set of the pinned C8s release alone")
+
+
+def without_node_service_mark(entry: dict[str, Any]) -> dict[str, Any]:
+    """A component set entry as a workload states it: only a set entry can mark a node service."""
+    return {key: value for key, value in entry.items() if key != "nodeService"}
+
+
+def require_shared_names_name_one_entry(allowlist: dict[str, Any]) -> None:
+    """Require a workload named like a component set entry to equal that entry: C8s matches the two as one."""
+    for component_set in allowlist["components"].values():
+        for name, entry in component_set["entries"].items():
+            workload = allowlist["workloads"].get(name)
+            require(workload is None or workload == without_node_service_mark(entry),
+                    f"the workload {name} differs from the component set entry of its name")
+
+
+def allowlist_entries(allowlist: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every entry that admits a container: the workloads and the entries of the component sets."""
+    return [*allowlist["workloads"].values(),
+            *(entry for component_set in allowlist["components"].values() for entry in component_set["entries"].values())]
+
+
+def entry_digests(entries: list[dict[str, Any]]) -> set[str]:
+    """The image digests that the entries name."""
+    return {container["digest"] for entry in entries for container in ALLOWLIST_GENERATOR["entry_containers"](entry)}
+
+
+def require_workloads_name_rendered_images(allowlist: dict[str, Any], images: list[str]) -> None:
+    """Require a workload to name every image the chart renders: a component set admits the containers of C8s alone."""
+    workload_digests = entry_digests(list(allowlist["workloads"].values()))
+    missing = [image for image in images if OCI.fullmatch(image).group(2) not in workload_digests]
+    require(not missing, f"rendered images absent from the workloads of the allowlist: {missing}")
+
+
 def require_release_identity(allowlist: dict[str, Any], name: str, bundle_sha256: str) -> None:
     """The live allowlist must name the framework release: the gateway pins it in its environment."""
     expected = {RELEASE_ENV[0]: name, RELEASE_ENV[1]: bundle_sha256}
@@ -316,13 +381,15 @@ def render(
     canonical_tool: Path | None,
     bundle_sha256: str,
     environment: str,
+    deployment_name: str,
     chart: Path = CHART,
 ) -> dict[str, bytes]:
     """Return the deployment files by name: allowlist.json, release-values.yaml, and render.json."""
     require_environment_name(environment)
+    require_deployment_name(deployment_name)
     require_deployment_values(deployment)
     policy = read_allowlist_policy(deployment.policy)
-    overlay_bytes = release_overlay(manifest, bundle_sha256, environment)
+    overlay_bytes = release_overlay(manifest, bundle_sha256, environment, deployment_name)
     framework_images = set(manifest["images"].values()) | set(manifest["c8s"]["coreImages"])
     feature = ALLOWLIST_GENERATOR["feature_release"](spec["c8s"])
     with tempfile.TemporaryDirectory(prefix="render-allowlist-") as directory:
@@ -341,29 +408,28 @@ def render(
                 deployment, c8s, canonical_tool, overlay=overlay_path, image_env=configs, c8s=spec["c8s"],
             )
             # The allowlist mirrors the seed record; it must be the render of the pinned CLI.
-            ALLOWLIST_GENERATOR["verify_core_seed"](c8s, canonical_tool, spec["c8s"])
+            ALLOWLIST_GENERATOR["verify_node_image_render"](c8s, canonical_tool, spec["c8s"])
         except ALLOWLIST_GENERATOR["GenerationError"] as error:
             raise ManifestError(str(error)) from error
     allowlist = json.loads(allowlist_bytes)
-    require(allowlist.get("schema") == "c8s.allowlist/v1", "the allowlist has the wrong schema")
+    try:
+        require_allowlist_sections(allowlist, ALLOWLIST_GENERATOR["components_section"](spec["c8s"]))
+    except ALLOWLIST_GENERATOR["GenerationError"] as error:
+        raise ManifestError(str(error)) from error
+    require_shared_names_name_one_entry(allowlist)
     require_allowlist_contract(allowlist, policy, spec["c8s"]["coreImages"], documents, configs,
                                feature, ALLOWLIST_GENERATOR["core_seed"](spec["c8s"]))
-    allowlisted = {
-        container["digest"]
-        for entry in allowlist["workloads"].values()
-        for container in entry.get("initContainers", []) + entry.get("containers", [])
-    }
-    missing = [image for image in images if OCI.fullmatch(image).group(2) not in allowlisted]
-    require(not missing, f"rendered images absent from the allowlist: {missing}")
+    require_workloads_name_rendered_images(allowlist, images)
     # The client check: every digest of the allowlist is named by the release.
     named = {image.rsplit("@", 1)[1] for image in
              [*manifest["images"].values(), *manifest["c8s"]["coreImages"], *manifest["c8s"]["seedImages"]]}
-    unnamed = sorted(allowlisted - named)
+    unnamed = sorted(entry_digests(allowlist_entries(allowlist)) - named)
     require(not unnamed, f"the allowlist names digests that the framework release does not name: {unnamed}")
     require_release_identity(allowlist, manifest["release"]["name"], bundle_sha256)
     record = {
         "schema": "confidential.ai/deployment-render/v1",
         "environment": environment,
+        "deployment": deployment_name,
         "frameworkRelease": {"name": manifest["release"]["name"], "sourceCommit": manifest["source"]["commit"],
                              "bundleSha256": bundle_sha256},
         "values": [{"path": deployment.relative(path), "sha256": sha256(path.read_bytes())}
@@ -389,6 +455,9 @@ def main() -> int:
     parser.add_argument("--environment", required=True,
                         help="the environment name, for example staging or production; the render sets the chart's"
                              " environment value to it")
+    parser.add_argument("--deployment", required=True,
+                        help="the deployment name, for example staging-0123456789ab; the render sets the chart's"
+                             " deployment value to it")
     parser.add_argument("--values", type=Path, action="append", required=True,
                         help="a deployment Helm values file; repeat it, in order")
     parser.add_argument("--policy", type=Path, required=True, help="the deployment allowlist policy")
@@ -409,7 +478,7 @@ def main() -> int:
             args.accepted_findings.resolve() if args.accepted_findings else None)
         files = render(manifest, spec, deployment, args.c8s.resolve(),
                        args.canonical_tool.resolve() if args.canonical_tool else None,
-                       sha256(bundle), args.environment)
+                       sha256(bundle), args.environment, args.deployment)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():
             (args.output_dir / name).write_bytes(data)

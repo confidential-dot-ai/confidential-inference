@@ -14,27 +14,39 @@ app.kubernetes.io/part-of: {{ include "confidential-inference.name" .root }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
+{{- /* The gateway Deployment and its allowlist entry: `gateway`, or
+`gateway-<slot>` with gateway.slot. The C8s operator names the Deployment's
+route Service c8s-<Deployment>. */}}
+{{- define "confidential-inference.gatewayDeployment" -}}
+gateway{{ with .Values.gateway.slot }}-{{ . }}{{ end }}
+{{- end }}
+
 {{- /* The headless router Service. The gateway accepts `sglang-router` or a
        `router-` name here. */}}
 {{- define "confidential-inference.routerService" -}}
 router-headless
 {{- end }}
 
+{{/* The router's Kubernetes client files: token, CA and kubeconfig. */}}
+{{- define "confidential-inference.routerKubernetesDirectory" -}}/mnt/c8s-data/kubernetes{{- end }}
+
+{{/* An IPv4 address as an integer. */}}
+{{- define "confidential-inference.ipv4Integer" -}}
+{{- $octets := splitList "." . -}}
+{{- add (mul (atoi (index $octets 0)) 16777216) (mul (atoi (index $octets 1)) 65536) (mul (atoi (index $octets 2)) 256) (atoi (index $octets 3)) -}}
+{{- end }}
+
 {{/*
-The inference node of one worker. scheduling.inferenceNodeNames lists one node
-per worker index. An empty list places every worker on
-scheduling.inferenceNodeName.
+"true" when the IPv4 address `.address` is in the IPv4 range `.cidr`
+(a.b.c.d/n), else "false".
 */}}
-{{- define "confidential-inference.inferenceNodeName" -}}
-{{- $names := .root.Values.scheduling.inferenceNodeNames | default list -}}
-{{- if $names -}}
-{{- if ge (int .index) (len $names) -}}
-{{- fail (printf "scheduling.inferenceNodeNames has no entry for worker %d" (int .index)) -}}
-{{- end -}}
-{{- index $names (int .index) -}}
-{{- else -}}
-{{- .root.Values.scheduling.inferenceNodeName -}}
-{{- end -}}
+{{- define "confidential-inference.ipv4InRange" -}}
+{{- $parts := splitList "/" .cidr -}}
+{{- $size := 1 -}}
+{{- range until (sub 32 (atoi (index $parts 1)) | int) }}{{ $size = mul $size 2 }}{{ end -}}
+{{- $address := include "confidential-inference.ipv4Integer" .address | int64 -}}
+{{- $network := include "confidential-inference.ipv4Integer" (index $parts 0) | int64 -}}
+{{- eq (div $address $size) (div $network $size) -}}
 {{- end }}
 
 {{/*
@@ -72,11 +84,12 @@ layer cannot remove a key of a map, but it replaces a list.
 {{/* Apply source-controlled workload changes to the same chart used for release generation and deployment. */}}
 {{- define "confidential-inference.applyWorkloadOverrides" -}}
 {{- $root := .root -}}
+{{- $aliases := .aliases | default dict -}}
 {{- range $fragment := splitList "\n---\n" .body -}}
 {{- $document := fromYaml $fragment -}}
 {{- if hasKey $document "Error" -}}{{- fail (get $document "Error") -}}{{- end -}}
 {{- if hasKey $document "kind" -}}
-{{- $key := printf "%s/%s" $document.kind $document.metadata.name -}}
+{{- $key := printf "%s/%s" $document.kind (get $aliases $document.metadata.name | default $document.metadata.name) -}}
 {{- if and $root.Values.workloadOverridesEnabled (hasKey $root.Values.workloadOverrides $key) -}}
 {{- $override := fromYaml (tpl (toYaml (get $root.Values.workloadOverrides $key)) $root) -}}
 {{- if hasKey $override "Error" -}}{{- fail (get $override "Error") -}}{{- end -}}
@@ -110,22 +123,23 @@ Recreate override drops the chart's rollingUpdate. */ -}}
 {{ end -}}
 {{- end -}}
 
-{{/* Egress to the CDS, which runs as its own VM outside the cluster. The C8s
-v0.99.29 pod ruleset admits this port only to C8s's own platform roles, such
+{{/* Egress to the Trust Authority, which runs as its own VM outside the cluster. From C8s
+v0.99.29 the pod ruleset admits this port only to C8s's own platform roles, such
 as the injected credential clients, but on any address outside the cluster
-ranges, and the clients attest the CDS they reach. c8s.cds.cidrs names the
-CDS address; the schema refuses an empty list, which would open the port to
+ranges, and the clients attest the Trust Authority they reach. c8s.ta.cidrs names the
+Trust Authority address; the schema refuses an empty list, which would open the port to
 every address. */}}
-{{- define "confidential-inference.cdsEgress" -}}
+{{- define "confidential-inference.taEgress" -}}
+{{- $ta := .Values.c8s.ta -}}
 - ports:
-    - {protocol: TCP, port: {{ .Values.c8s.cds.port }}}
+    - {protocol: TCP, port: {{ $ta.port }}}
   to:
-    {{- range .Values.c8s.cds.cidrs }}
+    {{- range $ta.cidrs }}
     - ipBlock: {cidr: {{ . | quote }}}
     {{- end }}
 {{- end }}
 
-{{/* Model download (inference.model.download). The C8s v0.99.29 worker mounts
+{{/* Model download (inference.model.download). From C8s v0.99.29 the worker mounts
 its models disk read-only, so a worker that does not read a C8s model volume
 downloads the model at each start into an emptyDir. The worker places a
 default-medium emptyDir under /var/lib/kubelet, on its encrypted scratch disk
@@ -140,6 +154,29 @@ model, not in an init container. The volume outlives a container restart, so
 fetch-model keeps the files that already match. */}}
 {{- define "confidential-inference.modelDownloadDirectory" -}}/mnt/c8s-data/model-download{{- end }}
 {{- define "confidential-inference.modelManifestDirectory" -}}/mnt/c8s-data/model-manifest{{- end }}
+{{- define "confidential-inference.kernelCacheManifestDirectory" -}}/mnt/c8s-data/kernel-cache-manifest{{- end }}
+
+{{/* The pair's prefill workers in launch order, as a JSON array: the one
+inference.pair.prefill, or the list inference.pair.prefills (a plan with
+several prefill workers). Each carries `name`, sglang-pair's name for it and
+its port name ("prefill" alone, "prefill<i>" for several), and `where`, its
+values path for error messages. */}}
+{{- define "confidential-inference.pairPrefills" -}}
+{{- $pair := .Values.inference.pair -}}
+{{- $many := $pair.prefills | default list -}}
+{{- if and $many $pair.prefill -}}
+{{- fail "inference.pair sets both prefill and prefills: a recipe renders one of them (scripts/recipe-values.py)" -}}
+{{- end -}}
+{{- $found := list -}}
+{{- range $index, $worker := $many -}}
+{{- $name := ternary "prefill" (printf "prefill%d" $index) (eq (len $many) 1) -}}
+{{- $found = append $found (merge (dict "name" $name "where" (printf "inference.pair.prefills[%d]" $index)) $worker) -}}
+{{- end -}}
+{{- if $pair.prefill -}}
+{{- $found = append $found (merge (dict "name" "prefill" "where" "inference.pair.prefill") $pair.prefill) -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
 
 {{/* Check the download values; return the SHA-256 of the manifest. */}}
 {{- define "confidential-inference.modelDownloadManifestSha256" -}}
@@ -165,19 +202,129 @@ fetch-model keeps the files that already match. */}}
 
 {{/* The command of the container that verifies the model: download, then
 exec the argv in the container args (wait-for-model). A stop during the
-download stops fetch-model at once. */}}
+download stops fetch-model at once.
+
+With more than one model source (the distinct endpoints of
+inference.model.download.hosts, in order), fetch-model tries each in turn
+until one gives every byte of the manifest: a cache in the cluster first, the
+model server last. fetch-model keeps the files that already match, so a later
+source fetches only what an earlier one did not give. No source is trusted:
+fetch-model and wait-for-model check every byte against the pinned manifest. */}}
 {{- define "confidential-inference.modelDownloadCommand" -}}
-{{- $download := .Values.inference.model.download -}}
-{{- $fetch := printf "/usr/local/bin/fetch-model --endpoint=https://%s fetch --path=%s --manifest=%s/manifest.json --manifest-sha256=%s --revision-metadata=%s" (index $download.hosts 0).serverName (include "confidential-inference.modelDownloadDirectory" .) (include "confidential-inference.modelManifestDirectory" .) (include "confidential-inference.modelDownloadManifestSha256" .) .Values.inference.model.mountVerification.revisionMetadata -}}
+{{- $endpoints := include "confidential-inference.modelDownloadEndpoints" . | fromJsonArray -}}
+{{- $arguments := printf "fetch --path=%s --manifest=%s/manifest.json --manifest-sha256=%s --revision-metadata=%s" (include "confidential-inference.modelDownloadDirectory" .) (include "confidential-inference.modelManifestDirectory" .) (include "confidential-inference.modelDownloadManifestSha256" .) .Values.inference.model.mountVerification.revisionMetadata -}}
+{{- if eq (len $endpoints) 1 -}}
+{{- $fetch := printf "/usr/local/bin/fetch-model --endpoint=%s %s" (first $endpoints) $arguments -}}
 {{- list "/bin/sh" "-c" (printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; %s & f=$!; wait $f || exit $?; trap - TERM INT; exec \"$@\"" $fetch) "sh" | toJson -}}
+{{- else -}}
+{{- $fetch := printf "/usr/local/bin/fetch-model --endpoint=$e %s" $arguments -}}
+{{- list "/bin/sh" "-c" (printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"fetch-model: $e failed; the next model source\" >&2; done; [ -z \"$f\" ] || exit 1; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch) "sh" | toJson -}}
+{{- end -}}
+{{- end }}
+
+{{/* The port of the model server and of the allowlist exits: download.port,
+or the scheme's default (443 for https, 80 for http). */}}
+{{- define "confidential-inference.modelDownloadPort" -}}
+{{- $download := .Values.inference.model.download -}}
+{{- $scheme := $download.scheme | default "https" -}}
+{{- if not (has $scheme (list "https" "http")) -}}
+{{- fail "inference.model.download.scheme must be https or http" -}}
+{{- end -}}
+{{- if gt (int ($download.port | default 0)) 0 -}}
+{{- int $download.port -}}
+{{- else -}}
+{{- eq $scheme "http" | ternary 80 443 -}}
+{{- end -}}
+{{- end }}
+
+{{/* The fetch-model endpoints: one per distinct source of
+inference.model.download.hosts, in order. A host may set its own `scheme` and
+`port` (for example a plain HTTP mirror on port 80 in the site, in front of an
+https model server on 443); a host without them takes download.scheme and
+download.port (or the scheme's default port). Each address is one allowlist
+exit on its host's port (the policy item's egress `ports`). Plain http is
+allowed: fetch-model checks every byte against the pinned byte manifest, and
+the weights are public. */}}
+{{- define "confidential-inference.modelDownloadEndpoints" -}}
+{{- include "confidential-inference.sourceEndpoints" (dict "root" . "hosts" .Values.inference.model.download.hosts) -}}
+{{- end }}
+
+{{/* The fetch-model endpoints of a list of model sources (dict root, hosts),
+one per distinct source, in order; each host as in modelDownloadEndpoints. */}}
+{{- define "confidential-inference.sourceEndpoints" -}}
+{{- $root := .root -}}
+{{- $endpoints := list -}}
+{{- range .hosts -}}
+{{- $scheme := include "confidential-inference.modelDownloadHostScheme" (dict "root" $root "host" .) -}}
+{{- $port := include "confidential-inference.modelDownloadHostPort" (dict "root" $root "host" .) -}}
+{{- $endpoint := printf "%s://%s" $scheme .serverName -}}
+{{- if ne $port (eq $scheme "http" | ternary "80" "443") -}}
+{{- $endpoint = printf "%s:%s" $endpoint $port -}}
+{{- end -}}
+{{- if not (has $endpoint $endpoints) -}}
+{{- $endpoints = append $endpoints $endpoint -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $endpoints -}}
+{{- end }}
+
+{{/* The scheme of one download host (dict root, host): its own, or download.scheme. */}}
+{{- define "confidential-inference.modelDownloadHostScheme" -}}
+{{- $scheme := .host.scheme | default (.root.Values.inference.model.download.scheme | default "https") -}}
+{{- if not (has $scheme (list "https" "http")) -}}
+{{- fail "inference.model.download.hosts[].scheme must be https or http" -}}
+{{- end -}}
+{{- $scheme -}}
+{{- end }}
+
+{{/* The port of one download host (dict root, host): its own, download.port, or the default of its scheme. */}}
+{{- define "confidential-inference.modelDownloadHostPort" -}}
+{{- if gt (int (.host.port | default 0)) 0 -}}
+{{- int .host.port -}}
+{{- else if .host.scheme -}}
+{{- eq .host.scheme "http" | ternary 80 443 -}}
+{{- else -}}
+{{- include "confidential-inference.modelDownloadPort" .root -}}
+{{- end -}}
+{{- end }}
+
+{{/* The distinct ports of the download hosts, in order, as a JSON list. */}}
+{{- define "confidential-inference.modelDownloadPorts" -}}
+{{- $root := . -}}
+{{- $ports := list -}}
+{{- range .Values.inference.model.download.hosts -}}
+{{- $port := include "confidential-inference.modelDownloadHostPort" (dict "root" $root "host" .) | int -}}
+{{- if not (has $port $ports) -}}
+{{- $ports = append $ports $port -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $ports -}}
+{{- end }}
+
+{{/* The first fetch-model endpoint. */}}
+{{- define "confidential-inference.modelDownloadEndpoint" -}}
+{{- include "confidential-inference.modelDownloadEndpoints" . | fromJsonArray | first -}}
 {{- end }}
 
 {{/* The pinned addresses of the model source. Each is one allowlist exit. */}}
 {{- define "confidential-inference.modelDownloadHostAliases" -}}
+{{- include "confidential-inference.sourceHostAliases" .Values.inference.model.download.hosts -}}
+{{- end }}
+
+{{/* The hostAliases of a list of model sources, in order, each distinct
+address and name once (a name may have more than one address). */}}
+{{- define "confidential-inference.sourceHostAliases" -}}
+{{- $aliases := list -}}
+{{- range . -}}
+{{- $alias := dict "ip" .address "hostnames" (list .serverName) -}}
+{{- if not (has $alias $aliases) -}}
+{{- $aliases = append $aliases $alias -}}
+{{- end -}}
+{{- end -}}
 hostAliases:
-  {{- range .Values.inference.model.download.hosts }}
-  - ip: {{ .address | quote }}
-    hostnames: [{{ .serverName | quote }}]
+  {{- range $aliases }}
+  - ip: {{ .ip | quote }}
+    hostnames: [{{ first .hostnames | quote }}]
   {{- end }}
 {{- end }}
 
@@ -200,4 +347,79 @@ hostAliases:
 - name: model-manifest
   configMap:
     name: model-manifest
+{{- end }}
+
+{{/* The image of the worker containers: the one SGLang engine image. It
+holds no model; the worker gets the model from a model server
+(inference.model.download) or a C8s model volume. */}}
+{{/* The NoExecute tolerations of a node the control plane loses
+(scheduling.nodeLossTolerationSeconds), in a pod spec. Kubernetes adds the
+same two with 300 s when a pod has none. */}}
+{{- define "confidential-inference.nodeLossTolerations" -}}
+tolerations:
+  {{- range $key := list "node.kubernetes.io/unreachable" "node.kubernetes.io/not-ready" }}
+  - key: {{ $key }}
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: {{ int $.Values.scheduling.nodeLossTolerationSeconds }}
+  {{- end }}
+{{- end }}
+
+{{- define "confidential-inference.workerImage" -}}
+{{- if hasKey .Values.inference "workerImage" -}}
+{{- fail "inference.workerImage was removed: every worker runs the one engine image, images[inference.engineImage]; choose the model with inference.model" -}}
+{{- end -}}
+{{- $key := .Values.inference.engineImage | default "sglangConfidential" -}}
+{{- required (printf "images.%s is required (inference.engineImage)" $key) (index .Values.images $key) -}}
+{{- end }}
+
+{{/* The router image: images[router.image] when a recipe names one
+(confidentialSglangRouter), else images.sglangRouter, else the engine image
+images.sglangConfidential. */}}
+{{- define "confidential-inference.routerImage" -}}
+{{- if .Values.router.image -}}
+{{- required (printf "images.%s is required (router.image)" .Values.router.image) (index .Values.images .Values.router.image) -}}
+{{- else -}}
+{{- default .Values.images.sglangConfidential .Values.images.sglangRouter -}}
+{{- end -}}
+{{- end }}
+
+{{/* The --max-running-requests of one worker (of a pair's decode worker with
+inference.layout pair): the simulator value, the chart value, or the flag in
+workerExtraArgs. 0 when the worker uses its own default. */}}
+{{- define "confidential-inference.workerMaxRunningRequests" -}}
+{{- if eq (.Values.inference.layout | default "worker") "pair" -}}
+{{- int (dig "decode" "maxRunningRequests" 0 .Values.inference.pair) -}}
+{{- else if eq .Values.inference.mode "simulator" -}}
+{{- int .Values.inference.simulator.maxRunningRequests -}}
+{{- else if .Values.inference.maxRunningRequests -}}
+{{- int .Values.inference.maxRunningRequests -}}
+{{- else -}}
+{{- $found := 0 -}}
+{{- range .Values.inference.workerExtraArgs -}}
+{{- if hasPrefix "--max-running-requests=" . -}}
+{{- $found = int (trimPrefix "--max-running-requests=" .) -}}
+{{- end -}}
+{{- end -}}
+{{- $found -}}
+{{- end -}}
+{{- end }}
+
+{{- /* How long sglang-pair lets its workers finish their requests after
+       SIGTERM before it kills them: at least the longest request the gateway
+       lets run (SGLang drains in-flight requests on SIGTERM). */}}
+{{- define "confidential-inference.pairShutdownSeconds" -}}
+{{- max (int .Values.inference.pair.shutdownTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
+
+{{- /* The router's wait for running requests after SIGTERM: at least the
+       longest request the gateway lets run. */}}
+{{- define "confidential-inference.routerShutdownGraceSeconds" -}}
+{{- max (int .Values.router.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
+
+{{- /* The gateway's wait for running requests after its endpoint drain: at
+       least the longest request it lets run. */}}
+{{- define "confidential-inference.gatewayShutdownGraceSeconds" -}}
+{{- max (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
 {{- end }}

@@ -20,9 +20,10 @@ use confidential_gateway::{
     },
     admin_client::{self, AdminClient},
     api_keys::{KeyStore, admin_router},
+    log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
-    router_with_usage,
+    router_with_admin,
     settings::GatewaySettings,
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
@@ -33,6 +34,11 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 const INFERENCE_UPSTREAM_URL: &str = "http://127.0.0.1:30001";
 // Inside the termination grace the chart leaves after the HTTP drain.
 const USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
+/// The longest total time of one upstream request, its stream included: 24 h.
+const MAXIMUM_UPSTREAM_TIMEOUT_SECONDS: u64 = 86_400;
+/// The longest wait for the first response chunk: 4 h. The C8s front door
+/// closes a request with no data for 1 h (v0.124.3), which applies first.
+const MAXIMUM_FIRST_TOKEN_TIMEOUT_SECONDS: u64 = 14_400;
 
 /// The only field of the admin client secret the gateway reads.
 #[derive(serde::Deserialize)]
@@ -43,7 +49,7 @@ struct AdminSecret {
 #[derive(Parser, Debug, Clone)]
 #[command(name = "confidential-gateway")]
 struct Args {
-    // The admin client token: a CDS secret, JSON `{"token": ...}`
+    // The admin client token: a Trust Authority secret, JSON `{"token": ...}`
     // (`crate::admin_client`). Other fields of the secret are ignored.
     #[arg(
         long,
@@ -116,6 +122,10 @@ struct Args {
     maximum_body_bytes: usize,
     #[arg(long, env = "GATEWAY_UPSTREAM_TIMEOUT_SECONDS", default_value_t = 900)]
     upstream_timeout_seconds: u64,
+    // The memory budget of all request bodies in progress together
+    // (`confidential_gateway::request_body`).
+    #[arg(long, env = "GATEWAY_BODY_MEMORY_BYTES", default_value_t = 268_435_456)]
+    body_memory_bytes: usize,
     #[arg(long, env = "GATEWAY_MAXIMUM_HEADERS", default_value_t = 64)]
     maximum_headers: usize,
     #[arg(long, env = "GATEWAY_MAXIMUM_HEADER_BYTES", default_value_t = 16_384)]
@@ -132,6 +142,24 @@ struct Args {
         default_value_t = 60
     )]
     stream_idle_timeout_seconds: u64,
+    // The wait for the first response chunk: the router queue and the
+    // prefill of the prompt.
+    #[arg(
+        long,
+        env = "GATEWAY_FIRST_TOKEN_TIMEOUT_SECONDS",
+        default_value_t = 60
+    )]
+    first_token_timeout_seconds: u64,
+    #[arg(long, env = "GATEWAY_STREAM_KEEP_ALIVE_SECONDS", default_value_t = 15)]
+    stream_keep_alive_seconds: u64,
+    #[arg(
+        long,
+        env = "GATEWAY_NON_STREAM_TIMEOUT_SECONDS",
+        default_value_t = 3_500
+    )]
+    non_stream_timeout_seconds: u64,
+    #[arg(long, env = "GATEWAY_STREAM_HEADER_WAIT_SECONDS", default_value_t = 5)]
+    stream_header_wait_seconds: u64,
     #[arg(
         long,
         env = "GATEWAY_GLOBAL_REQUEST_CONCURRENCY",
@@ -165,10 +193,6 @@ struct Args {
 #[tokio::main]
 #[allow(clippy::too_many_lines)]
 async fn main() -> Result<()> {
-    let log_export = std::env::var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-        .ok()
-        .map(otlp_log_export)
-        .transpose()?;
     {
         use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
         tracing_subscriber::registry()
@@ -176,22 +200,29 @@ async fn main() -> Result<()> {
                 tracing_subscriber::EnvFilter::try_from_default_env()
                     .unwrap_or_else(|_| "info".into()),
             )
-            .with(tracing_subscriber::fmt::layer())
-            .with(log_export.as_ref().map(otlp_log_layer))
+            // One JSON object per line on stdout. RUST_LOG cannot open the
+            // HTTP libraries' debug output, which can print headers and
+            // request text (`log_privacy`).
+            .with(log_privacy::stdout_layer(std::io::stdout))
             .init();
     }
+    log_privacy::install_panic_hook();
     let mut args = Args::parse();
     // The HTTP/2 stream limit keeps the startup argument; the settings do not
     // change it.
     let limits = HttpLimits::from_args(&args)?;
     let mut catalog_model_ids = vec![args.model.clone()];
     let mut inference_model_ids = vec![args.model.clone()];
+    let mut unsupported_parameters = Vec::new();
+    let mut provider_feed = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
         apply_settings(&mut args, &settings).context("load gateway settings")?;
+        provider_feed = settings.provider_feed_document();
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
+        unsupported_parameters = settings.unsupported_parameters;
     }
     validate_args(&args)?;
     tracing::info!("gateway configuration validated");
@@ -199,6 +230,7 @@ async fn main() -> Result<()> {
     let secret_wait = Duration::from_secs(args.secret_wait_seconds);
     let metrics = Arc::new(GatewayMetrics::new(args.environment.clone()));
     let pepper = wait_for_bounded_file(&args.api_key_pepper_file, 4_096, secret_wait)?;
+    let key_pseudonyms = log_privacy::KeyPseudonyms::from_pepper(&pepper);
     let keys = Arc::new(
         KeyStore::new(pepper, &args.environment)
             .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
@@ -224,11 +256,7 @@ async fn main() -> Result<()> {
         metrics.clone(),
     ));
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
+    let http = confidential_gateway::inference_client(timeout)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
     let usage = args.usage_enabled.then(|| {
@@ -243,22 +271,6 @@ async fn main() -> Result<()> {
         tokio::spawn(recorder.clone().deliver(admin.clone()));
         recorder
     });
-    let public = router_with_usage(
-        GatewayConfig {
-            catalog_model_ids,
-            inference_model_ids,
-            upstream_base_url: args.inference_url.trim_end_matches('/').to_owned(),
-            maximum_body_bytes: args.maximum_body_bytes,
-            upstream_timeout: timeout,
-            protection,
-        },
-        keys.clone(),
-        Arc::new(TracingAuditSink),
-        metrics.clone(),
-        http,
-        usage.clone(),
-    );
-    let public = with_instance_header(public, args.gateway_instance_id.as_deref())?;
     let admin_certificate =
         read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
             .context("read the admin request signer certificate")?;
@@ -275,11 +287,29 @@ async fn main() -> Result<()> {
     } else {
         tracing::info!("no admin API key file; admin requests need the v1 signature");
     }
-    let admin_routes = admin_router(keys).layer(middleware::from_fn_with_state(
-        admin_verifier,
+    let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
+        admin_verifier.with_body_timeout(protection.body_timeout),
         require_signed_admin_request,
     ));
-    let app = public.merge(admin_routes);
+    let app = router_with_admin(
+        GatewayConfig {
+            catalog_model_ids,
+            inference_model_ids,
+            upstream_base_url: args.inference_url.trim_end_matches('/').to_owned(),
+            maximum_body_bytes: args.maximum_body_bytes,
+            upstream_timeout: timeout,
+            protection,
+            unsupported_parameters,
+            provider_feed,
+        },
+        keys,
+        Arc::new(TracingAuditSink::new(key_pseudonyms)),
+        metrics.clone(),
+        http,
+        usage.clone(),
+        admin_routes,
+    );
+    let app = with_instance_header(app, args.gateway_instance_id.as_deref())?;
 
     let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen)
         .await
@@ -308,6 +338,10 @@ async fn main() -> Result<()> {
             "the gateway started graceful shutdown"
         );
         signal_handle.graceful_shutdown(Some(shutdown_grace));
+        // Shortly before the deadline cuts the connections, end the streams
+        // still open with their API's error event.
+        tokio::time::sleep(shutdown_grace.saturating_sub(Duration::from_secs(10))).await;
+        confidential_gateway::end_streams();
     });
 
     let mut public_server = axum_server::bind(args.listen).handle(shutdown_handle);
@@ -320,43 +354,7 @@ async fn main() -> Result<()> {
     if let Some(usage) = usage {
         usage.flush(&admin, USAGE_FLUSH_TIMEOUT).await;
     }
-    if let Some(log_export) = log_export {
-        let _ = tokio::task::spawn_blocking(move || log_export.shutdown()).await;
-    }
     Ok(())
-}
-
-/// Log export to the telemetry collector over OTLP/HTTP, on when the standard
-/// `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set. The SDK reads
-/// `OTEL_SERVICE_NAME`; both variables are pinned in the allowlist.
-fn otlp_log_export(endpoint: String) -> Result<opentelemetry_sdk::logs::SdkLoggerProvider> {
-    use opentelemetry_otlp::WithExportConfig;
-    let exporter = opentelemetry_otlp::LogExporter::builder()
-        .with_http()
-        .with_endpoint(endpoint)
-        .build()
-        .context("build the OTLP log exporter")?;
-    Ok(opentelemetry_sdk::logs::SdkLoggerProvider::builder()
-        .with_batch_exporter(exporter)
-        .build())
-}
-
-/// The layer that hands gateway log events to the OTLP provider. The
-/// exporter's own HTTP stack stays out, so an export never logs itself.
-fn otlp_log_layer<S>(
-    provider: &opentelemetry_sdk::logs::SdkLoggerProvider,
-) -> impl tracing_subscriber::Layer<S>
-where
-    S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
-{
-    use tracing_subscriber::Layer;
-    opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(provider).with_filter(
-        tracing_subscriber::filter::filter_fn(|metadata| {
-            !["opentelemetry", "reqwest", "hyper", "h2", "tower"]
-                .iter()
-                .any(|target| metadata.target().starts_with(target))
-        }),
-    )
 }
 
 /// HTTP limits of the public listener.
@@ -427,7 +425,12 @@ fn protection_config(args: &Args) -> ProtectionConfig {
         maximum_header_bytes: args.maximum_header_bytes,
         maximum_uri_bytes: args.maximum_uri_bytes,
         body_timeout: Duration::from_secs(args.body_timeout_seconds),
+        first_token_timeout: Duration::from_secs(args.first_token_timeout_seconds),
         stream_idle_timeout: Duration::from_secs(args.stream_idle_timeout_seconds),
+        stream_keep_alive: Duration::from_secs(args.stream_keep_alive_seconds),
+        non_stream_timeout: Duration::from_secs(args.non_stream_timeout_seconds),
+        stream_header_wait: Duration::from_secs(args.stream_header_wait_seconds),
+        body_memory_bytes: args.body_memory_bytes,
         global_request_concurrency: args.global_request_concurrency,
         per_address_concurrency: args.per_address_concurrency,
         inference_concurrency: args.inference_concurrency,
@@ -524,13 +527,25 @@ fn validate_args(args: &Args) -> Result<()> {
     {
         bail!("GATEWAY_MAXIMUM_BODY_BYTES is outside the safe range");
     }
+    // One request of the largest body must fit in the body memory budget.
+    if !(confidential_gateway::request_body::minimum_budget(args.maximum_body_bytes)
+        ..=confidential_gateway::request_body::MAXIMUM_BODY_MEMORY_BYTES)
+        .contains(&args.body_memory_bytes)
+    {
+        bail!("GATEWAY_BODY_MEMORY_BYTES must hold one request of the largest body");
+    }
     if !(1..=256).contains(&args.maximum_headers)
         || !(8_192..=128 * 1_024).contains(&args.maximum_header_bytes)
         || !(256..=8 * 1_024).contains(&args.maximum_uri_bytes)
         || !(1..=30).contains(&args.header_timeout_seconds)
         || !(1..=60).contains(&args.body_timeout_seconds)
-        || !(1..=3_600).contains(&args.upstream_timeout_seconds)
+        || !(1..=MAXIMUM_UPSTREAM_TIMEOUT_SECONDS).contains(&args.upstream_timeout_seconds)
+        || !(1..=MAXIMUM_FIRST_TOKEN_TIMEOUT_SECONDS).contains(&args.first_token_timeout_seconds)
+        || args.first_token_timeout_seconds > args.upstream_timeout_seconds
         || !(1..=300).contains(&args.stream_idle_timeout_seconds)
+        || !(1..=60).contains(&args.stream_keep_alive_seconds)
+        || !(1..=MAXIMUM_UPSTREAM_TIMEOUT_SECONDS).contains(&args.non_stream_timeout_seconds)
+        || args.stream_header_wait_seconds > 60
         || !(1..=4_096).contains(&args.global_request_concurrency)
         || !(1..=256).contains(&args.per_address_concurrency)
         || !(1..=1_024).contains(&args.inference_concurrency)
@@ -580,6 +595,23 @@ fn apply_settings(args: &mut Args, settings: &GatewaySettings) -> Result<()> {
     args.upstream_timeout_seconds = settings.upstream_timeout_seconds;
     args.body_timeout_seconds = settings.body_timeout_seconds;
     args.stream_idle_timeout_seconds = settings.stream_idle_timeout_seconds;
+    // A settings file without the field keeps the earlier behaviour: the
+    // first chunk had the stream idle timeout.
+    args.first_token_timeout_seconds = settings
+        .first_token_timeout_seconds
+        .unwrap_or(settings.stream_idle_timeout_seconds);
+    if let Some(bytes) = settings.body_memory_bytes {
+        args.body_memory_bytes = bytes;
+    }
+    if let Some(seconds) = settings.stream_keep_alive_seconds {
+        args.stream_keep_alive_seconds = seconds;
+    }
+    if let Some(seconds) = settings.non_stream_timeout_seconds {
+        args.non_stream_timeout_seconds = seconds;
+    }
+    if let Some(seconds) = settings.stream_header_wait_seconds {
+        args.stream_header_wait_seconds = seconds;
+    }
     args.global_request_concurrency = settings.global_request_concurrency;
     args.per_address_concurrency = settings.per_address_concurrency;
     args.inference_concurrency = settings.inference_concurrency;
@@ -660,15 +692,19 @@ fn wait_for_bounded_file(path: &Path, limit: usize, timeout: Duration) -> Result
 mod tests {
     use super::*;
 
-    fn settings(router_service: Option<&str>) -> GatewaySettings {
-        let mut value = serde_json::json!({
+    fn settings_json() -> serde_json::Value {
+        serde_json::json!({
             "schemaVersion":1,
             "catalogModelIds":["test"],"inferenceModelIds":["test"],"maximumBodyBytes":1024,
             "upstreamTimeoutSeconds":30,"bodyTimeoutSeconds":10,"streamIdleTimeoutSeconds":20,
             "attestationCacheSeconds":3,"globalRequestConcurrency":256,"perAddressConcurrency":16,
             "inferenceConcurrency":1,"inferenceQueue":0,"queueTimeoutSeconds":2,"perKeyConcurrency":4,
             "attestationConcurrency":4,"requestsPerAddressPerSecond":30
-        });
+        })
+    }
+
+    fn settings(router_service: Option<&str>) -> GatewaySettings {
+        let mut value = settings_json();
         if let Some(service) = router_service {
             value["routerService"] = service.into();
         }
@@ -708,6 +744,31 @@ mod tests {
         value.router_namespace = Some("confidential-inference".into());
         assert!(apply_settings(&mut value, &settings(Some("other"))).is_err());
         assert!(apply_settings(&mut value, &settings(Some("router-headless"))).is_ok());
+    }
+
+    #[test]
+    fn settings_check_the_unsupported_parameters() {
+        let with = |parameters: serde_json::Value| {
+            let mut value = serde_json::to_value(settings_json()).unwrap_or_default();
+            value["unsupportedParameters"] = parameters;
+            serde_json::from_value::<GatewaySettings>(value)
+                .map_err(|error| error.to_string())
+                .and_then(|settings| settings.validate())
+        };
+        assert!(with(serde_json::json!([])).is_ok());
+        assert!(
+            with(serde_json::json!([{"name":"n","allowed":[1]},{"name":"min_p","allowed":[0]},{"name":"logprobs"}]))
+                .is_ok()
+        );
+        // A repeated or malformed name, an unknown field, or a structured allowed value.
+        assert!(with(serde_json::json!([{"name":"n"},{"name":"n"}])).is_err());
+        assert!(with(serde_json::json!([{"name":"N"}])).is_err());
+        assert!(with(serde_json::json!([{"name":""}])).is_err());
+        assert!(with(serde_json::json!([{"name":"n","when":1}])).is_err());
+        assert!(with(serde_json::json!([{"name":"n","allowed":[[1]]}])).is_err());
+        assert!(with(serde_json::json!([{"name":"n","allowed":[null]}])).is_err());
+        // A settings file without the field has none.
+        assert!(settings(None).unsupported_parameters.is_empty());
     }
 
     #[tokio::test]
@@ -761,6 +822,11 @@ mod tests {
             header_timeout_seconds: 5,
             body_timeout_seconds: 10,
             stream_idle_timeout_seconds: 60,
+            first_token_timeout_seconds: 60,
+            stream_keep_alive_seconds: 15,
+            non_stream_timeout_seconds: 3_500,
+            stream_header_wait_seconds: 5,
+            body_memory_bytes: 268_435_456,
             global_request_concurrency: 256,
             per_address_concurrency: 16,
             inference_concurrency: 64,
@@ -819,6 +885,80 @@ mod tests {
     fn invalid_environment_name_fails() {
         let mut value = args();
         value.environment = "Invalid Environment".to_owned();
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn timeouts_admit_a_1m_token_prefill_and_a_long_stream() {
+        let mut value = args();
+        value.first_token_timeout_seconds = 3_600;
+        value.upstream_timeout_seconds = 14_400;
+        assert!(validate_args(&value).is_ok());
+        value.first_token_timeout_seconds = MAXIMUM_FIRST_TOKEN_TIMEOUT_SECONDS;
+        value.upstream_timeout_seconds = MAXIMUM_UPSTREAM_TIMEOUT_SECONDS;
+        assert!(validate_args(&value).is_ok());
+        value.upstream_timeout_seconds = MAXIMUM_UPSTREAM_TIMEOUT_SECONDS + 1;
+        assert!(validate_args(&value).is_err());
+        value.upstream_timeout_seconds = MAXIMUM_UPSTREAM_TIMEOUT_SECONDS;
+        value.first_token_timeout_seconds = MAXIMUM_FIRST_TOKEN_TIMEOUT_SECONDS + 1;
+        assert!(validate_args(&value).is_err());
+        // The first chunk cannot wait longer than the whole request.
+        value.first_token_timeout_seconds = 901;
+        value.upstream_timeout_seconds = 900;
+        assert!(validate_args(&value).is_err());
+        value.first_token_timeout_seconds = 0;
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn the_body_memory_budget_holds_one_request_of_the_largest_body() {
+        let mut value = args();
+        value.maximum_body_bytes = 32 * 1024 * 1024;
+        value.body_memory_bytes =
+            confidential_gateway::request_body::minimum_budget(value.maximum_body_bytes);
+        assert!(validate_args(&value).is_ok());
+        value.body_memory_bytes -= 1;
+        assert!(validate_args(&value).is_err());
+        value.body_memory_bytes = confidential_gateway::request_body::MAXIMUM_BODY_MEMORY_BYTES;
+        assert!(validate_args(&value).is_ok());
+        value.body_memory_bytes += 1;
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn settings_set_the_first_token_timeout_and_the_body_memory() -> Result<()> {
+        let mut value = args();
+        // A settings file of an earlier chart: the first chunk keeps the
+        // stream idle timeout, and the budget keeps the process default.
+        apply_settings(&mut value, &settings(None))?;
+        assert_eq!(value.first_token_timeout_seconds, 20);
+        assert_eq!(value.body_memory_bytes, 268_435_456);
+        let mut current = settings(None);
+        current.upstream_timeout_seconds = 14_400;
+        current.first_token_timeout_seconds = Some(3_600);
+        current.body_memory_bytes = Some(4 << 30);
+        apply_settings(&mut value, &current)?;
+        assert_eq!(value.first_token_timeout_seconds, 3_600);
+        assert_eq!(value.upstream_timeout_seconds, 14_400);
+        assert_eq!(value.body_memory_bytes, 4 << 30);
+        current.first_token_timeout_seconds = Some(14_401);
+        assert!(apply_settings(&mut value, &current).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn body_limit_accepts_the_1m_context_value_and_the_ceiling_only() {
+        let mut value = args();
+        // Room for one request of the ceiling.
+        value.body_memory_bytes = 1 << 30;
+        // The documented limit for a 1M-token context.
+        value.maximum_body_bytes = 32 * 1024 * 1024;
+        assert!(validate_args(&value).is_ok());
+        value.maximum_body_bytes = confidential_gateway::MAXIMUM_BODY_BYTES_CEILING;
+        assert!(validate_args(&value).is_ok());
+        value.maximum_body_bytes = confidential_gateway::MAXIMUM_BODY_BYTES_CEILING + 1;
+        assert!(validate_args(&value).is_err());
+        value.maximum_body_bytes = 1_023;
         assert!(validate_args(&value).is_err());
     }
 
@@ -947,96 +1087,5 @@ mod tests {
         let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
         let path = directory.path().join("pepper");
         assert!(wait_for_bounded_file(&path, 4_096, Duration::from_millis(100)).is_err());
-    }
-}
-
-#[cfg(test)]
-mod otlp_log_tests {
-    use anyhow::{Context, Result, anyhow};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use tracing_subscriber::layer::SubscriberExt;
-
-    /// One OTLP/HTTP request: its path and body.
-    fn receive_one(listener: &std::net::TcpListener) -> Result<(String, Vec<u8>)> {
-        let (stream, _) = listener.accept()?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let path = line.split(' ').nth(1).context("request line")?.to_owned();
-        let mut length = 0;
-        loop {
-            line.clear();
-            reader.read_line(&mut line)?;
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse()?;
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body)?;
-        reader
-            .get_mut()
-            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")?;
-        Ok((path, body))
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_log_event_reaches_the_otlp_endpoint() -> Result<()> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let endpoint = format!("http://{}/v1/logs", listener.local_addr()?);
-        let server = std::thread::spawn(move || receive_one(&listener));
-        let provider = super::otlp_log_export(endpoint)?;
-        let subscriber = tracing_subscriber::registry().with(super::otlp_log_layer(&provider));
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!("gateway otlp test line");
-        });
-        tokio::task::spawn_blocking(move || provider.shutdown()).await??;
-        let (path, body) = server
-            .join()
-            .map_err(|_| anyhow!("the OTLP test server panicked"))??;
-        assert_eq!(path, "/v1/logs");
-        let needle = b"gateway otlp test line";
-        assert!(body.windows(needle.len()).any(|window| window == needle));
-        Ok(())
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn reviewed_audit_metadata_reaches_the_otlp_body() -> Result<()> {
-        use confidential_gateway::{AuditEvent, AuditSink, TracingAuditSink};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let endpoint = format!("http://{}/v1/logs", listener.local_addr()?);
-        let server = std::thread::spawn(move || receive_one(&listener));
-        let provider = super::otlp_log_export(endpoint)?;
-        let subscriber = tracing_subscriber::registry().with(super::otlp_log_layer(&provider));
-        tracing::subscriber::with_default(subscriber, || {
-            TracingAuditSink.record(AuditEvent {
-                request_id: "c0ffee00-cafe-4000-8000-deadbeef0002".to_owned(),
-                route: "/v1/chat/completions",
-                status: 503,
-                key_id: Some("nonsecret_key_record".to_owned()),
-            });
-        });
-        tokio::task::spawn_blocking(move || provider.shutdown()).await??;
-        let (_, body) = server
-            .join()
-            .map_err(|_| anyhow!("the OTLP test server panicked"))??;
-        for field in [
-            "gateway_request_completed",
-            "c0ffee00-cafe-4000-8000-deadbeef0002",
-            "nonsecret_key_record",
-            "request_id",
-            "key_id",
-            "503",
-        ] {
-            assert!(
-                body.windows(field.len())
-                    .any(|window| window == field.as_bytes())
-            );
-        }
-        Ok(())
     }
 }

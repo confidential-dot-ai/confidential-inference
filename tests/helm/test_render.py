@@ -7,6 +7,7 @@ import re
 import runpy
 import subprocess
 import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 import json
@@ -78,6 +79,32 @@ def check_override_replaces_strategy() -> None:
     assert router["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def check_gateway_slot() -> None:
+    """A slot names the gateway Deployment and its allowlist entry, and keeps overrides of Deployment/gateway."""
+    with tempfile.TemporaryDirectory() as directory:
+        values = Path(directory) / "values.yaml"
+        values.write_text(yaml.safe_dump({"gateway": {"slot": "b"}, "workloadOverridesEnabled": True, "workloadOverrides": {
+            "Deployment/gateway": {"spec": {"template": {"metadata": {"annotations": {"example": "kept"}}}}}}}))
+        documents = render("-f", str(values))
+    deployments = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Deployment"}
+    assert "gateway" not in deployments
+    slot = deployments["gateway-b"]
+    assert slot["spec"]["selector"]["matchLabels"]["confidential.ai/gateway-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["labels"]["confidential.ai/gateway-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"] == "gateway-b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["example"] == "kept"
+    # Outside a cluster (helm template, scripts/render-allowlist.py) the kept
+    # Deployment is not rendered; an upgrade fails when it does not run.
+    kept = ("--set", "gateway.slot=b", "--set", "gateway.previousDeployment=gateway")
+    assert [item["metadata"]["name"] for item in render(*kept) if item["kind"] == "Deployment" and
+            item["metadata"]["name"].startswith("gateway")] == ["gateway-b"]
+    for arguments, error in ((("--is-upgrade",), "does not run"),
+                             (("--set", "gateway.previousDeployment=gateway-b"), "names the Deployment of gateway.slot")):
+        result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
+                                cwd=ROOT, text=True, capture_output=True, check=False)
+        assert result.returncode and error in result.stderr, result.stderr
+
+
 def check_plain_http_behind_the_mesh() -> None:
     """c8s >= v0.64 (C8s #809): the per-pod mesh carries every pod-to-pod hop
     over mutual TLS and refuses its cert directory in app containers. The
@@ -95,7 +122,7 @@ def check_plain_http_behind_the_mesh() -> None:
         if document["kind"] not in {"Deployment", "StatefulSet", "DaemonSet"}:
             continue
         for container in document["spec"]["template"]["spec"]["containers"]:
-            assert container["name"] not in {"cds-attest", "router-workload-proxy", "gateway-workload-proxy"}
+            assert container["name"] not in {"ta-attest", "router-workload-proxy", "gateway-workload-proxy"}
             assert "/etc/c8s/certs" not in json.dumps(container), (document["metadata"]["name"], container["name"])
             # The mesh forwards only HTTP probes.
             for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
@@ -127,7 +154,7 @@ def g7_violations(documents: list[dict], secret_reads: dict[str, list[str]]) -> 
 
 
 def check_model_cache() -> None:
-    """The C8s v0.99.29 worker mounts the plain models disk read-only, so the chart refuses the plain cache."""
+    """From C8s v0.99.29 the worker mounts the plain models disk read-only, so the chart refuses the plain cache."""
     for name, cache, error in (
             ("enabled", {"enabled": True}, "inference.model.cache is unsupported"),
             ("old cache setting", {"enabled": False, "hostPath": "/var/lib/models/model"}, "hostPath")):
@@ -177,7 +204,7 @@ def check_model_download() -> None:
         documents = render_values(download_values(), "--set", f"inference.mode={mode}",
                                   "--set", "inference.gpusPerReplica=1", "--set", "inference.gpuArchitectures={BLACKWELL}")
         worker = next(item for item in documents if item["kind"] == "StatefulSet"
-                      and item["metadata"]["name"] == "inference-worker-0")
+                      and item["metadata"]["name"] == "inference-worker")
         template = worker["spec"]["template"]
         pod = template["spec"]
         assert "confidential.ai/c8s-volumes" not in template["metadata"]["annotations"], mode
@@ -187,9 +214,13 @@ def check_model_download() -> None:
         container = pod["containers"][0]
         shell, flag, script, name = container["command"]
         assert (shell, flag, name) == ("/bin/sh", "-c", "sh")
-        assert ("/usr/local/bin/fetch-model --endpoint=https://models.example.invalid fetch "
+        # Two sources: fetch-model tries each in order until one gives every byte.
+        assert script.startswith("trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; "
+                                 "for e in https://models.example.invalid https://cdn.example.invalid; do "), script
+        assert ("/usr/local/bin/fetch-model --endpoint=$e fetch "
                 f"--path=/mnt/c8s-data/model-download --manifest=/mnt/c8s-data/model-manifest/manifest.json "
                 f"--manifest-sha256={pin} --revision-metadata=.model-lock-local-manifest.json &") in script
+        assert '[ -z "$f" ] || exit 1; trap - TERM INT; exec "$@"' in script
         assert script.endswith('exec "$@"')
         assert container["args"][:3] == ["/usr/local/bin/wait-for-model", "--path=/mnt/c8s-data/models/model",
                                          "--plain-cache"], container["args"][:3]
@@ -223,6 +254,126 @@ def check_model_download() -> None:
         assert error in render_values(values, success=False), name
 
 
+def check_model_download_sources() -> None:
+    """One source keeps the one fetch-model command; distinct sources are tried in order, each with its own
+    scheme on the one exit port. The same server name twice is one source."""
+    import hashlib
+    pin = hashlib.sha256(MANIFEST.encode()).hexdigest()
+    single = [{"serverName": "models.example.invalid", "address": "192.0.2.20"}]
+    for hosts, download, expected in (
+            (single, {}, None),
+            (single + [{"serverName": "models.example.invalid", "address": "192.0.2.21"}], {}, None),
+            ([{"serverName": "model-cache.example.invalid", "address": "10.95.0.80", "scheme": "http"}] + single, {},
+             "http://model-cache.example.invalid https://models.example.invalid"),
+            ([{"serverName": "mirror.example.invalid", "address": "10.48.176.17", "scheme": "http", "port": 8080}]
+             + single, {}, "http://mirror.example.invalid:8080 https://models.example.invalid"),
+            ([{"serverName": "model-cache.example.invalid", "address": "10.95.0.80"}] + single, {"scheme": "http"},
+             "http://model-cache.example.invalid http://models.example.invalid")):
+        documents = render_values(download_values(hosts=hosts, **download), "--set", "inference.mode=model",
+                                  "--set", "inference.gpusPerReplica=1", "--set", "inference.gpuArchitectures={BLACKWELL}")
+        worker = next(item for item in documents if item["kind"] == "StatefulSet"
+                      and item["metadata"]["name"] == "inference-worker")
+        script = worker["spec"]["template"]["spec"]["containers"][0]["command"][2]
+        if expected is None:
+            scheme = download.get("scheme", "https")
+            assert script == ("trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; /usr/local/bin/fetch-model "
+                              f"--endpoint={scheme}://models.example.invalid fetch --path=/mnt/c8s-data/model-download "
+                              "--manifest=/mnt/c8s-data/model-manifest/manifest.json "
+                              f"--manifest-sha256={pin} --revision-metadata=.model-lock-local-manifest.json & f=$!; "
+                              'wait $f || exit $?; trap - TERM INT; exec "$@"'), script
+        else:
+            assert f"for e in {expected}; do " in script, script
+    hosts = [{"serverName": "c.example.invalid", "address": "10.95.0.80", "scheme": "ftp"}]
+    assert "scheme" in render_values(download_values(hosts=hosts), success=False)
+    # Each host's port: one NetworkPolicy rule per port, with the addresses of that port.
+    hosts = [{"serverName": "mirror.example.invalid", "address": "10.48.176.17", "scheme": "http"}] + single
+    documents = render_values(download_values(hosts=hosts), "--set", "inference.mode=model",
+                              "--set", "inference.gpusPerReplica=1", "--set", "inference.gpuArchitectures={BLACKWELL}")
+    policy = next(item for item in documents if item["kind"] == "NetworkPolicy"
+                  and item["metadata"]["name"] == "inference-worker-model-download")["spec"]
+    assert policy["egress"] == [
+        {"to": [{"ipBlock": {"cidr": "10.48.176.17/32"}}], "ports": [{"protocol": "TCP", "port": 80}]},
+        {"to": [{"ipBlock": {"cidr": "192.0.2.20/32"}}], "ports": [{"protocol": "TCP", "port": 443}]}], policy
+    check_model_download_fallback_runs()
+
+
+def check_model_download_fallback_runs() -> None:
+    """Run the rendered two-source command with a fetch-model stub: the sources go in order, the first
+    success stops the loop and starts the check, all failures exit 1 without the check, and TERM stops
+    the running fetch at once without trying the next source."""
+    import os
+    import signal
+    import time
+    hosts = [{"serverName": "cache.example.invalid", "address": "10.95.0.80", "scheme": "http"},
+             {"serverName": "models.example.invalid", "address": "192.0.2.20"}]
+    documents = render_values(download_values(hosts=hosts), "--set", "inference.mode=model",
+                              "--set", "inference.gpusPerReplica=1", "--set", "inference.gpuArchitectures={BLACKWELL}")
+    worker = next(item for item in documents if item["kind"] == "StatefulSet"
+                  and item["metadata"]["name"] == "inference-worker")
+    script = worker["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    with tempfile.TemporaryDirectory() as directory:
+        log = Path(directory) / "log"
+        stub = Path(directory) / "fetch-model"
+        stub.write_text('#!/bin/sh\nendpoint=${1#--endpoint=}\necho "fetch $endpoint" >> "$LOG"\n'
+                        'case " $FAIL " in *" $endpoint "*) exit 7;; esac\n'
+                        '[ -n "$SLEEP" ] && exec sleep "$SLEEP"\nexit 0\n')
+        stub.chmod(0o755)
+        runnable = script.replace("/usr/local/bin/fetch-model", str(stub))
+        cache, server = "http://cache.example.invalid", "https://models.example.invalid"
+
+        def run(fail: str = "", sleep: str = "") -> tuple[int, list[str]]:
+            log.write_text("")
+            env = {**os.environ, "LOG": str(log), "FAIL": fail, "SLEEP": sleep}
+            done = subprocess.run(["/bin/sh", "-c", runnable, "sh", "sh", "-c", f'echo check >> "{log}"'],
+                                  env=env, capture_output=True, text=True, timeout=30)
+            return done.returncode, log.read_text().split("\n")[:-1]
+
+        assert run() == (0, [f"fetch {cache}", "check"])
+        assert run(fail=cache) == (0, [f"fetch {cache}", f"fetch {server}", "check"])
+        assert run(fail=f"{cache} {server}") == (1, [f"fetch {cache}", f"fetch {server}"])
+        log.write_text("")
+        process = subprocess.Popen(["/bin/sh", "-c", runnable, "sh", "sh", "-c", f'echo check >> "{log}"'],
+                                   env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": "30"})
+        for _ in range(100):
+            if log.read_text():
+                break
+            time.sleep(0.05)
+        time.sleep(0.2)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 143
+        assert log.read_text().split("\n")[:-1] == [f"fetch {cache}"], log.read_text()
+
+
+def check_model_download_scheme() -> None:
+    """A plain HTTP model server: the byte manifest, not TLS, pins the model bytes.
+
+    The scheme and port set the fetch-model endpoint and the port of the
+    model-download NetworkPolicy (the allowlist exit port)."""
+    for download, endpoint, port in (
+            ({}, "https://models.example.invalid", 443),
+            ({"scheme": "https", "port": 8443}, "https://models.example.invalid:8443", 8443),
+            ({"scheme": "http"}, "http://models.example.invalid", 80),
+            ({"scheme": "http", "port": 80}, "http://models.example.invalid", 80),
+            ({"scheme": "http", "port": 8080}, "http://models.example.invalid:8080", 8080)):
+        documents = render_values(download_values(hosts=DOWNLOAD_HOSTS[:1], **download), "--set", "inference.mode=model",
+                                  "--set", "inference.gpusPerReplica=1", "--set", "inference.gpuArchitectures={BLACKWELL}")
+        worker = next(item for item in documents if item["kind"] == "StatefulSet"
+                      and item["metadata"]["name"] == "inference-worker")
+        container = worker["spec"]["template"]["spec"]["containers"][0]
+        script = container["command"][2]
+        assert f"/usr/local/bin/fetch-model --endpoint={endpoint} fetch " in script, (download, script)
+        # The manifest pin and the second byte check stay whatever the scheme.
+        assert "--manifest-sha256=" in script
+        assert "--plain-cache" in container["args"]
+        policy = next(item for item in documents if item["kind"] == "NetworkPolicy"
+                      and item["metadata"]["name"] == "inference-worker-model-download")["spec"]
+        assert policy["egress"][0]["ports"] == [{"protocol": "TCP", "port": port}], download
+    for name, download, error in (
+            ("scheme", {"scheme": "ftp"}, "scheme"),
+            ("port", {"port": 70000}, "port")):
+        assert error in render_values(download_values(**download), success=False), name
+
+
 def check_front_door_namespace() -> None:
     # From c8s v0.66.0 the router runs in its own namespace, c8s-router.
     documents = [item for item in yaml.safe_load_all(helm('template', 'confidential-inference', str(CHART),
@@ -244,7 +395,7 @@ def check_c8s_admission() -> None:
                "--set", "frameworkRelease.name=v0.14.18")
     for profile in ((), release, (*release, "-f", "tests/fixtures/deployments/staging-values.yaml"),
                     ("--values", "tests/api/values-sglang.yaml"),
-                    ("--set", "nodeExporter.enabled=true", "--set", "c8s.cds.cidrs={198.51.100.4/32}")):
+                    ("--set", "nodeExporter.enabled=true", "--set", "c8s.ta.cidrs={198.51.100.4/32}")):
         found = admission["refusals"](render(*profile))
         assert found == [], (profile, found)
 
@@ -291,14 +442,14 @@ def check_c8s_admission() -> None:
 
     deny = {"kind": "NetworkPolicy", "metadata": {"name": "deny"},
             "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [{"ports": [{"port": 443}]}]}}
-    cds = {"kind": "NetworkPolicy", "metadata": {"name": "cds"},
+    ta = {"kind": "NetworkPolicy", "metadata": {"name": "cds"},
            "spec": {"podSelector": {}, "policyTypes": ["Egress"], "egress": [
                {"to": [{"ipBlock": {"cidr": "198.51.100.4/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}]}}
     restricted = pod(user)
     found = admission["refusals"]([restricted, deny])
-    assert len(found) == 1 and "CDS on TCP 8443" in found[0], found
-    assert admission["refusals"]([restricted, deny, cds]) == []
-    assert len(admission["refusals"]([restricted, deny, cds], 9443)) == 1
+    assert len(found) == 1 and "Trust Authority on TCP 8443" in found[0], found
+    assert admission["refusals"]([restricted, deny, ta]) == []
+    assert len(admission["refusals"]([restricted, deny, ta], 9443)) == 1
 
 TELEMETRY = (
     "--set", "telemetry.enabled=true",
@@ -320,6 +471,140 @@ def collector_config(documents: list[dict]) -> dict:
     return json.loads(argument.removeprefix("--config=yaml:"))
 
 
+def check_log_privacy(config: dict) -> None:
+    """Logs leave with no attribute, no body that is not a reviewed record, no address, and whole-second times.
+
+    tests/telemetry/test_collector.py runs the same statements in the pinned
+    collector; this check needs no container.
+    """
+    statements = config["processors"]["transform/logs"]["log_statements"]
+    expected = [
+        'keep_keys(resource.attributes, ["service.name", "k8s.namespace.name", "k8s.pod.name", "k8s.container.name"])',
+        "keep_keys(log.attributes, [])",
+        "keep_keys(instrumentation_scope.attributes, [])",
+        'set(log.cache["b"], ParseJSON(log.body)) where IsString(log.body) and IsMatch(log.body, "^[{]")',
+    ]
+    assert statements[:4] == expected, statements
+    assert config["processors"]["transform/logs"]["error_mode"] == "silent"
+    # A body leaves only when a source's keep rule marks it; every other body is replaced.
+    keeps = [item for item in statements if item.startswith('set(log.cache["keep"], true) where ')]
+    sources = [re.match(r'.*?resource\.attributes\["service\.name"\] == "([a-z0-9-]+)"', item).group(1) for item in keeps]
+    assert sources == ["gateway", "inference-pair", "inference-worker", "sglang-router", "c8s",
+                       "telemetry-collector", "node-log-agent"], sources
+    keep_body = 'set(log.body, String(log.cache["b"])) where log.cache["keep"] == true'
+    drop_body = 'set(log.body, "[body dropped: not a reviewed record]") where log.cache["keep"] != true'
+    assert statements.index(keep_body) < statements.index(drop_body)
+    # Each source keeps only its listed keys.
+    trims = [item for item in statements if item.startswith('keep_keys(log.cache["b"], ')]
+    assert len(trims) == len(sources)
+    for item in trims:
+        keys = json.loads(item.split(", ", 1)[1].split("]", 1)[0] + "]")
+        assert not set(keys) & {"prompt", "message", "messages", "client", "user_agent", "authorization", "url",
+                                "request", "body", "error", "path", "key_id"}, keys
+    gateway = keeps[0].split(" and (", 1)[1].removesuffix(")").split(" or ")
+    assert all(re.fullmatch(r'log\.cache\["b"\]\["event"\] == "[a-z_][A-Za-z0-9 ,;:_]*"', item) for item in gateway), gateway
+    assert "key_id" not in keeps[0] and "prompt" not in keeps[0]
+    assert any(item.startswith('replace_pattern(log.body, "(?i)bearer') for item in statements)
+    assert sum(item.endswith('"[ip]")') for item in statements) == 2
+    assert statements[-2:] == ['set(log.time, TruncateTime(log.time, Duration("1s")))',
+                               'set(log.observed_time, TruncateTime(log.observed_time, Duration("1s")))']
+    logs = config["service"]["pipelines"]["logs"]
+    assert logs["receivers"] == ["otlp"] and logs["exporters"] == ["otlphttp/loki"]
+    assert logs["processors"].index("transform/logs") < logs["processors"].index("batch")
+    assert "resource/logs" in logs["processors"]
+    agents = config["service"]["pipelines"]["metrics/agents"]
+    assert agents["receivers"] == ["otlp"]
+    assert agents["processors"][1:3] == ["filter/agent-metrics", "transform/agent-metrics"]
+    # No processor adds Kubernetes or peer attributes, and the receiver keeps no client metadata.
+    assert not any(name.startswith(("k8sattributes", "resourcedetection")) for name in config["processors"])
+    assert "include_metadata" not in json.dumps(config["receivers"]["otlp"])
+    assert config["connectors"]["spanmetrics"]["dimensions"] == []
+    # No metric label that names an address or a client leaves.
+    labels = config["processors"]["transform/metrics"]["metric_statements"][0]
+    assert not re.search(r'"[^"]*(addr|address|client|peer|_ip|ip_|forwarded)[^"]*"', labels, re.I), labels
+
+
+def node_log_agent(documents: list[dict]) -> tuple[dict, dict]:
+    """The node log agent's DaemonSet and its pipeline, which is its one argument."""
+    agent = next(item for item in documents
+                 if item["kind"] == "DaemonSet" and item["metadata"]["name"] == "node-log-agent")
+    (argument,) = agent["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert argument.startswith("--config=yaml:")
+    return agent, json.loads(argument.removeprefix("--config=yaml:"))
+
+
+def check_node_log_agent() -> None:
+    """The agent reads the pod logs read-only, has no exit, no secret and no API token, and sends only to the collector.
+
+    Acceptance criteria 6 and 7 of docs/plans/logging-acceptance.md, as far
+    as a render shows them. tests/telemetry/test_node_log_agent.py runs the
+    pipeline in the pinned collector.
+    """
+    assert not any(item["kind"] == "DaemonSet" for item in render())
+    documents = render(*TELEMETRY, "--set", "deployment=staging-0123456789ab")
+    agent, config = node_log_agent(documents)
+    template = agent["spec"]["template"]
+    pod = template["spec"]
+    assert template["metadata"]["annotations"] == {"confidential.ai/cw": "node-log-agent"}
+    assert pod["automountServiceAccountToken"] is False and pod["enableServiceLinks"] is False
+    assert pod["hostname"] == "node-log-agent"
+    assert not pod.get("hostAliases") and not pod.get("hostNetwork") and not pod.get("hostPID")
+    assert pod["securityContext"]["runAsNonRoot"] is True and pod["securityContext"]["runAsUser"] != 0
+    assert pod["securityContext"]["supplementalGroups"] == [0]
+    (container,) = pod["containers"]
+    collector = next(item for item in documents
+                     if item["kind"] == "Deployment" and item["metadata"]["name"] == "telemetry-collector")
+    assert container["image"] == collector["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert PINNED.match(container["image"])
+    assert container["env"] == [{"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}]
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    assert all("hostPort" not in port for port in container.get("ports", []))
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert set(volumes) == {"pod-logs", "state"}, "no secret, configMap or other host path"
+    assert volumes["pod-logs"]["hostPath"] == {"path": "/var/log/pods", "type": "Directory"}
+    assert volumes["state"]["emptyDir"]["medium"] == "Memory"
+    mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+    assert mounts["pod-logs"] == {"name": "pod-logs", "mountPath": "/var/log/pods", "readOnly": True}
+    # One exporter, to the collector over the mesh.
+    assert set(config["exporters"]) == {"otlphttp/collector"}
+    assert (config["exporters"]["otlphttp/collector"]["endpoint"]
+            == "http://telemetry-collector.default.svc.cluster.local:4318")
+    assert set(config["receivers"]) == {"filelog", "prometheus/self"}
+    assert config["receivers"]["filelog"]["include"] == ["/var/log/pods/*/*/*.log"]
+    assert config["processors"]["transform/classify"]["error_mode"] == "silent"
+    pipelines = config["service"]["pipelines"]
+    assert pipelines["logs"]["processors"][:2] == ["filter/unreviewed", "transform/egress"]
+    assert pipelines["logs/read"]["exporters"] == ["count", "forward/kept"]
+    assert "keep_keys(log.attributes, [])" in config["processors"]["transform/egress"]["log_statements"]
+    # Network: egress only to the collector's OTLP port; the collector takes OTLP/HTTP only from the agents.
+    policies = {item["metadata"]["name"]: item["spec"] for item in documents if item["kind"] == "NetworkPolicy"}
+    paths = policies["node-log-agent-paths"]
+    assert "ingress" not in paths and paths["policyTypes"] == ["Ingress", "Egress"]
+    assert paths["egress"] == [{"to": [{"podSelector": {"matchLabels": {
+        "app.kubernetes.io/component": "telemetry-collector"}}}], "ports": [{"protocol": "TCP", "port": 4318}]}]
+    otlp = [rule for rule in policies["telemetry-collector-paths"]["ingress"]
+            if {"protocol": "TCP", "port": 4318} in rule["ports"]]
+    assert otlp == [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/component": "node-log-agent"}}}],
+                     "ports": [{"protocol": "TCP", "port": 4318}]}], otlp
+    # The gateway no longer sends logs itself.
+    gateway = next(item for item in documents if item["kind"] == "Deployment" and item["metadata"]["name"] == "gateway")
+    assert not any(env["name"].startswith("OTEL_")
+                   for env in gateway["spec"]["template"]["spec"]["containers"][0].get("env", []))
+    # Staging and production log alike: the pipelines differ only in the identity labels.
+    other = render(*TELEMETRY, "--set", "deployment=production-fedcba987654", "--set", "environment=production")
+    assert node_log_agent(other)[1] == config
+
+    def neutral(text: str) -> str:
+        for old, new in (("production-fedcba987654", "D"), ("staging-0123456789ab", "D"),
+                         ('\\"production\\"', '\\"E\\"'), ('\\"example\\"', '\\"E\\"')):
+            text = text.replace(old, new)
+        return text
+
+    logs = json.dumps(collector_config(documents)["processors"]["transform/logs"])
+    assert neutral(logs) == neutral(json.dumps(collector_config(other)["processors"]["transform/logs"]))
+
+
 def check_telemetry_collector() -> None:
     """One stock collector is the only pod with an exit, and its argument pins what leaves."""
     assert not any(item["metadata"]["name"].startswith("telemetry-") for item in render())
@@ -328,11 +613,13 @@ def check_telemetry_collector() -> None:
     documents = render(*TELEMETRY, "--set", "telemetry.traces.enabled=true")
     pods = {item["metadata"]["name"]: item["spec"]["template"]["spec"] for item in documents
             if item["kind"] in {"Deployment", "StatefulSet"}}
-    # The collector and (stateless, #223) the gateway are the only pods with
-    # an exit; each exit is a hostAliases address and its one ipBlock. The
-    # CDS rule on TCP 8443 is the only other ipBlock.
+    # The collector, (stateless, #223) the gateway and the router (the API
+    # server, for service discovery) are the only pods with an exit; each
+    # exit is a hostAliases address. The collector's and the gateway's have
+    # their one ipBlock; the router's API server is a node, so its rule names
+    # only the port. The Trust Authority rule on TCP 8443 is the only other ipBlock.
     exits = {name for name, pod in pods.items() if pod.get("hostAliases")}
-    assert "telemetry-collector" in exits and exits <= {"telemetry-collector", "gateway"}, exits
+    assert "telemetry-collector" in exits and exits <= {"telemetry-collector", "gateway", "sglang-router"}, exits
     collector = pods["telemetry-collector"]
     assert collector["hostAliases"] == [{"ip": "203.0.113.7", "hostnames": ["relay.example.com"]}]
     assert PINNED.match(collector["containers"][0]["image"])
@@ -349,7 +636,7 @@ def check_telemetry_collector() -> None:
     blocks = [peer["ipBlock"]["cidr"] for policy in policies.values()
               for rule in policy["spec"].get("egress", []) if {"protocol": "TCP", "port": 8443} not in rule.get("ports", [])
               for peer in rule.get("to", []) if "ipBlock" in peer]
-    addresses = {alias["ip"] + "/32" for name in exits for alias in pods[name]["hostAliases"]}
+    addresses = {alias["ip"] + "/32" for name in exits - {"sglang-router"} for alias in pods[name]["hostAliases"]}
     assert sorted(blocks) == sorted(addresses) and "203.0.113.7/32" in blocks, blocks
 
     config = collector_config(documents)
@@ -360,6 +647,10 @@ def check_telemetry_collector() -> None:
     jobs = config["receivers"]["prometheus"]["config"]["scrape_configs"]
     assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker-0", "inference-worker-1",
                                                  "otelcol"]
+    # The StatefulSet's pods have stable names in the headless Service.
+    assert [job["static_configs"][0]["targets"] for job in jobs[2:4]] == [
+        ["inference-worker-0.inference-workers.default.svc.cluster.local:30000"],
+        ["inference-worker-1.inference-workers.default.svc.cluster.local:30000"]]
     # The collector scrapes its own otelcol_* metrics on loopback; every
     # series carries `cluster` (kube-state-metrics has its own `deployment`).
     assert jobs[-1]["static_configs"][0]["targets"] == ["127.0.0.1:8888"]
@@ -367,6 +658,10 @@ def check_telemetry_collector() -> None:
         "host": "127.0.0.1", "port": 8888}
     labels = config["exporters"]["prometheusremotewrite"]["external_labels"]
     assert labels["cluster"] == "test-deployment" and "deployment" not in labels
+    # Without a deployment value (this render) there is no deployment_name; the render tool sets it.
+    assert "deployment_name" not in labels
+    named = collector_config(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab"))
+    assert named["exporters"]["prometheusremotewrite"]["external_labels"]["deployment_name"] == "staging-0123456789ab"
     for job in jobs:
         (keep,) = job["metric_relabel_configs"]
         assert keep["action"] == "labelkeep"
@@ -382,7 +677,7 @@ def check_telemetry_collector() -> None:
     processors = config["processors"]
     assert "keep_keys(spanevent.attributes, [])" in processors["transform/traces"]["trace_statements"]
     assert not any("gen_ai.request.id" in statement for statement in processors["transform/traces"]["trace_statements"])
-    assert "keep_keys(log.attributes, [])" in processors["transform/logs"]["log_statements"]
+    check_log_privacy(config)
     assert config["service"]["pipelines"]["traces"]["exporters"] == ["spanmetrics"]
 
     # C8s's platform kube-state-metrics: off without a target, then one job
@@ -400,7 +695,8 @@ def check_telemetry_collector() -> None:
     assert not next(item for item in with_ksm if item["kind"] == "Deployment"
                     and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]["hostAliases"][1:]
     gateway = Gateway(documents)
-    assert gateway.env["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] == "http://telemetry-collector.default.svc.cluster.local:4318/v1/logs"
+    # The gateway writes its records to stdout; the node log agent ships them.
+    assert not any(name.startswith("OTEL_") for name in gateway.env)
     assert "RUST_LOG" not in gateway.env
     model = [item for item in yaml.safe_load_all(helm(
         "template", "example", str(CHART), "--values", str(ROOT / "tests/api/values-sglang.yaml"),
@@ -441,18 +737,49 @@ def main() -> None:
     assert not any(name.startswith(('GATEWAY_C8S_', 'GATEWAY_RELEASE_')) for name in gateway_environment)
     production_settings = json.loads(gateway_environment['GATEWAY_RUNTIME_CONFIG'])
     assert production_settings['maximumBodyBytes'] == 2097152
-    # Refuse a chart value that the published gateway cannot start with.
-    too_large = subprocess.run(['helm', 'template', 'body-limit-test', str(CHART),
+    # No unsupported parameter by default: the settings keep their earlier keys.
+    assert 'unsupportedParameters' not in production_settings
+    # No provider feed by default either.
+    assert 'providerFeed' not in production_settings
+    # Refuse a chart value that the published gateway cannot start with: the
+    # gateway accepts 1024 to 67108864 bytes (64 MiB).
+    def render_body_limit(value):
+        return subprocess.run(['helm', 'template', 'body-limit-test', str(CHART),
+            '--set', 'inference.mode=simulator',
+            '--set', f'gateway.protection.maximumBodyBytes={value}'],
+            capture_output=True, text=True)
+    for value in (1023, 67108865):
+        rejected = render_body_limit(value)
+        assert rejected.returncode != 0 and 'maximumBodyBytes' in rejected.stderr, value
+    # The 1M-token context value (32 MiB) and the ceiling render as set,
+    # with a body memory budget that holds one request of the limit.
+    for value in (33554432, 67108864):
+        accepted = Gateway(render('--set', f'gateway.protection.maximumBodyBytes={value}',
+                                  '--set', 'gateway.protection.bodyMemoryBytes=1073741824'))
+        assert accepted.settings['maximumBodyBytes'] == value
+        assert accepted.settings['bodyMemoryBytes'] == 1073741824
+    # The gateway refuses a budget below 5 x the body limit + 64 KiB
+    # (request_body::minimum_budget); the chart refuses it first.
+    small_budget = subprocess.run(['helm', 'template', 'body-limit-test', str(CHART),
         '--set', 'inference.mode=simulator',
-        '--set', 'gateway.protection.maximumBodyBytes=8388609'],
+        '--set', 'gateway.protection.maximumBodyBytes=67108864'],
         capture_output=True, text=True)
-    assert too_large.returncode != 0 and 'maximumBodyBytes' in too_large.stderr
+    assert small_budget.returncode != 0 and 'bodyMemoryBytes' in small_budget.stderr
     assert production_settings['bodyTimeoutSeconds'] == 10
-    assert production_settings['upstreamTimeoutSeconds'] == 900
+    assert production_settings['bodyMemoryBytes'] == 268435456
+    assert production_settings['upstreamTimeoutSeconds'] == 14400
+    assert production_settings['firstTokenTimeoutSeconds'] == 1800
     assert production_settings['streamIdleTimeoutSeconds'] == 60
+    check_long_request_limits(production)
+    check_provider_feed()
+    check_flashinfer_disable_jit(production)
+    check_cold_path_warmup(production)
+    check_worker_probes(production)
     production_workers = [item for item in production if item['kind'] == 'StatefulSet'
-                          and item['metadata']['name'].startswith('inference-worker-')]
-    assert len(production_workers) == 2
+                          and item['metadata']['name'] == 'inference-worker']
+    assert len(production_workers) == 1 and production_workers[0]['spec']['replicas'] == 2
+    # A worker roll lets the longest gateway request (14400 s) finish.
+    assert production_workers[0]['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14460
     for worker in production_workers:
         container = worker['spec']['template']['spec']['containers'][0]
         context_args = [arg for arg in container['args'] if arg.startswith('--context-length')]
@@ -501,6 +828,12 @@ def main() -> None:
     assert router['spec']['selector']['matchLabels'] == {'app.kubernetes.io/part-of': 'confidential-inference',
                                                          'app.kubernetes.io/component': 'sglang-router'}
     assert router['spec']['strategy']['rollingUpdate'] == {'maxUnavailable': 0, 'maxSurge': 1}
+    # A roll drains the old router: it stays in service for the preStop sleep,
+    # then running requests get the shutdown grace before the kubelet kills it.
+    assert router_container['lifecycle'] == {'preStop': {'sleep': {'seconds': 35}}}
+    # The grace is at least the gateway's request cap (14400 s).
+    assert '--shutdown-grace-period-secs=14400' in router_container['args']
+    assert router['spec']['template']['spec']['terminationGracePeriodSeconds'] == 14450
     assert router['spec']['template']['metadata']['annotations']['confidential.ai/cw'] == 'sglang-router'
     # One model definition produces both views, each in its pod's pinned
     # environment: the gateway settings and the router routes.
@@ -513,7 +846,9 @@ def main() -> None:
                           and item['metadata']['name'] == 'sglang-router')
     router_container = next(item for item in runtime_router['spec']['template']['spec']['containers']
                             if item['name'] == 'sglang-router')
-    assert [item['name'] for item in router_container['env']] == ['CI_ROUTER_MODEL_ROUTES']
+    assert [item['name'] for item in router_container['env']] == [
+        'CI_ROUTER_MODEL_ROUTES', 'CI_ROUTER_KUBE_API_SERVER', 'CI_ROUTER_KUBE_TLS_SERVER_NAME',
+        'CI_ROUTER_KUBE_CA_FILE', 'CI_ROUTER_KUBE_TOKEN_FILE']
     routes = json.loads(router_container['env'][0]['value'])
     assert routes == {'schemaVersion': 1, 'routes': {'public-a': ['backend-a'], 'public-b': ['backend-b']}}
     assert settings['catalogModelIds'] == settings['inferenceModelIds'] == sorted(routes['routes'])
@@ -521,7 +856,7 @@ def main() -> None:
     router_slot = next(item for item in runtime_documents if item['kind'] == 'Service' and item['metadata']['name'] == settings['routerService'])
     assert router_slot['spec']['clusterIP'] == 'None'
     assert not any(item['kind'] == 'ConfigMap' for item in runtime_documents)
-    assert 'volumeMounts' not in router_container
+    assert [mount['mountPath'] for mount in router_container['volumeMounts']] == ['/mnt/c8s-data/kubernetes']
     for removed in ('GATEWAY_MODEL', 'GATEWAY_INFERENCE_CONCURRENCY',
                     'GATEWAY_MAXIMUM_BODY_BYTES', 'GATEWAY_UPSTREAM_TIMEOUT_SECONDS'):
         assert removed not in runtime_gateway.env
@@ -542,9 +877,9 @@ def main() -> None:
         if item["kind"] in {"Deployment", "StatefulSet", "DaemonSet"}
     ]
     names = {item["metadata"]["name"] for item in workloads}
-    assert {"gateway", "sglang-router", "inference-worker-0", "inference-worker-1"}.issubset(names)
+    assert {"gateway", "sglang-router", "inference-worker"}.issubset(names)
     assert not any(item["kind"] == "PersistentVolume" for item in documents)
-    assert not any(container["name"] == "cds-attest" for workload in workloads
+    assert not any(container["name"] == "ta-attest" for workload in workloads
                    for container in workload["spec"]["template"]["spec"]["containers"])
     assert not any(
         item["kind"] == "Service"
@@ -562,7 +897,12 @@ def main() -> None:
     assert Gateway(local_documents).deployment == Gateway(render()).deployment
     assert gateway.container["readinessProbe"]["httpGet"]["path"] == "/ready"
     assert gateway.container["livenessProbe"]["httpGet"]["path"] == "/health"
-    assert gateway.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 960
+    # The gateway drains for at least its request cap (14400 s), like the routers.
+    assert gateway.env["GATEWAY_SHUTDOWN_GRACE_SECONDS"] == "14400"
+    assert gateway.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 14460
+    # A larger termination grace than the chart's floor stays.
+    raised = Gateway(render("--set", "gateway.terminationGracePeriodSeconds=20000"))
+    assert raised.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 20000
     for workload in workloads:
         for container in workload["spec"]["template"]["spec"]["containers"]:
             assert PINNED.fullmatch(container["image"]), container["image"]
@@ -638,9 +978,7 @@ def main() -> None:
         for container in router["spec"]["template"]["spec"]["containers"]
         if container["name"] == "sglang-router"
     )
-    assert router_args[:3] == ["--worker-urls", "http://inference-worker-0-0.inference-workers:30000",
-                               "http://inference-worker-1-0.inference-workers:30000"]
-    assert not any(arg.startswith("--service-discovery") for arg in router_args)
+    check_router_discovery(inference_documents)
     assert router["spec"]["strategy"]["rollingUpdate"] == {
         "maxUnavailable": 0,
         "maxSurge": 1,
@@ -650,14 +988,12 @@ def main() -> None:
         if item["kind"] == "Service" and item["metadata"]["name"] == "sglang-router"
     )
     assert "publishNotReadyAddresses" not in router_service["spec"]
-    assert not any(item["kind"] in {"Role", "RoleBinding"} and item["metadata"]["name"] == "sglang-router-pods"
-                   for item in inference_documents)
 
     # The attested GPU count annotation defaults to the per-pod allocation and
     # can be overridden when several workers share one node's GPUs.
     worker = next(
         item for item in inference_documents
-        if item["metadata"]["name"] == "inference-worker-0"
+        if item["metadata"]["name"] == "inference-worker"
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     worker_annotations = worker["spec"]["template"]["metadata"]["annotations"]
@@ -673,7 +1009,7 @@ def main() -> None:
     ]
     override_worker = next(
         item for item in override_documents
-        if item["metadata"]["name"] == "inference-worker-0"
+        if item["metadata"]["name"] == "inference-worker"
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     override_annotations = override_worker["spec"]["template"]["metadata"]["annotations"]
@@ -687,16 +1023,15 @@ def main() -> None:
         for rule in router_network_policy["spec"]["egress"]
         for port in rule.get("ports", [])
     }
-    assert router_egress_ports == {30000}
+    assert router_egress_ports == {30000, 6443}
 
     workers = [
         item for item in inference_documents
         if item["kind"] == "StatefulSet"
-        and item["metadata"]["name"].startswith("inference-worker-")
+        and item["metadata"]["name"] == "inference-worker"
     ]
-    assert len(workers) == 2
+    assert len(workers) == 1 and workers[0]["spec"]["replicas"] == 2
     for worker in workers:
-        worker_index = worker["metadata"]["name"].removeprefix("inference-worker-")
         worker_pod = worker["spec"]["template"]
         sglang_args = next(
             container["args"]
@@ -704,10 +1039,7 @@ def main() -> None:
             if container["name"] == "sglang"
         )
         assert sglang_args.count("--tool-call-parser=deepseekv4") == 1
-        assert (
-            worker["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"]
-            == f"inference-worker-{worker_index}"
-        )
+        assert worker["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"] == "inference-worker"
 
     simulator_documents = [
         item for item in yaml.safe_load_all(
@@ -720,11 +1052,10 @@ def main() -> None:
     simulator_workers = [
         item for item in simulator_documents
         if item["kind"] == "StatefulSet"
-        and item["metadata"]["name"].startswith("inference-worker-")
+        and item["metadata"]["name"] == "inference-worker"
     ]
-    assert len(simulator_workers) == 2
+    assert len(simulator_workers) == 1 and simulator_workers[0]["spec"]["replicas"] == 2
     for worker in simulator_workers:
-        worker_index = worker["metadata"]["name"].removeprefix("inference-worker-")
         pod = worker["spec"]["template"]
         assert "confidential.ai/c8s-volumes" not in pod["metadata"]["annotations"]
         container = next(
@@ -733,7 +1064,7 @@ def main() -> None:
         assert container["command"] == ["python3"]
         assert "sglang_simulator.simulation.sglang.launch_server" in container["args"]
         assert "--chat-template=chatml" in container["args"]
-        assert f"--random-seed={worker_index}" in container["args"]
+        assert "--random-seed=0" in container["args"]
         assert "nvidia.com/gpu" not in container["resources"].get("requests", {})
         assert "nvidia.com/gpu" not in container["resources"].get("limits", {})
         environment = {item["name"]: item["value"] for item in container["env"]}
@@ -781,9 +1112,10 @@ def main() -> None:
     router_slot = next(item for item in staging_documents if item["kind"] == "Service" and item["metadata"]["name"] == settings["routerService"])
     assert router_slot["spec"]["clusterIP"] == "None"
     assert routes["routes"] == {model: [model]}
-    # The only ConfigMap is the byte manifest of the staging model download.
-    assert [item["metadata"]["name"] for item in staging_documents if item["kind"] == "ConfigMap"] == ["model-manifest"]
-    assert not any(container["name"] == "cds-attest" for document in staging_documents
+    # The byte manifest of the staging model download is the only ConfigMap.
+    assert [item["metadata"]["name"] for item in staging_documents if item["kind"] == "ConfigMap"] == [
+        "model-manifest"]
+    assert not any(container["name"] == "ta-attest" for document in staging_documents
                    if document["kind"] in {"Deployment", "StatefulSet"}
                    for container in document["spec"]["template"]["spec"]["containers"])
     agent = next(item for item in staging_documents if item["kind"] == "Deployment"
@@ -808,12 +1140,392 @@ def main() -> None:
 
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
+    check_gateway_slot()
     check_model_cache()
     check_model_download()
+    check_model_download_scheme()
+    check_model_download_sources()
+    check_worker_placement()
+    check_router_exit_ranges()
     check_front_door_namespace()
     check_c8s_admission()
     check_telemetry_collector()
+    check_node_log_agent()
     print("Helm neutral-default and safety tests passed.")
+
+
+def check_long_request_limits(production: list[dict]) -> None:
+    """The router outlasts the gateway, and its admission never sits below
+    the workers (docs/long-context-sizing.md)."""
+    def router_args(documents):
+        router = next(item for item in documents if item['kind'] == 'Deployment'
+                      and item['metadata']['name'] == 'sglang-router')
+        return router['spec']['template']['spec']['containers'][0]['args']
+    args = router_args(production)
+    assert '--request-timeout-secs=14460' in args, args
+    assert not any(arg.startswith(('--max-concurrent-requests', '--queue-size', '--queue-timeout-secs'))
+                   for arg in args), args
+    production_files = ('-f', str(ROOT / 'tests/fixtures/deployments/production-values.yaml'),
+                        '-f', str(ROOT / 'tests/release-v1/fixtures/release-values.yaml'))
+
+    def attempt(*arguments):
+        return subprocess.run(['helm', 'template', 'confidential-inference', str(CHART),
+                               '--namespace', 'confidential-inference', *production_files, *arguments],
+                              capture_output=True, text=True)
+    # A router timeout below the gateway's total time.
+    rejected = attempt('--set', 'router.requestTimeoutSeconds=14399')
+    assert rejected.returncode != 0 and 'router.requestTimeoutSeconds' in rejected.stderr
+    # The production workers run 16 requests each (workerExtraArgs), so a
+    # router ceiling below 2 x 16 would hold requests they could run.
+    rejected = attempt('--set', 'router.maxConcurrentRequests=31')
+    assert rejected.returncode != 0 and 'router.maxConcurrentRequests' in rejected.stderr
+    accepted = attempt('--set', 'router.maxConcurrentRequests=32', '--set', 'router.queueSize=64')
+    assert accepted.returncode == 0, accepted.stderr
+    args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
+    assert {'--max-concurrent-requests=32', '--queue-size=64', '--queue-timeout-secs=60'} <= set(args), args
+    # One worker: no circuit breaker, which would only refuse every client.
+    accepted = attempt('--set', 'inference.replicas=1')
+    assert accepted.returncode == 0, accepted.stderr
+    args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
+    assert '--disable-circuit-breaker' in args and '--cb-failure-threshold=2' not in args, args
+    # The first token cannot wait longer than the whole request.
+    rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
+                       '--set', 'router.requestTimeoutSeconds=86400',
+                       '--set', 'gateway.protection.upstreamTimeoutSeconds=14400')
+    assert rejected.returncode != 0
+    # The gateway's first-token timeout comes before the front door's 504.
+    rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'frontDoorIdleTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=3600')
+    assert rejected.returncode != 0 and 'nonStreamTimeoutSeconds' in rejected.stderr
+    rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=1000')
+    assert rejected.returncode != 0 and 'at least gateway.protection.firstTokenTimeoutSeconds' in rejected.stderr
+    # The chart's worker values, and their conflict with workerExtraArgs.
+    rejected = attempt('--set', 'inference.contextLength=1048576')
+    assert rejected.returncode != 0 and '--context-length' in rejected.stderr
+    accepted = attempt('--set', 'inference.contextLength=1048576', '--set', 'inference.maxRunningRequests=8',
+                       '--set-json', 'inference.workerExtraArgs=["--sampling-backend=pytorch"]')
+    assert accepted.returncode == 0, accepted.stderr
+    workers = [item for item in yaml.safe_load_all(accepted.stdout) if item and item['kind'] == 'StatefulSet'
+               and item['metadata']['name'] == 'inference-worker']
+    assert workers
+    for worker in workers:
+        container_args = worker['spec']['template']['spec']['containers'][0]['args']
+        assert [arg for arg in container_args if arg.startswith('--context-length')] == ['--context-length=1048576']
+        assert [arg for arg in container_args if arg.startswith('--max-running-requests')] == [
+            '--max-running-requests=8']
+
+
+def check_provider_feed() -> None:
+    """gateway.providerFeed: the chart fills the model's Hugging Face ID and
+    context from the deployment, and refuses a feed the deployment cannot
+    serve: a context that a body limit on the path cannot carry, or an output
+    longer than the context."""
+    feed_fixtures = ROOT / "tests/api/provider-feed"
+    # The settings the gateway test turns into the V2 document that
+    # tests/api/test_provider_feed.py checks against the schema.
+    rendered = Gateway(render("-f", str(feed_fixtures / "values.yaml"))).settings["providerFeed"]
+    assert rendered == json.loads((feed_fixtures / "settings.json").read_text()), rendered
+    model = {"id": "example/model", "name": "Example", "maxOutputTokens": 4096, "isReady": True,
+             "quantization": "fp8", "pricingUsdPerMillionTokens": {"prompt": "0.14", "completion": "0.28"}}
+    feed = {"frontDoorMaxRequestBodyBytes": 1048576, "models": [model]}
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": feed}}
+    [rendered] = Gateway(render_values(values)).settings["providerFeed"]["models"]
+    assert rendered == {**model, "huggingFaceId": "example/model", "maxContextTokens": 131072}, rendered
+    # Explicit values win.
+    explicit = {**model, "huggingFaceId": "org/weights", "maxContextTokens": 65536}
+    values["gateway"]["providerFeed"] = {**feed, "models": [explicit]}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"] == [explicit]
+    # No context to take.
+    assert "set maxContextTokens" in render_values({"gateway": {"providerFeed": feed}}, success=False)
+    # The front door's limit must be stated.
+    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": {"models": [model]}}}
+    assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
+    # 1M tokens fit neither the 2 MiB gateway default nor the 1 MiB front door default.
+    big_gateway = {"maximumBodyBytes": 33554432, "bodyMemoryBytes": 4294967296}
+    values = {"inference": {"contextLength": 1048576}, "gateway": {"providerFeed": feed}}
+    assert "maximumBodyBytes" in render_values(values, success=False)
+    values["gateway"]["protection"] = big_gateway
+    assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
+    values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008}
+    assert Gateway(render_values(values)).settings["providerFeed"]["models"][0]["maxContextTokens"] == 1048576
+    # The output cannot be longer than the context.
+    values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008,
+                                         "models": [{**model, "maxContextTokens": 65536, "maxOutputTokens": 100000}]}
+    assert "maxOutputTokens" in render_values(values, success=False)
+    # A price must be a quoted decimal string, and an integer bound an integer.
+    values["gateway"]["providerFeed"] = {**feed, "models": [
+        {**model, "pricingUsdPerMillionTokens": {"prompt": 0.14, "completion": "0.28"}}]}
+    values["inference"]["contextLength"] = 131072
+    assert "prompt" in render_values(values, success=False)
+    values["gateway"]["providerFeed"] = {**feed, "supportedParameters": {"top_k": {"type": "integer", "min": 1.5}}}
+    assert "min" in render_values(values, success=False)
+
+
+def check_cold_path_warmup(production: list[dict]) -> None:
+    """Every confidential-sglang engine worker runs --warmups=confidential_cold_path,
+    before the server listens (staging-39086210fdc6 compiled 20 kernels after
+    ready without it). This repository's own image has no such warmup, so its
+    worker gets none, and only the chart may set --warmups."""
+    def worker_args(documents):
+        workers = [item for item in documents if item['kind'] == 'StatefulSet'
+                   and item['metadata']['name'] == 'inference-worker']
+        assert workers
+        return [worker['spec']['template']['spec']['containers'][0]['args'] for worker in workers]
+    production_files = ('-f', str(ROOT / 'tests/fixtures/deployments/production-values.yaml'),
+                        '-f', str(ROOT / 'tests/release-v1/fixtures/release-values.yaml'))
+    assert all(not any(a.startswith('--warmups') for a in args) for args in worker_args(production))
+    engine_set = ('--set', 'inference.engineImage=confidentialSglangEngine',
+                  '--set', 'images.confidentialSglangEngine=ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:' + '0' * 64)
+    sized = (*engine_set, '--set-json', 'inference.workerExtraArgs=[]', '--set', 'inference.contextLength=65536')
+    engine = render(*production_files, *sized)
+    for args in worker_args(engine):
+        assert [a for a in args if a.startswith('--warmups')] == ['--warmups=confidential_cold_path'], args
+    refused = subprocess.run(['helm', 'template', 'warmup-test', str(CHART), *production_files, *sized,
+                              '--set', 'inference.workerExtraArgs[0]=--warmups=other'],
+                             capture_output=True, text=True)
+    assert refused.returncode != 0 and 'sets --warmups' in refused.stderr, refused.stderr
+    # argparse takes a unique prefix: --warmup would replace the chart's --warmups.
+    abbreviated = subprocess.run(['helm', 'template', 'warmup-test', str(CHART), *production_files, *sized,
+                                  '--set', 'inference.workerExtraArgs[0]=--warmup=other'], capture_output=True, text=True)
+    assert abbreviated.returncode != 0 and 'sets --warmups' in abbreviated.stderr, abbreviated.stderr
+    # The warmup's longest prompt is 32,768 tokens; a shorter context length would fail at startup.
+    short = subprocess.run(['helm', 'template', 'warmup-test', str(CHART), *production_files, *engine_set,
+                            '--set-json', 'inference.workerExtraArgs=[]', '--set', 'inference.contextLength=8192'], capture_output=True, text=True)
+    assert short.returncode != 0 and 'at least 32,770' in short.stderr, short.stderr
+    assert render(*production_files, *engine_set, '--set-json', 'inference.workerExtraArgs=[]', '--set', 'inference.contextLength=65536')
+    # The context length may not come from workerExtraArgs or the model's default.
+    unset = subprocess.run(['helm', 'template', 'warmup-test', str(CHART), *production_files, *engine_set,
+                            '--set-json', 'inference.workerExtraArgs=["--context-length=8192"]',
+                            '--set', 'inference.contextLength=0'], capture_output=True, text=True)
+    assert unset.returncode != 0 and 'contextLength is required' in unset.stderr, unset.stderr
+    given = subprocess.run(['helm', 'template', 'warmup-test', str(CHART), *production_files, *engine_set,
+                            '--set-json', 'inference.workerExtraArgs=["--context=8192"]',
+                            '--set', 'inference.contextLength=65536'], capture_output=True, text=True)
+    assert given.returncode != 0 and 'sets --context-length' in given.stderr, given.stderr
+
+
+def check_flashinfer_disable_jit(production: list[dict]) -> None:
+    """inference.flashinferDisableJit sets FLASHINFER_DISABLE_JIT=1 on the model worker only.
+
+    A FlashInfer compile at run time stalls the SGLang scheduler; on
+    2026-11-19 one let the liveness probe kill both staging workers. The
+    default stays false: today's worker image carries no prebuilt FlashInfer
+    JIT cache, so the flag would fail its first sampling request. The default
+    render must not change, because the C8s allowlist pins the worker env.
+    """
+    def worker_env(documents):
+        workers = [item for item in documents if item['kind'] == 'StatefulSet'
+                   and item['metadata']['name'] == 'inference-worker']
+        assert workers
+        return [{item['name']: item.get('value') for item in worker['spec']['template']['spec']['containers'][0]['env']}
+                for worker in workers]
+    assert all('FLASHINFER_DISABLE_JIT' not in env for env in worker_env(production))
+    production_files = ('-f', str(ROOT / 'tests/fixtures/deployments/production-values.yaml'),
+                        '-f', str(ROOT / 'tests/release-v1/fixtures/release-values.yaml'))
+    enabled = render(*production_files, '--set', 'inference.flashinferDisableJit=true')
+    assert all(env.get('FLASHINFER_DISABLE_JIT') == '1' for env in worker_env(enabled))
+    # The CPU simulator has no FlashInfer: the flag renders nothing there.
+    simulator = render('--set', 'inference.flashinferDisableJit=true')
+    assert all('FLASHINFER_DISABLE_JIT' not in env for env in worker_env(simulator))
+    rejected = subprocess.run(['helm', 'template', 'flag-test', str(CHART), *NEUTRAL_MODE,
+                               '--set-string', 'inference.flashinferDisableJit=yes'],
+                              capture_output=True, text=True)
+    assert rejected.returncode != 0 and 'flashinferDisableJit' in rejected.stderr, rejected.stderr
+
+
+def check_router_discovery(documents: list[dict]) -> None:
+    """The router finds the workers with Kubernetes service discovery.
+
+    One StatefulSet runs every worker under one C8s entry. The router watches
+    its pods through the API server's own address (its allowlist exit), with
+    a projected token and a Role that reads pods only. The images/sglang-router
+    and confidential-sglang routers take their client settings from
+    CI_ROUTER_KUBE_*; the engine image's router reads the kubeconfig that the
+    setup script writes.
+    """
+    def one(kind, name):
+        (item,) = [item for item in documents if item["kind"] == kind and item["metadata"]["name"] == name]
+        return item
+    router = one("Deployment", "sglang-router")
+    pod = router["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    flags = container["args"]
+    assert container["command"] == ["python3"]
+    assert flags[:2] == ["-I", "-c"]
+    setup, server, server_name, configured_namespace, credentials, *args = flags[2:]
+    assert setup == (CHART / "files/router-kubeconfig.py").read_text()
+    assert server == "https://kubernetes-api:6443"
+    assert server_name == "kubernetes.default.svc"
+    assert credentials == "/mnt/c8s-data/kubernetes"
+    assert not any(arg.startswith("--worker-urls") or "inference-worker-0" in arg for arg in args), args
+    namespace = next(arg for arg in args if arg.startswith("--service-discovery-namespace=")).partition("=")[2]
+    assert args[:5] == ["--service-discovery", f"--service-discovery-namespace={namespace}",
+                        "--service-discovery-port=30000", "--selector=app.kubernetes.io/component=inference-worker",
+                        "--selector=confidential.ai/traffic-eligible=true"], args
+    assert pod["hostAliases"] == [{"ip": "192.0.2.30", "hostnames": ["kubernetes-api"]}]
+    assert pod["serviceAccountName"] == "sglang-router"
+    assert namespace == configured_namespace
+    env = {item["name"]: item["value"] for item in container["env"]}
+    assert "KUBECONFIG" not in env
+    assert env["CI_ROUTER_KUBE_API_SERVER"] == server
+    assert env["CI_ROUTER_KUBE_TLS_SERVER_NAME"] == server_name
+    assert env["CI_ROUTER_KUBE_CA_FILE"] == f"{credentials}/ca.crt"
+    assert env["CI_ROUTER_KUBE_TOKEN_FILE"] == f"{credentials}/token"
+    assert container["volumeMounts"] == [{"name": "kubernetes", "mountPath": "/mnt/c8s-data/kubernetes", "readOnly": True}]
+    (volume,) = pod["volumes"]
+    sources = volume["projected"]["sources"]
+    assert sources[0] == {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}}
+    assert sources[1:] == [{"configMap": {"name": "kube-root-ca.crt", "items": [
+        {"key": "ca.crt", "path": "ca.crt"}]}}]
+    assert not any(item["kind"] == "ConfigMap" and item["metadata"]["name"] == "sglang-router-kubeconfig"
+                   for item in documents)
+
+    script = {"__name__": "router_setup"}
+    exec(setup, script)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "kubeconfig"
+        with patch("sys.argv", ["-c", *flags[3:]]), patch("os.execv") as launch, \
+                patch("tempfile.mkdtemp", return_value=directory), patch.dict("os.environ", {"KUBECONFIG": "/ignored"}):
+            script["main"]()
+            assert script["os"].environ["KUBECONFIG"] == str(path)
+        launch.assert_called_once_with(script["sys"].executable,
+                                       [script["sys"].executable, "/usr/local/bin/ci-sglang-router", *args])
+        config = json.loads(path.read_text())
+        assert config["clusters"][0]["cluster"] == {
+            "server": server, "certificate-authority": f"{credentials}/ca.crt", "tls-server-name": server_name}
+        assert config["users"][0]["user"] == {"tokenFile": f"{credentials}/token"}
+        assert config["contexts"][0]["context"]["namespace"] == namespace
+        assert config["current-context"] == "discovery"
+        for forbidden in ("exec", "auth-provider"):
+            config["users"][0]["user"][forbidden] = {}
+            rejected_path = Path(directory) / forbidden
+            try:
+                script["write_kubeconfig"](config, rejected_path)
+            except ValueError as error:
+                assert "refuses exec and auth-provider" in str(error)
+            else:
+                raise AssertionError(f"accepted {forbidden} in the router kubeconfig")
+            assert not rejected_path.exists()
+            del config["users"][0]["user"][forbidden]
+    # The service account mounts no token of its own; the Role reads pods only.
+    account = one("ServiceAccount", "sglang-router")
+    assert account["automountServiceAccountToken"] is False
+    assert one("Role", "sglang-router-pods")["rules"] == [
+        {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]}]
+    binding = one("RoleBinding", "sglang-router-pods")
+    assert binding["roleRef"]["name"] == "sglang-router-pods"
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "sglang-router", "namespace": namespace}]
+    # The workers: one StatefulSet, one entry, and the label the router selects.
+    (worker,) = [item for item in documents if item["kind"] == "StatefulSet"]
+    assert worker["metadata"]["name"] == "inference-worker"
+    assert worker["spec"]["podManagementPolicy"] == "Parallel"
+    template = worker["spec"]["template"]
+    assert template["metadata"]["annotations"]["confidential.ai/cw"] == "inference-worker"
+    assert template["metadata"]["labels"]["confidential.ai/traffic-eligible"] == "true"
+    assert template["metadata"]["labels"]["app.kubernetes.io/component"] == "inference-worker"
+
+
+def check_router_exit_ranges() -> None:
+    """router.discovery.apiServer.cidrs: the allowlist exit ranges of an address set at deploy time.
+
+    The release render of the allowlist knows only the ranges; the deploy
+    sets the address. The ranges go on the router Deployment (not its pod),
+    the pod dials the address, and a known address must be in a range.
+    """
+    def router(*arguments):
+        documents = render(*arguments)
+        (item,) = [item for item in documents if item["kind"] == "Deployment"
+                   and item["metadata"]["name"] == "sglang-router"]
+        (policy,) = [item for item in documents if item["kind"] == "NetworkPolicy"
+                     and item["metadata"]["name"] == "router-paths"]
+        return item, policy
+    annotation = "inference.confidential.ai/egress-cidrs"
+    default, default_policy = router()
+    assert annotation not in default["metadata"].get("annotations", {})
+    # The release render: ranges, and the documentation address (not known yet).
+    ranges = ("--set-json", 'router.discovery.apiServer.cidrs=["10.48.64.0/18","10.50.0.0/16"]')
+    rendered, policy = router(*ranges)
+    assert rendered["metadata"]["annotations"] == {annotation: "10.48.64.0/18,10.50.0.0/16"}
+    assert rendered["spec"]["template"] == default["spec"]["template"], "the ranges must not change the pod"
+    # The NetworkPolicy names only the port: the API server is a host identity
+    # to Cilium, and C8s limits the address to the exit ranges.
+    assert policy == default_policy
+    assert {"ports": [{"protocol": "TCP", "port": 6443}]} in policy["spec"]["egress"]
+    # The deploy: the address in a range.
+    for address in ("10.48.64.0", "10.48.100.7", "10.48.127.255", "10.50.255.1"):
+        rendered, _ = router(*ranges, "--set", f"router.discovery.apiServer.address={address}")
+        assert rendered["spec"]["template"]["spec"]["hostAliases"] == [{"ip": address, "hostnames": ["kubernetes-api"]}]
+        assert rendered["metadata"]["annotations"] == {annotation: "10.48.64.0/18,10.50.0.0/16"}
+        assert rendered["spec"]["template"]["spec"]["containers"] == default["spec"]["template"]["spec"]["containers"]
+    # An address outside every range: C8s would drop the connection.
+    for address in ("10.48.128.1", "10.48.63.255", "10.51.0.1"):
+        error = render_values({"router": {"discovery": {"apiServer": {
+            "address": address, "cidrs": ["10.48.64.0/18", "10.50.0.0/16"]}}}}, success=False)
+        assert "is in no range of router.discovery.apiServer.cidrs" in error, error
+    single, _ = router("--set-json", 'router.discovery.apiServer.cidrs=["203.0.113.9/32"]',
+                       "--set", "router.discovery.apiServer.address=203.0.113.9")
+    assert single["metadata"]["annotations"] == {annotation: "203.0.113.9/32"}
+    # C8s refuses an exit broader than /16, and more than 8 exits.
+    for cidrs in (["10.0.0.0/8"], ["10.48.0.0/15"], ["10.48.64.0"], ["10.48.64.0/18", "10.48.64.0/18"],
+                  [f"10.{i}.0.0/16" for i in range(9)]):
+        error = render_values({"router": {"discovery": {"apiServer": {"cidrs": cidrs}}}}, success=False)
+        assert "cidrs" in error, error
+
+
+def check_worker_placement() -> None:
+    """A downloading worker is placed by the scheduler; a C8s volume worker stays on its nodes."""
+    def worker_pod(*arguments, values=None):
+        if values is not None:
+            documents = render_values(values, *arguments)
+        else:
+            documents = render(*arguments)
+        (worker,) = [item for item in documents if item["kind"] == "StatefulSet"]
+        return worker["spec"]["template"]["spec"]
+    # The default: every worker on scheduling.inferenceNodeName.
+    assert worker_pod()["nodeSelector"] == {"kubernetes.io/hostname": "inference-node"}
+    # C8s model volumes: the listed nodes.
+    pod = worker_pod("--set-json", 'scheduling.inferenceNodeNames=["node-a","node-b"]')
+    assert "nodeSelector" not in pod
+    (term,) = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+    assert term == {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
+                                           "values": ["node-a", "node-b"]}]}
+    # Model download: no hostname, only the optional node labels.
+    download = download_values()
+    pod = worker_pod(values=download)
+    assert "nodeSelector" not in pod and "affinity" not in pod
+    download["scheduling"] = {"inferenceNodeNames": ["node-a"],
+                              "inferenceNodeSelector": {"inference.confidential.ai/role": "gpu"}}
+    pod = worker_pod(values=download)
+    assert pod["nodeSelector"] == {"inference.confidential.ai/role": "gpu"} and "affinity" not in pod
+
+
+def check_worker_probes(production: list[dict]) -> None:
+    """Liveness does not generate; startup, readiness and the router do.
+
+    On 2026-11-19 a 67 s FlashInfer JIT compile stalled each staging worker's
+    scheduler. /health then ran a generation, so the liveness probe killed
+    both workers mid-compile. With SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION
+    false, /health answers without the scheduler and /health_generate still
+    generates one token (SGLang http_server.py health_generate).
+    """
+    for documents in (production, render()):
+        workers = [item for item in documents if item['kind'] == 'StatefulSet'
+                   and item['metadata']['name'].startswith('inference-worker')]
+        assert workers
+        for worker in workers:
+            container = worker['spec']['template']['spec']['containers'][0]
+            env = {item['name']: item.get('value') for item in container['env']}
+            assert env['SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION'] == 'false'
+            paths = {probe: container[probe]['httpGet']['path']
+                     for probe in ('startupProbe', 'readinessProbe', 'livenessProbe')}
+            assert paths == {'startupProbe': '/health_generate', 'readinessProbe': '/health_generate',
+                             'livenessProbe': '/health'}, paths
+        router = next(item for item in documents if item['kind'] == 'Deployment'
+                      and item['metadata']['name'] == 'sglang-router')
+        args = router['spec']['template']['spec']['containers'][0]['args']
+        assert [arg for arg in args if arg.startswith('--health-check-endpoint')] == [
+            '--health-check-endpoint=/health_generate'], args
 
 
 if __name__ == "__main__":

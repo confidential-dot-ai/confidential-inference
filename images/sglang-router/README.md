@@ -2,9 +2,9 @@
 
 This image contains the router at the exact upstream source in `source.lock`:
 upstream SGLang `a7fd2e1` (2026-10-19), the commit the DeepSeek-V4.1 worker
-source (`images/sglang`) is based on. Every deployment uses this one
+source (`images/sglang-confidential`) is based on. Every deployment uses this one
 router, in regular mode for the aggregated workers and in prefill/decode mode
-for `inference.pd`. The build applies six patches, in the order
+for `inference.pd`. The build applies eight patches, in the order
 `source.lock` lists them; each later patch is a diff on the tree the earlier
 ones produce:
 
@@ -27,6 +27,19 @@ ones produce:
 5. `pd-pairs.patch` keeps each prefill worker with its assigned decode worker.
 6. `private-errors.patch` gives PD errors fixed event names and numeric status
    fields. It removes worker error bodies and arbitrary error text from logs.
+7. `client-errors.patch` stops the regular (not prefill/decode) router from
+   counting a worker's 4xx as a worker failure. A 4xx is the worker correctly
+   refusing a bad request, such as a prompt longer than the context, so the
+   worker is healthy. Counted as failures, a few refused requests could open
+   the circuit breaker of every worker, and the router then refused all
+   requests until the breakers closed. 408 still counts: the worker is slow.
+   A 429 is the worker shedding load on purpose: the router passes it to the
+   client with its `Retry-After`, does not retry it, and does not count it.
+   The prefill/decode router already ignored 4xx; the patch adds a test for
+   each mode.
+8. `explicit-kube-config.patch` builds service discovery's Kubernetes client
+   from four pinned environment values, without a kubeconfig. See
+   [Kubernetes client](#kubernetes-client).
 
 `tests/images/sglang-router` checks each patch against its `source.lock`
 digest, the order the Dockerfile applies them in, and the image labels that
@@ -94,6 +107,45 @@ The built-image test checks mixed groups, request model rewriting, and an
 open stream across a worker drain. These local checks do not replace the
 candidate worker/model rehearsal.
 
+## Kubernetes client
+
+With `--service-discovery`, `explicit-kube-config.patch` builds the router's
+Kubernetes API client from these environment values only:
+
+| Variable | Value |
+| --- | --- |
+| `CI_ROUTER_KUBE_API_SERVER` | The API server URL; it must be `https` |
+| `CI_ROUTER_KUBE_TLS_SERVER_NAME` | The name the API server certificate must hold |
+| `CI_ROUTER_KUBE_CA_FILE` | A PEM file of the CA certificates the router trusts for the API server, and no others |
+| `CI_ROUTER_KUBE_TOKEN_FILE` | The bearer token file |
+
+The namespace is `--service-discovery-namespace`, as before.
+
+The router does not read a kubeconfig: not `KUBECONFIG`, not
+`~/.kube/config`, not the in-cluster service account files, and not the
+client's `KUBE_RS_DEBUG_*` overrides. A kubeconfig can name a command that
+the Kubernetes client runs to get credentials (`users[].user.exec`, or the
+`gcp` auth provider's `cmd-path`); this is documented Kubernetes behaviour,
+and the client library has no option to turn it off. A router that read a
+kubeconfig would therefore run any command that a file it can read, or an
+environment value naming such a file, tells it to. Building the client from
+four values leaves no such path. The patch's test starts discovery with
+`KUBECONFIG` naming a kubeconfig whose command creates a file, and fails if
+the file appears; `run_router_tests.sh` also fails if the patched router
+source calls the client's kubeconfig or default loaders.
+
+The client re-reads the token file about once a minute, so a projected
+service account token that the kubelet rotates keeps working. The token file
+must exist when the router starts.
+
+If a value is missing or invalid, the router logs the error and runs without
+discovery, so it has no workers. Discovery does not retry.
+
+The CA and token files come from a volume that the cluster supplies, so the
+TLS check proves only that the router talks to the API server the cluster
+chose. The API server stays outside the trust boundary, as the
+[chart README](../../helm/confidential-inference/README.md) describes.
+
 ## Development publication
 
 The local publication command below is only for isolated development tests.
@@ -120,7 +172,12 @@ the router rehearsal and deployment checks.
 
 `admission-caps.patch` adds these `launch_router` flags. Each is off by
 default, so a router started without them behaves as before. The chart's
-aggregated router command sets none of them.
+aggregated router command sets none of them. It sets `--max-concurrent-requests`
+(below) only when `router.maxConcurrentRequests` is above 0, and then it
+refuses a value below `inference.replicas` x the worker's
+`--max-running-requests`. It always sets `--request-timeout-secs` from
+`router.requestTimeoutSeconds`, which must be at least the gateway's
+`upstreamTimeoutSeconds`.
 
 | Flag | Effect |
 | --- | --- |
@@ -132,8 +189,9 @@ aggregated router command sets none of them.
 
 Image slots are held until the response body ends or the client goes away,
 so a streaming response counts for its whole lifetime. The limits apply to
-`/v1/chat/completions` only: the pinned `openai-protocol` 1.0.0 drops every
-non-text `/v1/responses` part, so that endpoint carries no images to count.
+`/v1/chat/completions` traffic at the router, which also covers `/v1/messages`
+and `/v1/responses` because the gateway translates `image` and `input_image`
+parts into chat `image_url` parts before forwarding.
 
 The patch also changes `--max-concurrent-requests N`. Without
 `--rate-limit-tokens-per-second`, N is now a concurrency ceiling: a permit
@@ -192,20 +250,42 @@ and arbitrary error text from PD request error logs. Those records use fixed
 event names, fixed worker roles, and HTTP status numbers. Client responses
 keep their existing error behavior.
 
-The PD chart runs `private_router.py`. It reads the child process output in
-memory and constructs new records from approved event names, fixed roles and
-numeric status codes. It does not copy messages, request spans, client request
-IDs, routing keys or credentials. It blocks file logging and raw tracing
-options, disables core files, and passes shutdown signals to the child.
+The chart runs the launcher as the router container command:
+`command: ["python3", "/usr/local/bin/ci-sglang-router"]` with the router
+arguments. The router image installs `private_router.py` at that path and uses
+it as its entrypoint. The engine image (`images/sglang-confidential`) installs
+the same file at the same path, because the chart uses the engine image when
+`images.sglangRouter` is not set.
 
-The parent adds the image source revision and sends these reviewed records to
-stdout and, when telemetry is enabled, the internal OTLP/HTTP collector. The
-shared sender uses a bounded queue and shutdown wait. It does not read request
-objects, credentials, proxy settings or tracing baggage. Collector delivery
-failure reports counts only. It can lose records during an outage. The chart
-permits this internal path through both source and collector network rules.
+The launcher starts `python3 -m sglang_router.launch_router` with the given
+arguments and `--log-level warn`. It adds `--json-log` only when the installed
+`sglang_router` has that flag: the router image build has it, but the PyPI
+`sglang-router==0.3.2` in the engine image does not. The launcher reads the
+child output in memory and constructs new records from approved event names,
+fixed roles and numeric status codes. It drops every other line, including all
+plain-text lines. It does not copy messages, request spans, client request
+IDs, URLs, routing keys or credentials. It blocks file logging and raw tracing
+options, disables core files, and passes shutdown signals to the child. It
+kills the child `--shutdown-grace-period-secs` + 10 seconds after a shutdown
+signal (the router's default 180 + 10 seconds without that flag), so running
+requests can finish.
+
+The launcher writes each record as one JSON line to stdout. It has no other
+output and no network path; the node log agent ships container stdout. Each
+record has only these keys:
+
+| Key | Value |
+| --- | --- |
+| `timestamp` | ISO-8601 UTC time when the launcher wrote the record |
+| `source_revision` | 40-hex image source revision (`CI_DIAGNOSTIC_SOURCE_REVISION`), or `unknown` |
+| `event` | A reviewed router event, or `router_started`, `router_exit`, `router_failed`, `router_config_rejected` |
+| `role` | `router`, `prefill` or `decode` |
+| `status` | Optional HTTP status, an integer from 100 to 599 |
+| `code` | Optional integer; `router_exit` uses it for the child exit code |
+
+The launcher writes `{"event":"router_started","role":"router"}` (with
+`timestamp` and `source_revision`) once after the child starts, so each router
+is visible in the logs.
 
 Container stdout writes are nonblocking and at most 4096 bytes. A full pipe
-can lose a record, but it cannot stop router shutdown or the separate bounded
-OTLP submission. The fixed field parser still reviews every native record
-before either output path.
+can lose a record, but it cannot stop router shutdown.

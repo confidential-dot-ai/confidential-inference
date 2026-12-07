@@ -12,6 +12,15 @@ destination.
 {{- $relay := printf "https://%s" $t.relay.serverName -}}
 {{- $ns := .Release.Namespace -}}
 {{- $auth := "/mnt/c8s-data/telemetry-relay" -}}
+{{- /*
+The log policy (templates/_log-policy.tpl). The node log agents apply it
+first; the collector applies it again to every record they send.
+*/ -}}
+{{- $p := include "confidential-inference.logPolicy" . | fromYaml -}}
+{{- $b := `log.cache["b"]` -}}
+{{- $svc := `resource.attributes["service.name"]` -}}
+{{- $sources := concat (list "gateway") (keys $p.structured | sortAlpha) $p.textSources -}}
+{{- $gatewayEvents := concat (list "gateway_request_completed") $p.gatewayMessages -}}
 extensions:
   health_check:
     endpoint: 0.0.0.0:{{ $t.healthPort }}
@@ -50,20 +59,42 @@ receivers:
             - {target_label: component, replacement: sglang-router}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
-        {{- if and .Values.inference.enabled .Values.inference.pd.enabled }}
-        {{- /* One job per PD worker; each serves /metrics on its port with --enable-metrics. */}}
-        {{- range .Values.inference.pd.workers }}
-        {{- $host := printf "%s.%s.svc.cluster.local" (include "confidential-inference.pdWorkerHost" (dict "root" $ "worker" .)) $ns }}
-        - job_name: {{ printf "inference-pd-%s" .name }}
+        {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
+        {{- $p := .Values.inference.pair }}
+        {{- range $index := until (int .Values.inference.replicas) }}
+        {{- $host := printf "inference-pair-%d.inference-pairs.%s.svc.cluster.local" $index $ns }}
+        {{- $workers := list }}
+        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
+        {{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) }}
+        {{- end }}
+        {{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $p.decode.port)) }}
+        {{- range $workers }}
+        - job_name: {{ printf "inference-pair-%d-%s" $index .name }}
           static_configs:
-            - targets: [{{ printf "%s:%v" $host .port | quote }}]
-              labels: {component: inference-worker, replica: {{ .name | quote }}}
+            - targets: [{{ printf "%s:%d" $host .port | quote }}]
+              labels: {component: {{ printf "inference-%s" .role | quote }}, replica: {{ printf "inference-pair-%d" $index | quote }}}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
         {{- end }}
+        - job_name: {{ printf "inference-gpu-%d" $index }}
+          static_configs:
+            - targets: [{{ printf "%s:%v" $host $.Values.inference.metricsPort | quote }}]
+              labels: {component: inference-gpu, replica: {{ printf "inference-pair-%d" $index | quote }}}
+          metric_relabel_configs:
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
+        {{- end }}
+        - job_name: pd-router
+          dns_sd_configs:
+            - names: [{{ printf "telemetry-pd-routers.%s.svc.cluster.local" $ns | quote }}]
+              type: A
+              port: {{ $p.router.metricsPort }}
+          relabel_configs:
+            - {target_label: component, replacement: pd-router}
+          metric_relabel_configs:
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- else if .Values.inference.enabled }}
         {{- range $index := until (int .Values.inference.replicas) }}
-        {{- $host := printf "inference-worker-%d-0.inference-workers.%s.svc.cluster.local" $index $ns }}
+        {{- $host := printf "inference-worker-%d.inference-workers.%s.svc.cluster.local" $index $ns }}
         - job_name: {{ printf "inference-worker-%d" $index }}
           static_configs:
             - targets: [{{ printf "%s:%v" $host $.Values.inference.port | quote }}]
@@ -133,12 +164,72 @@ processors:
       - 'keep_keys(resource.attributes, ["service.name"])'
       - {{ printf "keep_keys(span.attributes, %s)" (toJson $t.spanAttributes) | quote }}
       - 'keep_keys(spanevent.attributes, [])'
+  # The node log agents (templates/node-log-agent.yaml) send only reviewed
+  # records: a JSON body of the fields of templates/_log-policy.tpl. These
+  # statements are a second gate (docs/telemetry-egress.md):
+  # - Every attribute goes, except service.name and the pod identity.
+  # - A body leaves only when it is a JSON object of a known source with an
+  #   event of that source, or a message of a text source. Only that
+  #   source's keys stay. The keep mark is set first, so a statement that
+  #   fails drops the body.
+  # - The collector adds the environment, the deployment and the framework
+  #   release to every body.
+  # - Bearer tokens and IP addresses in a body are replaced.
+  # - Times are cut to whole seconds.
   transform/logs:
-    error_mode: ignore
+    error_mode: silent
     log_statements:
-      - 'keep_keys(resource.attributes, ["service.name"])'
+      - 'keep_keys(resource.attributes, ["service.name", "k8s.namespace.name", "k8s.pod.name", "k8s.container.name"])'
       - 'keep_keys(log.attributes, [])'
+      - 'keep_keys(instrumentation_scope.attributes, [])'
+      - {{ printf "set(%s, ParseJSON(log.body)) where IsString(log.body) and IsMatch(log.body, \"^[{]\")" $b | toJson }}
+      {{- range $source := $sources }}
+      {{- $when := printf "%s == %s and IsMap(%s)" $svc (toJson $source) $b }}
+      {{- if eq $source "gateway" }}
+      {{- $events := list }}
+      {{- range $gatewayEvents }}{{ $events = append $events (printf "%s[\"event\"] == %s" $b (toJson .)) }}{{ end }}
+      - {{ printf "set(log.cache[\"keep\"], true) where %s and (%s)" $when (join " or " $events) | toJson }}
+      {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" $when "fields" $p.auditFields) | nindent 6 }}
+      {{- else if hasKey $p.structured $source }}
+      {{- $spec := get $p.structured $source }}
+      {{- $events := list }}
+      {{- range $spec.events }}{{ $events = append $events (printf "%s[\"event\"] == %s" $b (toJson .)) }}{{ end }}
+      - {{ printf "set(log.cache[\"keep\"], true) where %s and (%s)" $when (join " or " $events) | toJson }}
+      {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" $when "fields" $spec.fields) | nindent 6 }}
+      {{- else }}
+      - {{ printf "set(log.cache[\"keep\"], true) where %s and IsString(%s[\"msg\"]) and Len(%s[\"msg\"]) <= 256" $when $b $b | toJson }}
+      {{- end }}
+      - {{ printf "keep_keys(%s, %s) where %s" $b (include "confidential-inference.logPolicy.keys" (dict "policy" $p "source" $source)) $when | toJson }}
+      {{- end }}
+      - {{ printf "set(%s[\"environment\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.environment) | toJson }}
+      - {{ printf "set(%s[\"deployment\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.deployment) | toJson }}
+      - {{ printf "set(%s[\"framework_release\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.frameworkRelease.name) | toJson }}
+      - {{ printf "set(log.body, String(%s)) where log.cache[\"keep\"] == true" $b | toJson }}
+      - 'set(log.body, "[body dropped: not a reviewed record]") where log.cache["keep"] != true'
       - 'replace_pattern(log.body, "(?i)bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]")'
+      - 'replace_pattern(log.body, "\\b([0-9]{1,3}\\.){3}[0-9]{1,3}\\b", "[ip]")'
+      - 'replace_pattern(log.body, "(?i)\\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,7}\\b", "[ip]")'
+      - 'set(log.time, TruncateTime(log.time, Duration("1s")))'
+      - 'set(log.observed_time, TruncateTime(log.observed_time, Duration("1s")))'
+  # The labels of every log stream: environment, deployment (k8s.cluster.name)
+  # and service.namespace (telemetry.deployment, as for the metrics).
+  resource/logs:
+    attributes:
+      - {key: k8s.cluster.name, value: {{ .Values.deployment | quote }}, action: upsert}
+  # The node log agents' metrics: their record counts and their own process
+  # and export metrics, with fixed labels only.
+  filter/agent-metrics:
+    error_mode: silent
+    metrics:
+      metric:
+        - 'not IsMatch(metric.name, "^(node_log_agent[.]records|otelcol_process_.*|otelcol_receiver_(accepted|refused)_log_records.*|otelcol_exporter_(sent|send_failed)_log_records.*|otelcol_exporter_queue_(size|capacity).*)$")'
+  transform/agent-metrics:
+    error_mode: silent
+    metric_statements:
+      - 'keep_keys(resource.attributes, [])'
+      - 'set(resource.attributes["service.name"], "node-log-agent")'
+      - 'keep_keys(datapoint.attributes, ["source", "kept", "node", "receiver", "exporter"])'
+      - 'replace_pattern(datapoint.attributes["node"], "[^a-z0-9.-]", "_")'
 connectors:
   spanmetrics:
     histogram:
@@ -155,6 +246,13 @@ exporters:
       # `cluster`, not `deployment`: kube-state-metrics series carry their own
       # `deployment` label, and the Azure and mixin dashboards select `cluster`.
       cluster: {{ $t.deployment | quote }}
+      # The deployment name (<environment>-<commit>, the `deployment` value the
+      # render sets), so a validation reads the series of one deployment when two
+      # run at once. `deployment_name`, because kube-state-metrics series carry
+      # their own `deployment` label.
+      {{- if .Values.deployment }}
+      deployment_name: {{ .Values.deployment | quote }}
+      {{- end }}
     target_info: {enabled: false}
     resource_to_telemetry_conversion: {enabled: false}
   otlphttp/loki:
@@ -163,7 +261,8 @@ exporters:
 service:
   extensions: [health_check, oauth2client, basicauth/loki]
   telemetry:
-    logs: {level: info}
+    # JSON lines on stderr: the node log agent keeps their level and message.
+    logs: {level: info, encoding: json}
     metrics:
       level: normal
       readers:
@@ -183,9 +282,13 @@ service:
       processors: [resource/identity, batch]
       exporters: [prometheusremotewrite]
     {{- end }}
+    metrics/agents:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/agent-metrics, transform/agent-metrics, resource/identity, batch]
+      exporters: [prometheusremotewrite]
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, transform/logs, resource/identity, batch]
+      processors: [memory_limiter, transform/logs, resource/identity, resource/logs, batch]
       exporters: [otlphttp/loki]
 {{- end -}}
 
@@ -317,6 +420,22 @@ spec:
     {{- include "confidential-inference.selector" (dict "root" . "component" "sglang-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.router.metricsPort }}}
+{{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: telemetry-pd-routers
+  labels:
+    {{- include "confidential-inference.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pd-router
+spec:
+  clusterIP: None
+  selector:
+    {{- include "confidential-inference.selector" (dict "root" . "component" "pd-router") | nindent 4 }}
+  ports:
+    - {name: metrics, port: {{ .Values.inference.pair.router.metricsPort }}}
+{{- end }}
 {{- end }}
 {{- end -}}
 {{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.telemetry" .)) }}

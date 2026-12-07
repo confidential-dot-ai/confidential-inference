@@ -79,6 +79,32 @@ jobs:
         if: steps.changes.outputs.gateway == 'true' || steps.changes.outputs.maintenance == 'true'
         run: cargo fmt --all -- --check
 
+      # The ring provider has no post-quantum key exchange, and with both
+      # providers enabled rustls cannot pick a process default. The feature
+      # names are those of rustls 0.23 (docs/threat-model.md).
+      - name: rustls uses aws-lc-rs only
+        if: steps.changes.outputs.gateway == 'true' || steps.changes.outputs.maintenance == 'true'
+        run: |
+          features() {
+            cargo tree --locked --target all --package "$1" --edges features,normal \
+              --invert rustls --prefix none | sed -E 's/ \(\*\)$//' | grep '^rustls feature '
+          }
+          for package in confidential-gateway maintenance-gateway; do
+            found="$(features "$package")"
+            if ! grep -Eqx 'rustls feature "(aws-lc-rs|ring)"' <<<"$found"; then
+              echo "::error::$package: no known rustls provider feature; recheck the names for the rustls version in Cargo.lock:"$'\n'"$found"
+              exit 1
+            fi
+            if grep -qx 'rustls feature "ring"' <<<"$found" || ! grep -qx 'rustls feature "aws-lc-rs"' <<<"$found"; then
+              echo "::error::$package: rustls features are not aws-lc-rs only:"$'\n'"$found"
+              exit 1
+            fi
+          done
+          if ! grep -qx 'rustls feature "prefer-post-quantum"' <<<"$(features confidential-gateway)"; then
+            echo "::error::confidential-gateway: rustls feature prefer-post-quantum is off"
+            exit 1
+          fi
+
       - name: test gateway
         if: steps.changes.outputs.gateway == 'true'
         run: |
@@ -145,21 +171,13 @@ jobs:
         with:
           version: v3.14.4
 
-      # These tests cover the retained pair diagnostics. Their historical
-      # fixture is separate from the official upstream image build input.
-      - name: fetch pinned legacy SGLang diagnostic fixtures
-        run: |
-          python3 images/sglang/fetch_source.py --recipe tests/images/sglang/fixtures/legacy-diagnostics \
-            --out "$RUNNER_TEMP/sglang-diagnostic-source"
-          echo "SGLANG_FORK_ROOT=$RUNNER_TEMP/sglang-diagnostic-source" >> "$GITHUB_ENV"
-
       - name: test python suites
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           failed=0
           run() { echo "::group::$*"; "$@" || { echo "::error::failed: $*"; failed=1; }; echo "::endgroup::"; }
-          for suite in api image-workflow images/gateway images/sglang images/sglang-router network-v0 release-v1; do
+          for suite in api image-workflow images/engine-contract images/gateway images/sglang-confidential images/sglang-router network-v0 release-v1; do
             run python3 -m unittest discover -s "tests/$suite" -p 'test_*.py'
           done
           exit "$failed"
@@ -168,3 +186,35 @@ jobs:
         run: |
           bash tests/helm/run.sh
           scripts/validate-kubernetes.sh
+
+  # The router is upstream SGLang plus the patches in images/sglang-router;
+  # only the image build compiles it, and it runs no tests. This job builds the
+  # patched router and runs its Rust tests (the patches carry tests, such as
+  # the circuit-breaker rules) when the router recipe changes.
+  sglang-router:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: classify changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          router=false
+          while IFS= read -r path; do
+            case "$path" in
+              images/sglang-router/*|tests/images/sglang-router/*|.github/workflows/pr.yml) router=true ;;
+            esac
+          done < <(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")
+          echo "router=$router" >> "$GITHUB_OUTPUT"
+
+      - name: patched router tests
+        if: steps.changes.outputs.router == 'true'
+        run: tests/images/sglang-router/run_router_tests.sh "$RUNNER_TEMP/sglang-router"

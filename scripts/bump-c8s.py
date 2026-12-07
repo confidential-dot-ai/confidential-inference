@@ -11,10 +11,12 @@ Usage:
 
 1. reads the published digests of the tag from the registry with crane: the
    core images of the chart component inventory, the worker guest image and
-   the CDS guest image (C8s v0.99.0 and later);
+   the Trust Authority guest image (C8s v0.99.0 and later);
 2. writes the new `c8s` mapping and the c8s operator image
-   (images.c8sOperator) into release/spec.yaml. It edits only those values,
-   then parses the file again and requires that nothing else changed;
+   (images.c8sOperator) into release/spec.yaml, and the operator image into
+   the release test overlay (tests/release-v1/fixtures/release-values.yaml).
+   It edits only those values, then parses each file again and requires that
+   nothing else changed;
 3. adds the source lock entry, and shares the attestation protocol manifest
    when the protocol source files did not change, or changed only in Go
    comments (tools/go-strip-comments). With --protocol-review it also shares
@@ -25,14 +27,18 @@ Usage:
    inputs did not change. The inputs are bin/confos-fetch-gpu at the
    confidential-os-builder ref that c8s pins in .github/build-pins.json. When
    the ref changed, --confos-repo must be a confidential-os-builder checkout;
-5. renders the seed with the c8s CLI (`c8s node-image render`, with the
-   kubelet and Helm versions of the worker image build), records it in
-   release/inputs/c8s-seeds/<source commit>.json, and deletes the record of
-   the old pin. Helm must be the version the worker image pins;
-6. fetches the node and CDS manifests and refreshes the image config;
+5. renders the seed and the component set with the c8s CLI (`c8s node-image
+   render`, with the kubelet and Helm versions of the worker image build),
+   requires the component set file to have the SHA-256 the signed release
+   statement names, records the seed in release/inputs/c8s-seeds/<source
+   commit>.json and the component set file in
+   release/inputs/c8s-component-sets/<source commit>.json, and deletes the
+   records of the old pin. Helm must be the version the worker image pins;
+6. fetches the node and Trust Authority manifests and refreshes the image config;
 7. regenerates the allowlist test fixture
    (tests/release-v1/fixtures/staging-allowlist.json) with the c8s CLI
-   (--c8s, or a build of --c8s-repo);
+   (--c8s, else the binary of the signed release statement, else a build
+   of --c8s-repo; --c8s-source-build forces the build);
 8. runs the release checks.
 
 A deployment renders its allowlist with a c8s CLI built from the pinned
@@ -40,8 +46,8 @@ commit, so the bump does not write one. The test fixture names the c8s core
 image digests, so it moves with the pins.
 
 It checks the CLI and renders the seed before it writes a file. It stops when
-a step needs a person: protocol source files changed in more than comments
-(without --protocol-review), changed NVIDIA driver inputs, a pin it cannot
+a step needs a person: protocol source files that moved, or changed in more
+than comments (without --protocol-review), changed NVIDIA driver inputs, a pin it cannot
 edit in place, a deleted pinned source file, or a failed check. A step that
 stops before the checks restores every file the bump changed. Review the full
 diff before you commit. The image config diff is a release input.
@@ -57,6 +63,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,9 +83,10 @@ CDI_DIR = ROOT / "release/inputs/cdi"
 CANONICAL_TOOL = ROOT / "tools/c8s-allowlist-canonical"
 STRIP_COMMENTS_TOOL = ROOT / "tools/go-strip-comments"
 RELEASE_TESTS = ROOT / "tests/release-v1/test_release_tools.py"
+RELEASE_TEST_OVERLAY = ROOT / "tests/release-v1/fixtures/release-values.yaml"
 NODE = runpy.run_path(str(ROOT / "scripts/fetch-node-manifest.py"))
 REGISTRY = "ghcr.io/confidential-dot-ai/"
-C8S_MODULE = "github.com/confidential-dot-ai/c8s"
+C8S_MODULE = "github.com/confidential-dot-ai/confidential-kubernetes"
 # A c8s release tag, or the Go pseudo-version of an untagged c8s commit (a dev
 # build for staging, published under the image tags dev-<commit 12>).
 TAG = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -93,28 +101,34 @@ PROTOCOL_TREES = ("pkg/types",)
 COMPONENTS = "charts/lib/files/components.yaml"
 CHART_VALUES = "charts/cloud/values.yaml"
 # The first C8s release with the worker guest image (guests/worker) in place of
-# node-guest-base. Not every later tag publishes guests/cds; the bump stops
+# node-guest-base. Not every later tag publishes a Trust Authority guest; the bump stops
 # when crane finds no digest.
 GUEST_IMAGES_SINCE = (0, 99, 0)
-CDS_IMAGE = REGISTRY + "guests/cds"
+TA_IMAGE = REGISTRY + "guests/trust-authority"
 # The worker image build: its pinned kubelet and Helm versions render the seed.
 WORKER_SYNC = "images/node-guest/worker/mkosi.sync"
 SEED_PLATFORM = "tdx"
 # The file that carries the logic of a deleted pinned source file. A deleted
 # pinned file without an entry stops the bump.
 SOURCE_SUCCESSORS = {
-    # The measured CDS configuration bounds the node inventory dial (--node-cidr, C8s #1169).
+    # The Trust Authority rename rewrote more of this file than git follows as a rename (C8s #1873).
+    "internal/cdsconfig/flags.go": "internal/taconfig/flags.go",
+    # The measured Trust Authority configuration bounds the node inventory dial (--node-cidr, C8s #1169).
     "internal/cmds/cds/inventorynodes.go": "internal/cdsconfig/cdsconfig.go",
-    # CDS serves /measurements from the node pins of its measured configuration (C8s #1169).
+    # The Trust Authority serves /measurements from the node pins of its measured configuration (C8s #1169).
     "internal/cmds/cds/measurementsconfig.go": "internal/cmds/cds/measuredconfig.go",
-    # The plugin renders the CDS pins for its credential clients (C8s #1158).
+    # The plugin renders the Trust Authority pins for its credential clients (C8s #1158).
     "internal/cmds/nri-image-policy/setpins.go": "internal/cmds/nri-image-policy/cdspins.go",
     # The worker guest runs no RKE2; its preset enables the worker units (C8s #1240).
     "node-guest-image/c8s/mkosi.extra/usr/lib/systemd/system-preset/50-rke2.preset":
         "images/node-guest/worker/mkosi.extra/usr/lib/systemd/system-preset/50-worker.preset",
+    # `c8s ta config` takes the replica set's endpoints (C8s #1782).
+    "internal/taconfig/flags.go": "internal/cmds/talaunch/cmd.go",
+    # The Trust Authority serves as the replica set its launch file names (C8s #1782).
+    "internal/taconfig/ha.go": "internal/cmds/ta/ha.go",
 }
-# Source files a lock entry pins once its commit has them: the measured CDS
-# configuration and pin, and the CDS address the node hands its credential clients.
+# Source files a lock entry pins once its commit has them: the measured Trust Authority
+# configuration and pin, and the Trust Authority address the node hands its credential clients.
 ADDED_SOURCES = (
     "internal/cdsconfig/build.go",
     "internal/cdsconfig/cdsconfig.go",
@@ -158,6 +172,11 @@ def git_show(repo: Path, commit: str, name: str) -> bytes:
     if result.returncode:
         raise BumpError(f"cannot read {name} at {commit} in {repo}")
     return result.stdout
+
+
+def files_at(repo: Path, commit: str, names: list[str]) -> set[str]:
+    """The names that are files at the commit."""
+    return set(git(repo, "ls-tree", "-r", "--name-only", commit, "--", *names).splitlines())
 
 
 def go_env() -> dict[str, str]:
@@ -233,15 +252,15 @@ def node_pins(tag: str) -> tuple[str, str, str]:
 
 
 def new_c8s(tag: str, commit: str, old: dict[str, Any], c8s_repo: Path) -> dict[str, Any]:
-    """Return the c8s mapping of the tag: the old one with every pin moved, plus the CDS guest image."""
+    """Return the c8s mapping of the tag: the old one with every pin moved, plus the Trust Authority guest image."""
     old_node = (old["nodeImage"]["reference"], old["nodeImage"]["tag"], old["nodeManifestArtifact"]["tag"])
     if old_node != node_pins(old["release"]):
         raise BumpError("the node image tags do not follow the c8s release tag; edit them by hand")
     if version(tag) < GUEST_IMAGES_SINCE:
-        raise BumpError("the bump supports C8s v0.99.0 and later, which publish the worker and CDS guest images")
+        raise BumpError("the bump supports C8s v0.99.0 and later, which publish the worker and Trust Authority guest images")
     reference, node_tag, artifact_tag = node_pins(tag)
     artifact_digest = digest(f"{reference}:{artifact_tag}")
-    cds_artifact = digest(f"{CDS_IMAGE}:{image_tag(tag)}")
+    ta_artifact = digest(f"{TA_IMAGE}:{image_tag(tag)}")
     value = copy.deepcopy(old)
     # baseRelease names the release a dev build previews; a release tag has none.
     if not TAG.fullmatch(tag).group(5):
@@ -257,12 +276,12 @@ def new_c8s(tag: str, commit: str, old: dict[str, Any], c8s_repo: Path) -> dict[
         "digest": artifact_digest,
         "manifestJson": NODE["manifest_json_digest"](reference, artifact_digest),
     })
-    cds_tag = f"{image_tag(tag)}-kubevirt"
-    value["cdsImage"] = {"reference": CDS_IMAGE, "tag": cds_tag, "digest": digest(f"{CDS_IMAGE}:{cds_tag}")}
-    value["cdsManifestArtifact"] = {
+    ta_tag = f"{image_tag(tag)}-kubevirt"
+    value["taImage"] = {"reference": TA_IMAGE, "tag": ta_tag, "digest": digest(f"{TA_IMAGE}:{ta_tag}")}
+    value["taManifestArtifact"] = {
         "tag": image_tag(tag),
-        "digest": cds_artifact,
-        "manifestJson": NODE["manifest_json_digest"](CDS_IMAGE, cds_artifact),
+        "digest": ta_artifact,
+        "manifestJson": NODE["manifest_json_digest"](TA_IMAGE, ta_artifact),
     }
     return value
 
@@ -395,9 +414,10 @@ def pin_c8s_mapping(path: Path, value: dict[str, Any]) -> None:
     path.write_text(updated)
 
 
-def pin_spec(c8s: dict[str, Any], spec: Path = release_spec.SPEC) -> None:
+def pin_spec(c8s: dict[str, Any], spec: Path = release_spec.SPEC, overlay: Path = RELEASE_TEST_OVERLAY) -> None:
     pin_c8s_mapping(spec, c8s)
     edit_yaml(spec, ("images", "c8sOperator"), operator_image(c8s))
+    edit_yaml(overlay, ("images", "c8sOperator"), operator_image(c8s))
 
 
 # ---------------------------------------------------------------------------
@@ -431,7 +451,7 @@ def add_source_lock(c8s_repo: Path, old: dict[str, Any], new: dict[str, Any]) ->
         "c8sOperatorImage": operator_image(new),
     })
     names = list(pinned_names(c8s_repo, old["sourceCommit"], new["sourceCommit"], list(entry["files"])).values())
-    present = set(git(c8s_repo, "ls-tree", "-r", "--name-only", new["sourceCommit"], "--", *ADDED_SOURCES).splitlines())
+    present = files_at(c8s_repo, new["sourceCommit"], list(ADDED_SOURCES))
     names += [name for name in ADDED_SOURCES if name in present and name not in names]
     entry["files"] = {name: sha256_bytes(git_show(c8s_repo, new["sourceCommit"], name)) for name in names}
     lock["commits"].append(entry)
@@ -509,7 +529,11 @@ def share_protocol_manifest(c8s_repo: Path, old_commit: str, new_commit: str, ta
         shared = manifest.get("sharedWithCommits", [])
         if old_commit != manifest["commit"] and old_commit not in shared:
             continue
-        sources = list(manifest["capturedFrom"].values()) + list(PROTOCOL_TREES)
+        captured = list(manifest["capturedFrom"].values())
+        missing = sorted(set(captured) - files_at(c8s_repo, new_commit, captured))
+        if missing:
+            raise BumpError("capture a new protocol manifest from the new source paths; missing: " + ", ".join(missing))
+        sources = captured + list(PROTOCOL_TREES)
         changed = git(c8s_repo, "diff", "--name-only", old_commit, new_commit, "--", *sources)
         comments_only = bool(changed) and only_comments_changed(c8s_repo, old_commit, new_commit, sources)
         if changed and not comments_only and diff_out is None:
@@ -581,33 +605,55 @@ def sync_setting(sync: str, name: str) -> str:
     return match.group(1)
 
 
-def render_core_seed(binary: Path, c8s_repo: Path, new: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Render the seed the release serves, before the bump writes anything.
+def render_node_image(binary: Path, c8s_repo: Path, new: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bytes]:
+    """Render the seed and the component set the release serves, before the bump writes anything.
 
-    The worker image bakes an empty seed and the release publishes none, so
-    the seed is the render of the pinned CLI with the inputs of the worker
-    image build: its kubelet version, its Helm version, the operator and mesh
-    images. Return the record inputs and the rendered seed.
+    Both are the render of the pinned CLI with the inputs of the worker image
+    build: its kubelet version, its Helm version, the operator, mesh and
+    volumed images. Return the record inputs, the rendered seed and the
+    bytes of the component set file.
     """
     sync = git_show(c8s_repo, new["sourceCommit"], WORKER_SYNC).decode()
     inputs = {"sourceCommit": new["sourceCommit"], "coreImages": new["coreImages"], "hardwarePlatform": SEED_PLATFORM,
               "kubeVersion": sync_setting(sync, "KUBERNETES_VERSION"), "helmVersion": sync_setting(sync, "HELM_VERSION")}
     generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
     try:
-        return inputs, generator["render_seed"](binary, inputs)
+        return (inputs, *generator["render_node_image"](binary, inputs))
     except generator["GenerationError"] as error:
         raise BumpError(str(error)) from error
 
 
-def record_core_seed(inputs: dict[str, Any], seed: dict[str, Any], old: dict[str, Any]) -> None:
-    """Record the seed in release/inputs/c8s-seeds/<source commit>.json, and delete the record of the old pin."""
-    records = ROOT / "release/inputs/c8s-seeds"
+def require_signed_component_set(tag: str, commit: str, component_set_file: bytes) -> None:
+    """Require the rendered component set file to be the one the C8s release statement signs for the commit."""
+    with tempfile.TemporaryDirectory(prefix="bump-c8s-statement-") as directory:
+        try:
+            signed = c8s_release.signed_statement(tag, Path(directory), subprocess.run,
+                                                  cosign=shutil.which("cosign"), allow_beta="-beta." in tag)
+            expected = c8s_release.signed_component_set_sha256(signed, SEED_PLATFORM)
+        except c8s_release.ReleaseError as error:
+            raise BumpError(str(error)) from error
+    if signed["commit"] != commit:
+        raise BumpError(f"the signed c8s {tag} statement names commit {signed['commit']}, not {commit}")
+    if hashlib.sha256(component_set_file).hexdigest() != expected:
+        raise BumpError(f"the rendered component set is not the file the signed c8s {tag} statement names")
+
+
+def record_node_image_render(inputs: dict[str, Any], seed: dict[str, Any], component_set_file: bytes,
+                     old: dict[str, Any]) -> None:
+    """Record the seed in release/inputs/c8s-seeds/<source commit>.json and the component set file in
+    release/inputs/c8s-component-sets/<source commit>.json, and delete the records of the old pin."""
+    seeds, component_sets = ROOT / "release/inputs/c8s-seeds", ROOT / "release/inputs/c8s-component-sets"
     generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
-    write_json(records / (inputs["sourceCommit"] + ".json"),
+    write_json(seeds / (inputs["sourceCommit"] + ".json"),
                {**inputs, "allowlist": json.loads(generator["canonicalize"](seed, None))})
-    stale = records / (old["sourceCommit"] + ".json")
-    if old["sourceCommit"] != inputs["sourceCommit"] and stale.exists():
-        run(["git", "-C", str(ROOT), "rm", "-q", str(stale)])
+    component_sets.mkdir(parents=True, exist_ok=True)
+    (component_sets / (inputs["sourceCommit"] + ".json")).write_bytes(component_set_file)
+    if old["sourceCommit"] == inputs["sourceCommit"]:
+        return
+    for records in (seeds, component_sets):
+        stale = records / (old["sourceCommit"] + ".json")
+        if stale.exists():
+            run(["git", "-C", str(ROOT), "rm", "-q", str(stale)])
 
 
 def regenerate() -> None:
@@ -615,8 +661,17 @@ def regenerate() -> None:
     run([sys.executable, "scripts/generate-release-allowlist.py", "--refresh-image-config"], cwd=ROOT)
 
 
-def c8s_cli(binary: Path | None, c8s_repo: Path, commit: str, tag: str, directory: Path) -> Path:
-    """The c8s CLI of the commit: --c8s, or a build of the checkout into directory."""
+def c8s_cli(binary: Path | None, c8s_repo: Path, commit: str, tag: str, directory: Path,
+            source_build: bool = False) -> Path:
+    """The c8s CLI of the commit: --c8s; else the binary of the signed release
+    statement when the release has one; else (or with --c8s-source-build) a
+    build of the checkout into directory."""
+    if binary is None and not source_build:
+        try:
+            _entry, binary = c8s_release.signed_cli(tag, commit, directory, allow_beta="-beta." in tag, download=True)
+        except c8s_release.ReleaseError as error:
+            print(f"bump-c8s: no signed c8s CLI ({error}); building it from the checkout", file=sys.stderr)
+            binary = None
     if binary is None:
         binary = directory / "c8s"
         run(["go", "build", "-o", str(binary), "./cmd/c8s"], cwd=c8s_repo, env=go_env())
@@ -654,8 +709,10 @@ def write_bump(args: argparse.Namespace, c8s_repo: Path, commit: str,
                old: dict[str, Any], new: dict[str, Any]) -> None:
     """Check the CLI and render the seed, then write every tracked input, or none."""
     with tempfile.TemporaryDirectory(prefix="bump-c8s-") as directory:
-        binary = c8s_cli(args.c8s.resolve() if args.c8s else None, c8s_repo, commit, args.tag, Path(directory))
-        seed_inputs, seed = render_core_seed(binary, c8s_repo, new)
+        binary = c8s_cli(args.c8s.resolve() if args.c8s else None, c8s_repo, commit, args.tag, Path(directory),
+                        getattr(args, "c8s_source_build", False))
+        seed_inputs, seed, component_set_file = render_node_image(binary, c8s_repo, new)
+        require_signed_component_set(args.tag, commit, component_set_file)
         try:
             pin_spec(new)
             bump_module(old["release"], args.tag)
@@ -663,7 +720,7 @@ def write_bump(args: argparse.Namespace, c8s_repo: Path, commit: str,
             share_protocol_manifest(c8s_repo, old["sourceCommit"], commit, args.tag,
                                     args.protocol_diff_out.resolve() if args.protocol_review else None)
             extend_cdi_record(c8s_repo, args.confos_repo.resolve() if args.confos_repo else None, old, new)
-            record_core_seed(seed_inputs, seed, old)
+            record_node_image_render(seed_inputs, seed, component_set_file, old)
             regenerate()
             regenerate_fixture(binary)
         except BaseException:
@@ -677,7 +734,10 @@ def main() -> int:
     parser.add_argument("--tag", required=True, help="the c8s release tag, for example v0.33.8")
     parser.add_argument("--c8s-repo", required=True, type=Path, help="a clean c8s checkout at the tag")
     parser.add_argument("--c8s", type=Path,
-                        help="the c8s CLI built from the tag (default: go build ./cmd/c8s in --c8s-repo)")
+                        help="the c8s CLI of the tag (default: the binary of the signed release statement, "
+                             "else go build ./cmd/c8s in --c8s-repo)")
+    parser.add_argument("--c8s-source-build", action="store_true",
+                        help="build the c8s CLI from --c8s-repo instead of downloading the signed release binary")
     parser.add_argument("--confos-repo", type=Path, help="a confidential-os-builder checkout")
     parser.add_argument("--protocol-review", action="store_true",
                         help="share the protocol manifest also when its source files changed, for review")

@@ -29,7 +29,7 @@ def validate(instance: dict, schema: dict) -> None:
 class ContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source_lock = load(ROOT / "images/sglang/source.lock")
+        cls.source_lock = load(ROOT / "images/sglang-confidential/source.lock")
 
     def test_source_lock_has_required_immutable_pins(self):
         lock = self.source_lock
@@ -38,10 +38,10 @@ class ContractTests(unittest.TestCase):
         for image in (lock["image"], lock["uv"]):
             self.assertRegex(image["digest"], r"^sha256:[0-9a-f]{64}$")
         self.assertEqual(lock["deploymentImage"], {
-            "reference": "ghcr.io/confidential-dot-ai/confidential-inference/sglang",
+            "reference": "ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential",
         })
         self.assertEqual(lock["python"]["requirementsLockSha256"], hashlib.sha256(
-            (ROOT / "images/sglang/requirements.lock").read_bytes()).hexdigest())
+            (ROOT / "images/sglang-confidential/requirements.lock").read_bytes()).hexdigest())
 
 
 class GatewayInferenceContractTests(unittest.TestCase):
@@ -51,10 +51,13 @@ class GatewayInferenceContractTests(unittest.TestCase):
         "/health",
         "/ready",
         "/v1/models",
+        "/v1/provider/models",
         "/v1/chat/completions",
         "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
         "/v1/discovery",
-        "/.well-known/cds-cert.pem",
+        "/.well-known/ta-cert.pem",
         "/.well-known/mesh-ca.pem",
         "/.well-known/c8s/{path}",
         "/allowlist",
@@ -72,6 +75,17 @@ class GatewayInferenceContractTests(unittest.TestCase):
     def test_contract_is_valid_json(self):
         self.assertEqual(self.contract["openapi"], "3.1.0")
         self.assertIn("paths", self.contract)
+
+    def test_key_limit_errors_are_documented(self):
+        """The 429 response lists the per-key limit codes that lib.rs emits."""
+        capacity = self.contract["components"]["responses"]["InferenceCapacity"]
+        codes = {
+            example["value"]["error"]["code"]
+            for example in capacity["content"]["application/json"]["examples"].values()
+        }
+        for code in ("rate_limit_exceeded", "insufficient_quota"):
+            self.assertIn(code, codes)
+            self.assertIn(f'"{code}"', self.gateway_source)
 
     def test_expected_paths_are_present(self):
         self.assertEqual(set(self.contract["paths"]), self.EXPECTED_PATHS)

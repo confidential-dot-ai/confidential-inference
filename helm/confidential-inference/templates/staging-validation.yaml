@@ -3,7 +3,7 @@
 {{- fail "The validation client is permitted only in the staging profile." }}
 {{- end }}
 {{- $name := "gateway-update-agent" }}
-{{- $gateway := printf "c8s-gateway.%s.svc.cluster.local" .Release.Namespace }}
+{{- $gateway := printf "c8s-%s.%s.svc.cluster.local" (include "confidential-inference.gatewayDeployment" .) .Release.Namespace }}
 {{- $router := printf "%s.%s.svc.cluster.local" (include "confidential-inference.routerService" .) .Release.Namespace }}
 apiVersion: v1
 kind: ServiceAccount
@@ -115,7 +115,7 @@ spec:
             matchLabels:
               app.kubernetes.io/component: sglang-router
       ports: [{protocol: TCP, port: 30000}]
-    {{- include "confidential-inference.cdsEgress" . | nindent 4 }}
+    {{- include "confidential-inference.taEgress" . | nindent 4 }}
     # DNS uses allow-dns. C8s redirects workload TCP to its node mesh.
     # The Kubernetes API is a host endpoint after Service DNAT.
     - ports: [{protocol: TCP, port: 15001}, {protocol: TCP, port: 6443}]

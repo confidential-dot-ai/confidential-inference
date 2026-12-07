@@ -28,8 +28,54 @@ the exact active bytes.
 - `maintenance-gateway.openapi.json`: public responses during an outage.
 
 The gateway keeps no state on disk. The admin key registry is the only key
-store. A snapshot carries peppered key hashes and a pepper fingerprint, never
-the pepper or a plaintext API key.
+store. A snapshot carries key hashes, never a plaintext API key or the
+pepper: each row is either an HMAC under the pepper, with the pepper's
+fingerprint, or the SHA-256 of a key drawn at random.
+
+`sha256` is only for keys of at least 256 random bits that the admin
+generates. The gateway cannot check how a key was made; the admin must
+enforce this.
+
+### Per-key limits
+
+The admin can set three optional limits on each key row of the snapshot. An
+absent or `null` limit means "no limit" (for `concurrency`: the deployment's
+value). A snapshot from an older admin is still valid, and all its keys have
+no limits.
+
+- `rateLimit` (`requestsPerMinute`, optional `burst`): a token bucket.
+  **Each gateway replica keeps its own bucket in memory.** The chart has no
+  shared gateway state, so N replicas admit up to N times the rate. A
+  restart refills the bucket. A refused request gets `429
+  rate_limit_exceeded` and `Retry-After`.
+- `tokenBudget` (`tokens`, `window` = `day` or `month`): the largest sum of
+  input and output tokens in one UTC calendar window. A refused request
+  gets `429 insufficient_quota` and `Retry-After` until the window ends.
+  We use 429, not 402, because the OpenAI API uses 429 with this code, and
+  OpenAI clients know it.
+- `concurrency` (1 to 65536): the requests of the key in flight on each
+  gateway replica. It replaces the chart's `perKeyConcurrency` for this key,
+  so one high-volume key can run more requests at once than the others,
+  still within `inferenceConcurrency`. A full key gets `429
+  inference_capacity` and `Retry-After: 1` at once; nothing waits in a queue.
+
+The gateway checks `rateLimit` and `tokenBudget` after authentication and
+before it reads the request body. It checks `concurrency` after it reads and
+checks the body, just before it forwards the request upstream. Nothing goes
+upstream before all three admit the request. The error body has only `code`
+and `message`. It never names the key, a limit value, or the spend.
+
+The gateway learns the spend from the admin. The envelope field
+`tokenUsage` holds, per key with a budget, the tokens of all stored usage
+events in the current window at time `asOf`. This count includes all
+replicas and all earlier gateway processes, so it stays correct after a
+restart. The gateway pulls a snapshot every 30 s and applies a newer
+`asOf` also when the revision does not change. Between two pulls, each
+replica adds the tokens of the requests it finished itself. The budget is
+therefore a soft limit: the spend can go over the budget by the requests in
+flight and by the tokens other replicas used since the last pull. The
+spend needs usage events; without them the gateway does not enforce the
+budget.
 
 ## Maintenance
 

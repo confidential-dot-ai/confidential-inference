@@ -11,7 +11,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:292c78f3f7a0dc93885847e9abb55a69930d8a63a8b23af57655d1dfb503cf56": {
+  "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d": {
     "cmd": [],
     "entrypoint": [
       "/app/c8s",
@@ -21,7 +21,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "ghcr.io/confidential-dot-ai/c8s-operator@sha256:4f7c7a31190f79c90de48a699fb71e4b9c017ce7c61f9179058d78e24a360518": {
+  "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2": {
     "cmd": [],
     "entrypoint": [
       "/c8s"
@@ -31,7 +31,7 @@
       "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     ]
   },
-  "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:8b1327975e77deb0c5e4a8f96e39d147728029517cedda0d69f0d14b5353b979": {
+  "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:a1fd6b146b8f8f28798e71dd1a5102a17d821e3ae8eaa8cd908458cc61561ae8": {
     "cmd": [
       "--config",
       "/etc/nri/conf.d/image-policy.yaml"
@@ -44,7 +44,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "ghcr.io/confidential-dot-ai/volumed@sha256:82f5d5c28eb40d9e9dd73908265d5434af4bb5242141c1227e4bceea15dd590c": {
+  "ghcr.io/confidential-dot-ai/volumed@sha256:05cb77bdcdeca2b88b9adea4a11ba455506e1c711cbf3410e61b793afdf4bdc2": {
     "cmd": [],
     "entrypoint": [
       "/app/c8s",
@@ -54,7 +54,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "nginxinc/nginx-unprivileged@sha256:5d8bb9437d74a600ec5dbf90c035451c724dc33eac8d3a71078f6f8612c345f6": {
+  "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61": {
     "cmd": [
       "nginx",
       "-g",
@@ -65,7 +65,7 @@
     ],
     "env": [
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-      "NGINX_VERSION=1.30.6",
+      "NGINX_VERSION=1.30.7",
       "PKG_RELEASE=1",
       "DYNPKG_RELEASE=1"
     ]

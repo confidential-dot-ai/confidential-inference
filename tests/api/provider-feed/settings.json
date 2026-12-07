@@ -1,0 +1,96 @@
+{
+  "models": [
+    {
+      "datacenters": [
+        {
+          "countryCode": "US",
+          "region": "Iowa"
+        }
+      ],
+      "huggingFaceId": "example/model",
+      "id": "example/model",
+      "isReady": true,
+      "maxContextTokens": 1048576,
+      "maxOutputTokens": 65536,
+      "name": "Example Model",
+      "pricingUsdPerMillionTokens": {
+        "cachedPrompt": "0.07",
+        "completion": "0.28",
+        "prompt": "0.14"
+      },
+      "quantization": "fp8"
+    }
+  ],
+  "supportedParameters": {
+    "frequency_penalty": {
+      "max": 2,
+      "min": -2,
+      "type": "range"
+    },
+    "include_reasoning": {
+      "type": "boolean"
+    },
+    "logit_bias": {
+      "type": "boolean"
+    },
+    "logprobs": {
+      "type": "boolean"
+    },
+    "min_p": {
+      "max": 1,
+      "min": 0,
+      "type": "range"
+    },
+    "presence_penalty": {
+      "max": 2,
+      "min": -2,
+      "type": "range"
+    },
+    "reasoning": {
+      "type": "boolean"
+    },
+    "repetition_penalty": {
+      "max": 2,
+      "min": 0,
+      "type": "range"
+    },
+    "response_format": {
+      "type": "boolean"
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "stop": {
+      "maxItems": 16,
+      "type": "array"
+    },
+    "structured_outputs": {
+      "type": "boolean"
+    },
+    "temperature": {
+      "max": 2,
+      "min": 0,
+      "type": "range"
+    },
+    "tool_choice": {
+      "type": "boolean"
+    },
+    "tools": {
+      "type": "boolean"
+    },
+    "top_k": {
+      "min": 1,
+      "type": "integer"
+    },
+    "top_logprobs": {
+      "max": 20,
+      "min": 0,
+      "type": "integer"
+    },
+    "top_p": {
+      "max": 1,
+      "min": 0,
+      "type": "range"
+    }
+  }
+}

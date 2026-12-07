@@ -10,7 +10,10 @@ is, and a client verifies it. It lists:
 - the c8s release, its source commit, its core image digests, the images of
   its node seed, and the source lock entry for that commit;
 - the node image digest and its TDX measurements;
-- the CDS guest image digest and the SHA-256 of its manifest.json.
+- the Trust Authority guest image digest and the SHA-256 of its manifest.json;
+- the confidential-sglang release record of the engine and router images,
+  and those two images by digest (scripts/confidential_sglang_release.py);
+- the recipes (recipes/), by SHA-256, and the recipes file that holds them.
 
 It holds no deployment value: no allowlist, no Helm values, no model, no
 hostname, no address. Each deployment renders its own allowlist from a
@@ -37,7 +40,12 @@ When the base is a commit, there is no base release. --download-dir keeps
 the downloaded files; the build uses the files already there, after the same
 checks.
 
-The build writes three files to --output-dir:
+The build takes the confidential-sglang images from the record that
+release/spec.yaml pins. Their evidence is that record (two equal clean build
+digests), not the image publication of this repository. The build refuses
+the placeholder record.
+
+The build writes four files to --output-dir:
 
 - release-bundle.json: the manifest. It must match
   api/release-manifest-v2.schema.json;
@@ -46,9 +54,13 @@ The build writes three files to --output-dir:
   (chart.reference). The build writes the archive itself with fixed metadata
   (not helm package, whose output carries file times), so a rebuild gives
   the same bytes;
-- cds-manifest.json: the CDS guest image manifest.json (release/cds-manifest.json).
-  The manifest binds its SHA-256 (cdsImage.manifestSha256). A client needs
-  its measurements to check the CDS pin of a deployment.
+- ta-manifest.json: the Trust Authority guest image manifest.json (release/ta-manifest.json).
+  The manifest binds its SHA-256 (taImage.manifestSha256). A client needs
+  its measurements to check the Trust Authority pin of a deployment;
+- recipes.json: every recipe of recipes/ with its files (recipes/README.md).
+  The manifest binds its SHA-256 (recipes.sha256) and each recipe.yaml. A pair
+  recipe must match the layout it names, which the manifest binds
+  (confidentialSglang.layouts).
 
 The release workflow builds them at the tag, signs the manifest, and attaches
 both to the GitHub release. Anyone can build them again from the tagged tree
@@ -79,6 +91,7 @@ import jsonschema
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import confidential_sglang_release
 import release_signature
 import release_spec
 
@@ -96,6 +109,9 @@ REPOSITORY = "https://github.com/confidential-dot-ai/confidential-inference"
 IMAGE_SELECTOR = runpy.run_path(str(ROOT / "scripts/affected-release-images.py"))
 PUBLICATION = runpy.run_path(str(ROOT / "scripts/image-publication-manifest.py"))
 ALLOWLIST_GENERATOR = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
+RECIPES = runpy.run_path(str(ROOT / "scripts/recipe-values.py"))
+RECIPES_FILE = "recipes.json"
+RECIPES_SCHEMA = "confidential.ai/recipes/v1"
 C8S_VERSION = re.compile(rf"^{release_spec.VERSION}(?:-beta\.[1-9][0-9]*)?$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -142,8 +158,15 @@ def read_spec(path: Path = release_spec.SPEC) -> dict[str, Any]:
 
 
 def validate_spec(spec: Any) -> dict[str, Any]:
-    require(isinstance(spec, dict) and set(spec) == {"c8s", "images"},
-            "the release specification holds exactly c8s and images; the tag is the version")
+    require(isinstance(spec, dict) and set(spec) == {"c8s", "images", "confidentialSglang"},
+            "the release specification holds exactly c8s, images and confidentialSglang; the tag is the version")
+    section = spec["confidentialSglang"]
+    require(isinstance(section, dict) and set(section) == {"record"},
+            "confidentialSglang holds exactly record")
+    try:
+        confidential_sglang_release.validate_name(section["record"])
+    except confidential_sglang_release.RecordError as error:
+        raise ManifestError(str(error)) from error
     c8s = spec["c8s"]
     require(isinstance(c8s, dict), "c8s must be a mapping")
     require(isinstance(c8s.get("release"), str) and C8S_VERSION.fullmatch(c8s["release"]) is not None,
@@ -157,14 +180,14 @@ def validate_spec(spec: Any) -> dict[str, Any]:
             "c8s.nodeManifestArtifact.digest must be a SHA-256 digest")
     require(DIGEST.fullmatch(str(c8s["nodeManifestArtifact"].get("manifestJson"))) is not None,
             "c8s.nodeManifestArtifact.manifestJson must be a SHA-256 digest")
-    cds = c8s.get("cdsImage")
-    require(isinstance(cds, dict) and isinstance(cds.get("reference"), str)
-            and DIGEST.fullmatch(str(cds.get("digest"))) is not None,
-            "c8s.cdsImage needs a reference and a digest")
-    artifact = c8s.get("cdsManifestArtifact")
+    ta = c8s.get("taImage")
+    require(isinstance(ta, dict) and isinstance(ta.get("reference"), str)
+            and DIGEST.fullmatch(str(ta.get("digest"))) is not None,
+            "c8s.taImage needs a reference and a digest")
+    artifact = c8s.get("taManifestArtifact")
     require(isinstance(artifact, dict) and DIGEST.fullmatch(str(artifact.get("digest"))) is not None
             and DIGEST.fullmatch(str(artifact.get("manifestJson"))) is not None,
-            "c8s.cdsManifestArtifact needs a digest and a manifestJson SHA-256 digest")
+            "c8s.taManifestArtifact needs a digest and a manifestJson SHA-256 digest")
     core_images = c8s.get("coreImages")
     require(isinstance(core_images, list) and core_images
             and len(set(core_images)) == len(core_images)
@@ -180,7 +203,39 @@ def validate_spec(spec: Any) -> dict[str, Any]:
         else:
             require(OCI.fullmatch(image) is not None, f"images.{key} is not digest-pinned")
     require(images.get("c8sOperator") in core_images, "images.c8sOperator is not one of the c8s core images")
+    require(not set(images) & set(confidential_sglang_release.CHART_KEYS.values()),
+            "the confidential-sglang images come from confidentialSglang.record, not from images")
     return spec
+
+
+def confidential_sglang(spec: dict[str, Any]) -> dict[str, Any]:
+    """The confidential-sglang pin of the manifest. The placeholder record stops the build."""
+    try:
+        return confidential_sglang_release.release_pin(spec["confidentialSglang"])
+    except confidential_sglang_release.RecordError as error:
+        raise ManifestError(str(error)) from error
+
+
+def recipes_file(images: dict[str, str], sglang: dict[str, Any],
+                 root: Path = RECIPES["RECIPES"]) -> tuple[bytes, dict[str, Any]]:
+    """The recipes file and its manifest binding. Every recipe must be valid for these images and,
+    for a pair recipe, for the layout of the pinned engine image (`sglang`, the confidentialSglang
+    block of the manifest)."""
+    recipes: dict[str, dict[str, str]] = {}
+    bound: dict[str, str] = {}
+    for directory in sorted(path for path in root.iterdir() if path.is_dir()):
+        try:
+            RECIPES["recipe_values"](RECIPES["load"](directory / "recipe.yaml"), images,
+                                     {"confidentialSglang": sglang})
+        except RECIPES["RecipeError"] as error:
+            raise ManifestError(f"recipe {directory.name}: {error}") from error
+        files = {path.relative_to(directory).as_posix(): path.read_text(encoding="utf-8")
+                 for path in sorted(directory.rglob("*")) if path.is_file()}
+        recipes[directory.name] = files
+        bound[directory.name] = sha256(files["recipe.yaml"].encode())
+    require(bool(recipes), "recipes/ holds no recipe")
+    data = encode({"schema": RECIPES_SCHEMA, "recipes": recipes})
+    return data, {"file": RECIPES_FILE, "sha256": sha256(data), "recipes": bound}
 
 
 def chart_identity(chart: Path) -> dict[str, str]:
@@ -268,12 +323,12 @@ def node_measurements(path: Path, spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def cds_image(path: Path, spec: dict[str, Any]) -> dict[str, str]:
-    """The pinned CDS guest image and the SHA-256 of its manifest.json, which the CDS pin of a deployment binds."""
+def ta_image(path: Path, spec: dict[str, Any]) -> dict[str, str]:
+    """The pinned Trust Authority guest image and the SHA-256 of its manifest.json, which the Trust Authority pin of a deployment binds."""
     data = path.read_bytes()
-    require(sha256(data) == spec["c8s"]["cdsManifestArtifact"]["manifestJson"],
-            f"{path.name} differs from c8s.cdsManifestArtifact.manifestJson")
-    image = spec["c8s"]["cdsImage"]
+    require(sha256(data) == spec["c8s"]["taManifestArtifact"]["manifestJson"],
+            f"{path.name} differs from c8s.taManifestArtifact.manifestJson")
+    image = spec["c8s"]["taImage"]
     return {"reference": f"{image['reference']}@{image['digest']}", "manifestSha256": sha256(data)}
 
 
@@ -487,6 +542,14 @@ def publication_binding(
     }
 
 
+def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
+    """The component set every deployment allowlist carries, as the manifest names it."""
+    try:
+        return ALLOWLIST_GENERATOR["component_set_pin"](c8s)
+    except ALLOWLIST_GENERATOR["GenerationError"] as error:
+        raise ManifestError(f"C8s component set: {error}") from error
+
+
 def seed_images(c8s: dict[str, Any]) -> list[str]:
     """The images of the C8s node seed: the core entries that every allowlist mirrors.
 
@@ -501,7 +564,7 @@ def seed_images(c8s: dict[str, Any]) -> list[str]:
         raise ManifestError(f"C8s seed: {error}") from error
     images = set()
     for name, entry in seed.items():
-        for container in entry.get("initContainers", []) + entry.get("containers", []):
+        for container in ALLOWLIST_GENERATOR["entry_containers"](entry):
             image = container.get("image")
             match = OCI.fullmatch(image) if isinstance(image, str) else None
             require(match is not None and match.group(2) == container.get("digest"),
@@ -519,9 +582,9 @@ def build(
     download_dir: Path | None,
     spec_path: Path = release_spec.SPEC,
     node_manifest: Path = release_spec.NODE_MANIFEST,
-    cds_manifest: Path = release_spec.CDS_MANIFEST,
+    ta_manifest: Path = release_spec.TA_MANIFEST,
 ) -> dict[str, bytes]:
-    """Return the release files by name: the manifest, the chart package and the CDS image manifest."""
+    """Return the release files by name: the manifest, the chart package and the Trust Authority image manifest."""
     version = chart_version(tag)
     chart = chart.resolve()
     identity = chart_identity(chart)
@@ -533,8 +596,11 @@ def build(
     with tempfile.TemporaryDirectory(prefix="base-release-") as directory:
         base = base_release_images(publication, download_dir or Path(directory), required_images=required_images)
     images = release_images(spec["images"], publication, base)
+    sglang = confidential_sglang(spec)
+    images = dict(sorted({**images, **confidential_sglang_release.chart_images(sglang)}.items()))
+    recipes_data, recipes = recipes_file(images, sglang)
     node = node_measurements(node_manifest, spec)
-    cds = cds_image(cds_manifest, spec)
+    ta = ta_image(ta_manifest, spec)
     lock = source_lock_entry(read_json(lock_path), spec["c8s"]["sourceCommit"])
     require(lock.get("tag") == spec["c8s"]["release"], "the source lock tag differs from c8s.release")
     node_reference = f"{spec['c8s']['nodeImage']['reference']}@{spec['c8s']['nodeImage']['digest']}"
@@ -566,6 +632,7 @@ def build(
             # Every deployment allowlist mirrors the seed entries, so a client
             # needs these digests too.
             "seedImages": seed_images(spec["c8s"]),
+            "componentSet": component_set_pin(spec["c8s"]),
         },
         # The SHA-256 of release/node-manifest.json, the c8s manifest.json that
         # records the measurements. Its bytes equal the manifest.json layer of
@@ -575,9 +642,11 @@ def build(
         "mrtd": node["tdx"]["mrtd"],
         "rtmr1": node["tdx"]["rtmr1"],
         "rtmr2": node["tdx"]["rtmr2"],
-        # The SHA-256 of release/cds-manifest.json, the manifest.json of the
-        # pinned CDS guest image, which the release publishes beside the manifest.
-        "cdsImage": cds,
+        # The SHA-256 of release/ta-manifest.json, the manifest.json of the
+        # pinned Trust Authority guest image, which the release publishes beside the manifest.
+        "taImage": ta,
+        "confidentialSglang": sglang,
+        "recipes": recipes,
         "sourceLock": {
             "path": lock_path.relative_to(ROOT).as_posix() if ROOT in lock_path.resolve().parents else str(lock_path),
             "sha256": sha256(lock_path.read_bytes()),
@@ -585,7 +654,7 @@ def build(
     }
     validate_schema(manifest)
     return {"release-bundle.json": encode(manifest), archive_name: archive,
-            "cds-manifest.json": cds_manifest.read_bytes()}
+            "ta-manifest.json": ta_manifest.read_bytes(), RECIPES_FILE: recipes_data}
 
 
 def encode(manifest: dict[str, Any]) -> bytes:

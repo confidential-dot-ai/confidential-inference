@@ -3,18 +3,139 @@ use crate::usage::Observation;
 use serde_json::Value;
 use std::io;
 
-const MAXIMUM_PENDING_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAXIMUM_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
-fn rewrite_value(mut value: Value, model: &str) -> io::Result<Vec<u8>> {
+const MAXIMUM_TOKENS: u64 = 9_007_199_254_740_991;
+
+/// An error object the upstream sent inside a stream, such as a prompt over
+/// the context length found after the stream began. The client gets the
+/// API's own fixed error event; the upstream text never passes.
+#[derive(Debug)]
+pub(crate) struct UpstreamErrorEvent {
+    /// The upstream status was 4xx: the request, not the service, failed.
+    pub(crate) client_error: bool,
+}
+
+impl std::fmt::Display for UpstreamErrorEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("upstream error event")
+    }
+}
+
+impl std::error::Error for UpstreamErrorEvent {}
+
+pub(crate) fn upstream_error_event(error: &io::Error) -> Option<&UpstreamErrorEvent> {
+    error.get_ref()?.downcast_ref()
+}
+
+/// Output consumes parsed values. It does not read or parse response bytes.
+pub(crate) trait Output {
+    fn value(
+        &mut self,
+        value: Value,
+        usage: Observation,
+        streaming: bool,
+        ending: &[u8],
+    ) -> io::Result<Vec<u8>>;
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(bytes.to_vec())
+    }
+    fn done(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        self.raw(bytes)
+    }
+    fn finish(&mut self) -> io::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn failure(&mut self, error: io::Error) -> io::Result<Vec<u8>> {
+        Err(error)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OpenAiOutput {
+    exclude_reasoning: bool,
+    streaming: bool,
+}
+
+impl OpenAiOutput {
+    pub(crate) fn new(exclude_reasoning: bool, streaming: bool) -> Self {
+        Self {
+            exclude_reasoning,
+            streaming,
+        }
+    }
+}
+
+fn strip_reasoning_fields(value: &mut Value) {
+    let Some(choices) = value.get_mut("choices").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for choice in choices {
+        for container in ["message", "delta"] {
+            if let Some(object) = choice.get_mut(container).and_then(Value::as_object_mut) {
+                object.remove("reasoning_content");
+                object.remove("reasoning");
+            }
+        }
+    }
+}
+
+impl Output for OpenAiOutput {
+    fn value(
+        &mut self,
+        mut value: Value,
+        _usage: Observation,
+        streaming: bool,
+        ending: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        if self.exclude_reasoning {
+            strip_reasoning_fields(&mut value);
+        }
+        let mut output = if streaming {
+            b"data: ".to_vec()
+        } else {
+            Vec::new()
+        };
+        serde_json::to_writer(&mut output, &value).map_err(io::Error::other)?;
+        output.extend_from_slice(ending);
+        Ok(output)
+    }
+
+    // A stream ends with an error event and a clean end of the body, so a
+    // client sees an upstream failure, not a dropped connection.
+    fn failure(&mut self, error: io::Error) -> io::Result<Vec<u8>> {
+        if !self.streaming {
+            return Err(error);
+        }
+        let (code, kind) = if error.kind() == io::ErrorKind::TimedOut {
+            ("upstream_timeout", "server_error")
+        } else if upstream_error_event(&error).is_some_and(|event| event.client_error) {
+            ("invalid_request", "invalid_request_error")
+        } else {
+            ("upstream_error", "server_error")
+        };
+        let event = serde_json::json!({"error": {
+            "message": "The inference response failed before it was complete.",
+            "type": kind,
+            "code": code,
+        }});
+        Ok(format!("data: {event}\n\n").into_bytes())
+    }
+}
+
+// The cache counts (`prompt_tokens_details.cached_tokens`) pass through:
+// every inference request carries the key's cache salt (`crate::proxy_inference`),
+// so a cache hit can only come from the same key's earlier requests.
+fn rewrite_value(value: &mut Value, model: &str) {
     if let Some(name) = value.get_mut("model") {
         *name = Value::String(model.to_owned());
     }
-    serde_json::to_vec(&value).map_err(io::Error::other)
 }
 
 // These flags describe independent wire-format and accounting state.
 #[allow(clippy::struct_excessive_bools)]
-pub(crate) struct ModelResponse {
+pub(crate) struct ModelResponse<W = OpenAiOutput> {
+    output: W,
     model: String,
     event_stream: bool,
     pending: Vec<u8>,
@@ -25,9 +146,10 @@ pub(crate) struct ModelResponse {
     model_mismatch: bool,
 }
 
-impl ModelResponse {
+impl ModelResponse<OpenAiOutput> {
     pub(crate) fn new(model: String, event_stream: bool) -> Self {
         Self {
+            output: OpenAiOutput::default(),
             model,
             event_stream,
             pending: Vec::new(),
@@ -37,6 +159,37 @@ impl ModelResponse {
             expected_model: None,
             model_mismatch: false,
         }
+    }
+}
+
+impl<W: Output> ModelResponse<W> {
+    pub(crate) fn with_output<T: Output>(self, output: T) -> ModelResponse<T> {
+        let Self {
+            model,
+            event_stream,
+            pending,
+            observation,
+            hide_final_usage,
+            stream_done,
+            expected_model,
+            model_mismatch,
+            ..
+        } = self;
+        ModelResponse {
+            output,
+            model,
+            event_stream,
+            pending,
+            observation,
+            hide_final_usage,
+            stream_done,
+            expected_model,
+            model_mismatch,
+        }
+    }
+
+    pub(crate) fn failure(&mut self, error: io::Error) -> io::Result<Vec<u8>> {
+        self.output.failure(error)
     }
 
     pub(crate) fn hide_final_usage(mut self, hide: bool) -> Self {
@@ -73,7 +226,7 @@ impl ModelResponse {
                 usage
                     .get(field)
                     .and_then(Value::as_u64)
-                    .filter(|n| *n <= 9_007_199_254_740_991)
+                    .filter(|n| *n <= MAXIMUM_TOKENS)
             };
             // Replace cumulative observations. A final aggregate supersedes
             // all per-choice intermediate messages.
@@ -90,7 +243,7 @@ impl ModelResponse {
                         }
                     })
                     .or_else(|| number("cache_read_input_tokens"))
-                    .filter(|n| *n <= 9_007_199_254_740_991),
+                    .filter(|n| *n <= MAXIMUM_TOKENS),
                 reasoning: number("reasoning_tokens")
                     .or_else(|| {
                         usage
@@ -98,7 +251,7 @@ impl ModelResponse {
                             .and_then(|d| d.get("reasoning_tokens"))
                             .and_then(Value::as_u64)
                     })
-                    .filter(|n| *n <= 9_007_199_254_740_991),
+                    .filter(|n| *n <= MAXIMUM_TOKENS),
                 final_usage,
             };
             if self
@@ -126,14 +279,23 @@ impl ModelResponse {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn push(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        self.push_observed(bytes, &mut |_, _| {})
+    }
+
+    pub(crate) fn push_observed(
+        &mut self,
+        bytes: &[u8],
+        observe: &mut impl FnMut(&Value, Observation),
+    ) -> io::Result<Vec<u8>> {
         let mut output = Vec::new();
         if self.event_stream {
             // Process lines as they arrive, including split UTF-8 and CRLF.
             for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
                 self.append(segment)?;
                 if self.pending.last() == Some(&b'\n') {
-                    output.extend(self.line()?);
+                    output.extend(self.line(observe)?);
                     self.pending.clear();
                 }
             }
@@ -153,51 +315,80 @@ impl ModelResponse {
         Ok(())
     }
 
-    fn line(&mut self) -> io::Result<Vec<u8>> {
+    fn line(&mut self, observe: &mut impl FnMut(&Value, Observation)) -> io::Result<Vec<u8>> {
         let Some(data) = self.pending.strip_prefix(b"data:") else {
-            return Ok(self.pending.clone());
+            return self.output.raw(&self.pending);
         };
         let data = data.strip_prefix(b" ").unwrap_or(data);
         let payload = data.strip_suffix(b"\n").unwrap_or(data);
         let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
         if payload == b"[DONE]" {
+            let output = self.output.done(&self.pending)?;
             self.stream_done = true;
-            return Ok(self.pending.clone());
+            return Ok(output);
         }
         if payload.is_empty() {
-            return Ok(self.pending.clone());
+            return self.output.raw(&self.pending);
         }
-        let value: Value = serde_json::from_slice(payload)
+        let mut value: Value = serde_json::from_slice(payload)
             .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
+        if value.get("choices").is_none() && value.get("error").is_some_and(Value::is_object) {
+            let client_error = value["error"]["code"]
+                .as_u64()
+                .is_some_and(|code| (400..500).contains(&code));
+            return Err(io::Error::other(UpstreamErrorEvent { client_error }));
+        }
         let final_usage = value
             .get("choices")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty)
             && value.get("usage").is_some_and(Value::is_object);
         self.observe(&value, final_usage);
+        observe(&value, self.observation);
         if final_usage && self.hide_final_usage {
             return Ok(Vec::new());
         }
-        let rewritten = rewrite_value(value, &self.model)?;
-        let mut output = b"data: ".to_vec();
-        output.extend(rewritten);
-        if self.pending.ends_with(b"\r\n") {
-            output.extend(b"\r\n");
+        rewrite_value(&mut value, &self.model);
+        let ending: &[u8] = if self.pending.ends_with(b"\r\n") {
+            b"\r\n"
         } else if self.pending.ends_with(b"\n") {
-            output.push(b'\n');
-        }
-        Ok(output)
+            b"\n"
+        } else {
+            b""
+        };
+        self.output.value(value, self.observation, true, ending)
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(&mut self) -> io::Result<Vec<u8>> {
-        if self.event_stream {
-            self.line()
+        self.finish_observed(&mut |_, _| {})
+    }
+
+    pub(crate) fn finish_observed(
+        &mut self,
+        observe: &mut impl FnMut(&Value, Observation),
+    ) -> io::Result<Vec<u8>> {
+        let mut output = if self.event_stream {
+            // Consume the final pending line only once.
+            let result = self.line(observe)?;
+            self.pending.clear();
+            // A stream that ends before `[DONE]` was cut upstream; the
+            // caller turns this into the API's error event.
+            if !self.stream_done {
+                return Err(io::Error::other("upstream stream ended early"));
+            }
+            result
         } else {
-            let value: Value = serde_json::from_slice(&self.pending)
+            let mut value: Value = serde_json::from_slice(&self.pending)
                 .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
+            self.pending.clear();
             self.observe(&value, true);
-            rewrite_value(value, &self.model)
-        }
+            observe(&value, self.observation);
+            rewrite_value(&mut value, &self.model);
+            self.output.value(value, self.observation, false, b"")?
+        };
+        output.extend(self.output.finish()?);
+        Ok(output)
     }
 }
 
@@ -206,6 +397,44 @@ impl ModelResponse {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observers_and_output_share_one_value_before_and_after_model_rewrite() {
+        #[derive(Default)]
+        struct Inspect {
+            values: Vec<Value>,
+        }
+        impl Output for Inspect {
+            fn value(
+                &mut self,
+                value: Value,
+                _: Observation,
+                _: bool,
+                _: &[u8],
+            ) -> io::Result<Vec<u8>> {
+                self.values.push(value);
+                Ok(b"converted".to_vec())
+            }
+        }
+        let mut response =
+            ModelResponse::new("public".into(), false).with_output(Inspect::default());
+        let value =
+            json!({"model":"backend","extension":{"keep":true},"usage":{"prompt_tokens":10}});
+        response.push(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut count = 0;
+        let bytes = response
+            .finish_observed(&mut |seen, usage| {
+                count += 1;
+                assert_eq!(seen["model"], "backend");
+                assert_eq!(usage.input, Some(10));
+            })
+            .unwrap();
+        assert_eq!(bytes, b"converted");
+        assert_eq!(count, 1);
+        assert_eq!(response.output.values.len(), 1);
+        assert_eq!(response.output.values[0]["model"], "public");
+        assert_eq!(response.output.values[0]["extension"], value["extension"]);
+    }
 
     #[test]
     fn json_preserves_content_usage_and_other_fields() {
@@ -237,6 +466,19 @@ mod tests {
         assert!(text.ends_with("data: [DONE]\n\n"));
         assert_eq!(text.matches("\"model\":\"public\"").count(), 2);
         assert!(text.contains("\"completion_tokens\":1"));
+    }
+
+    #[test]
+    fn messages_and_responses_streams_pass_upstream_comments() {
+        let input = b": keep-alive\n\n";
+        let mut messages = ModelResponse::new("public".into(), true)
+            .with_output(crate::messages::MessagesOutput::new(true));
+        let mut responses = ModelResponse::new("public".into(), true)
+            .with_output(crate::responses::ResponsesOutput::new(true));
+        let messages = messages.push(input).unwrap();
+        let responses = responses.push(input).unwrap();
+        assert_eq!(messages, input);
+        assert_eq!(responses, input);
     }
 
     #[test]

@@ -3,7 +3,7 @@
   "info": {
     "title": "Confidential Inference Public Gateway API",
     "version": "1.0.0",
-    "description": "This contract defines the real public API of the Rust gateway in services/gateway. The gateway sits behind the c8s tls-lb, which terminates public TLS inside the TEE and forwards HTTP to the gateway process. `/v1/chat/completions` and `/v1/completions` are OpenAI-compatible: request and response bodies follow the OpenAI chat-completions and legacy-completions shapes. The gateway itself validates only the `model` field on inference requests (services/gateway/src/lib.rs, `proxy_inference`); it forwards the rest of the body to the upstream sglang-router unchanged. Bearer tokens authenticate with `Authorization: Bearer <api-key>` (services/gateway/src/lib.rs, `authenticate`). Every response carries an `X-Request-ID` header (services/gateway/src/lib.rs, `request_id`); a caller may supply this header on the request, and the gateway echoes a valid value back or generates one. Every response also carries a fresh server-generated `X-CI-Request-ID`, which identifies the internal audit record and upstream request. Caller values cannot set this ID. It is exposed to browser clients. The caller-facing `X-Request-ID` is never used as the audit ID. The gateway sends the router an `X-SMG-Routing-Key` header that keeps one conversation on one inference worker (services/gateway/src/routing_key.rs); a caller may supply its own conversation key in the same header."
+    "description": "This contract defines the real public API of the Rust gateway in services/gateway. The gateway sits behind the c8s tls-lb, which terminates public TLS inside the TEE and forwards HTTP to the gateway process. `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` are OpenAI-compatible: request and response bodies follow the OpenAI chat-completions, legacy-completions, and Responses API shapes. The SGLang worker serves `/v1/responses` natively and the sglang-router forwards it; the gateway does not translate it. The gateway translates `/v1/messages` to Chat Completions. On the OpenAI routes, the gateway itself validates the `model` field on inference requests (services/gateway/src/lib.rs, `proxy_inference`); it forwards the rest of the body to the upstream sglang-router unchanged. Bearer tokens authenticate with `Authorization: Bearer <api-key>` (services/gateway/src/lib.rs, `authenticate`). Every response carries an `X-Request-ID` header (services/gateway/src/lib.rs, `request_id`); a caller may supply this header on the request, and the gateway echoes a valid value back or generates one. Every response also carries a fresh server-generated `X-CI-Request-ID`, which identifies the internal audit record and upstream request. Caller values cannot set this ID. It is exposed to browser clients. The caller-facing `X-Request-ID` is never used as the audit ID. The gateway sends the router an `X-SMG-Routing-Key` header that keeps one conversation on one inference worker (services/gateway/src/routing_key.rs); a caller may supply its own conversation key in the same header."
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "servers": [
@@ -40,7 +40,7 @@
   "tags": [
     {"name": "health", "description": "Liveness and readiness."},
     {"name": "models", "description": "The advertised model catalog."},
-    {"name": "inference", "description": "OpenAI-compatible chat and legacy completions."},
+    {"name": "inference", "description": "OpenAI-compatible chat completions, legacy completions, and stateless Responses API requests."},
     {"name": "tls-lb-static", "description": "Paths that the c8s tls-lb nginx process serves directly. Nginx never forwards these to the gateway process."}
   ],
   "paths": {
@@ -130,6 +130,29 @@
         }
       }
     },
+    "/v1/provider/models": {
+      "get": {
+        "operationId": "listProviderFeedModels",
+        "tags": ["models"],
+        "summary": "The provider models feed",
+        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets them (chart value gateway.providerFeed). The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
+        "responses": {
+          "200": {
+            "description": "The feed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["data"],
+                  "properties": {"data": {"type": "array", "items": {"type": "object"}}}
+                }
+              }
+            }
+          },
+          "404": {"description": "The deployment has no feed."}
+        }
+      }
+    },
     "/v1/chat/completions": {
       "post": {
         "operationId": "createChatCompletion",
@@ -164,7 +187,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event.",
+            "description": "The non-streaming response is one JSON chat-completion object. The streaming response is a `text/event-stream` of `chat.completion.chunk` events, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the gateway answers 200 at once and sends keep-alives; a refusal after that comes as the error event below, not as an HTTP status: `invalid_request` for a 4xx (not 429), `upstream_timeout` when the router does not answer in time, `upstream_error` for a 429 or 5xx, a response that is not an event stream, an unreachable router, or the gateway's own shutdown deadline. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\" | \"invalid_request\", ...}}` event and no `[DONE]`: `upstream_timeout` (type `server_error`) when the first-token or idle timeout ends it, `upstream_error` (type `server_error`) when the upstream stream fails or sends a chunk the gateway cannot read, `invalid_request` (type `invalid_request_error`) when the upstream refuses the request inside the stream (such as a prompt over the context length). The upstream text never passes.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/ChatCompletionResponse"},
@@ -187,10 +210,12 @@
           },
           "400": {"$ref": "#/components/responses/InvalidJson"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -217,7 +242,7 @@
         },
         "responses": {
           "200": {
-            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event.",
+            "description": "The non-streaming response is one JSON text-completion object. The streaming response is a `text/event-stream`, ending with a literal `data: [DONE]` event. A stream can contain SSE comment lines (`: keep-alive`) while the model is silent. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the gateway answers 200 at once and sends keep-alives; a refusal after that comes as the error event below, not as an HTTP status: `invalid_request` for a 4xx (not 429), `upstream_timeout` when the router does not answer in time, `upstream_error` for a 429 or 5xx, a response that is not an event stream, an unreachable router, or the gateway's own shutdown deadline. A stream that fails or times out ends with one `data: {\"error\": {\"code\": \"upstream_timeout\" | \"upstream_error\" | \"invalid_request\", ...}}` event and no `[DONE]`: `upstream_timeout` (type `server_error`) when the first-token or idle timeout ends it, `upstream_error` (type `server_error`) when the upstream stream fails or sends a chunk the gateway cannot read, `invalid_request` (type `invalid_request_error`) when the upstream refuses the request inside the stream (such as a prompt over the context length). The upstream text never passes.",
             "content": {
               "application/json": {
                 "schema": {"$ref": "#/components/schemas/CompletionResponse"},
@@ -238,10 +263,357 @@
           },
           "400": {"$ref": "#/components/responses/InvalidJson"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
           "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
           "413": {"$ref": "#/components/responses/RequestTooLarge"},
           "429": {"$ref": "#/components/responses/InferenceCapacity"},
-          "503": {"$ref": "#/components/responses/InferenceUnavailable"}
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "operationId": "createMessage",
+        "tags": [
+          "inference"
+        ],
+        "summary": "Create an Anthropic-compatible message",
+        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request. Text, image blocks, thinking blocks, thinking controls, output_config.effort, custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Thinking controls mirror Anthropic's vocabulary: `thinking.type: 'disabled'` wins over `output_config.effort`, `budget_tokens` (>= 1024) is validated but not forwarded as an upstream token cap, `display` is accepted for SDK compatibility, and thinking output is read from upstream `reasoning_content`. Set stream to true for Messages SSE events. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`). The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. Version and beta headers do not enable provider-specific features.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "anthropicApiKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RoutingKey"
+          },
+          {
+            "in": "header",
+            "name": "anthropic-version",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Accepted for SDK compatibility."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "model",
+                  "messages",
+                  "max_tokens"
+                ],
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "messages": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "role",
+                        "content"
+                      ],
+                      "properties": {
+                        "role": {
+                          "enum": [
+                            "user",
+                            "assistant"
+                          ]
+                        },
+                        "content": {
+                          "oneOf": [
+                            {
+                              "type": "string"
+                            },
+                            {
+                              "type": "array",
+                              "items": {
+                                "type": "object"
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  },
+                  "max_tokens": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "system": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "object"
+                        }
+                      }
+                    ]
+                  },
+                  "stream": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "tools": {
+                    "type": "array",
+                    "items": {
+                      "type": "object"
+                    }
+                  },
+                  "tool_choice": {
+                    "type": "object"
+                  },
+                  "temperature": {
+                    "type": "number"
+                  },
+                  "top_p": {
+                    "type": "number"
+                  },
+                  "top_k": {
+                    "type": "integer"
+                  },
+                  "stop_sequences": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "thinking": {
+                    "description": "Anthropic Messages thinking control, translated to `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking`. Mirrors Anthropic's vocabulary (use `{type: 'disabled'}` to turn thinking off, and `output_config.effort` for effort). Other shapes return 400 `invalid_messages_thinking`.",
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": ["type", "budget_tokens"],
+                        "properties": {
+                          "type": {"type": "string", "const": "enabled"},
+                          "budget_tokens": {"type": "integer", "minimum": 1024},
+                          "display": {"type": "string", "enum": ["summarized", "omitted"]}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                          "type": {"type": "string", "const": "adaptive"},
+                          "display": {"type": "string", "enum": ["summarized", "omitted"]}
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": ["type"],
+                        "properties": {
+                          "type": {"type": "string", "const": "disabled"}
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "output_config": {
+                    "type": "object",
+                    "properties": {
+                      "effort": {
+                        "type": "string",
+                        "enum": ["minimal", "low", "medium", "high", "xhigh", "max"]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "metadata": {
+                    "type": "object"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "example": {
+                "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+                "max_tokens": 128,
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Say hello."
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `invalid_request_error` for a 4xx refusal (not 429), `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "type",
+                    "role",
+                    "model",
+                    "content",
+                    "usage",
+                    "stop_reason",
+                    "stop_sequence"
+                  ],
+                  "properties": {
+                    "type": {
+                      "const": "message"
+                    },
+                    "role": {
+                      "const": "assistant"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "content": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "usage": {
+                      "type": "object"
+                    },
+                    "stop_reason": {
+                      "enum": [
+                        "end_turn",
+                        "max_tokens",
+                        "tool_use",
+                        "refusal",
+                        "stop_sequence"
+                      ]
+                    },
+                    "stop_sequence": {
+                      "type": ["string", "null"]
+                    }
+                  }
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Messages error envelope. Existing key, body, model and capacity limits apply. Retry-After is preserved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "error"
+                  ],
+                  "properties": {
+                    "type": {
+                      "const": "error"
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "message"
+                      ],
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "operationId": "createResponse",
+        "tags": ["inference"],
+        "summary": "Create an OpenAI-compatible response (stateless Responses API)",
+        "description": "This route accepts a stateless OpenAI Responses API request and translates it at the gateway boundary to `/v1/chat/completions` on the inference router and GPU workers, then formats the response (JSON or Responses SSE events) back into the Responses API schema. Authentication, the body limit, the body-read timeout, the per-key and global admission limits, model authorization, model-name rewriting, audit records, metrics, and usage accounting are the same as for `/v1/chat/completions`. The gateway keeps no response state: it rejects a request with a non-null `previous_response_id` or `conversation`, or with `store` or `background` set to a value other than `false` or `null` (400, `stateful_responses_not_supported`). Send the full `input` with each request. Supported `input` item types are `message` (`input_text`, `output_text`, `text`, `refusal`, `input_image`), `reasoning`, `function_call`, and `function_call_output` (other item types return 400 `unsupported_responses_input`, and unsupported content parts return 400 `unsupported_responses_content`). Supported `tools` type is `function` (other tool types return 400 `unsupported_responses_tool`). `text.format` (`text`, `json_object`, `json_schema`) and `reasoning` (`effort`: `none`..`max`, `summary`: `auto` | `concise` | `detailed`) are supported; `include: ['message.output_text.logprobs']` is normalized to `logprobs: true` before `unsupportedParameters` checks run. Fields not applicable to single-choice Chat Completions (`n`, `reasoning.summary`, and `include` entries other than `message.output_text.logprobs`) are ignored during translation. Translated `input_image` parts count against the router's image limits. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`); streaming expects standard OpenAI Chat Completions SSE lines ending in `data: [DONE]` (a malformed or truncated upstream stream emits `response.failed`, and a malformed non-streaming response returns 502 `invalid_upstream_response`). The gateway does not serve `GET /v1/responses/{response_id}`, `POST /v1/responses/{response_id}/cancel`, `DELETE /v1/responses/{response_id}`, or `GET /v1/responses/{response_id}/input_items`. Set `stream: true` for a `text/event-stream` response. Usage uses `input_tokens` and `output_tokens` (including `output_tokens_details.reasoning_tokens`); in a stream, the usage is in the `response` of the terminal `response.completed` or `response.incomplete` event.",
+        "security": [{"bearerAuth": []}],
+        "parameters": [{"$ref": "#/components/parameters/RoutingKey"}],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/ResponsesRequest"},
+              "examples": {
+                "nonStreaming": {
+                  "value": {"model": "deepseek-ai/DeepSeek-V4-Flash-0731", "input": "Say hello."}
+                },
+                "streaming": {
+                  "value": {
+                    "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+                    "instructions": "Answer in one word.",
+                    "input": [{"role": "user", "content": "Say hello."}],
+                    "stream": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The non-streaming response is one JSON `response` object. The streaming response is a `text/event-stream` of typed `response.*` events; it ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event and has no `data: [DONE]` event.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/ResponsesResponse"},
+                "example": {
+                  "id": "resp_example",
+                  "object": "response",
+                  "created_at": 0,
+                  "model": "deepseek-ai/DeepSeek-V4-Flash-0731",
+                  "status": "completed",
+                  "store": false,
+                  "output": [
+                    {"type": "message", "id": "msg_example", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Hello.", "annotations": []}]}
+                  ],
+                  "usage": {"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 3, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 4}
+                }
+              },
+              "text/event-stream": {
+                "schema": {"$ref": "#/components/schemas/ResponsesEventStream"},
+                "example": "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_example\",\"object\":\"response\",\"model\":\"deepseek-ai/DeepSeek-V4-Flash-0731\",\"status\":\"in_progress\",\"output\":[],\"usage\":null}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_example\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hello.\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_example\",\"object\":\"response\",\"model\":\"deepseek-ai/DeepSeek-V4-Flash-0731\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n"
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/InvalidResponsesRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/ModelNotFound"},
+          "408": {"$ref": "#/components/responses/RequestBodyTimeout"},
+          "413": {"$ref": "#/components/responses/RequestTooLarge"},
+          "429": {"$ref": "#/components/responses/InferenceCapacity"},
+          "503": {"$ref": "#/components/responses/InferenceUnavailable"},
+          "504": {"$ref": "#/components/responses/UpstreamTimeout"}
         }
       }
     },
@@ -259,15 +631,15 @@
         }
       }
     },
-    "/.well-known/cds-cert.pem": {
+    "/.well-known/ta-cert.pem": {
       "get": {
-        "operationId": "getCdsCertificate",
+        "operationId": "getTaCertificate",
         "tags": ["tls-lb-static"],
-        "summary": "Read the CDS TLS certificate",
+        "summary": "Read the Trust Authority TLS certificate",
         "description": "Nginx aliases this path directly to a local PEM file. The gateway process never sees this request.",
         "responses": {
           "200": {
-            "description": "The CDS TLS certificate, PEM-encoded.",
+            "description": "The Trust Authority TLS certificate, PEM-encoded.",
             "content": {"application/x-pem-file": {"schema": {"type": "string"}}}
           }
         }
@@ -356,11 +728,12 @@
         "name": "X-SMG-Routing-Key",
         "in": "header",
         "required": false,
-        "description": "An optional conversation key: send one value for every turn of one conversation. The gateway never forwards this value. It sends the router an HMAC, under a secret drawn at gateway start, of the API key's record ID and this value, so each conversation stays on one inference worker and reuses its prefix cache. A value outside 1 to 128 visible ASCII bytes is ignored. Without a valid value, a chat completion's key is the HMAC of the model and the messages up to and including the first user message, which later turns repeat; a legacy completion gets no key and the router picks a worker at random (services/gateway/src/routing_key.rs).",
+        "description": "An optional conversation key: send one value for every turn of one conversation. The gateway never forwards this value. It sends the router an HMAC, under a secret drawn at gateway start, of the API key's record ID and this value, so each conversation stays on one inference worker and reuses its prefix cache. A value outside 1 to 128 visible ASCII bytes is ignored. Without a valid value, a chat completion's key is the HMAC of the model and the messages up to and including the first user message, which later turns repeat; a Responses API request's key is the HMAC of the model, the `instructions`, and the `input` items up to and including the first user message (a string `input` counts as one user message); a legacy completion gets no key and the router picks a worker at random (services/gateway/src/routing_key.rs).",
         "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"}
       }
     },
     "securitySchemes": {
+      "anthropicApiKey": {"type": "apiKey", "in": "header", "name": "x-api-key"},
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
@@ -453,6 +826,25 @@
               {"const": "required"},
               {"type": "object"}
             ]
+          },
+          "reasoning_effort": {
+            "description": "Reasoning effort tier (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or numeric budget (`1`..`100` integer or `0.0`..`0.99` float). Normalized with `chat_template_kwargs` at the gateway; invalid shapes return 400 `invalid_reasoning_parameter`.",
+            "oneOf": [
+              {"type": "string"},
+              {"type": "number"}
+            ]
+          },
+          "reasoning": {
+            "type": "object",
+            "description": "Nested reasoning control (`{effort?, reasoning_effort?, enabled?}`), normalized into `reasoning_effort` and `chat_template_kwargs` at the gateway. Invalid shapes return 400 `invalid_reasoning_parameter`."
+          },
+          "thinking": {
+            "type": "object",
+            "description": "Thinking control (`{type: 'enabled'|'disabled'|'adaptive', effort?}`), normalized into `reasoning_effort` and `chat_template_kwargs` at the gateway. Invalid or typeless shapes return 400 `invalid_reasoning_parameter`."
+          },
+          "chat_template_kwargs": {
+            "type": "object",
+            "description": "Passed through to SGLang. Explicit `thinking` or `enable_thinking` booleans take precedence over effort-derived defaults."
           }
         }
       },
@@ -579,6 +971,69 @@
         "type": "string",
         "description": "A `text/event-stream` body carrying `text_completion`-shaped events, ending with a literal `data: [DONE]\\n\\n` event."
       },
+      "ResponsesRequest": {
+        "type": "object",
+        "required": ["model"],
+        "description": "The gateway itself requires only `model` and the stateless rules below. The upstream enforces the rest of the OpenAI Responses API request contract, including `input`.",
+        "properties": {
+          "model": {"type": "string"},
+          "input": {"type": ["string", "array"]},
+          "instructions": {"type": "string"},
+          "stream": {"type": "boolean", "default": false},
+          "max_output_tokens": {"type": "integer"},
+          "reasoning": {
+            "type": "object",
+            "properties": {
+              "effort": {
+                "type": "string",
+                "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+              },
+              "summary": {
+                "type": "string",
+                "enum": ["auto", "concise", "detailed"]
+              }
+            }
+          },
+          "tools": {"type": "array"},
+          "store": {"type": ["boolean", "null"], "enum": [false, null], "description": "Only `false` or `null`. The gateway forwards `false`."},
+          "background": {"type": ["boolean", "null"], "enum": [false, null], "description": "Only `false` or `null`."},
+          "previous_response_id": {"type": "null", "description": "Not supported: the gateway keeps no response state."},
+          "conversation": {"type": "null", "description": "Not supported: the gateway keeps no conversation state."}
+        }
+      },
+      "ResponsesResponse": {
+        "type": "object",
+        "required": ["id", "object", "model", "status", "output"],
+        "properties": {
+          "id": {"type": "string"},
+          "object": {"type": "string", "const": "response"},
+          "created_at": {"type": "integer"},
+          "model": {"type": "string", "description": "The public model name. The gateway replaces an internal backend name."},
+          "status": {"type": "string", "enum": ["completed", "incomplete", "failed", "in_progress", "cancelled", "queued"]},
+          "output": {"type": "array", "items": {"type": "object"}},
+          "usage": {"$ref": "#/components/schemas/ResponsesUsage"},
+          "error": {
+            "type": "object",
+            "description": "Only on a `failed` response: `invalid_request` when the upstream refused the request inside the stream (such as a prompt over the context length), otherwise `server_error`. The message is fixed; the upstream text never passes.",
+            "properties": {"code": {"type": "string", "enum": ["invalid_request", "server_error"]}, "message": {"type": "string"}}
+          }
+        }
+      },
+      "ResponsesUsage": {
+        "type": "object",
+        "required": ["input_tokens", "output_tokens", "total_tokens"],
+        "properties": {
+          "input_tokens": {"type": "integer"},
+          "input_tokens_details": {"type": "object", "properties": {"cached_tokens": {"type": "integer"}}},
+          "output_tokens": {"type": "integer"},
+          "output_tokens_details": {"type": "object", "properties": {"reasoning_tokens": {"type": "integer"}}},
+          "total_tokens": {"type": "integer"}
+        }
+      },
+      "ResponsesEventStream": {
+        "type": "string",
+        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event. A `response.failed` event's `response.error.code` is `invalid_request` for a request the upstream refused inside the stream, otherwise `server_error`. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments; a refusal after that is `response.failed`. A refusal after the early 200 is `response.failed` with `invalid_request` for a 4xx (not 429), otherwise `server_error`; a stream still open 10 s before the gateway's shutdown deadline also ends with `response.failed` (`server_error`)."
+      },
       "Usage": {
         "type": "object",
         "required": ["prompt_tokens", "completion_tokens", "total_tokens"],
@@ -586,6 +1041,13 @@
           "prompt_tokens": {"type": "integer"},
           "completion_tokens": {"type": "integer"},
           "total_tokens": {"type": "integer"},
+          "prompt_tokens_details": {
+            "type": ["object", "null"],
+            "description": "`cached_tokens`: the prompt tokens read from the prefix cache. Every request carries its API key's cache salt, so a hit comes only from the same key's earlier requests. Null when the worker does not report the cache (`--enable-cache-report`).",
+            "properties": {
+              "cached_tokens": {"type": "integer"}
+            }
+          },
           "completion_tokens_details": {
             "type": "object",
             "description": "Present when the upstream reports a token breakdown for the completion, including reasoning tokens split out by `--reasoning-parser=deepseek-v4`.",
@@ -615,23 +1077,46 @@
     },
     "responses": {
       "InvalidJson": {
-        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`), or `model` does not name the one authorized inference model (`model_not_authorized`, also returned with status 401).",
+        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`). A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "examples": {
               "invalidJson": {"value": {"error": {"code": "invalid_json", "message": "Bad Request"}}},
-              "modelRequired": {"value": {"error": {"code": "model_required", "message": "Bad Request"}}}
+              "modelRequired": {"value": {"error": {"code": "model_required", "message": "Bad Request"}}},
+              "unsupportedParameter": {"value": {"error": {"code": "unsupported_parameter", "message": "The model does not support the request parameter `n` with this value. Remove it."}}}
+            }
+          }
+        }
+      },
+      "InvalidResponsesRequest": {
+        "description": "The body is not valid JSON (`invalid_json`), `model` is missing (`model_required`), or the request asks for server-side state (`stateful_responses_not_supported`): a non-null `previous_response_id` or `conversation`, or `store` or `background` with a value other than `false` or `null`. The message names the refused field. A request parameter that the served model does not support (the gateway settings `unsupportedParameters`, from the recipe's `behavior.unsupportedParameters`) set to a refused value gets `unsupported_parameter`, before the router; the message names the parameter.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "examples": {
+              "invalidJson": {"value": {"error": {"code": "invalid_json", "message": "Bad Request"}}},
+              "statefulRequest": {"value": {"error": {"code": "stateful_responses_not_supported", "message": "The gateway keeps no response state. Remove `previous_response_id`, and send the full input with each request."}}},
+              "unsupportedParameter": {"value": {"error": {"code": "unsupported_parameter", "message": "The model does not support the request parameter `n` with this value. Remove it."}}}
             }
           }
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, revoked (`invalid_api_key`), or names an unauthorized model (`model_not_authorized`).",
+        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "example": {"error": {"code": "invalid_api_key", "message": "Unauthorized"}}
+          }
+        }
+      },
+      "ModelNotFound": {
+        "description": "`model` does not name a model this deployment serves (`model_not_found`). The list is the same for every API key; `GET /v1/models` returns it.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "example": {"error": {"code": "model_not_found", "message": "Not Found"}}
           }
         }
       },
@@ -645,7 +1130,7 @@
         }
       },
       "RequestTooLarge": {
-        "description": "The request body exceeded the maximum body size (2097152 bytes by default; `GATEWAY_MAXIMUM_BODY_BYTES`).",
+        "description": "The request body exceeded the maximum body size (2097152 bytes by default; `GATEWAY_MAXIMUM_BODY_BYTES`; at most 67108864 bytes). The C8s front door can reject a smaller body first.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
@@ -654,11 +1139,11 @@
         }
       },
       "InferenceCapacity": {
-        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`).",
+        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
         "headers": {
           "Retry-After": {
-            "description": "The number of seconds to wait before a retry.",
-            "schema": {"const": "1"}
+            "description": "The number of seconds to wait before a retry: `1` for capacity, the time until the next request is allowed for `rate_limit_exceeded`, and the time until the budget window ends for `insufficient_quota`.",
+            "schema": {"type": "string", "pattern": "^[1-9][0-9]*$"}
           }
         },
         "content": {
@@ -666,8 +1151,20 @@
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "examples": {
               "inferenceCapacity": {"value": {"error": {"code": "inference_capacity", "message": "Too Many Requests"}}},
-              "usageCapacity": {"value": {"error": {"code": "usage_capacity", "message": "Too Many Requests"}}}
+              "requestCapacity": {"value": {"error": {"code": "request_capacity", "message": "Too Many Requests"}}},
+              "usageCapacity": {"value": {"error": {"code": "usage_capacity", "message": "Too Many Requests"}}},
+              "rateLimitExceeded": {"value": {"error": {"code": "rate_limit_exceeded", "message": "The API key sent too many requests. Wait, then try again."}}},
+              "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "The API key used its token budget for this period."}}}
             }
+          }
+        }
+      },
+      "UpstreamTimeout": {
+        "description": "A non-streaming request reached the router but got no complete response within the gateway's limit for non-streaming requests (`upstream_timeout`; `gateway.protection.nonStreamTimeoutSeconds`, below the C8s front door's idle limit, or `upstreamTimeoutSeconds` if smaller). A streaming request gets it only when the router sends no response headers within `upstreamTimeoutSeconds`; a stream that has started ends with an error event instead.",
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/GatewayError"},
+            "example": {"error": {"code": "upstream_timeout", "message": "Gateway Timeout"}}
           }
         }
       },

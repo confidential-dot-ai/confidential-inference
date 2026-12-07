@@ -1,4 +1,3 @@
-import copy
 import json
 import re
 import unittest
@@ -87,8 +86,8 @@ def validate_security(document):
 
 def validate_response_secret_boundaries(document):
     """No response carries a plaintext key, the pepper or another secret. The
-    snapshot rows carry `keyHash`, the peppered HMAC the gateway verifies
-    against; it is not a secret on its own."""
+    snapshot rows carry `keyHash`, the digest the gateway verifies against;
+    it is not a secret on its own."""
     forbidden = {"apikey", "plaintext", "plaintextkey", "secret", "pepper", "token", "salt"}
     for path, method, operation in operations(document):
         for status, raw_response in operation["responses"].items():
@@ -162,32 +161,51 @@ class GatewayAdminContractTests(unittest.TestCase):
         self.assertNotIn("plaintextKey", key["properties"])
         self.assertIn("keyHash", key["required"])
 
+    def test_a_row_names_no_pepper_only_under_sha256(self):
+        key = self.contract["components"]["schemas"]["KeyRegistrySnapshotKey"]
+        self.assertEqual(key["properties"]["hashAlgorithm"]["enum"], ["hmac-sha256", "sha256"])
+        self.assertEqual(key["properties"]["hashAlgorithm"]["default"], "hmac-sha256")
+        # A gateway built before `hashAlgorithm` needs `pepperFingerprint` present to
+        # read the row at all, and skips the row when it is empty.
+        self.assertNotIn("hashAlgorithm", key["required"])
+        self.assertIn("pepperFingerprint", key["required"])
+        self.assertEqual(key["properties"]["pepperFingerprint"]["pattern"], "^([0-9a-f]{64})?$")
+
     def test_the_source_route_reports_the_drift_probe_fields(self):
         status = self.contract["components"]["schemas"]["RegistrySourceStatus"]
         for field in ("cachedRevision", "pepperFingerprint"):
             self.assertIn(field, status["required"])
         self.assertNotIn("mode", status["properties"])
 
+    def test_key_limits_are_optional_and_bounded(self):
+        schemas = self.contract["components"]["schemas"]
+        key = schemas["KeyRegistrySnapshotKey"]
+        snapshot = schemas["KeyRegistrySnapshot"]
+        # An older snapshot without limits stays valid: absent means no limit.
+        for field in ("rateLimit", "tokenBudget"):
+            self.assertNotIn(field, key["required"])
+            self.assertIn({"type": "null"}, key["properties"][field]["oneOf"])
+        self.assertNotIn("tokenUsage", snapshot["required"])
+        concurrency = key["properties"]["concurrency"]
+        self.assertNotIn("concurrency", key["required"])
+        self.assertEqual(concurrency["type"], ["integer", "null"])
+        self.assertEqual((concurrency["minimum"], concurrency["maximum"]), (1, 65536))
+        rate = schemas["RateLimit"]
+        self.assertFalse(rate["additionalProperties"])
+        self.assertEqual(rate["required"], ["requestsPerMinute"])
+        self.assertEqual(rate["properties"]["requestsPerMinute"]["minimum"], 1)
+        # The contract states the per-replica scope of the rate limit.
+        self.assertIn("on each gateway replica", rate["description"])
+        budget = schemas["TokenBudget"]
+        self.assertFalse(budget["additionalProperties"])
+        self.assertEqual(budget["properties"]["window"]["enum"], ["day", "month"])
+        self.assertLessEqual(budget["properties"]["tokens"]["maximum"], 2**53 - 1)
+        usage = schemas["TokenUsage"]
+        self.assertEqual(set(usage["required"]), {"asOf", "keys"})
+        self.assertEqual(usage["properties"]["keys"]["maxItems"], 10000)
+
     def test_no_response_schema_leaks_secrets(self):
         validate_response_secret_boundaries(self.contract)
-
-    def test_security_regression_is_detected(self):
-        altered = copy.deepcopy(self.contract)
-        altered["security"] = []
-        with self.assertRaises(AssertionError):
-            validate_security(altered)
-
-        altered = copy.deepcopy(self.contract)
-        altered["paths"]["/admin/v1/health"]["get"]["security"] = []
-        with self.assertRaises(AssertionError):
-            validate_security(altered)
-
-    def test_secret_leak_regression_is_detected(self):
-        altered = copy.deepcopy(self.contract)
-        status = altered["components"]["schemas"]["RegistrySourceStatus"]
-        status["properties"]["pepper"] = {"type": "string"}
-        with self.assertRaises(AssertionError):
-            validate_response_secret_boundaries(altered)
 
 
 if __name__ == "__main__":

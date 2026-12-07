@@ -87,6 +87,8 @@ async fn invalid_key_floods_do_not_consume_inference_slots() {
             maximum_body_bytes: 1_024,
             upstream_timeout: Duration::from_secs(2),
             protection,
+            unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(Audit),
@@ -129,10 +131,49 @@ async fn key_and_queue_capacity_fail_with_a_bounded_retry() {
         ..ProtectionConfig::default()
     };
     let state = ProtectionState::new(config);
-    let first = state.inference_permits("key-a").await;
+    let first = state.inference_permits("key-a", None).await;
     assert!(first.is_ok());
-    assert!(state.inference_permits("key-a").await.is_err());
-    assert!(state.inference_permits("key-b").await.is_err());
+    assert!(state.inference_permits("key-a", None).await.is_err());
+    assert!(state.inference_permits("key-b", None).await.is_err());
+}
+
+#[tokio::test]
+async fn a_key_concurrency_replaces_the_per_key_default() {
+    let config = ProtectionConfig {
+        inference_concurrency: 64,
+        per_key_concurrency: 1,
+        ..ProtectionConfig::default()
+    };
+    let state = ProtectionState::new(config);
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(
+            state
+                .inference_permits("high-volume", Some(8))
+                .await
+                .unwrap_or_else(|_| unreachable!()),
+        );
+    }
+    assert!(
+        state
+            .inference_permits("high-volume", Some(8))
+            .await
+            .is_err()
+    );
+    // Other keys keep the deployment's limit.
+    let other = state.inference_permits("key-b", None).await;
+    assert!(other.is_ok());
+    assert!(state.inference_permits("key-b", None).await.is_err());
+    // A lower limit applies to new requests at once.
+    drop(held);
+    let lowered = state.inference_permits("high-volume", Some(1)).await;
+    assert!(lowered.is_ok());
+    assert!(
+        state
+            .inference_permits("high-volume", Some(1))
+            .await
+            .is_err()
+    );
 }
 
 async fn app(config: ProtectionConfig) -> Router {
@@ -144,6 +185,8 @@ async fn app(config: ProtectionConfig) -> Router {
             maximum_body_bytes: 1_024,
             upstream_timeout: Duration::from_secs(2),
             protection: config,
+            unsupported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(Audit),

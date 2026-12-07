@@ -21,11 +21,16 @@ internal release runbook describes:
    version in release/inputs/cdi/.
 
 The script never learns a value from a running container. A value that no
-pinned source can give (for example a node IP) is an error.
+pinned source can give (for example a node IP) is an error. Two exceptions:
+a DaemonSet container may read its node name (`spec.nodeName`), and the pods
+of a StatefulSet differ in HOSTNAME (and a `metadata.name` variable), whatever
+its replica count, so that a scale needs no new allowlist. An entry with such
+a variable is `env: match`, with that variable `present` and every other
+variable `exact`. A container that sets its own HOSTNAME has that value.
 
 `c8s allowlist derive` from the pinned c8s release builds each entry, so c8s
 itself decides which containers it injects and drops. The c8s core entries
-mirror the seed CDS serves byte for byte: one pinned entry per component
+mirror the seed the Trust Authority serves byte for byte: one pinned entry per component
 shape and the router pod. scripts/bump-c8s.py renders the seed with the CLI
 of the pinned c8s commit and records it in release/inputs/c8s-seeds/. The
 pinned Go tool in tools/c8s-allowlist-canonical writes the canonical bytes,
@@ -40,6 +45,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
+import ipaddress
 import json
 import re
 import subprocess
@@ -51,6 +58,7 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import c8s_release as c8s_releases
 import release_spec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,14 +72,14 @@ LINT_SUMMARY = re.compile(r"^(?P<count>[0-9]+) lint (error|warning)\(s\)( with -
 CHART = ROOT / "helm/confidential-inference"
 CANONICAL_TOOL = ROOT / "tools/c8s-allowlist-canonical"
 OCI = re.compile(r"^([^@\s]+)@(sha256:[0-9a-f]{64})$")
-C8S_ROOT_MODULE = "github.com/confidential-dot-ai/c8s"
+C8S_ROOT_MODULE = "github.com/confidential-dot-ai/confidential-kubernetes"
 C8S_MODULE = C8S_ROOT_MODULE + "/cmd/c8s"
 DATA_ROOT = "/mnt/c8s-data/"
 DEFAULT_CERT_DIR = "/etc/c8s/certs"
 DEFAULT_SECRET_DIR = "/run/c8s/secrets"
 DEFAULT_VOLUME_DIR = "/run/c8s/volumes"
 GPU_RESOURCE = "nvidia.com/gpu"
-# Mirrors c8s internal/secrets InjectedEntrypoints at the pinned commit. CDS
+# Mirrors c8s internal/secrets InjectedEntrypoints at the pinned commit. The Trust Authority
 # drops a running container from workload matching when its digest has an
 # unrestricted entry and its argv[0] is one of these (WorkloadContainers), so
 # a workload entry must not declare such a container.
@@ -163,6 +171,30 @@ def controllers(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     }
 
 
+def slot_workloads(workloads: list[dict[str, Any]], rendered: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The policy workloads, with each one that the chart renders in a slot renamed to it.
+
+    A chart slot (gateway.slot) renders the controller `<controller>-<slot>`
+    whose pods claim the entry `<name>-<slot>` (confidential.ai/cw), so a new
+    version gets an entry next to the serving one. The policy names the
+    workload without the slot.
+    """
+    named = {item["controller"] for item in workloads}
+    resolved = []
+    for item in workloads:
+        if item["controller"] not in rendered:
+            slots = [
+                (controller, entry) for controller, document in rendered.items()
+                if controller not in named and controller.startswith(item["controller"] + "-")
+                and (entry := document["spec"]["template"]["metadata"].get("annotations", {})
+                     .get("confidential.ai/cw")) == item["name"] + controller[len(item["controller"]):]
+            ]
+            if len(slots) == 1:
+                item = {**item, "controller": slots[0][0], "name": slots[0][1]}
+        resolved.append(item)
+    return resolved
+
+
 def image_env_list(values: list[str]) -> dict[str, str]:
     """Return the image environment. The runtime keeps the last value of a name."""
     env: dict[str, str] = {}
@@ -220,17 +252,43 @@ def expand(value: str, known: dict[str, str]) -> str:
     return "".join(output)
 
 
-def pod_name(controller: dict[str, Any]) -> str:
+def pod_name(controller: dict[str, Any]) -> Any:
+    """The pod's name, or OPEN_VALUE when its pods differ in name.
+
+    A StatefulSet names its pods <name>-0, <name>-1 and so on, and the
+    StatefulSet controller sets each pod's hostname to that name. All of them
+    claim one allowlist entry, so the entry requires HOSTNAME (and a
+    `metadata.name` variable) and admits any value, unless the container sets
+    its own HOSTNAME. This is so for every
+    replica count: the StatefulSet can scale at runtime (for example from 1
+    to 2 pods), and a scale must not need a new allowlist.
+    """
     kind = controller["kind"]
     name = controller["metadata"]["name"]
     pod = controller["spec"]["template"]["spec"]
+    if kind == "StatefulSet":
+        return OPEN_VALUE
     if pod.get("hostname"):
         return pod["hostname"]
-    if kind == "StatefulSet" and int(controller["spec"].get("replicas", 1)) == 1:
-        return f"{name}-0"
     raise GenerationError(
         f"{kind}/{name} has a random pod name, so HOSTNAME is not exact; set spec.template.spec.hostname"
     )
+
+
+# The value of a variable that differs per pod of one entry: a DaemonSet's
+# node name (`spec.nodeName`), or the pod name of a StatefulSet. C8s `match` admits it with `present`; no other variable is left
+# open.
+OPEN_VALUE = object()
+NODE_NAME_VALUE = OPEN_VALUE
+
+
+def env_policy(env: dict[str, Any]) -> dict[str, Any]:
+    """The env policy of a container: `exact`, or `match` when a value is open."""
+    if not any(value is OPEN_VALUE for value in env.values()):
+        return {"policy": "exact", "values": env}
+    return {"policy": "match", "variables": {
+        name: {"present": True} if value is OPEN_VALUE else {"exact": value}
+        for name, value in env.items()}}
 
 
 def container_env(
@@ -263,11 +321,17 @@ def container_env(
                 value = pod_name(controller)
             elif field == "metadata.namespace":
                 value = policy["chart"]["namespace"]
+            elif field == "spec.nodeName" and controller["kind"] == "DaemonSet":
+                # A DaemonSet pod runs once on each node, so the node name
+                # differs per pod: the entry requires the variable and admits
+                # any value. Every other variable stays exact.
+                value = NODE_NAME_VALUE
             else:
                 raise GenerationError(f"{label}: env {name} reads {field}, which differs per node or pod")
         else:
             raise GenerationError(f"{label}: env {name} has a value the release does not pin")
-        defined[name] = value
+        if value is not OPEN_VALUE:
+            defined[name] = value
         env[name] = value
     if requests_gpu(container):
         if cdi is None:
@@ -276,11 +340,31 @@ def container_env(
     return dict(sorted(env.items()))
 
 
+def refuse_kubelet_expansion(container: dict[str, Any]) -> None:
+    """Refuse a pod command or arg that the kubelet rewrites before the process starts.
+
+    The kubelet expands `$(VAR)` and reduces `$$` to `$` in a pod's command and args
+    (the image's ENTRYPOINT and CMD stay as they are). The node then sees another
+    argv than the pod spec, and so another argv than the allowlist pins: C8s refuses
+    the container ("the closest entry differs in args"). Write a single `$` where a
+    literal `$` is meant, and pass values through env, not `$(VAR)`.
+    """
+    for field in ("command", "args"):
+        for index, value in enumerate(container.get(field) or []):
+            if isinstance(value, str) and ("$$" in value or "$(" in value):
+                raise GenerationError(
+                    f"container {container.get('name')}: {field}[{index}] has {'$$' if '$$' in value else '$('}, "
+                    "which the kubelet rewrites before the process starts, so no allowlist entry can match it; "
+                    "write a single $ for a literal $")
+
+
 def effective_process(container: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     """Merge the pod command and args with the image defaults, as the runtime does.
 
     A pod `command` replaces ENTRYPOINT and drops CMD; pod `args` replace CMD.
+    A pod command or arg that the kubelet would rewrite is refused (refuse_kubelet_expansion).
     """
+    refuse_kubelet_expansion(container)
     merged = dict(container)
     if container.get("command"):
         merged["command"] = container["command"]
@@ -394,22 +478,53 @@ def read_cdi(policy: dict[str, Any], node_image: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
+def signed_c8s_cli(release: str, commit: str) -> dict[str, str]:
+    """The host CLI entry of the cosign-verified statement of the pinned c8s release."""
+    with tempfile.TemporaryDirectory(prefix="c8s-statement-") as directory:
+        try:
+            entry, _ = c8s_releases.signed_cli(release, commit, Path(directory), allow_beta="-beta." in release)
+        except c8s_releases.ReleaseError as error:
+            raise GenerationError(str(error)) from error
+    return entry
+
+
 def verify_c8s_binary(executable: Path, commit: str, release: str) -> None:
     """Require a c8s CLI built from the pinned commit.
 
     A build in a checkout records the commit and whether the tree was
     modified; a module build (`go install …@<release>`) records the release.
+    A binary of the C8s release carries neither: its SHA-256 must equal the
+    host platform entry of the signed statement of the release, and cosign
+    must verify that statement (scripts/c8s_release.py) and it must name the
+    C8s repository, the release tag and the commit.
     """
-    lines = run(["go", "version", "-m", str(executable)]).decode().splitlines()
+    try:
+        lines = run(["go", "version", "-m", str(executable)]).decode().splitlines()
+    except GenerationError:
+        lines = []
     fields = [line.strip().split("\t") for line in lines]
-    if ["path", C8S_MODULE] not in fields:
+    if ["path", C8S_MODULE] in fields:
+        settings = {field[1].partition("=")[0]: field[1].partition("=")[2] for field in fields
+                    if len(field) == 2 and field[0] == "build"}
+        checkout = settings.get("vcs.revision") == commit and settings.get("vcs.modified") == "false"
+        module = any(field[:3] == ["mod", C8S_ROOT_MODULE, release] for field in fields)
+        if checkout or module:
+            return
+    elif any(field[0] == "path" for field in fields if field):
         raise GenerationError("--c8s is not the c8s command binary")
-    settings = {field[1].partition("=")[0]: field[1].partition("=")[2] for field in fields
-                if len(field) == 2 and field[0] == "build"}
-    checkout = settings.get("vcs.revision") == commit and settings.get("vcs.modified") == "false"
-    module = any(field[:3] == ["mod", C8S_ROOT_MODULE, release] for field in fields)
-    if not (checkout or module):
-        raise GenerationError(f"--c8s was not built from the pinned c8s source commit {commit} ({release})")
+    try:
+        actual = c8s_releases.file_sha256(executable)
+    except OSError as error:
+        raise GenerationError(f"--c8s was not built from the pinned c8s source commit {commit} ({release}), "
+                              f"and it cannot be read: {error}") from error
+    try:
+        entry = signed_c8s_cli(release, commit)
+    except GenerationError as error:
+        raise GenerationError(f"--c8s was not built from the pinned c8s source commit {commit} ({release}), "
+                              f"and the signed release does not admit it: {error}") from error
+    if actual != entry["sha256"]:
+        raise GenerationError(f"--c8s was not built from the pinned c8s source commit {commit} ({release}), "
+                              f"and its SHA-256 differs from {entry['asset']} of the signed release statement")
 
 
 def argv0(container: dict[str, Any]) -> str | None:
@@ -430,6 +545,37 @@ def is_carved_out(container: dict[str, Any], core_digests: set[str], release: st
     return digest in core_digests and bool(command) and command[0] in INJECTED_ENTRYPOINTS
 
 
+# The controller annotation that names the ranges of an exit whose address the
+# deployment sets after the release render (router.discovery.apiServer.cidrs).
+EGRESS_CIDRS_ANNOTATION = "inference.confidential.ai/egress-cidrs"
+# C8s refuses an exit broader than /16 (pkg/allowlist minEgressBits4) and
+# more than 8 exits in one entry (MaxEgress).
+MIN_EGRESS_PREFIX = 16
+MAX_EGRESS = 8
+# The IPv4 ranges no C8s exit may overlap (pkg/allowlist nonUnicastRanges).
+NON_UNICAST_RANGES = tuple(ipaddress.IPv4Network(text) for text in
+                           ("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3"))
+
+
+def egress_ranges(label: str, value: str) -> list[str]:
+    """The IPv4 ranges of an egress-cidrs annotation, each checked as C8s checks it."""
+    ranges = []
+    for text in value.split(","):
+        try:
+            network = ipaddress.IPv4Network(text, strict=True)
+        except ValueError as error:
+            raise GenerationError(f"{label}: {EGRESS_CIDRS_ANNOTATION} has a bad IPv4 range {text!r}: {error}") from error
+        if "/" not in text or network.prefixlen < MIN_EGRESS_PREFIX:
+            raise GenerationError(
+                f"{label}: {EGRESS_CIDRS_ANNOTATION} range {text} must be a.b.c.d/n with n from {MIN_EGRESS_PREFIX} to 32")
+        if any(network.overlaps(special) for special in NON_UNICAST_RANGES):
+            raise GenerationError(f"{label}: {EGRESS_CIDRS_ANNOTATION} range {text} is not a range of unicast hosts")
+        ranges.append(str(network))
+    if len(set(ranges)) != len(ranges) or len(ranges) > MAX_EGRESS:
+        raise GenerationError(f"{label}: {EGRESS_CIDRS_ANNOTATION} must name at most {MAX_EGRESS} distinct ranges")
+    return ranges
+
+
 def declared_egress(controller: dict[str, Any], item: dict[str, Any]) -> list[dict[str, Any]]:
     """The exits of a policy item that declares `egress` (C8s #1047).
 
@@ -437,16 +583,36 @@ def declared_egress(controller: dict[str, Any], item: dict[str, Any]) -> list[di
     so the chart value that names the destination is also the exit. A pod
     with hostAliases whose item declares no egress is refused: without the
     exit, the node drops every connection to those addresses.
+
+    A controller with the egress-cidrs annotation gets one exit per range on
+    the declared port, in place of its hostAliases addresses. The deployment
+    sets such an address after the release render (the router's API server
+    address), so the render knows only the ranges the address can be in.
     """
     aliases = controller["spec"]["template"]["spec"].get("hostAliases", [])
+    annotation = controller.get("metadata", {}).get("annotations", {}).get(EGRESS_CIDRS_ANNOTATION)
     if "egress" not in item:
-        if aliases:
+        if aliases or annotation is not None:
             raise GenerationError(f"{item['controller']}: its pod pins hostAliases addresses, and the policy declares no egress")
         return []
-    if not aliases:
+    if annotation is not None:
+        cidrs = egress_ranges(item["controller"], annotation)
+    elif aliases:
+        cidrs = [f"{alias['ip']}/32" for alias in aliases]
+    else:
         raise GenerationError(f"{item['controller']}: declares egress, and its pod has no hostAliases address")
-    return sorted(({"cidr": f"{alias['ip']}/32", "port": item["egress"]["port"]} for alias in aliases),
-                  key=lambda exit: (exit["cidr"], exit["port"]))
+    # `ports`: more than one exit port (for example a model mirror on 80 and a model server on 443); every
+    # address gets each port. `port`: the one port.
+    egress = item["egress"]
+    ports = egress.get("ports") if "ports" in egress else [egress.get("port")]
+    if not (isinstance(ports, list) and ports and all(isinstance(port, int) and 0 < port < 65536 for port in ports)
+            and len(set(ports)) == len(ports)):
+        raise GenerationError(f"{item['controller']}: egress needs port, or ports: distinct TCP ports")
+    exits = [{"cidr": cidr, "port": port} for cidr in cidrs for port in ports]
+    if len(exits) > MAX_EGRESS:
+        raise GenerationError(f"{item['controller']}: {len(exits)} exits ({len(cidrs)} addresses x {len(ports)} ports); "
+                              f"C8s admits at most {MAX_EGRESS}")
+    return sorted(exits, key=lambda exit: (ipaddress.ip_network(exit["cidr"]), exit["port"]))
 
 
 def derive(
@@ -473,24 +639,63 @@ def derive(
     return entry[name] if name in entry else entry
 
 
-def core_seed(c8s: dict[str, Any]) -> dict[str, Any]:
-    """The seed entries the release allowlist must mirror: the record of the
-    pinned commit in release/inputs/c8s-seeds/, which scripts/bump-c8s.py
-    renders with the CLI of that commit."""
+def entry_containers(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """The init containers and containers of an allowlist entry; C8s writes an empty list as null."""
+    return (entry.get("initContainers") or []) + (entry.get("containers") or [])
+
+
+def seed_record(c8s: dict[str, Any]) -> dict[str, Any]:
+    """The record of the pinned commit in release/inputs/c8s-seeds/, which
+    scripts/bump-c8s.py renders with the CLI of that commit."""
     path = ROOT / "release/inputs/c8s-seeds" / (c8s["sourceCommit"] + ".json")
     if not path.exists():
         raise GenerationError(f"no C8s seed record for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
     record = read_json(path)
     if record.get("sourceCommit") != c8s["sourceCommit"] or record.get("coreImages") != c8s["coreImages"]:
         raise GenerationError("the C8s node seed inputs differ from the release pins")
-    seed = record.get("allowlist", {})
+    return record
+
+
+def core_seed(c8s: dict[str, Any]) -> dict[str, Any]:
+    """The seed entries the release allowlist must mirror."""
+    seed = seed_record(c8s).get("allowlist", {})
     if seed.get("schema") != "c8s.allowlist/v1" or not isinstance(seed.get("workloads"), dict):
         raise GenerationError("the C8s node seed has no valid allowlist")
     return seed["workloads"]
 
 
-def render_seed(executable: Path, inputs: dict[str, Any]) -> dict[str, Any]:
-    """Render the C8s seed with the inputs of a seed record (`c8s node-image render`).
+def component_set_file(c8s: dict[str, Any]) -> bytes:
+    """The component set file of the pinned commit in release/inputs/c8s-component-sets/:
+    the bytes of the C8s release asset, which scripts/bump-c8s.py records."""
+    path = ROOT / "release/inputs/c8s-component-sets" / (c8s["sourceCommit"] + ".json")
+    if not path.exists():
+        raise GenerationError(f"no C8s component set file for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
+    return path.read_bytes()
+
+
+def component_set_version(c8s: dict[str, Any]) -> str:
+    """The key of the pinned release's component set: the C8s release without its leading `v`."""
+    return c8s["release"].removeprefix("v")
+
+
+def components_section(c8s: dict[str, Any]) -> dict[str, Any]:
+    """The components section every deployment allowlist carries: the set of the pinned release under its version, alone."""
+    document = json.loads(component_set_file(c8s))
+    version = component_set_version(c8s)
+    if (document.get("schema") != "c8s.allowlist/v1" or document.get("workloads")
+            or list(document.get("components", {})) != [version]):
+        raise GenerationError(f"the C8s component set file does not hold the set {version} alone")
+    return document["components"]
+
+
+def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
+    """The pinned release's component set: its version, and the name and SHA-256 of the C8s release asset."""
+    return {"version": component_set_version(c8s), "asset": f"component-set-{seed_record(c8s)['hardwarePlatform']}.json",
+            "sha256": "sha256:" + hashlib.sha256(component_set_file(c8s)).hexdigest()}
+
+
+def render_node_image(executable: Path, inputs: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    """Render the C8s seed and the component set file with the inputs of a seed record (`c8s node-image render`).
 
     The CLI runs Helm, which must be the version the record names.
     """
@@ -498,27 +703,31 @@ def render_seed(executable: Path, inputs: dict[str, Any]) -> dict[str, Any]:
     if found != inputs["helmVersion"]:
         raise GenerationError(f"the C8s seed renders with Helm {inputs['helmVersion']}; put it first on PATH, not {found}")
     images = {split_image(image)[0].rsplit("/", 1)[-1]: split_image(image) for image in inputs["coreImages"]}
-    if "c8s-operator" not in images or "armtls-mesh" not in images:
-        raise GenerationError("the C8s seed inputs name no c8s-operator or armtls-mesh image")
-    with tempfile.TemporaryDirectory(prefix="c8s-seed-") as directory:
+    if not {"c8s-operator", "armtls-mesh", "volumed"} <= set(images):
+        raise GenerationError("the C8s node image render needs the c8s-operator, armtls-mesh and volumed images")
+    with tempfile.TemporaryDirectory(prefix="c8s-node-image-") as directory:
         run([str(executable), "node-image", "render", "--hardware-platform", inputs["hardwarePlatform"],
              "--kube-version", inputs["kubeVersion"],
              "--image-repository", images["c8s-operator"][0], "--image-digest", images["c8s-operator"][1],
              "--armtls-mesh-image-repository", images["armtls-mesh"][0],
              "--armtls-mesh-image-digest", images["armtls-mesh"][1],
+             "--volumed-image-repository", images["volumed"][0], "--volumed-image-digest", images["volumed"][1],
              "--output-dir", directory])
-        return read_json(Path(directory) / "allowlist-seed.json")
+        return read_json(Path(directory) / "allowlist-seed.json"), (Path(directory) / "component-set.json").read_bytes()
 
 
-def verify_core_seed(executable: Path, tool: Path | None, c8s: dict[str, Any]) -> None:
-    """Require the seed record of the pinned commit to be the render of the pinned CLI."""
+def verify_node_image_render(executable: Path, tool: Path | None, c8s: dict[str, Any]) -> None:
+    """Require the seed record and the component set file of the pinned commit to be the render of the pinned CLI."""
     record = read_json(ROOT / "release/inputs/c8s-seeds" / (c8s["sourceCommit"] + ".json"))
     missing = [key for key in ("hardwarePlatform", "kubeVersion", "helmVersion", "coreImages", "allowlist")
                if key not in record]
     if missing:
         raise GenerationError(f"the C8s seed record names no {', '.join(missing)}, so it cannot be rendered again")
-    if json.loads(canonicalize(render_seed(executable, record), tool)) != record["allowlist"]:
+    seed, rendered_component_set = render_node_image(executable, record)
+    if json.loads(canonicalize(seed, tool)) != record["allowlist"]:
         raise GenerationError("the C8s seed record differs from the render of the pinned c8s CLI")
+    if rendered_component_set != component_set_file(c8s):
+        raise GenerationError("the C8s component set file differs from the render of the pinned c8s CLI")
 
 
 def core_entries(images: list[str], seed: dict[str, Any]) -> dict[str, Any]:
@@ -532,10 +741,10 @@ def core_entries(images: list[str], seed: dict[str, Any]) -> dict[str, Any]:
     entrypoint, at a command that extends it (`/c8s get-cert`), or at a
     command of its own (c8s v0.66.0+ runs the router's nginx image as
     `/bin/sh /usr/lib/c8s/router-nginx/reload.sh`). A core image the seed does not bind runs on the node, never as
-    a pod (nri-image-policy, volumed), and gets no entry.
+    a pod (nri-image-policy), and gets no entry.
     """
     for name, entry in seed.items():
-        for container in entry.get("initContainers", []) + entry.get("containers", []):
+        for container in entry_containers(entry):
             image = container.get("image", "")
             if image not in images:
                 continue
@@ -577,6 +786,7 @@ def generate(
     verify_c8s_binary(executable, c8s["sourceCommit"], c8s["release"])
     node_image = f"{c8s['nodeImage']['reference']}@{c8s['nodeImage']['digest']}"
     rendered = controllers(render_chart(policy, deployment, overlay))
+    policy["workloads"] = slot_workloads(policy["workloads"], rendered)
     expected = {item["controller"] for item in policy["workloads"]}
     if set(rendered) != expected:
         raise GenerationError(
@@ -600,10 +810,8 @@ def generate(
                 mount_policies[container_name] = {"policy": "any"}
                 continue
             try:
-                env_policies[container_name] = {
-                    "policy": "exact",
-                    "values": container_env(controller, container, image_env, policy, cdi),
-                }
+                env_policies[container_name] = env_policy(
+                    container_env(controller, container, image_env, policy, cdi))
                 rules = container_mounts(controller, container, cdi, c8s_release=feature_release(c8s))
                 mount_policies[container_name] = {"policy": "exact", "rules": rules} if rules else {"policy": "deny"}
             except GenerationError as error:
@@ -627,9 +835,9 @@ def generate(
                     if not (c["digest"] in core_digests and argv0(c) in INJECTED_ENTRYPOINTS)
                 ]
         if exits := declared_egress(controller, item):
-            # C8s #1049: CDS refuses an entry with exits unless it is pinned
+            # C8s #1049: the Trust Authority refuses an entry with exits unless it is pinned
             # like a secrets grant: no host mount rule, no open argv.
-            for container in entry.get("initContainers", []) + entry.get("containers", []):
+            for container in entry_containers(entry):
                 if any(rule.get("kind") == "host" for rule in container.get("mounts", {}).get("rules", [])):
                     errors.append(f"{item['name']}: an entry with egress has a host mount")
                 if container.get("mounts", {}).get("policy") not in {"exact", "deny"} or any(
@@ -643,7 +851,8 @@ def generate(
         if name in workloads:
             raise GenerationError(f"the core entry {name} collides with a workload")
         workloads[name] = entry
-    canonical = canonicalize({"schema": "c8s.allowlist/v1", "workloads": workloads}, tool)
+    canonical = canonicalize({"schema": "c8s.allowlist/v1", "workloads": workloads,
+                              "components": components_section(c8s)}, tool)
     kept = json.loads(canonical)["workloads"]
     for name, entry in workloads.items():
         if kept[name].get("egress") != entry.get("egress"):

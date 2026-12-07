@@ -11,6 +11,7 @@
     "workloadOverrides": {"type": "object"},
     "additionalWorkloads": {"type": "array", "items": {"type": "object"}},
     "environment": {"type": "string", "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$"},
+    "deployment": {"type": "string", "maxLength": 63, "pattern": "^(|[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)$"},
     "imagePullSecret": {
       "type": "object",
       "additionalProperties": false,
@@ -27,18 +28,21 @@
         "gatewayNodeName": {"$ref": "#/definitions/kubernetesName"},
         "inferenceNodeName": {"$ref": "#/definitions/kubernetesName"},
         "inferenceNodeNames": {"type": "array", "items": {"$ref": "#/definitions/kubernetesName"}},
-        "routerNodeName": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/kubernetesName"}]}
+        "inferenceNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
+        "routerNodeName": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/kubernetesName"}]},
+        "nodeLossTolerationSeconds": {"type": "integer", "minimum": 0, "maximum": 86400}
       }
     },
     "images": {
       "type": "object",
-      "required": ["gateway", "sglang", "sglangWorker", "telemetryCollector", "nodeExporter", "kubeStateMetrics", "c8sOperator"],
+      "required": ["gateway", "sglangConfidential", "telemetryCollector", "nodeExporter", "kubeStateMetrics", "c8sOperator"],
       "additionalProperties": false,
       "properties": {
         "gateway": {"$ref": "#/definitions/image"},
-        "sglang": {"$ref": "#/definitions/image"},
-        "sglangWorker": {"$ref": "#/definitions/image"},
+        "sglangConfidential": {"$ref": "#/definitions/image"},
         "sglangRouter": {"$ref": "#/definitions/image"},
+        "confidentialSglangEngine": {"$ref": "#/definitions/image"},
+        "confidentialSglangRouter": {"$ref": "#/definitions/image"},
         "rolloutClient": {"$ref": "#/definitions/image"},
         "telemetryCollector": {"$ref": "#/definitions/image"},
         "nodeExporter": {"$ref": "#/definitions/image"},
@@ -58,20 +62,8 @@
     "c8s": {
       "type": "object",
       "properties": {
-        "cds": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["port", "cidrs"],
-          "properties": {
-            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
-            "cidrs": {
-              "type": "array",
-              "minItems": 1,
-              "uniqueItems": true,
-              "items": {"type": "string", "pattern": "^[0-9]{1,3}(?:\\.[0-9]{1,3}){3}/(?:[0-9]|[12][0-9]|3[0-2])$"}
-            }
-          }
-        }
+        "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]},
+        "frontDoorIdleTimeoutSeconds": {"type": "integer", "minimum": 60}
       }
     },
     "attestationReceipts": {
@@ -102,7 +94,7 @@
     },
     "inference": {
       "type": "object",
-      "required": ["enabled", "mode", "replicas", "gpusPerReplica", "gpuArchitectures", "attestedWorkloads", "port", "metricsPort", "autoscaling", "model", "simulator"],
+      "required": ["enabled", "mode", "replicas", "gpusPerReplica", "gpuArchitectures", "attestedWorkload", "port", "metricsPort", "autoscaling", "model", "simulator"],
       "properties": {
         "enabled": {"type": "boolean"},
         "mode": {"enum": ["model", "simulator"]},
@@ -112,10 +104,9 @@
         "gpuArchitectures": {
           "type": "array", "uniqueItems": true, "items": {"enum": ["HOPPER", "BLACKWELL", "LS10"]}
         },
+        "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
         "attestedWorkloads": {
           "type": "array",
-          "minItems": 1,
-          "maxItems": 2,
           "uniqueItems": true,
           "items": {"$ref": "#/definitions/workloadPolicyName"}
         },
@@ -125,7 +116,11 @@
         "toolCallParser": {"type": "string"},
         "speculativeAlgorithm": {"type": "string"},
         "moeRunnerBackend": {"type": "string"},
+        "flashinferDisableJit": {"type": "boolean"},
+        "engineImage": {"enum": ["sglangConfidential", "confidentialSglangEngine"]},
         "workerExtraArgs": {"type": "array", "items": {"type": "string"}},
+        "contextLength": {"type": "integer", "minimum": 0, "maximum": 16777216},
+        "maxRunningRequests": {"type": "integer", "minimum": 0, "maximum": 65536},
         "privateServerOutput": {"type": "boolean"},
         "gpuMetricsEnabled": {"type": "boolean"},
         "autoscaling": {
@@ -201,10 +196,14 @@
                     "required": ["serverName", "address"],
                     "properties": {
                       "serverName": {"type": "string", "format": "hostname", "pattern": "^[A-Za-z0-9.-]+$"},
+                      "scheme": {"enum": ["https", "http"]},
+                      "port": {"type": "integer", "minimum": 1, "maximum": 65535},
                       "address": {"type": "string", "format": "ipv4", "pattern": "^[0-9]{1,3}(?:\\.[0-9]{1,3}){3}$"}
                     }
                   }
                 },
+                "scheme": {"enum": ["https", "http"]},
+                "port": {"type": "integer", "minimum": 0, "maximum": 65535},
                 "manifest": {"type": "string"},
                 "sizeLimit": {"type": "string", "pattern": "^[1-9][0-9]*(?:Gi|Ti)$"}
               },
@@ -226,136 +225,123 @@
           }
         },
         "pd": {
+          "description": "Prefill/decode disaggregation was removed. Only enabled: false is accepted, for existing environment values.",
           "type": "object",
           "additionalProperties": false,
-          "required": ["enabled", "attestedWorkload", "python", "workers", "engramHolder", "cacheDirectory", "cacheSizeLimit", "shmSizeLimit", "routerArgs"],
           "properties": {
-            "enabled": {"type": "boolean"},
-            "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
-            "paired": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "enabled",
-                "transport",
-                "pairs",
-                "statusPort",
-                "progressTimeoutSeconds",
-                "startupTimeoutSeconds",
-                "shutdownTimeoutSeconds"
-              ],
+            "enabled": {"const": false}
+          }
+        },
+        "layout": {
+          "description": "What one replica is: worker (one aggregated worker pod) or pair (one prefill/decode pair pod and its own PD router pod). A recipe sets it.",
+          "enum": ["worker", "pair"]
+        },
+        "pair": {
+          "description": "inference.layout pair (templates/inference-pairs.yaml). plan to router come from the recipe (scripts/recipe-values.py); the others are environment values.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "plan": {"type": "string"},
+            "layoutSha256": {"type": "string", "pattern": "^(|sha256:[0-9a-f]{64})$"},
+            "python": {"type": "string", "pattern": "^/"},
+            "engramHolder": {"type": "string", "pattern": "^/"},
+            "prefill": {"anyOf": [{"type": "object", "maxProperties": 0}, {
+              "type": "object", "additionalProperties": false,
+              "required": ["gpus", "port", "bootstrapPort", "args", "env"],
               "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "transport": {
-                  "type": "string",
-                  "enum": ["tcp", "nvlink"]
-                },
-                "pairs": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "name",
-                      "prefill",
-                      "decode"
-                    ],
-                    "properties": {
-                      "name": {
-                        "type": "string",
-                        "pattern": "^[a-z][a-z0-9-]{0,19}$"
-                      },
-                      "prefill": {
-                        "type": "string"
-                      },
-                      "decode": {
-                        "type": "string"
-                      },
-                      "modelVolumeName": {
-                        "type": "string",
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
-                      }
-                    }
-                  }
-                },
-                "statusPort": {
-                  "type": "integer",
-                  "minimum": 1024,
-                  "maximum": 65534
-                },
-                "progressTimeoutSeconds": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 86400
-                },
-                "startupTimeoutSeconds": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 86400
-                },
-                "shutdownTimeoutSeconds": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 86400
-                }
-              },
-              "if": {
-                "properties": {
-                  "enabled": {
-                    "const": true
-                  }
-                }
-              },
-              "then": {
-                "properties": {
-                  "pairs": {
-                    "minItems": 2,
-                    "maxItems": 2
-                  }
-                }
-              }
-            },
-            "python": {"type": "string", "pattern": "^/[^\\s]+$"},
-            "workers": {
-              "type": "array",
+                "gpus": {"type": "integer", "minimum": 1, "maximum": 8},
+                "port": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                "bootstrapPort": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                "args": {"type": "array", "items": {"type": "string"}},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}}
+              }}]},
+            "prefills": {
+              "description": "The prefill workers of a plan with several, in launch order (scripts/recipe-values.py). Empty when the plan has one prefill (inference.pair.prefill).",
+              "type": "array", "maxItems": 7,
               "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["name", "role", "gpus", "port", "args", "env", "resources"],
+                "type": "object", "additionalProperties": false,
+                "required": ["gpus", "port", "bootstrapPort", "args", "env"],
                 "properties": {
-                  "name": {"type": "string", "maxLength": 40, "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$"},
-                  "role": {"enum": ["prefill", "decode"]},
                   "gpus": {"type": "integer", "minimum": 1, "maximum": 8},
                   "port": {"type": "integer", "minimum": 1024, "maximum": 65534},
                   "bootstrapPort": {"type": "integer", "minimum": 1024, "maximum": 65534},
-                  "args": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
-                  "env": {"type": "object", "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "additionalProperties": {"type": "string"}},
-                  "resources": {"$ref": "#/definitions/resources"}
-                },
-                "if": {"properties": {"role": {"const": "prefill"}}},
-                "then": {"required": ["bootstrapPort"]},
-                "else": {"not": {"required": ["bootstrapPort"]}}
-              }
+                  "args": {"type": "array", "items": {"type": "string"}},
+                  "env": {"type": "object", "additionalProperties": {"type": "string"}}
+                }}},
+            "decode": {"anyOf": [{"type": "object", "maxProperties": 0}, {
+              "type": "object", "additionalProperties": false,
+              "required": ["gpus", "port", "maxRunningRequests", "args", "env"],
+              "properties": {
+                "gpus": {"type": "integer", "minimum": 1, "maximum": 8},
+                "port": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                "maxRunningRequests": {"type": "integer", "minimum": 0},
+                "args": {"type": "array", "items": {"type": "string"}},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}}
+              }}]},
+            "router": {"anyOf": [{"type": "object", "maxProperties": 0}, {
+              "type": "object", "additionalProperties": false,
+              "required": ["port", "metricsPort", "args"],
+              "properties": {
+                "port": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                "metricsPort": {"type": "integer", "minimum": 1024, "maximum": 65534},
+                "args": {"type": "array", "items": {"type": "string"}}
+              }}]},
+            "statusPort": {"type": "integer", "minimum": 1024, "maximum": 65534},
+            "progressTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "startupTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "shutdownTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "parallelStart": {"type": "boolean"},
+            "attestedWorkload": {"type": "string", "minLength": 1},
+            "resources": {
+              "type": "object", "additionalProperties": false, "required": ["cpu", "memory"],
+              "properties": {"cpu": {"type": ["string", "integer"]}, "memory": {"type": ["string", "integer"]}}
             },
-            "engramHolder": {
+            "shmSizeLimit": {"type": "string"},
+            "scratchSizeLimit": {"type": "string"},
+            "kernelCache": {
+              "description": "Seed the plan's kernel caches from a model server (templates/inference-pairs.yaml).",
               "type": "object",
               "additionalProperties": false,
-              "required": ["script", "resources"],
               "properties": {
-                "script": {"type": "string", "pattern": "^/[^\\s]+\\.py$"},
-                "mlock": {"type": "boolean"},
-                "resources": {"$ref": "#/definitions/resources"}
+                "planDirectory": {"type": "string", "pattern": "^/tmp/[A-Za-z0-9._/-]+$"},
+                "seed": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": {"type": "boolean"},
+                    "manifest": {"type": "string"},
+                    "hosts": {
+                      "description": "The seed's model servers, in order. Empty: the inference.model.download hosts.",
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["serverName", "address"],
+                        "properties": {
+                          "serverName": {"type": "string", "format": "hostname", "pattern": "^[A-Za-z0-9.-]+$"},
+                          "scheme": {"enum": ["https", "http"]},
+                          "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                          "address": {"type": "string", "format": "ipv4", "pattern": "^[0-9]{1,3}(?:\\.[0-9]{1,3}){3}$"}
+                        }
+                      }
+                    }
+                  }
+                }
               }
             },
-            "cacheDirectory": {"type": "string", "pattern": "^/var/cache/[A-Za-z0-9._-]+$"},
-            "cacheSizeLimit": {"type": "string", "minLength": 1},
-            "shmSizeLimit": {"type": "string", "minLength": 1},
-            "routerArgs": {"type": "array", "items": {"type": "string", "minLength": 1}}
-          },
-          "if": {"properties": {"enabled": {"const": true}}},
-          "then": {"properties": {"workers": {"minItems": 2}}}
+            "pdRouter": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "attestedWorkloadPrefix": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$"},
+                "resources": {
+                  "type": "object", "additionalProperties": false, "required": ["cpu", "memory"],
+                  "properties": {"cpu": {"type": ["string", "integer"]}, "memory": {"type": ["string", "integer"]}}
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -364,6 +350,8 @@
       "required": ["attestedWorkload", "shutdownGraceSeconds", "endpointDrainSeconds", "terminationGracePeriodSeconds", "service", "containerPorts", "protection", "c8sSecrets", "secrets", "admin"],
       "properties": {
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+        "slot": {"type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?$"},
+        "previousDeployment": {"type": "string", "pattern": "^(gateway(-[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?)?$"},
         "shutdownGraceSeconds": {"type": "integer", "minimum": 1},
         "endpointDrainSeconds": {"type": "integer", "minimum": 30},
         "terminationGracePeriodSeconds": {"type": "integer", "minimum": 2},
@@ -412,16 +400,21 @@
         "protection": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["maximumHeaders", "maximumHeaderBytes", "maximumUriBytes", "maximumBodyBytes", "headerTimeoutSeconds", "bodyTimeoutSeconds", "upstreamTimeoutSeconds", "streamIdleTimeoutSeconds", "globalRequestConcurrency", "perAddressConcurrency", "inferenceConcurrency", "inferenceQueue", "queueTimeoutSeconds", "perKeyConcurrency", "attestationConcurrency", "requestsPerAddressPerSecond", "trustedProxyCidrs"],
+          "required": ["maximumHeaders", "maximumHeaderBytes", "maximumUriBytes", "maximumBodyBytes", "headerTimeoutSeconds", "bodyTimeoutSeconds", "upstreamTimeoutSeconds", "firstTokenTimeoutSeconds", "streamIdleTimeoutSeconds", "bodyMemoryBytes", "globalRequestConcurrency", "perAddressConcurrency", "inferenceConcurrency", "inferenceQueue", "queueTimeoutSeconds", "perKeyConcurrency", "attestationConcurrency", "requestsPerAddressPerSecond", "trustedProxyCidrs"],
           "properties": {
             "maximumHeaders": {"type": "integer", "minimum": 1, "maximum": 256},
             "maximumHeaderBytes": {"type": "integer", "minimum": 8192, "maximum": 131072},
             "maximumUriBytes": {"type": "integer", "minimum": 256, "maximum": 8192},
-            "maximumBodyBytes": {"type": "integer", "minimum": 1, "maximum": 8388608},
+            "maximumBodyBytes": {"type": "integer", "minimum": 1024, "maximum": 67108864},
             "headerTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 30},
             "bodyTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
-            "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+            "upstreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "firstTokenTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 14400},
             "streamIdleTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 300},
+            "streamKeepAliveSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
+            "streamHeaderWaitSeconds": {"type": "integer", "minimum": 0, "maximum": 60},
+            "nonStreamTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+            "bodyMemoryBytes": {"type": "integer", "minimum": 70656, "maximum": 1099511627776},
             "globalRequestConcurrency": {"type": "integer", "minimum": 1, "maximum": 4096},
             "perAddressConcurrency": {"type": "integer", "minimum": 1, "maximum": 256},
             "inferenceConcurrency": {"type": "integer", "minimum": 1, "maximum": 1024},
@@ -466,6 +459,17 @@
             "address": {"type": "string", "format": "ipv4"}
           }
         },
+        "providerFeed": {"type": "object", "additionalProperties": false, "required": ["models"], "properties": {"frontDoorMaxRequestBodyBytes": {"type": "integer", "minimum": 1}, "models": {"type": "array", "maxItems": 64, "items": {"type": "object", "additionalProperties": false, "required": ["id", "name", "pricingUsdPerMillionTokens", "maxOutputTokens", "isReady"], "properties": {"id": {"type": "string", "minLength": 1, "maxLength": 256}, "name": {"type": "string", "minLength": 1, "maxLength": 256}, "huggingFaceId": {"type": "string", "minLength": 1, "maxLength": 256}, "quantization": {"enum": ["int4", "int8", "fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "fp16", "bf16", "fp32"]}, "maxContextTokens": {"type": "integer", "minimum": 1, "maximum": 16777216}, "maxOutputTokens": {"type": "integer", "minimum": 1, "maximum": 16777216}, "pricingUsdPerMillionTokens": {"type": "object", "additionalProperties": false, "required": ["prompt", "completion"], "properties": {"prompt": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}, "cachedPrompt": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}, "completion": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}, "internalReasoning": {"type": "string", "pattern": "^[0-9]{1,12}(\\.[0-9]{1,12})?$"}}}, "datacenters": {"type": "array", "maxItems": 32, "items": {"type": "object", "additionalProperties": false, "required": ["countryCode"], "properties": {"countryCode": {"type": "string", "pattern": "^[A-Z]{2}$"}, "region": {"type": "string", "minLength": 1, "maxLength": 256}}}}, "isReady": {"type": "boolean"}}}}, "supportedParameters": {"type": "object", "maxProperties": 64, "propertyNames": {"pattern": "^[a-z0-9_]{1,64}$"}, "additionalProperties": {"type": "object", "additionalProperties": false, "required": ["type"], "properties": {"type": {"enum": ["range", "integer", "boolean", "enum", "array"]}, "min": {"type": "number"}, "max": {"type": "number"}, "values": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": ["string", "number"]}}, "maxItems": {"type": "integer", "minimum": 1}}, "if": {"properties": {"type": {"const": "integer"}}}, "then": {"properties": {"min": {"type": "integer"}, "max": {"type": "integer"}}}}}}},
+        "unsupportedParameters": {
+          "type": "array", "maxItems": 64, "uniqueItems": true,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z0-9_]{1,64}$"},
+              "allowed": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": ["boolean", "number", "string"]}}
+            }
+          }
+        },
         "usage": {
           "type": "object",
           "additionalProperties": false,
@@ -485,16 +489,44 @@
     },
     "router": {
       "type": "object",
-      "required": ["attestedWorkload"],
+      "required": ["attestedWorkload", "discovery", "requestTimeoutSeconds", "maxConcurrentRequests", "queueSize", "queueTimeoutSeconds"],
       "properties": {
-        "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"}
+        "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+        "discovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["apiServer"],
+          "properties": {
+            "apiServer": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["address", "port", "serverName"],
+              "properties": {
+                "address": {"type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$"},
+                "cidrs": {
+                  "type": "array", "maxItems": 8, "uniqueItems": true,
+                  "items": {"type": "string", "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/(1[6-9]|2[0-9]|3[0-2])$"}
+                },
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "serverName": {"type": "string", "minLength": 1, "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}
+              }
+            }
+          }
+        },
+        "requestTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 172800},
+        "image": {"enum": ["", "sglangRouter", "confidentialSglangRouter"]},
+        "maxConcurrentRequests": {"type": "integer", "minimum": 0, "maximum": 65536},
+        "queueSize": {"type": "integer", "minimum": 0, "maximum": 65536},
+        "queueTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+        "endpointDrainSeconds": {"type": "integer", "minimum": 0, "maximum": 120},
+        "shutdownGraceSeconds": {"type": "integer", "minimum": 1, "maximum": 86400}
       }
     },
     "telemetry": {
       "type": "object",
       "additionalProperties": false,
       "required": ["enabled", "attestedWorkload", "deployment", "relay", "metrics", "logs", "secretName", "traces",
-                   "kubeStateMetrics", "scrapeInterval", "otlpGrpcPort", "otlpHttpPort", "healthPort", "metricsPort", "resources", "commonLabels", "labels", "spanAttributes"],
+                   "kubeStateMetrics", "nodeAgent", "scrapeInterval", "otlpGrpcPort", "otlpHttpPort", "healthPort", "metricsPort", "resources", "commonLabels", "labels", "spanAttributes"],
       "properties": {
         "enabled": {"type": "boolean"},
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
@@ -533,6 +565,16 @@
           "properties": {
             "target": {"type": "string", "pattern": "^(|[0-9]+(?:\\.[0-9]+){3}:[0-9]{1,5})$"},
             "metrics": {"type": "string", "minLength": 1}
+          }
+        },
+        "nodeAgent": {
+          "type": "object", "additionalProperties": false,
+          "required": ["attestedWorkload", "healthPort", "metricsPort", "resources"],
+          "properties": {
+            "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+            "healthPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+            "metricsPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
+            "resources": {"$ref": "#/definitions/resources"}
           }
         },
         "scrapeInterval": {"type": "string", "pattern": "^[1-9][0-9]*s$"},
@@ -594,6 +636,19 @@
     }
   },
   "definitions": {
+    "taEgress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "cidrs": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[0-9]{1,3}(?:\\.[0-9]{1,3}){3}/(?:[0-9]|[12][0-9]|3[0-2])$"}
+        }
+      }
+    },
     "labelNames": {
       "type": "array", "uniqueItems": true,
       "items": {"type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_.]*$"}

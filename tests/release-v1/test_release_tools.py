@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import functools
+import hashlib
 import importlib.util
 import io
 import json
@@ -59,6 +60,8 @@ OVERLAY = FIXTURES / "release-values.yaml"
 # The environment name that each example deployment passes to the render (--environment).
 ENVIRONMENTS = {PRODUCTION: "production", STAGING: "staging"}
 STAGING_ALLOWLIST = FIXTURES / "staging-allowlist.json"
+# The deployment name that the staging example passes to the render (--deployment).
+STAGING_DEPLOYMENT = "staging-0123456789ab"
 REPOSITORY_CONFIGS = json.loads((FIXTURES / "repository-image-config.json").read_text())
 RELEASE_IMAGES = yaml.safe_load(OVERLAY.read_text())["images"]
 # The rollout client uses the same pinned Python base as the router fixture.
@@ -70,6 +73,15 @@ REPOSITORY_CONFIGS[RELEASE_IMAGES["rolloutClient"]] = {
 
 REPOSITORY = "https://github.com/confidential-dot-ai/confidential-inference"
 LOCK = ROOT / "release/inputs/c8s-source-lock.json"
+# A confidential-sglang release record for the build tests. release/spec.yaml
+# pins the placeholder until confidential-sglang publishes, and the build
+# refuses the placeholder.
+SGLANG_RECORD = "images-0123456789ab"
+SGLANG_INPUTS = FIXTURES / "confidential-sglang"
+
+
+def fixture_sglang_pin(_spec=None) -> dict:
+    return MAN.confidential_sglang_release.release_pin({"record": SGLANG_RECORD}, SGLANG_INPUTS)
 
 
 @functools.cache
@@ -78,7 +90,11 @@ def rendered(deployment) -> list[dict]:
     with tempfile.TemporaryDirectory() as temporary:
         overlay = Path(temporary) / "release-values.yaml"
         overlay.write_text(yaml.safe_dump({**yaml.safe_load(OVERLAY.read_text()),
-                                           "environment": ENVIRONMENTS[deployment]}))
+                                           "environment": ENVIRONMENTS[deployment],
+                                           "deployment": f"{ENVIRONMENTS[deployment]}-0123456789ab",
+                                           # The collector names the framework release in its pipeline.
+                                           "frameworkRelease": {"name": framework_manifest()["release"]["name"],
+                                                                "bundleSha256": MAN.sha256(framework_bytes())}}))
         return REN.render_chart(MAN.CHART, deployment, REN.read_allowlist_policy(deployment.policy)["chart"],
                                 overlay)
 
@@ -117,6 +133,8 @@ def build_framework(evidence: dict, base: dict | None = None, tag: str = "v0.17.
         stack.enter_context(mock.patch.object(MAN, "changed_paths", return_value=[]))
         stack.enter_context(mock.patch.object(MAN.release_signature, "verify_release_signature"))
         stack.enter_context(mock.patch.object(MAN.shutil, "which", return_value="/usr/bin/cosign"))
+        stack.enter_context(mock.patch.object(MAN, "confidential_sglang", fixture_sglang_pin))
+        stack.enter_context(mock.patch.object(MAN.confidential_sglang_release, "INPUTS", SGLANG_INPUTS))
         return MAN.build(tag, MAN.CHART, LOCK, "d" * 40, evidence_path, download_dir)
 
 
@@ -130,16 +148,18 @@ def framework_manifest() -> dict:
 
 
 def render_deployment(deployment=STAGING, c8s: Path | None = None, manifest: dict | None = None,
-                      verify_core_seed=None, environment: str = "staging") -> dict[str, bytes]:
+                      verify_node_image_render=None, environment: str = "staging",
+                      deployment_name: str = STAGING_DEPLOYMENT) -> dict[str, bytes]:
     """Render a deployment allowlist. Without `c8s`, the fixture allowlist replaces the c8s CLI
-    and the seed render check is skipped, unless `verify_core_seed` replaces it."""
+    and the seed render check is skipped, unless `verify_node_image_render` replaces it."""
     generated = STAGING_ALLOWLIST.read_bytes().removesuffix(b"\n")
     generate = REN.ALLOWLIST_GENERATOR["generate"] if c8s else lambda *_args, **_kwargs: generated
-    verify = verify_core_seed or (REN.ALLOWLIST_GENERATOR["verify_core_seed"] if c8s else lambda *_args: None)
-    with mock.patch.dict(REN.ALLOWLIST_GENERATOR, {"generate": generate, "verify_core_seed": verify,
+    verify = verify_node_image_render or (REN.ALLOWLIST_GENERATOR["verify_node_image_render"] if c8s else lambda *_args: None)
+    with mock.patch.dict(REN.ALLOWLIST_GENERATOR, {"generate": generate, "verify_node_image_render": verify,
                                                    "image_config": REPOSITORY_CONFIGS.__getitem__}):
         return REN.render(manifest or framework_manifest(), REN.MAN["read_spec"](), deployment,
-                          c8s or Path("c8s"), None, MAN.sha256(framework_bytes()), environment)
+                          c8s or Path("c8s"), None, MAN.sha256(framework_bytes()), environment,
+                          deployment_name)
 
 
 def staging_allowlist(c8s: Path) -> bytes:
@@ -151,10 +171,23 @@ def staging_allowlist(c8s: Path) -> bytes:
     return render_deployment(c8s=c8s)["allowlist.json"]
 
 
+def protocol_record_covers(record: dict, commit: str) -> bool:
+    """Whether an attestation protocol record was captured from the commit or is shared with it."""
+    return commit == record["commit"] or commit in record.get("sharedWithCommits", [])
+
+
 def rendered_workers(deployment) -> list[dict]:
     return [item for item in rendered(deployment) if item.get("kind") == "StatefulSet"
-            and (item.get("metadata", {}).get("name", "").startswith("inference-worker-")
-                 or item.get("metadata", {}).get("name", "").startswith("inference-pd"))]
+            and item.get("metadata", {}).get("name", "") == "inference-worker"]
+
+
+def env_is_pinned(env: dict) -> bool:
+    """Whether the host chooses no variable or value of a container, as C8s judges it (pkg/allowlist envPinned)."""
+    policy = env.get("policy")
+    if policy in ("deny", "exact"):
+        return True
+    every_matcher_is_exact = all("exact" in matcher for matcher in env.get("variables", {}).values())
+    return policy == "match" and every_matcher_is_exact and not env.get("serviceLinks")
 
 DIGEST = "sha256:" + "a" * 64
 IMAGE = f"ghcr.io/example/app@{DIGEST}"
@@ -181,9 +214,9 @@ class EnvironmentTests(unittest.TestCase):
         return GEN.container_env(obj, container, configs, POLICY, cdi)
 
     def test_image_env_last_value_wins_and_platform_values_are_added(self):
-        values = self.env(controller())
+        values = self.env(controller(kind="Deployment", hostname="agent"))
         self.assertEqual(values["PATH"], "/bin")
-        self.assertEqual(values["HOSTNAME"], "worker-0")
+        self.assertEqual(values["HOSTNAME"], "agent")
         self.assertEqual(values["KUBERNETES_SERVICE_HOST"], "10.53.0.1")
         self.assertEqual(values["KUBERNETES_PORT_443_TCP"], "tcp://10.53.0.1:443")
 
@@ -193,15 +226,65 @@ class EnvironmentTests(unittest.TestCase):
             {"name": "C", "value": "$(B)-y-$$(B)"},
             {"name": "POD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
         ]}
-        values = self.env(controller(container=container))
+        values = self.env(controller(kind="Deployment", hostname="agent", container=container))
         self.assertEqual(values["C"], "x-y-$(B)")
-        self.assertEqual(values["POD"], "worker-0")
+        self.assertEqual(values["POD"], "agent")
 
     def test_node_specific_values_are_refused(self):
         container = {"name": "app", "image": IMAGE, "env": [
             {"name": "HOST_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.hostIP"}}}]}
         with self.assertRaisesRegex(GEN.GenerationError, "differs per node"):
             self.env(controller(container=container))
+
+    def test_only_a_daemonset_may_read_its_node_name_and_only_that_value_is_open(self):
+        container = {"name": "app", "image": IMAGE, "env": [
+            {"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}]}
+        with self.assertRaisesRegex(GEN.GenerationError, "differs per node"):
+            self.env(controller(container=container))
+        values = self.env(controller(kind="DaemonSet", hostname="agent", container=container))
+        self.assertIs(values["NODE_NAME"], GEN.NODE_NAME_VALUE)
+        policy = GEN.env_policy(values)
+        self.assertEqual(policy["policy"], "match")
+        self.assertEqual(policy["variables"]["NODE_NAME"], {"present": True})
+        self.assertEqual({name for name, rule in policy["variables"].items() if "exact" not in rule}, {"NODE_NAME"})
+        self.assertEqual(policy["variables"]["HOSTNAME"], {"exact": "agent"})
+        self.assertEqual(GEN.env_policy({"A": "1"}), {"policy": "exact", "values": {"A": "1"}})
+
+    def test_the_pods_of_a_statefulset_differ_only_in_hostname_for_every_replica_count(self):
+        """One StatefulSet runs every worker under one entry: inference-worker-0, -1, ...
+
+        The entry requires HOSTNAME and a metadata.name variable and admits
+        any value; every other variable stays exact. This holds for one
+        replica too: CI scales the StatefulSet from 1 to 2 pods at runtime,
+        and inference-worker-1 must match the same entry.
+        """
+        container = {"name": "app", "image": IMAGE, "env": [
+            {"name": "POD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}]}
+        for replicas in (None, 0, 1, 2, 8):
+            with self.subTest(replicas=replicas):
+                workers = controller(container=container)
+                if replicas is None:
+                    del workers["spec"]["replicas"]
+                else:
+                    workers["spec"]["replicas"] = replicas
+                values = self.env(workers)
+                self.assertIs(values["HOSTNAME"], GEN.OPEN_VALUE)
+                self.assertIs(values["POD"], GEN.OPEN_VALUE)
+                policy = GEN.env_policy(values)
+                self.assertEqual(policy["policy"], "match")
+                self.assertEqual({name for name, rule in policy["variables"].items() if "exact" not in rule},
+                                 {"HOSTNAME", "POD"})
+                self.assertEqual(policy["variables"]["A"], {"exact": "1"})
+                self.assertNotIn("worker-0", json.dumps(policy))
+        # The StatefulSet controller sets each pod's hostname to its name.
+        workers["spec"]["template"]["spec"]["hostname"] = "fixed"
+        self.assertIs(GEN.pod_name(workers), GEN.OPEN_VALUE)
+
+    def test_a_statefulset_container_that_sets_hostname_has_an_exact_env(self):
+        workers = controller(container={"name": "app", "image": IMAGE, "env": [{"name": "HOSTNAME", "value": "worker"}]})
+        values = self.env(workers)
+        self.assertEqual(values["HOSTNAME"], "worker")
+        self.assertEqual(GEN.env_policy(values)["policy"], "exact")
 
     def test_service_links_and_random_pod_names_are_refused(self):
         obj = controller()
@@ -275,6 +358,24 @@ class MountTests(unittest.TestCase):
                          [{"destination": "/host/proc", "kind": "host", "source": "/proc", "readOnly": True}])
 
 
+class GatewaySlotTests(unittest.TestCase):
+    def test_a_slot_names_the_gateway_entry_and_controller(self):
+        policy = REN.read_allowlist_policy(STAGING.policy)
+        unslotted = GEN.controllers(rendered(STAGING))
+        self.assertEqual(GEN.slot_workloads(policy["workloads"], unslotted), policy["workloads"])
+        with tempfile.TemporaryDirectory() as temporary:
+            values = Path(temporary) / "slot.yaml"
+            values.write_text(yaml.safe_dump({"gateway": {"slot": "b"}}))
+            slotted = SPEC.Deployment((*STAGING.values_files, values), STAGING.policy, STAGING.accepted_findings)
+            with mock.patch.dict(ENVIRONMENTS, {slotted: "staging"}):
+                documents = GEN.controllers(rendered(slotted))
+        workloads = {item["name"]: item["controller"] for item in GEN.slot_workloads(policy["workloads"], documents)}
+        self.assertEqual(workloads["gateway-b"], "Deployment/gateway-b")
+        self.assertNotIn("gateway", workloads)
+        self.assertEqual(workloads["gateway-update-agent"], "Deployment/gateway-update-agent")
+        self.assertEqual(set(workloads.values()), set(documents))
+
+
 class StagingValidationTests(unittest.TestCase):
     def test_fixed_client_has_exact_process_environment_and_certificate_mounts(self):
         pod = next(item for item in rendered(STAGING) if item.get("kind") == "Deployment"
@@ -315,7 +416,18 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(with_command["command"], ["/other"])
         self.assertNotIn("args", with_command)
 
-    def test_c8s_carve_out_matches_cds(self):
+    def test_an_arg_that_the_kubelet_rewrites_is_refused(self):
+        base = {"name": "otelcol", "image": IMAGE}
+        for arg in ['replace_pattern(x, "^(.*)$", "$$1")', "--node=$(NODE_NAME)"]:
+            with self.subTest(arg=arg), self.assertRaisesRegex(GEN.GenerationError, "kubelet rewrites"):
+                GEN.effective_process({**base, "args": [arg]}, self.config)
+        with self.assertRaisesRegex(GEN.GenerationError, r"command\[0\]"):
+            GEN.effective_process({**base, "command": ["/bin/$$x"]}, self.config)
+        # A single $ and the collector's own ${env:VAR} pass: the kubelet leaves them.
+        kept = GEN.effective_process({**base, "args": ['"$1" ${env:NODE_NAME} end$']}, self.config)
+        self.assertEqual(kept["args"], ['"$1" ${env:NODE_NAME} end$'])
+
+    def test_c8s_carve_out_matches_ta(self):
         core = {GEN.split_image(CORE)[1]}
         self.assertTrue(GEN.is_carved_out({"image": CORE, "command": ["/c8s"]}, core))
         self.assertFalse(GEN.is_carved_out({"image": CORE, "command": ["/other"]}, core))
@@ -390,12 +502,46 @@ class ProcessTests(unittest.TestCase):
                 self.assertRaisesRegex(GEN.GenerationError, "no C8s seed record"):
             GEN.core_seed(spec)
 
+    def test_the_component_set_is_the_one_set_of_the_pinned_release(self):
+        spec = {"release": "v0.107.0", "sourceCommit": "a" * 40, "coreImages": [CORE]}
+        released = {"entries": {"c8s-get-cert": {"containers": [{"digest": "sha256:" + "b" * 64, "role": "credentials"}]}}}
+        refused = {
+            "a set of another release": {"components": {"0.106.0": released}},
+            "a second set": {"components": {"0.107.0": released, "0.106.0": released}},
+            "a workload entry beside the set": {"workloads": {"gateway": {}}, "components": {"0.107.0": released}},
+            "no set": {},
+        }
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(GEN, "ROOT", Path(directory)):
+            path = Path(directory) / "release/inputs/c8s-component-sets" / (spec["sourceCommit"] + ".json")
+            with self.assertRaisesRegex(GEN.GenerationError, "no C8s component set file"):
+                GEN.components_section(spec)
+            path.parent.mkdir(parents=True)
+
+            def publish(document):
+                path.write_text(json.dumps({"schema": "c8s.allowlist/v1", "workloads": {}, **document}))
+
+            publish({"components": {"0.107.0": released}})
+            self.assertEqual(GEN.components_section(spec), {"0.107.0": released})
+            seeds = Path(directory) / "release/inputs/c8s-seeds"
+            seeds.mkdir()
+            (seeds / path.name).write_text(json.dumps({"sourceCommit": spec["sourceCommit"], "coreImages": [CORE],
+                                                       "hardwarePlatform": "tdx"}))
+            self.assertEqual(GEN.component_set_pin(spec),
+                             {"version": "0.107.0", "asset": "component-set-tdx.json",
+                              "sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()})
+            for name, document in refused.items():
+                publish(document)
+                with self.subTest(name), self.assertRaisesRegex(GEN.GenerationError, "the set 0.107.0 alone"):
+                    GEN.components_section(spec)
+
     def test_the_seed_record_must_be_the_render_of_the_pinned_cli(self):
         operator = "ghcr.io/confidential-dot-ai/c8s-operator@sha256:" + "1" * 64
         mesh = "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:" + "2" * 64
+        volumed = "ghcr.io/confidential-dot-ai/volumed@sha256:" + "3" * 64
         seed = {"schema": "c8s.allowlist/v1", "workloads": {"c8s-router": {"containers": [{"digest": "sha256:" + "1" * 64}]}}}
-        spec = {"release": "v0.99.29", "sourceCommit": "a" * 40, "coreImages": [operator, mesh]}
-        record = {"sourceCommit": "a" * 40, "coreImages": [operator, mesh], "hardwarePlatform": "tdx",
+        component_set_file = b'{"schema": "c8s.allowlist/v1", "workloads": {}, "components": {"0.99.29": {"entries": {}}}}'
+        spec = {"release": "v0.99.29", "sourceCommit": "a" * 40, "coreImages": [operator, mesh, volumed]}
+        record = {"sourceCommit": "a" * 40, "coreImages": [operator, mesh, volumed], "hardwarePlatform": "tdx",
                   "kubeVersion": "v1.36.4", "helmVersion": "v3.14.4", "allowlist": seed}
         rendered, commands = {}, []
 
@@ -405,35 +551,40 @@ class ProcessTests(unittest.TestCase):
                 return b"v3.14.4"
             output = Path(command[command.index("--output-dir") + 1])
             (output / "allowlist-seed.json").write_text(json.dumps(rendered))
+            (output / "component-set.json").write_bytes(component_set_file)
             return b""
 
         cases = {
-            "identical render": (seed, record, None),
+            "identical render": (seed, record, component_set_file, None),
             "one argv edited in the record": (
                 seed, {**record, "allowlist": {**seed, "workloads": {"c8s-router": {"containers": [
                     {"digest": "sha256:" + "1" * 64, "command": {"policy": "exact", "argv": ["/c8s"]}}]}}}},
-                "differs from the render"),
+                component_set_file, "seed record differs from the render"),
             "record without its inputs": (seed, {k: v for k, v in record.items() if k != "helmVersion"},
-                                          "names no helmVersion"),
-            "another Helm": (seed, {**record, "helmVersion": "v3.16.3"}, "Helm v3.16.3"),
+                                          component_set_file, "names no helmVersion"),
+            "another Helm": (seed, {**record, "helmVersion": "v3.16.3"}, component_set_file, "Helm v3.16.3"),
+            "one byte more in the component set file": (seed, record, component_set_file + b"\n",
+                                                        "component set file differs from the render"),
         }
-        for name, (render, value, error) in cases.items():
+        for name, (render, value, recorded_set, error) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
                     mock.patch.object(GEN, "ROOT", Path(directory)), mock.patch.object(GEN, "run", side_effect=run), \
                     mock.patch.object(GEN, "canonicalize", side_effect=lambda document, _tool: json.dumps(document).encode()):
                 rendered.clear()
                 rendered.update(render)
-                path = Path(directory) / "release/inputs/c8s-seeds" / (spec["sourceCommit"] + ".json")
-                path.parent.mkdir(parents=True)
-                path.write_text(json.dumps(value))
+                for records, data in (("c8s-seeds", json.dumps(value).encode()), ("c8s-component-sets", recorded_set)):
+                    path = Path(directory) / "release/inputs" / records / (spec["sourceCommit"] + ".json")
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(data)
                 if error is None:
-                    GEN.verify_core_seed(Path("c8s"), None, spec)
+                    GEN.verify_node_image_render(Path("c8s"), None, spec)
                 else:
                     with self.assertRaisesRegex(GEN.GenerationError, error):
-                        GEN.verify_core_seed(Path("c8s"), None, spec)
+                        GEN.verify_node_image_render(Path("c8s"), None, spec)
         render = next(command for command in reversed(commands) if command[0] == "c8s")
         for flag, value in (("--hardware-platform", "tdx"), ("--kube-version", "v1.36.4"),
-                            ("--image-digest", "sha256:" + "1" * 64), ("--armtls-mesh-image-digest", "sha256:" + "2" * 64)):
+                            ("--image-digest", "sha256:" + "1" * 64), ("--armtls-mesh-image-digest", "sha256:" + "2" * 64),
+                            ("--volumed-image-digest", "sha256:" + "3" * 64)):
             self.assertEqual(render[render.index(flag) + 1], value)
 
     def test_the_render_fails_when_the_seed_record_is_not_the_render(self):
@@ -444,7 +595,7 @@ class ProcessTests(unittest.TestCase):
             raise REN.ALLOWLIST_GENERATOR["GenerationError"]("the C8s seed record differs from the render")
 
         with self.assertRaisesRegex(REN.ManifestError, "differs from the render"):
-            render_deployment(verify_core_seed=verify)
+            render_deployment(verify_node_image_render=verify)
         self.assertEqual(checked, [(Path("c8s"), MAN.read_spec()["c8s"]["sourceCommit"])])
 
     def test_the_c8s_cli_must_be_built_from_the_pinned_commit(self):
@@ -466,8 +617,9 @@ class ProcessTests(unittest.TestCase):
             "ldflags version only": (built(f"build\t-ldflags=\"-X {GEN.C8S_ROOT_MODULE}/internal/version.Version={commit}\""),
                                      False),
         }
+        no_signed_cli = mock.patch.object(GEN, "signed_c8s_cli", side_effect=GEN.GenerationError("no statement"))
         for name, (info, accepted) in cases.items():
-            with self.subTest(name), mock.patch.object(GEN, "run", return_value=info):
+            with self.subTest(name), mock.patch.object(GEN, "run", return_value=info), no_signed_cli:
                 if accepted:
                     GEN.verify_c8s_binary(Path("c8s"), commit, release)
                 else:
@@ -476,6 +628,56 @@ class ProcessTests(unittest.TestCase):
         with mock.patch.object(GEN, "run", return_value=b"helm: go1.22\n\tpath\thelm.sh/helm/v3/cmd/helm\n"), \
                 self.assertRaisesRegex(GEN.GenerationError, "not the c8s command"):
             GEN.verify_c8s_binary(Path("helm"), commit, release)
+
+    def test_the_c8s_cli_of_the_signed_release_statement_is_accepted(self):
+        commit, release = "a" * 40, "v0.101.5"
+        release_module = sys.modules["c8s_release"]
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "c8s-linux-amd64"
+            binary.write_bytes(b"signed c8s cli")
+            digest = release_module.file_sha256(binary)
+            statement = {"repository": "confidential-dot-ai/confidential-kubernetes", "tag": release, "commit": commit,
+                         "cli": {"linux-amd64": {"asset": "c8s-linux-amd64", "sha256": digest}}}
+            calls = []
+
+            def fake(cosign_ok=True, signed=None):
+                def run(argv, **_kwargs):
+                    calls.append(argv)
+                    if argv[:3] == ["gh", "release", "download"]:
+                        target = Path(argv[argv.index("--dir") + 1])
+                        (target / "release-statement.json").write_text(json.dumps(signed or statement))
+                        (target / "release-statement.sigstore.json").write_text("{}")
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    if argv[1] == "verify-blob":
+                        self.assertIn("https://github.com/confidential-dot-ai/confidential-kubernetes/.github/workflows/semver-tag.yml"
+                                      "@refs/heads/main", argv)
+                        return subprocess.CompletedProcess(argv, 0 if cosign_ok else 1, "", "bad signature")
+                    raise AssertionError(argv)
+                return run
+
+            def verify(path, *, run, release=release, commit=commit):
+                original = release_module.signed_cli
+                def signed_cli(tag, sha, target_dir, **kwargs):
+                    return original(tag, sha, target_dir, run=run, cosign="cosign", target="linux-amd64",
+                                    allow_beta=kwargs.get("allow_beta", False))
+                with mock.patch.object(GEN, "run", side_effect=GEN.GenerationError("no build info")), \
+                        mock.patch.object(GEN.c8s_releases, "signed_cli", side_effect=signed_cli):
+                    GEN.verify_c8s_binary(path, commit, release)
+
+            verify(binary, run=fake())
+            self.assertTrue(any(argv[1:2] == ["verify-blob"] for argv in calls))
+            tampered = Path(directory) / "tampered"
+            tampered.write_bytes(b"other c8s cli")
+            with self.assertRaisesRegex(GEN.GenerationError, "SHA-256 differs"):
+                verify(tampered, run=fake())
+            with self.assertRaisesRegex(GEN.GenerationError, "release signature does not verify"):
+                verify(binary, run=fake(cosign_ok=False))
+            with self.assertRaisesRegex(GEN.GenerationError, "does not name"):
+                verify(binary, run=fake(), release="v0.101.4")
+            with self.assertRaisesRegex(GEN.GenerationError, "does not name commit"):
+                verify(binary, run=fake(), commit="b" * 40)
+            with self.assertRaisesRegex(GEN.GenerationError, "names no c8s CLI"):
+                verify(binary, run=fake(signed={k: v for k, v in statement.items() if k != "cli"}))
 
     def test_process_contract_accepts_canonical_order_but_refuses_duplicates_and_changes(self):
         main = {"name": "main", "image": IMAGE, "command": ["/entry"], "args": ["--x"]}
@@ -548,10 +750,10 @@ class FrameworkReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(MAN.ManifestError, 'c8s.release'):
                 MAN.validate_spec({**spec, 'c8s': {**spec['c8s'], 'release': version}})
 
-    def test_the_spec_holds_only_c8s_and_images(self):
+    def test_the_spec_holds_only_c8s_images_and_the_confidential_sglang_record(self):
         spec = MAN.read_spec()
         for key, value in (("version", "v0.14.0"), ("model", {}), ("publicHostnames", ["api.example.invalid"])):
-            with self.subTest(key=key), self.assertRaisesRegex(MAN.ManifestError, "exactly c8s and images"):
+            with self.subTest(key=key), self.assertRaisesRegex(MAN.ManifestError, "exactly c8s, images and confidentialSglang"):
                 MAN.validate_spec({**spec, key: value})
 
     def test_the_spec_names_each_image_correctly(self):
@@ -576,7 +778,8 @@ class FrameworkReleaseTests(unittest.TestCase):
 
     def test_the_framework_manifest_names_the_software_and_no_deployment_value(self):
         files = build_framework(publication(published_release_images()))
-        self.assertEqual(sorted(files), ["cds-manifest.json", "confidential-inference-0.17.0.tgz", "release-bundle.json"])
+        self.assertEqual(sorted(files), ["confidential-inference-0.17.0.tgz", "recipes.json",
+                                         "release-bundle.json", "ta-manifest.json"])
         manifest = json.loads(files["release-bundle.json"])
         spec = MAN.read_spec()
         self.assertEqual(manifest["schema"], "confidential.ai/release-manifest/v2")
@@ -587,15 +790,19 @@ class FrameworkReleaseTests(unittest.TestCase):
         })
         self.assertEqual(manifest["source"], {"repository": REPOSITORY, "commit": "d" * 40})
         self.assertEqual(manifest["imagePublication"]["sourceCommit"], "b" * 40)
-        self.assertEqual(manifest["images"], RELEASE_IMAGES)
+        sglang = fixture_sglang_pin()
+        self.assertEqual(manifest["images"], {**RELEASE_IMAGES, **MAN.confidential_sglang_release.chart_images(sglang)})
+        self.assertEqual(manifest["confidentialSglang"], sglang)
+        self.assertEqual(manifest["recipes"]["sha256"], MAN.sha256(files["recipes.json"]))
         self.assertEqual(manifest["c8s"], {"release": spec["c8s"]["release"], "sourceCommit": spec["c8s"]["sourceCommit"],
                                            "coreImages": sorted(spec["c8s"]["coreImages"]),
-                                           "seedImages": MAN.seed_images(spec["c8s"])})
-        # The C8s v0.99.29 seed names the operator, mesh and router images, all C8s core images.
+                                           "seedImages": MAN.seed_images(spec["c8s"]),
+                                           "componentSet": MAN.component_set_pin(spec["c8s"])})
+        # The pinned C8s seed names the operator, mesh, router and volumed images, all C8s core images.
         self.assertTrue(manifest["c8s"]["seedImages"])
         self.assertLessEqual(set(manifest["c8s"]["seedImages"]), set(spec["c8s"]["coreImages"]))
-        self.assertEqual(manifest["cdsImage"]["reference"],
-                         spec["c8s"]["cdsImage"]["reference"] + "@" + spec["c8s"]["cdsImage"]["digest"])
+        self.assertEqual(manifest["taImage"]["reference"],
+                         spec["c8s"]["taImage"]["reference"] + "@" + spec["c8s"]["taImage"]["digest"])
 
         self.assertEqual(manifest["chart"], {
             "name": "confidential-inference", "version": "0.17.0",
@@ -613,7 +820,7 @@ class FrameworkReleaseTests(unittest.TestCase):
                                                      *manifest["c8s"]["seedImages"]]}
         allowlist = json.loads(render_deployment()["allowlist.json"])
         live = {container["digest"] for entry in allowlist["workloads"].values()
-                for container in entry.get("initContainers", []) + entry.get("containers", [])}
+                for container in GEN.entry_containers(entry)}
         self.assertEqual(live - named, set())
 
     def test_image_source_boundary_allows_only_later_non_image_changes(self):
@@ -668,7 +875,7 @@ class FrameworkReleaseTests(unittest.TestCase):
         return base
 
     def test_an_unchanged_image_keeps_the_digest_of_the_signed_base_release(self):
-        sglang = "ghcr.io/confidential-dot-ai/confidential-inference/sglang"
+        sglang = "ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential"
         evidence = publication({sglang: published_release_images()[sglang]}, base_ref="v0.16.9")
         manifest = json.loads(build_framework(evidence, self.base_release())["release-bundle.json"])
         self.assertEqual(manifest["images"]["gateway"], RELEASE_IMAGES["gateway"])
@@ -841,54 +1048,54 @@ class FrameworkReleaseTests(unittest.TestCase):
         self.assertEqual(MAN.sha256(data), MAN.read_spec()["c8s"]["nodeManifestArtifact"]["manifestJson"])
         NODE.check_measurements(json.loads(data))
 
-    def test_the_cds_manifest_matches_the_pinned_artifact_layer(self):
+    def test_the_ta_manifest_matches_the_pinned_artifact_layer(self):
         spec = MAN.read_spec()
-        data = SPEC.CDS_MANIFEST.read_bytes()
-        self.assertEqual(MAN.sha256(data), spec["c8s"]["cdsManifestArtifact"]["manifestJson"])
+        data = SPEC.TA_MANIFEST.read_bytes()
+        self.assertEqual(MAN.sha256(data), spec["c8s"]["taManifestArtifact"]["manifestJson"])
         NODE.check_measurements(json.loads(data))
-        self.assertEqual(MAN.cds_image(SPEC.CDS_MANIFEST, spec), {
-            "reference": spec["c8s"]["cdsImage"]["reference"] + "@" + spec["c8s"]["cdsImage"]["digest"],
+        self.assertEqual(MAN.ta_image(SPEC.TA_MANIFEST, spec), {
+            "reference": spec["c8s"]["taImage"]["reference"] + "@" + spec["c8s"]["taImage"]["digest"],
             "manifestSha256": MAN.sha256(data)})
 
-    def test_the_spec_pins_the_cds_guest_image_and_its_manifest_artifact(self):
+    def test_the_spec_pins_the_ta_guest_image_and_its_manifest_artifact(self):
         spec = copy.deepcopy(MAN.read_spec())
-        cds, artifact = spec["c8s"]["cdsImage"], spec["c8s"]["cdsManifestArtifact"]
-        for key in ("cdsImage", "cdsManifestArtifact"):
+        ta, artifact = spec["c8s"]["taImage"], spec["c8s"]["taManifestArtifact"]
+        for key in ("taImage", "taManifestArtifact"):
             with self.subTest(missing=key), self.assertRaisesRegex(MAN.ManifestError, f"c8s.{key} needs"):
                 MAN.validate_spec({**spec, "c8s": {k: v for k, v in spec["c8s"].items() if k != key}})
-        with self.assertRaisesRegex(MAN.ManifestError, "cdsManifestArtifact needs"):
-            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "cdsManifestArtifact": {**artifact, "manifestJson": "x"}}})
-        with self.assertRaisesRegex(MAN.ManifestError, "cdsImage needs"):
-            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "cdsImage": {**cds, "digest": "latest"}}})
+        with self.assertRaisesRegex(MAN.ManifestError, "taManifestArtifact needs"):
+            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "taManifestArtifact": {**artifact, "manifestJson": "x"}}})
+        with self.assertRaisesRegex(MAN.ManifestError, "taImage needs"):
+            MAN.validate_spec({**spec, "c8s": {**spec["c8s"], "taImage": {**ta, "digest": "latest"}}})
 
-    def test_the_release_carries_the_cds_manifest_it_binds(self):
+    def test_the_release_carries_the_ta_manifest_it_binds(self):
         files = build_framework(publication(published_release_images()))
         manifest = json.loads(files["release-bundle.json"])
-        self.assertEqual(files["cds-manifest.json"], SPEC.CDS_MANIFEST.read_bytes())
-        self.assertEqual(MAN.sha256(files["cds-manifest.json"]), manifest["cdsImage"]["manifestSha256"])
+        self.assertEqual(files["ta-manifest.json"], SPEC.TA_MANIFEST.read_bytes())
+        self.assertEqual(MAN.sha256(files["ta-manifest.json"]), manifest["taImage"]["manifestSha256"])
         spec = MAN.read_spec()["c8s"]
-        self.assertEqual(manifest["cdsImage"]["reference"], spec["cdsImage"]["reference"] + "@" + spec["cdsImage"]["digest"])
+        self.assertEqual(manifest["taImage"]["reference"], spec["taImage"]["reference"] + "@" + spec["taImage"]["digest"])
 
-    def test_a_changed_cds_manifest_stops_the_build(self):
+    def test_a_changed_ta_manifest_stops_the_build(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "cds-manifest.json"
-            path.write_bytes(SPEC.CDS_MANIFEST.read_bytes() + b" ")
-            with self.assertRaisesRegex(MAN.ManifestError, "differs from c8s.cdsManifestArtifact.manifestJson"):
-                MAN.cds_image(path, MAN.read_spec())
+            path = Path(directory) / "ta-manifest.json"
+            path.write_bytes(SPEC.TA_MANIFEST.read_bytes() + b" ")
+            with self.assertRaisesRegex(MAN.ManifestError, "differs from c8s.taManifestArtifact.manifestJson"):
+                MAN.ta_image(path, MAN.read_spec())
 
-    def test_fetch_needs_the_node_and_the_cds_pins_whole(self):
+    def test_fetch_needs_the_node_and_the_ta_pins_whole(self):
         node = {"nodeImage": {"reference": "ghcr.io/example/worker"},
                 "nodeManifestArtifact": {"digest": "sha256:" + "1" * 64}}
-        cds = {"cdsImage": {"reference": "ghcr.io/example/cds"}, "cdsManifestArtifact": {"digest": "sha256:" + "2" * 64}}
+        ta = {"taImage": {"reference": "ghcr.io/example/cds"}, "taManifestArtifact": {"digest": "sha256:" + "2" * 64}}
         cases = {
-            "node and CDS": ({**node, **cds}, None),
-            "node only": (node, "pins cdsImage and cdsManifestArtifact"),
-            "CDS image only": ({"cdsImage": cds["cdsImage"]}, "no c8s node image"),
-            "node and the CDS image without its artifact": ({**node, "cdsImage": cds["cdsImage"]},
-                                                            "pins cdsImage and cdsManifestArtifact"),
+            "node and Trust Authority": ({**node, **ta}, None),
+            "node only": (node, "pins taImage and taManifestArtifact"),
+            "Trust Authority image only": ({"taImage": ta["taImage"]}, "no c8s node image"),
+            "node and the Trust Authority image without its artifact": ({**node, "taImage": ta["taImage"]},
+                                                            "pins taImage and taManifestArtifact"),
             "node without its artifact": ({"nodeImage": node["nodeImage"]}, "no c8s node image"),
-            "CDS image with a tag": ({**node, **cds, "cdsImage": {"reference": "ghcr.io/example/cds:v1"}},
-                                     "cdsImage.reference"),
+            "Trust Authority image with a tag": ({**node, **ta, "taImage": {"reference": "ghcr.io/example/cds:v1"}},
+                                     "taImage.reference"),
             "no c8s": (None, "no c8s node image"),
         }
         for name, (c8s, error) in cases.items():
@@ -900,26 +1107,26 @@ class FrameworkReleaseTests(unittest.TestCase):
                     with self.assertRaisesRegex(NODE.FetchError, error):
                         NODE.read_spec(spec)
 
-    def test_fetch_check_compares_the_node_and_the_cds_manifest(self):
-        node, cds = SPEC.NODE_MANIFEST.read_bytes(), SPEC.CDS_MANIFEST.read_bytes()
+    def test_fetch_check_compares_the_node_and_the_ta_manifest(self):
+        node, ta = SPEC.NODE_MANIFEST.read_bytes(), SPEC.TA_MANIFEST.read_bytes()
 
         def fetch(_spec, keys=NODE.NODE):
-            return (cds, {}) if keys == NODE.CDS else (node, {})
+            return (ta, {}) if keys == NODE.TA else (node, {})
 
-        for name, (node_file, cds_file, status) in {
-            "both match": (node, cds, 0), "the CDS manifest differs": (node, cds + b" ", 1),
-            "the node manifest differs": (node + b" ", cds, 1),
+        for name, (node_file, ta_file, status) in {
+            "both match": (node, ta, 0), "the Trust Authority manifest differs": (node, ta + b" ", 1),
+            "the node manifest differs": (node + b" ", ta, 1),
         }.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
                     mock.patch.object(NODE, "fetch", side_effect=fetch), contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()) as stderr:
-                paths = Path(directory) / "node.json", Path(directory) / "cds.json"
+                paths = Path(directory) / "node.json", Path(directory) / "ta.json"
                 paths[0].write_bytes(node_file)
-                paths[1].write_bytes(cds_file)
-                argv = ["fetch-node-manifest.py", "--check", "--output", str(paths[0]), "--cds-output", str(paths[1])]
+                paths[1].write_bytes(ta_file)
+                argv = ["fetch-node-manifest.py", "--check", "--output", str(paths[0]), "--ta-output", str(paths[1])]
                 with mock.patch.object(sys, "argv", argv):
                     self.assertEqual(NODE.main(), status, stderr.getvalue())
-                self.assertEqual((paths[0].read_bytes(), paths[1].read_bytes()), (node_file, cds_file))
+                self.assertEqual((paths[0].read_bytes(), paths[1].read_bytes()), (node_file, ta_file))
 
     def test_the_schema_refuses_deployment_values(self):
         schema = json.loads((ROOT / "api/release-manifest-v2.schema.json").read_text())
@@ -944,24 +1151,56 @@ class FrameworkReleaseTests(unittest.TestCase):
         moved["sourceLock"]["path"] = MAN.SOURCE_LOCK.relative_to(ROOT).as_posix()
         MAN.release_signature.validate_release_schema(moved)
 
-    def test_a_release_of_c8s_v0_99_or_later_must_name_its_cds_image(self):
+    def test_a_release_of_c8s_v0_99_or_later_must_name_its_ta_image(self):
         schema = json.loads((ROOT / "api/release-manifest-v2.schema.json").read_text())
         rules = {"allOf": schema["allOf"]}
-        cds = {"reference": "ghcr.io/confidential-dot-ai/guests/cds@sha256:" + "1" * 64, "manifestSha256": "sha256:" + "2" * 64}
+        ta = {"reference": "ghcr.io/confidential-dot-ai/guests/cds@sha256:" + "1" * 64, "manifestSha256": "sha256:" + "2" * 64}
+        component_set = {"version": "1.0.0", "asset": "component-set-tdx.json", "sha256": "sha256:" + "3" * 64}
         for release, required in {
             "v0.9.0": False, "v0.98.9": False, "v0.80.10": False,
             "v0.99.0": True, "v0.99.29": True, "v0.99.29-beta.1": True, "v0.100.0": True, "v1.0.0": True,
         }.items():
             with self.subTest(release=release):
-                jsonschema.validate({"c8s": {"release": release}, "cdsImage": cds}, rules)
+                jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}, "taImage": ta}, rules)
                 if required:
                     with self.assertRaises(jsonschema.ValidationError):
-                        jsonschema.validate({"c8s": {"release": release}}, rules)
+                        jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}}, rules)
                 else:
-                    jsonschema.validate({"c8s": {"release": release}}, rules)
+                    jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}}, rules)
         manifest = framework_manifest()
-        self.assertIn("cdsImage", manifest)
+        self.assertIn("taImage", manifest)
         jsonschema.validate(manifest, schema)
+
+    def test_a_release_of_c8s_v0_107_or_later_must_pin_its_component_set(self):
+        schema = json.loads((ROOT / "api/release-manifest-v2.schema.json").read_text())
+        rules = {"allOf": schema["allOf"]}
+        ta = {"reference": "ghcr.io/confidential-dot-ai/guests/cds@sha256:" + "1" * 64, "manifestSha256": "sha256:" + "2" * 64}
+        component_set = {"version": "0.124.3", "asset": "component-set-tdx.json", "sha256": "sha256:" + "3" * 64}
+        for release, required in {
+            "v0.101.9": False, "v0.106.0": False,
+            "v0.107.0": True, "v0.124.3": True, "v0.124.3-beta.1": True, "v0.200.0": True, "v0.1000.0": True, "v1.0.0": True,
+        }.items():
+            with self.subTest(release=release):
+                jsonschema.validate({"c8s": {"release": release, "componentSet": component_set}, "taImage": ta}, rules)
+                if required:
+                    with self.assertRaises(jsonschema.ValidationError):
+                        jsonschema.validate({"c8s": {"release": release}, "taImage": ta}, rules)
+                else:
+                    jsonschema.validate({"c8s": {"release": release}, "taImage": ta}, rules)
+
+    def test_the_framework_manifest_names_the_component_set_file_of_the_pinned_c8s_release(self):
+        c8s = MAN.read_spec()["c8s"]
+        published = (ROOT / "release/inputs/c8s-component-sets" / (c8s["sourceCommit"] + ".json")).read_bytes()
+        self.assertEqual(framework_manifest()["c8s"]["componentSet"],
+                         {"version": c8s["release"].removeprefix("v"), "asset": "component-set-tdx.json",
+                          "sha256": "sha256:" + hashlib.sha256(published).hexdigest()})
+        self.assertEqual(json.loads(STAGING_ALLOWLIST.read_bytes())["components"], json.loads(published)["components"])
+
+    def test_exactly_one_attestation_protocol_record_covers_the_pinned_c8s_commit(self):
+        commit = MAN.read_spec()["c8s"]["sourceCommit"]
+        records = [json.loads(path.read_text()) for path in (ROOT / "release/inputs/c8s-attestation-protocols").glob("*.json")]
+        covering = [record["commit"] for record in records if protocol_record_covers(record, commit)]
+        self.assertEqual(len(covering), 1, covering)
 
     def test_a_framework_release_pins_no_dev_c8s_build(self):
         schema = json.loads((ROOT / "api/release-manifest-v2.schema.json").read_text())
@@ -991,19 +1230,58 @@ class RenderTests(unittest.TestCase):
             return STAGING_ALLOWLIST.read_bytes().removesuffix(b"\n")
 
         with mock.patch.dict(REN.ALLOWLIST_GENERATOR, {"generate": generate}):
-            files = render_deployment(c8s=Path("/tmp/c8s"), verify_core_seed=lambda *_args: None)
+            files = render_deployment(c8s=Path("/tmp/c8s"), verify_node_image_render=lambda *_args: None)
         self.assertEqual(files["allowlist.json"], STAGING_ALLOWLIST.read_bytes().removesuffix(b"\n"))
         self.assertEqual(calls, [Path("/tmp/c8s")])
+
+    def test_the_render_takes_only_an_allowlist_that_carries_the_pinned_component_set_alone(self):
+        staging = json.loads(STAGING_ALLOWLIST.read_bytes())
+        (version, released), = staging["components"].items()
+        one_more_entry = {**released, "entries": {**released["entries"], "gateway": staging["workloads"]["gateway"]}}
+        shared = next(name for name in released["entries"] if name in staging["workloads"])
+        with_an_exit = {**staging["workloads"][shared], "egress": [{"cidr": "192.0.2.1/32", "port": 443}]}
+        set_only = next(name for name in released["entries"] if name not in staging["workloads"])
+        refused = {
+            "a seed workload that differs from the set entry of its name": (
+                {**staging, "workloads": {**staging["workloads"], shared: with_an_exit}},
+                f"the workload {shared} differs from the component set entry of its name"),
+            "a deployment workload under the name of a set entry": (
+                {**staging, "workloads": {**staging["workloads"], set_only: staging["workloads"]["gateway"]}},
+                f"the workload {set_only} differs from the component set entry of its name"),
+            "a section the release does not pin": ({**staging, "digests": {}}, "sections that the release does not pin"),
+            "no component set": ({"schema": staging["schema"], "workloads": staging["workloads"]},
+                                 "does not carry the component set"),
+            "a second set": ({**staging, "components": {version: released, "0.1.0": released}},
+                             "does not carry the component set"),
+            "one more entry in the set": ({**staging, "components": {version: one_more_entry}},
+                                          "does not carry the component set"),
+        }
+        for name, (document, error) in refused.items():
+            with self.subTest(name), mock.patch.dict(
+                    REN.ALLOWLIST_GENERATOR, {"generate": lambda *_args, **_kwargs: json.dumps(document).encode()}), \
+                    self.assertRaisesRegex(REN.ManifestError, error):
+                render_deployment(c8s=Path("/tmp/c8s"), verify_node_image_render=lambda *_args: None)
+
+    def test_a_rendered_image_needs_a_workload_even_when_a_component_set_entry_names_it(self):
+        digest = "sha256:" + "a" * 64
+        entry = {"containers": [{"digest": digest}]}
+        images = ["ghcr.io/example/app@" + digest]
+        REN.require_workloads_name_rendered_images({"workloads": {"app": entry}}, images)
+        with self.assertRaisesRegex(REN.ManifestError, "absent from the workloads"):
+            REN.require_workloads_name_rendered_images(
+                {"workloads": {}, "components": {"0.107.0": {"entries": {"app": entry}}}}, images)
 
     def test_the_render_writes_the_allowlist_the_framework_values_and_its_record(self):
         files = render_deployment()
         self.assertEqual(sorted(files), ["allowlist.json", "release-values.yaml", "render.json"])
         self.assertEqual(files["allowlist.json"], STAGING_ALLOWLIST.read_bytes().removesuffix(b"\n"))
         self.assertEqual(yaml.safe_load(files["release-values.yaml"]),
-                         {"environment": "staging", "images": RELEASE_IMAGES, "frameworkRelease": {
+                         {"environment": "staging", "deployment": STAGING_DEPLOYMENT,
+                          "images": framework_manifest()["images"], "frameworkRelease": {
                              "name": "v0.17.0", "bundleSha256": MAN.sha256(framework_bytes())}})
         record = json.loads(files["render.json"])
         self.assertEqual(record["environment"], "staging")
+        self.assertEqual(record["deployment"], STAGING_DEPLOYMENT)
         self.assertEqual(record["frameworkRelease"], {"name": "v0.17.0", "sourceCommit": "d" * 40,
                                                       "bundleSha256": MAN.sha256(framework_bytes())})
         self.assertEqual([item["path"] for item in record["values"]],
@@ -1026,7 +1304,7 @@ class RenderTests(unittest.TestCase):
         for name in ("staging", "production", "eu-west-2"):
             with self.subTest(name=name):
                 self.assertEqual(yaml.safe_load(REN.release_overlay(framework_manifest(), "sha256:" + "0" * 64,
-                                                                    name))["environment"], name)
+                                                                    name, STAGING_DEPLOYMENT))["environment"], name)
         for name in ("", "Staging", "-staging", "staging-", "stag_ing", "a" * 64):
             with self.subTest(name=name), self.assertRaisesRegex(REN.ManifestError, "environment name"):
                 render_deployment(environment=name)
@@ -1038,12 +1316,29 @@ class RenderTests(unittest.TestCase):
                                         "sets environment; the render sets it from the environment name"):
                 render_deployment(deployment)
 
+    def test_the_render_sets_the_deployment_from_its_name(self):
+        for name in ("staging-0123456789ab", "production-fedcba987654"):
+            with self.subTest(name=name):
+                self.assertEqual(yaml.safe_load(REN.release_overlay(framework_manifest(), "sha256:" + "0" * 64,
+                                                                    "staging", name))["deployment"], name)
+        for name in ("", "Staging-1", "-staging", "staging-", "stag_ing", "a" * 64):
+            with self.subTest(name=name), self.assertRaisesRegex(REN.ManifestError, "deployment name"):
+                render_deployment(deployment_name=name)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "values.yaml"
+            path.write_text(yaml.safe_dump({"deployment": "staging-0123456789ab"}))
+            deployment = SPEC.Deployment((*STAGING.values_files, path), STAGING.policy, STAGING.accepted_findings)
+            with self.assertRaisesRegex(REN.ManifestError,
+                                        "sets deployment; the render sets it from the deployment name"):
+                render_deployment(deployment)
+
     def test_the_chart_can_render_only_framework_images(self):
         manifest = framework_manifest()
         changed = copy.deepcopy(manifest)
         changed["images"]["gateway"] = changed["images"]["gateway"].split("@")[0] + "@sha256:" + "1" * 64
         with mock.patch.object(REN, "release_overlay", return_value=yaml.safe_dump(
-                {"environment": "staging", "images": manifest["images"], "frameworkRelease": {
+                {"environment": "staging", "deployment": STAGING_DEPLOYMENT,
+                 "images": manifest["images"], "frameworkRelease": {
                     "name": "v0.17.0", "bundleSha256": MAN.sha256(framework_bytes())}}).encode()), \
                 mock.patch.dict(REN.MAN, {}):
             with self.assertRaisesRegex(REN.ManifestError, "does not name"):
@@ -1054,7 +1349,7 @@ class RenderTests(unittest.TestCase):
         changed = framework_manifest()
         for key in ("coreImages", "seedImages"):
             changed["c8s"][key] = [image for image in changed["c8s"][key] if "nginx-unprivileged" not in image]
-        with self.assertRaisesRegex(REN.ManifestError, "does not name: \\['sha256:5d8bb943"):
+        with self.assertRaisesRegex(REN.ManifestError, "does not name: \\['sha256:8432c57a"):
             render_deployment(manifest=changed)
 
     def test_the_live_allowlist_names_the_framework_release(self):
@@ -1074,11 +1369,12 @@ class RenderTests(unittest.TestCase):
             REN.require_checkout(manifest)
 
     def test_staging_workers_download_and_verify_the_model_before_the_simulator(self):
-        """Staging downloads the model at each start (inference.model.download), as C8s v0.99.29 workers do."""
+        """Staging downloads the model at each start (inference.model.download), as workers from C8s v0.99.29 do."""
         values = STAGING.read_values()["inference"]["model"]
         manifest_sha256 = MAN.sha256(values["download"]["manifest"].encode()).removeprefix("sha256:")
         workers = rendered_workers(STAGING)
-        self.assertEqual(len(workers), 2)
+        self.assertEqual(len(workers), 1)
+        self.assertEqual(workers[0]["spec"]["replicas"], 2)
         for worker in workers:
             pod = worker["spec"]["template"]
             container = pod["spec"]["containers"][0]
@@ -1094,7 +1390,8 @@ class RenderTests(unittest.TestCase):
 
         allowlist = json.loads(STAGING_ALLOWLIST.read_text())
         zero_digest = "sha256:" + "0" * 64
-        for index, name in enumerate(("inference-worker-0", "inference-worker-1")):
+        self.assertNotIn("inference-worker-0", allowlist["workloads"])
+        for name in ("inference-worker",):
             entry = allowlist["workloads"][name]
             # The download address is the entry's one exit (C8s #1047).
             self.assertEqual(entry["egress"], [{"cidr": "192.0.2.20/32", "port": 443}])
@@ -1102,10 +1399,12 @@ class RenderTests(unittest.TestCase):
                        if item["command"].get("argv", [""])[0] == "/bin/sh"]
             self.assertEqual(len(guarded), 1)
             policy = guarded[0]
-            self.assertEqual(policy["command"]["argv"], workers[index]["spec"]["template"]["spec"]["containers"][0]["command"])
+            self.assertEqual(policy["command"]["argv"], workers[0]["spec"]["template"]["spec"]["containers"][0]["command"])
+            self.assertEqual(policy["env"]["policy"], "exact")
+            self.assertEqual(policy["env"]["values"]["HOSTNAME"], "inference-worker")
             self.assertEqual(policy["args"]["argv"][0], "/usr/local/bin/wait-for-model")
             self.assertIn("sglang_simulator.simulation.sglang.launch_server", policy["args"]["argv"])
-            model = "/mnt/c8s-data/models/" + values["volumeNames"][index]
+            model = "/mnt/c8s-data/models/" + values["volumeNames"][0]
             # The download volume is writable at the fetch path and read-only at the model path.
             self.assertEqual(policy["mounts"], {"policy": "exact", "rules": [
                 {"destination": "/dev/shm", "kind": "emptyDir"},
@@ -1122,13 +1421,20 @@ class RenderTests(unittest.TestCase):
             raise AssertionError("the deployment must render inference workers")
         for worker in workers:
             container = next(c for c in worker["spec"]["template"]["spec"]["containers"]
-                             if c["name"] in ("sglang", "engram-holder", "sglang-pair"))
+                             if c["name"] == "sglang")
             args = container["args"]
-            if container["name"] == "sglang-pair":
-                args = json.loads(args[1])["modelGate"]
             result.append([arg.removeprefix("--expected-file=") for arg in args
                            if arg.startswith("--expected-file=")])
         return result
+
+    def test_every_staging_entry_with_egress_has_a_pinned_env(self):
+        allowlist = json.loads(STAGING_ALLOWLIST.read_text())
+        with_egress = {name: entry for name, entry in allowlist["workloads"].items() if entry.get("egress")}
+        self.assertIn("inference-worker", with_egress)
+        for name, entry in with_egress.items():
+            for container in GEN.entry_containers(entry):
+                with self.subTest(entry=name, container=container["digest"]):
+                    self.assertTrue(env_is_pinned(container["env"]))
 
     def test_workers_check_the_expected_files_map_of_their_values(self):
         for name, deployment in (("production", PRODUCTION), ("staging", STAGING)):
@@ -1145,7 +1451,7 @@ class RenderTests(unittest.TestCase):
         documents = rendered(STAGING)
         allowlist = json.loads(STAGING_ALLOWLIST.read_text())
         configs = {**json.loads(SPEC.IMAGE_CONFIG.read_text()), **REPOSITORY_CONFIGS}
-        # Use the real CDS process ordering that generation writes.
+        # Use the real Trust Authority process ordering that generation writes.
         allowlist = json.loads(GEN.canonicalize(allowlist, None))
         contract = functools.partial(REN.require_allowlist_contract, policy=policy, core_images=core,
                                      documents=documents, image_configs=configs,
@@ -1154,15 +1460,28 @@ class RenderTests(unittest.TestCase):
         router = next(item for item in documents if item.get("kind") == "Deployment"
                       and item.get("metadata", {}).get("name") == "sglang-router")
         args = router["spec"]["template"]["spec"]["containers"][0]["args"]
-        self.assertEqual(args[:3], ["--worker-urls", "http://inference-worker-0-0.inference-workers:30000",
-                                    "http://inference-worker-1-0.inference-workers:30000"])
+        self.assertEqual(args[7:9], ["--service-discovery",
+                                    "--service-discovery-namespace=confidential-inference-staging"])
+        self.assertEqual(args[:2], ["-I", "-c"])
+        self.assertEqual(args[3:7], ["https://kubernetes-api:6443", "kubernetes.default.svc",
+                                     "confidential-inference-staging", "/mnt/c8s-data/kubernetes"])
+        # Staging sets the API server address at deploy time, so the router's
+        # exit is the range it can be in (router.discovery.apiServer.cidrs),
+        # and the pod still dials the deploy-time address (C8s #1047).
+        self.assertEqual(allowlist["workloads"]["sglang-router"]["egress"], [{"cidr": "10.48.64.0/18", "port": 6443}])
+        self.assertEqual(router["metadata"]["annotations"], {GEN.EGRESS_CIDRS_ANNOTATION: "10.48.64.0/18"})
+        self.assertEqual(router["spec"]["template"]["spec"]["hostAliases"],
+                         [{"ip": "192.0.2.30", "hostnames": ["kubernetes-api"]}])
+        production = next(item for item in rendered(PRODUCTION) if item.get("kind") == "Deployment"
+                          and item.get("metadata", {}).get("name") == "sglang-router")
+        self.assertNotIn(GEN.EGRESS_CIDRS_ANNOTATION, production["metadata"].get("annotations", {}))
         changed = json.loads(json.dumps(allowlist))
-        changed["workloads"].pop("inference-worker-1")
+        changed["workloads"].pop("inference-worker")
         with self.assertRaisesRegex(REN.ManifestError, "entries differ"):
             contract(changed)
         changed = json.loads(json.dumps(allowlist))
-        changed["workloads"]["sglang-router"]["containers"][0]["args"]["argv"][1] = \
-            "--service-discovery-namespace=wrong"
+        changed["workloads"]["sglang-router"]["containers"][0]["args"]["argv"][2] = \
+            "different setup script"
         with self.assertRaisesRegex(REN.ManifestError, "process differs"):
             contract(changed)
         changed = json.loads(json.dumps(allowlist))

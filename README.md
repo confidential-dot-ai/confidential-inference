@@ -2,7 +2,7 @@
 
 This repository contains the public confidential-inference product. It is the
 source for the OCI workloads, Kubernetes chart, C8s policy tools, and release
-inputs. Current releases pin a C8s TDX node image and a C8s CDS guest image.
+inputs. Current releases pin a C8s TDX node image and a C8s Trust Authority guest image.
 
 Before you contribute or create a release, read the
 [developer workflow](docs/runbooks/developer-workflow.md).
@@ -25,8 +25,11 @@ receipts in a separate private deployment repository.
 ## Components
 
 - `services/gateway`: API-key checks, request limits, and routing.
-- `images/sglang`: the pinned SGLang worker build. The same image
-  runs a real model in production and a GPU-free simulator in staging.
+- `images/sglang-confidential`: the one SGLang engine image (plain upstream
+  SGLang). It holds no model: each worker gets its model from a model server
+  or a C8s model volume, and the chart values choose the model (DeepSeek-V4.1
+  in production, Qwen3.5-0.8B in a staging recipe). It can also run a GPU-free
+  simulator for tests.
 - `images/sglang-router`: the separate router image and build inputs.
 - `services/maintenance-gateway`: the fallback API.
 - `helm/confidential-inference`: the generic Kubernetes application chart.
@@ -74,9 +77,12 @@ forwards sensitive data. Online Intel collateral checks are a separate,
 explicit client setting. Direct HTTPS with periodic checks is also possible,
 but does not enforce those pins on each inference connection.
 
-Production uses an operator-managed policy. Release manifests do not pin a
-deployment's mesh CA. Clients can add that pin. Do not use historical
-static-mode instructions for a new release.
+Production uses an operator-managed policy. Current production and its client
+configuration stay unchanged. A client of a Confidential Cloud deployment
+verifies it with the signed framework release, the exact reviewed allowlist,
+and an approved route digest. It does not require trust in an operator key.
+Release manifests do not pin a deployment's mesh CA. Clients can add that pin.
+Do not use historical static-mode instructions for a new release.
 
 See [the threat model](docs/threat-model.md) for enforcement, update authority,
 and verification limits.
@@ -107,8 +113,8 @@ are available in Git history. Published assets remain on GitHub Releases.
 - Put reusable behavior in this repository.
 - Put non-secret live settings in the environment, in the deployment repository.
 - Put secret values in a secret manager. Pass only secret names here.
-- Deliver confidential application secrets through C8s CDS.
-- Do not use Kubernetes Secrets for values that CDS must protect.
+- Deliver confidential application secrets through the C8s Trust Authority.
+- Do not use Kubernetes Secrets for values that the Trust Authority must protect.
 
 See the [C8s documentation](https://confidential.ai/docs/c8s) for the trust
 model and application-secret flow.

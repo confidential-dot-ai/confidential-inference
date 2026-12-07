@@ -3,6 +3,7 @@
 This chart installs the gateway, router, inference workers, and optional
 metrics components in a C8s Kubernetes cluster.
 
+Set `c8s.ta.cidrs` to the Trust Authority addresses and `c8s.ta.port` to its TCP port (default 8443).
 The default values form a small GPU-free simulator deployment. An operator
 must supply an external values file for a real environment. The file must pin
 every image by its Linux AMD64 digest. `scripts/render-allowlist.py` sets
@@ -41,6 +42,9 @@ The gateway also pins `CI_FRAMEWORK_RELEASE` and
 allowlist names the framework release. Only `scripts/render-allowlist.py`
 sets `frameworkRelease`.
 
+The chart has no operator-key values. Clients pin the reviewed policy and
+route digest instead.
+
 The gateway's settings are one environment variable, `GATEWAY_RUNTIME_CONFIG`,
 so the exact allowlist pins them. The gateway mounts only the admin signer
 certificate and the admin API key hashes, which differ per deployment.
@@ -53,41 +57,153 @@ names, or resource sizes. Keep those values in the operator repository.
 `helm upgrade` and `helm rollback` roll the gateway and the router
 (`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
 and the gateway's router Service (`router-headless`) keep their names across
-releases, so the old router serves until the new one is Ready. A settings
+releases, so the old router serves until the new one is Ready. The old
+router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
+sleep; Kubernetes 1.30 or later) while the gateway moves to the new one, and
+lets running requests finish for `router.shutdownGraceSeconds` (900, raised to at
+least `gateway.protection.upstreamTimeoutSeconds`). A node
+drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
 settings does not roll the gateway.
 
-The inference workers use `updateStrategy: OnDelete`. Helm updates their
-StatefulSets, but a worker keeps its old pod until you delete it. Each worker
-is its own StatefulSet with its own C8s workload and model volume, so neither
-a StatefulSet `RollingUpdate` nor a PodDisruptionBudget keeps one worker
-serving: both StatefulSets would roll at once, and a PodDisruptionBudget does
-not apply to controller updates. Roll them one at a time:
+The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
+`inference-worker`, runs every worker: pods `inference-worker-0` to
+`inference-worker-<replicas - 1>`. Helm updates the StatefulSet, but a worker
+keeps its old pod until you delete it. Roll the workers one at a time, so
+that the others keep serving:
 
 ```sh
-for worker in inference-worker-0 inference-worker-1; do
-  revision=$(kubectl -n "$NS" get statefulset "$worker" -o jsonpath='{.status.updateRevision}')
-  kubectl -n "$NS" delete pod "$worker-0"
-  # The new pod starts after the old one frees its GPUs; model load and
-  # tuning take about 35 minutes.
-  until [ "$(kubectl -n "$NS" get pod "$worker-0" \
+revision=$(kubectl -n "$NS" get statefulset inference-worker -o jsonpath='{.status.updateRevision}')
+for index in $(seq 0 $(( $(kubectl -n "$NS" get statefulset inference-worker -o jsonpath='{.spec.replicas}') - 1 ))); do
+  pod="inference-worker-$index"
+  kubectl -n "$NS" delete pod "$pod"
+  # The new pod starts after the old one frees its GPUs; a large model takes
+  # about 35 minutes to load and tune.
+  until [ "$(kubectl -n "$NS" get pod "$pod" \
       -o jsonpath='{.metadata.labels.controller-revision-hash}')" = "$revision" ]; do sleep 10; done
-  kubectl -n "$NS" wait --for=condition=Ready "pod/$worker-0" --timeout=60m
+  kubectl -n "$NS" wait --for=condition=Ready "pod/$pod" --timeout=60m
   # Send one chat completion through the router before the next worker.
 done
 ```
 
+### Gateway slots
+
+An in-place gateway change is an outage under C8s. The gateway's allowlist
+entry pins its image and its environment, settings included. A write of the
+changed entry makes the C8s front door refuse the serving pod within about
+10 seconds, and the new pod can start only after the node delay (90 s), when
+the node also stops the old pod.
+
+A slot gives the new version its own entry and Deployment, so both run until
+the route moves. `gateway.slot: b` names the Deployment and its entry
+`gateway-b` (no slot: `gateway`) and adds the pod label
+`confidential.ai/gateway-slot: b`. `gateway.previousDeployment` keeps the
+serving Deployment (`gateway` or `gateway-<slot>`) exactly as it runs: Helm
+reads it from the cluster, so its pod template, and its entry, stay the same.
+An upgrade fails when it does not run. `helm template` leaves it out, so
+`scripts/render-allowlist.py` renders the new slot's entry alone; the policy
+keeps naming `gateway` and `Deployment/gateway`.
+
+To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
+
+1. Render the allowlist with `gateway.slot: b` and add the entry `gateway-b`.
+   Keep the serving entry. Wait for the node delay (90 s).
+2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
+   Wait until `gateway-b` is Ready (it has its key snapshot).
+3. Move the route: `c8s routes add --host <host> --path / --workload gateway-b
+   --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
+   To roll back, move the route back to the serving Deployment.
+4. `helm upgrade` without `gateway.previousDeployment`. Helm deletes the old
+   Deployment and its pod drains (`gateway.terminationGracePeriodSeconds`).
+5. Remove the old entry after the old pod is gone. Removing the entry of a
+   running pod stops it.
+
+Two entries with the same content are refused, so a slot must differ from the
+serving one in image or settings. Workload overrides of `Deployment/gateway`
+apply to every slot.
+
+## Workers and the router
+
+All worker pods are one C8s workload: the `confidential.ai/cw` annotation
+names the allowlist entry `inference.attestedWorkload` (default
+`inference-worker`), and every pod claims it. The pods differ only in their
+name, and the chart sets `HOSTNAME` to `inference-worker` in each, so the
+entry names an exact value for every variable. C8s requires that of an
+entry that declares egress. This is so for every value of
+`inference.replicas`, 1 included: a scale of the StatefulSet at runtime (for
+example from 1 to 2 pods) needs no new allowlist. The deployment's allowlist policy
+has one item for them: `{"name": "inference-worker", "controller":
+"StatefulSet/inference-worker"}`.
+
+The scheduler places a worker that downloads its model
+(`inference.model.download`): on a node with free GPUs and, when it is set,
+with the labels of `scheduling.inferenceNodeSelector`. A worker that reads a
+C8s model volume runs only on the nodes of `scheduling.inferenceNodeNames`
+(or on `scheduling.inferenceNodeName`), because the volume is node-local.
+Every worker uses the first name of `inference.model.volumeNames`.
+
+The router finds the workers with Kubernetes service discovery. It watches
+the pods of its namespace with the labels
+`app.kubernetes.io/component=inference-worker` and
+`confidential.ai/traffic-eligible=true`. It adds each pod that is Running and
+Ready (readiness is a 1-token generation, `/health_generate`) at
+`<pod IP>:<inference.port>`, and removes a pod when it is deleted. Its own
+health checks (`/health_generate`, 3 failures) stop traffic to a listed
+worker whose scheduler does not answer, until it answers again.
+
+A C8s mesh member cannot reach the API server through the `kubernetes`
+Service: the Service address is in a cluster range, so the mesh captures the
+connection. The router dials the API server's own address,
+`router.discovery.apiServer.address` (default: a documentation address that
+reaches no API server). That address is the router's one allowlist exit, so
+the deployment's allowlist policy must declare `"egress": {"port": <port>}`
+for `Deployment/sglang-router`, with `router.discovery.apiServer.port`.
+
+An environment that sets the address at deploy time (after the release
+render of the allowlist, for example when the control plane is made with the
+cluster) sets `router.discovery.apiServer.cidrs` instead: a list of the IPv4
+ranges the address can be in, for example `["10.48.64.0/18"]`. Each range is
+`a.b.c.d/n` with `n` from 16 to 32 (C8s refuses an exit broader than /16),
+with no host bits, at most 8. Each range is then one allowlist exit on the
+port, in place of the exact address; the chart writes the list to the
+Deployment annotation `inference.confidential.ai/egress-cidrs`, which the
+allowlist generator reads. The pod still dials
+`router.discovery.apiServer.address` (its `hostAliases` entry and
+kubeconfig), which the deploy sets. The chart refuses an address outside
+every range, except a documentation address (192.0.2.0/24, the default),
+which means "not known yet". The router's node must not be in a range, and
+neither must the cluster's pod and Service ranges: C8s refuses an exit to the
+node's own address or into the cluster. With an empty list (the default) the
+exit is the exact address. The `router-paths` NetworkPolicy names only the
+port in both cases: the API server is a host identity to Cilium, and C8s
+limits the address.
+
+The router reads its service account token and the cluster CA from one
+projected volume below `/mnt/c8s-data/kubernetes`, and checks the API server
+certificate for `router.discovery.apiServer.serverName`
+(`kubernetes.default.svc`). The `images/sglang-router` router and the pinned
+confidential-sglang router take the API server and these two files from their
+environment, without a kubeconfig (`images/sglang-router/README.md`). The
+engine image's router, used when no router image is set, reads the kubeconfig
+that `files/router-kubeconfig.py` writes to a private `/tmp` directory before
+it starts the router. The Role `sglang-router-pods` lets it get, list and
+watch pods in its namespace only.
+
+The API server is outside the trust boundary, as DNS is: it only selects
+the worker addresses. The mesh authenticates every worker connection.
+
 ## Model download
 
-A worker gets its model in one of two ways:
+No model is in an image. A worker gets its model in one of two ways:
 
-- The C8s model volume (the default): an encrypted volume that CDS opens for
+- The C8s model volume (the default): an encrypted volume that the Trust Authority opens for
   the pod (`inference.model.c8sVolumeSource`, the `confidential.ai/c8s-volumes`
   annotation).
-- A download at each start (`inference.model.download.enabled`).
+- A download at each start from a model server
+  (`inference.model.download.enabled`).
 
-The plain model cache (`inference.model.cache`) is refused. The C8s v0.99.29
+The plain model cache (`inference.model.cache`) is refused. From C8s v0.99.29 the
 worker mounts its models disk (`/var/lib/models`) read-only, so `fetch-model`
 cannot fill it.
 
@@ -101,8 +217,7 @@ each boot. The chart does this:
    places it under `/var/lib/kubelet`, on the scratch disk. The C8s node
    classifies the mount as encrypted storage, so an `emptyDir` allowlist rule
    admits it.
-2. The container that verifies the model (`sglang`, the PD `engram-holder`, or
-   `sglang-pair`) runs `fetch-model` first. It writes to
+2. The container that verifies the model (`sglang`) runs `fetch-model` first. It writes to
    `/mnt/c8s-data/model-download`. It checks each file against the byte
    manifest (`inference.model.download.manifest`, from the `model-manifest`
    ConfigMap). The argv pins the SHA-256 of the manifest. That SHA-256 must be
@@ -112,26 +227,27 @@ each boot. The chart does this:
    (`volumeDirectory/<volume name>`). Then it starts SGLang. The model path is
    the same as with the C8s model volume, so the worker argv does not change.
 
-A C8s v0.99.29 worker drops all outbound traffic of a pod, except to the
+From C8s v0.99.29 a worker drops all outbound traffic of a pod, except to the
 exits of its allowlist entry. The node gives a pod its exits only when all
 its main containers run. Thus the download runs in a main container, not in
 an init container. Each `inference.model.download.hosts` entry is one exit on
-port 443. Its address goes into `hostAliases`, so no DNS answer can move it.
+the model server port (443 by default; see "Plain HTTP model server"). Its
+address goes into `hostAliases`, so no DNS answer can move it.
 The first host is the endpoint. The other hosts are the hosts that it
 redirects to. C8s accepts at most 8 exits, each a fixed address. The CDN of
 Hugging Face has no fixed addresses, so use a model mirror at a fixed address.
-Its TLS certificate must chain to a CA in the image. The deployment's
-allowlist policy must declare `"egress": {"port": 443}` for each inference
-workload. `scripts/render-allowlist.py` refuses a pod with `hostAliases` and
-no declared egress. The `inference-worker-model-download` NetworkPolicy
+With `https`, its TLS certificate must chain to a CA in the image. The
+deployment's allowlist policy must declare `"egress": {"port": <port>}` for
+each inference workload. `scripts/render-allowlist.py` refuses a pod with
+`hostAliases` and no declared egress. The `inference-worker-model-download` NetworkPolicy
 admits the same addresses.
 
 Limits:
 
 - Each start downloads the whole model. A container restart keeps the
   `emptyDir`, and `fetch-model` keeps the files that match. A new pod or a
-  reboot downloads all files again. The startup probe and the pair's
-  `startupTimeoutSeconds` must include the download time.
+  reboot downloads all files again. The startup probe must include the
+  download time.
 - `sizeLimit` (512Gi by default) must hold the model. The kubelet evicts the
   pod above it. The scratch disk must hold the model and the other node state.
 - The scratch disk encryption has no integrity protection. The checks before
@@ -139,112 +255,337 @@ Limits:
   to random data without detection. With the C8s model volume, dm-verity
   checks every read.
 
-## Prefill/decode layout
+## Plain HTTP model server
 
-`inference.pd.enabled: true` replaces the aggregated `inference-worker-N`
-StatefulSets with one StatefulSet, `inference-pd`, and puts the router in PD
-mode. It is off by default. With it off, the chart renders exactly what it
-rendered before the setting existed.
+`inference.model.download.scheme` is `https` (the default) or `http`.
+`inference.model.download.port` is the port of the model server; 0 (the
+default) means 443 for `https` and 80 for `http`. The port is also the port
+of the `inference-worker-model-download` NetworkPolicy and of the allowlist
+exits, so the allowlist policy must declare `"egress": {"port": <port>}` for
+each inference workload.
 
-The `inference-pd` pod holds one container per prefill or decode worker and
-an `engram-holder` container. They share one pod because the workers
-depend on each other the way processes on one host do:
+Plain HTTP on an internal address is safe for the model bytes:
 
-- Prefill writes KV cache straight into decode GPU memory through CUDA IPC
-  handles (Mooncake intra-node NVLink). Containers of one pod share an IPC
-  namespace; separate pods do not.
-- The holder locks the checkpoint's Engram shards in the page cache, and
-  every worker reads those pages. The pod's C8s model volume is one mount,
-  so the cache is shared. Separate pods would each open their own volume.
-- `/dev/shm` is one Memory emptyDir for the pod.
+- `fetch-model` checks every downloaded file against the byte manifest. The
+  release pins the SHA-256 of the manifest (`mountVerification`), and the
+  render fails if the manifest does not match the pin.
+- `wait-for-model --plain-cache` checks every file again, on a read-only
+  mount, before the server starts. A changed, missing or extra byte stops the
+  worker.
+- The weights are public, so plain HTTP discloses nothing secret. An observer
+  on the path can see which model the workers download.
 
-Each worker's `args` are the launcher's exact argv. The chart checks that the
-argv sets `--model-path` to the C8s volume path, `--host 0.0.0.0` (the router
-is another pod), `--port`, `--served-model-name` (`inference.model.name`),
-`--disaggregation-mode`, and a prefill worker's
-`--disaggregation-bootstrap-port`. A worker must not set
-`CUDA_VISIBLE_DEVICES`: the device plugin assigns each container its GPUs,
-numbered from 0. `tests/helm/test_pd_layout.py` compares the render with a
-launcher plan and lists every difference.
+TLS adds no integrity that the manifest does not give. Without TLS, a
+network attacker can still stop the download (as with TLS), but cannot make
+a worker serve other bytes.
 
-The workers start one at a time, as the launcher starts them. Each one waits
-for the holder's ready file and for every earlier worker's `/health`. The
-holder first runs `wait-for-model`, so no worker starts before the model
-files match the release.
+## Worker image
 
-Every container runs as uid 1001, with no capability and no privilege
-escalation. The pod sets no host namespace. The C8s webhook refuses
-`shareProcessNamespace`, so the chart does not set it. The layout needs these
-things from the node, which the chart cannot grant:
+Every worker runs the one engine image, `images.sglangConfidential`
+(`images/sglang-confidential`, plain upstream SGLang). The image holds no
+model. The values choose the model, its parsers and its source. A model is a
+recipe in values only, for example:
 
-- `RLIMIT_MEMLOCK` large enough for the holder's mlock of the Engram shards
-  (about 189 GiB for DeepSeek-V4.1), inherited from the container runtime.
-- Free order-9 pages for each confidential-compute `cuInit`. The launcher
-  compacts host memory before each worker starts (`/proc/sys/vm`, root
-  only). In Kubernetes the node image must provide proactive compaction.
-- CUDA IPC between containers that each see only their own GPUs. This is
-  not yet verified on a GPU node.
+- `tests/fixtures/deployments/production-values.yaml`: DeepSeek-V4.1 on a C8s
+  model volume.
+- `tests/fixtures/deployments/qwen35-staging-values.yaml`: Qwen3.5-0.8B,
+  two workers with one GPU each, downloaded over plain HTTP from a model
+  server, pinned by its byte manifest
+  (`tests/fixtures/deployments/qwen35-0.8b-model-manifest.json`), with the
+  Qwen parsers.
 
-The chart sets `SGLANG_HOST_IP=127.0.0.1` for every PD worker. The prefill and
-decode KV transfer ZMQ sockets then bind to loopback, and Mooncake advertises
-loopback. Two listeners still bind every address, and only the NetworkPolicy
-keeps other pods out: the KV bootstrap server shares the worker's `--host`
-(`0.0.0.0`, which the router needs), and Mooncake's handshake listener always
-binds `INADDR_ANY`.
+`inference.workerImage`, `inference.model.source` and
+`inference.model.imagePath` were removed; the render fails if they are set.
 
-The plain model cache (`inference.model.cache`) is not supported with this
-layout; the render fails if it is enabled. With `inference.model.download`,
-the holder (or, in a pair, the model gate of `sglang-pair`) downloads the
-model before it verifies it, and every worker reads the same read-only
-mount ("Model download"). With telemetry on, the collector
-scrapes one job per PD worker (`inference-pd-<name>`, the worker's port: add
-`--enable-metrics` to its args) besides the gateway, the router and
-kube-state-metrics. The PD pod has no GPU exporter. SGLang serves
-`/metrics` on the worker's serving port and has no separate metrics
-listener, so the collector's NetworkPolicy rule admits it to that port and a
-port rule cannot limit it to `/metrics`. The ordinary workers have the same
-rule.
+## Prefill/decode pairs (`inference.layout: pair`)
 
-### Separate model disks for pairs
+A pair recipe (`recipes/README.md`) sets `inference.layout: pair` and
+`inference.pair`. Each replica is then two pods:
 
-Each `inference.pd.paired.pairs` entry can set `modelVolumeName`. Without it,
-the pair uses the first `inference.model.volumeNames` entry. With it, the
-chart selects that disk and updates the model gate and both worker paths.
-Other pairs retain their own disk selection. The key source is unchanged,
-so an exact copy of the encrypted image can use the existing key grant.
+- `inference-pair-<i>`, a pod of the StatefulSet `inference-pair` (headless
+  Service `inference-pairs`). Its one container runs `sglang-pair` from the
+  engine image: the model gate (fetch-model when `inference.model.download`
+  is on, wait-for-model, then the Engram holder, which locks about 198 GiB of
+  host memory), then the prefill workers and the decode worker of the
+  recipe's launch plan, each with the cold-path warmup (together, or one
+  after the other with `inference.pair.parallelStart: false`). A plan has one
+  prefill (`inference.pair.prefill`) or several (`inference.pair.prefills`, in
+  launch order: `dsv41-b300-4x-ced` runs two TP1 prefills on GPUs 0 and 1 and
+  a TP2 decode on GPUs 2-3). A prefill writes KV into decode's GPU memory over
+  NVLink. CUDA IPC needs one process namespace that sees every worker's GPUs;
+  C8s gives that only inside one container. The startup, readiness and
+  liveness probes read sglang-pair's status port.
+  Every pair pod claims one allowlist entry (`inference.pair.attestedWorkload`).
+- `pd-router-<i>`, a Deployment of one router pod (router image). It sends
+  each request to one of `inference-pair-<i>`'s prefills and its decode by
+  their headless-Service names, with the plan's router arguments (with
+  several prefills, the plan's prefill policy picks one). Decode reaches a
+  prefill's KV bootstrap server on loopback inside the pair, whatever address
+  the router names. The PD routers differ in the pair they reach, so each has
+  its own allowlist entry, `<inference.pair.pdRouter.attestedWorkloadPrefix>-<i>`:
+  the deployment's allowlist policy lists one per replica. A PD router has no
+  exit and no Kubernetes API access.
 
-The normal release selects `dsv41-a` for Pair A and `dsv41` for Pair B.
-Attach both encrypted disks to the inference CVM, with distinct serials
-`c8s-vol-dsv41-a` and `c8s-vol-dsv41`. Each pair can then reopen its disk
-without a shared mapping. The signed release policy must include each exact
-model mount path. This changes disk storage, not the transport within a pair.
+The cache-aware router (`sglang-router`) discovers the Ready PD router pods
+(label `app.kubernetes.io/component=pd-router`) and routes between them; a PD
+router is Ready while its pair's prefill and decode are. Only that router
+talks to the Kubernetes API, at the deploy-time address of
+`router.discovery.apiServer`.
 
-### Gateway admission and routing
+The environment sets `inference.replicas`, `inference.pair.resources` (the
+defaults are conservative, not measured), the model source, and the router's
+API server.
 
-PD routing uses the ordinary worker profile's two-second health interval and
-connection timeout, two-failure circuit breaker and ten-second breaker reset.
-The health timeout remains five seconds, with three failed checks required.
-These settings shorten failed-pair withdrawal without changing generation
-timeouts or the existing retry budget. A health check can consume its full
-timeout, so the interval is not a strict bound on withdrawal time.
+### The pair on a C8s model volume
+
+With `inference.model.download.enabled: false`, the pair reads its weights
+from the C8s volume of the first `inference.model.volumeNames` entry, as a
+worker does. For example, the GPU worker's `persistent` disk, opened from the
+Trust Authority path `/confidential-inference/volumes/persistent`:
+
+```yaml
+inference:
+  model:
+    c8sVolumeSource: /confidential-inference/volumes/persistent
+    volumeNames: [persistent]
+    download:
+      enabled: false
+scheduling:
+  inferenceNodeNames: [<the node that holds the disk>]
+```
+
+- The pair pod carries `confidential.ai/c8s-volumes:
+  persistent=/confidential-inference/volumes/persistent` and
+  `confidential.ai/c8s-volume-dir: /mnt/c8s-data/models`. C8s opens the volume
+  at `/mnt/c8s-data/models/persistent` once the pod's main container runs:
+  read-only erofs under dm-verity.
+- The pod is pinned to `scheduling.inferenceNodeNames` (or
+  `scheduling.inferenceNodeName`); `scheduling.inferenceNodeSelector` is not
+  used, because the disk is on one node.
+- The model gate is `wait-for-model` without `--plain-cache`: it waits for the
+  dm-verity mount (`c8s-verity-<pod>-persistent`), probes that it refuses
+  writes, then checks the revision metadata
+  (`mountVerification.revisionMetadata`, pinned by `mountVerification`) and
+  every file against it, as it does after a download. The volume holds the
+  manifest's files and the revision metadata file at its root, and nothing
+  else: an extra file stops the pair. No byte is downloaded.
+- The release allowlist (`scripts/render-allowlist.py`) gives the pair's
+  entry a `data` mount rule at `/mnt/c8s-data/models/persistent` and a
+  `secrets` grant for `/confidential-inference/volumes/persistent`, from the
+  annotations (C8s `docs/volumes.md`, "The mount policy"). The policy item
+  needs no `secretReads` for it.
+- With no download and no kernel cache seed, the pair has no exit: its policy
+  item declares no `egress`. With a seed, it has the seed's exits (below). `inference.pd.enabled` stays in the schema so that existing
+environment values still render; only `false` is accepted.
+
+### Kernel cache seed
+
+A pair compiles its kernels into the plan's cache tree,
+`paths.kernel_cache_dir` of the launch plan (`/tmp/dsv41/kernel-cache` for
+dsv41-262k). The plan's worker env puts every compiler cache under it:
+`SGLANG_CACHE_DIR` is the root, and `CUDA_CACHE_PATH` (`nv`),
+`FLASHINFER_WORKSPACE_BASE` (`flashinfer`), `TORCHINDUCTOR_CACHE_DIR`
+(`inductor`) and `TRITON_CACHE_DIR` (`triton`) are below it. The tree lives in
+the pod's `/tmp` emptyDir, so every new pod starts cold: dsv41-262k on a 4x
+B200 takes about 26 minutes to `/readyz` cold and about 9 minutes warm. The
+warm tree is about 145 MB.
+
+With `inference.pair.kernelCache.seed.enabled`, the pair fetches a warm tree
+from a model server before the model gate. fetch-model reads each file at
+`<repository>/resolve/<revision>/<path>` from the seed's hosts in order:
+`inference.pair.kernelCache.seed.hosts`, or the `inference.model.download`
+hosts when that list is empty. With the C8s model volume (no download),
+`seed.hosts` is required. A seed host is a download host (`serverName`,
+`address`, optional `scheme` and `port`), https on 443 unless it sets its
+own. Each seed address goes into the pair's `hostAliases`, so it is one
+allowlist exit on its port: the pair's policy item declares `"egress":
+{"port": <port>}` (or `ports`). The NetworkPolicy
+`inference-pair-kernel-cache-seed` admits the same addresses and ports. It checks every file's SHA-256 and size against the seed
+manifest, whose own SHA-256 is in the pair's argv and so in its allowlist
+entry. A file that does not match is not written. When the whole seed is in
+place, fetch-model also removes every file under the directory that the
+manifest does not list (after a container restart, what the last run compiled
+beyond the seed). If no host gives the whole seed, the gate goes on with the
+files it verified and the workers compile the rest, as without a seed.
+
+The seed is the whole tree. `inference.pair.kernelCache.planDirectory` is
+rendered by `scripts/recipe-values.py` from the plan's `paths.kernel_cache_dir`.
+With the seed on, the chart refuses to render if `planDirectory` is not the
+workers' `SGLANG_CACHE_DIR`, or if one of the cache variables above points
+outside it. Make the seed from the whole tree: a seed with only some of the
+subdirectories (for example only `triton`) still fetches and verifies, but
+the other caches start cold and the warmup takes nearly as long as without a
+seed. The tree includes FlashInfer's run-time `cubins` download
+(`flashinfer/.cache/flashinfer/cubins`); the seed carries it under the same
+pin.
+
+#### What the seed is trusted for
+
+Seeded kernels are compiled outside the TEE, on a bring-up host. They are
+code: Triton cubins, Inductor modules and shared objects, CUDA binaries.
+Nothing measures how they were built. They are trusted only because their
+exact bytes are pinned. The manifest lists every file's SHA-256 and size, and
+the manifest's own SHA-256 is in the pair's argv, so in its C8s allowlist entry
+(the attested workload). That is the same trust as the model weights: the
+release pins the bytes, not where they came from. A verifier who accepts the
+allowlist entry accepts those bytes, and so trusts whoever made the seed. The
+release signature and the TEE measurements do not cover the seed; the
+manifest pin does.
+
+A host or mirror that changes a seed byte cannot make the pair run it:
+fetch-model refuses the file, and the worker compiles that kernel itself. A
+host that withholds the seed only makes the start cold. A wrong seed that
+matches its manifest (for example one made from another image) is refused at
+render time by the revision check below, not at run time.
+
+Without the seed, the workers compile at start inside the TEE with the
+compilers of the measured image; those kernels are not pinned either, but they
+come from the measured code. The seed trades that for pinned bytes made
+outside.
+
+`jit_compile` keeps its meaning. In a pair it comes from the workers' Triton
+compile listener (confidential-sglang `python/sglang/srt/utils/triton_load_watch.py`
+and `pair_progress.compile_event`): one event per Triton compile that is not
+a cache hit, forwarded by sglang-pair once that worker is ready. It is not a
+scan of the cache directory against a baseline (the CompileWatcher of
+`images/sglang-confidential/wait_for_model.py` is the worker layout's; the
+pair does not forward the gate's `jit_compile`). So:
+
+- a seeded kernel is a cache hit: it is part of the pinned startup state and
+  is never reported as a run-time compile, before or after `worker_ready`;
+- a kernel that the seed lacks, or one recompiled over a seeded file after
+  `worker_ready`, is a compile and is reported as before.
+
+The seed's own fetch shows in the pair's events: the first
+`model_fetch_started` (role `pair`) is the seed's, with its file count and
+size, then its `model_fetch_complete` (files downloaded and kept) or
+`model_fetch_failed`, before the model's fetch. A `model_fetch_failed` before the model's fetch is a cold start, not a
+failed pair.
+
+#### Platform, owner and lifetime
+
+A seed is tied to one engine image, one plan, one GPU model and one driver.
+CUDA, Triton and FlashInfer binaries are built for the bring-up host's GPU
+architecture and driver, and the cache keys include them. The manifest's
+revision is `sha256-<engine image digest>-<plan>`, and the chart refuses to
+render a seed of another engine image or plan. The plan fixes the GPU model
+(its layout's `target.gpu_models`, B200 for dsv41-262k), so make the seed on
+that GPU. The revision does not name the driver: a seed made on another
+driver still renders, and its Triton and Inductor binaries load as they were
+built (only the CUDA driver's own PTX cache is keyed by driver and misses).
+So make the seed on the driver of the release's C8s node image, and make a
+new one when that driver changes.
+
+A new engine image starts cold: its seed is refused at render time, so turn
+the seed off or make a new one in the same release change. The engineer who
+pins the engine image (the release PR) makes the seed, when one of these
+changes:
+
+- the engine image digest (a confidential-sglang release record);
+- the launch plan, or its target GPU;
+- the node image's NVIDIA driver (a C8s pin change).
+
+Retire a seed when its image or plan leaves the release; remove its files from
+the mirror once no deployed release names its revision. After a deploy,
+check the seed: the pair's first `model_fetch_started` has the seed's file
+count, the `model_fetch_complete` after it counts them downloaded or kept, and
+the pair reaches `/readyz` in about the warm time. The seed
+does not change `jit_compile` after `worker_ready`, so compare that count with
+a cold start of the same image: it should not grow.
+
+To make a seed:
+
+1. Run a pair of the release's engine image and plan to `/readyz`, outside the
+   TEE (a bring-up host with the target GPU and driver), and send it the
+   warmup. Copy its whole `paths.kernel_cache_dir` (`/tmp/dsv41/kernel-cache`).
+2. `scripts/kernel-cache-manifest.py <copy> --repository <owner>/<name>
+   --engine-image <engine image@sha256:...> --plan <plan> > manifest.json`.
+   It leaves out lock files and partial writes. fetch-model writes every file
+   read-only, so a seeded lock file could not be opened for writing.
+3. Serve each listed file on the seed host at
+   `<repository>/resolve/sha256-<digest>-<plan>/<path>`.
+4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
+   true` and `inference.pair.kernelCache.seed.manifest` to the manifest text.
+
+The chart does not keep the cache on the node. The pinned C8s (v0.124.3)
+refuses every tenant `hostPath` (its `deny-host-namespaces` policy) and has no
+StorageClass on its node image (C8s #1129 removed local-path). The node's
+writable disk is dm-crypt with a per-boot key and no integrity, so the host
+could also corrupt or roll back a cache kept there. A C8s mutable volume
+persists but has no integrity either, and a host rollback of it goes
+undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
+
+## Gateway admission
 
 The gateway admits at most `gateway.protection.inferenceConcurrency`
 inference requests, holds up to `gateway.protection.inferenceQueue` more for
-`queueTimeoutSeconds`, and answers the rest with 503 at once. The chart
-default of 48 with no queue leaves most decode slots idle, so a PD deployment
-must set `inferenceConcurrency` to at least the total `--max-running-requests`
-of its decode workers. The render fails below that total. The example values
-in `tests/helm/fixtures/dsv41-pd-values.yaml` set 128 with a queue of 64.
-`perKeyConcurrency` (128 by default) still bounds one API key.
+`queueTimeoutSeconds`, and answers the rest with 429 `inference_capacity` at
+once. The chart default is 48 with no queue.
+`perKeyConcurrency` (128 by default) still bounds one API key. A key row of
+the admin snapshot may set its own `concurrency` in its place
+(`api/README.md`).
 
-The router's `manual` policy (in `routerArgs`) keeps each `X-SMG-Routing-Key`
-on one worker, so a conversation's next turn reuses the prefix cache of the
-prefill worker that served its last turn. Without the header the router picks
-a worker at random for each request. The gateway sends the header on every
-request it can identify a conversation for (`services/gateway/src/routing_key.rs`):
-an HMAC of the API key's record ID and either the caller's own
-`X-SMG-Routing-Key` or a chat completion's opening messages. A legacy
-completion without a caller key gets none. The secret is drawn at gateway
-start, so a restart assigns every conversation a worker again, and more than
-one gateway replica (`gateway.replicas`, 1 by default) would split a
-conversation across the replicas' keys.
+## Provider models feed
+
+With `gateway.providerFeed.models` set, the gateway publishes those models,
+their limits and their prices on `GET /v1/provider/models` as V2 model
+documents, to anyone and without an API key, like `/v1/models`. Without
+models the route answers 404. `isReady` is the operator's statement in the
+values, not a live readiness check: publish a model with `isReady: false`
+until its workers are rolled out and serve traffic. The values comment of
+`gateway.providerFeed` lists the fields.
+
+## Long requests
+
+For 1M-token requests, size the gateway, the router and the workers from the
+GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.md):
+
+- `gateway.protection.bodyMemoryBytes` bounds the memory of all request
+  bodies together (`docs/request-body-limit.md`).
+- `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
+  from the router's response headers to the first chunk of a stream: the
+  worker's queue and the prefill. It must be below
+  `c8s.frontDoorIdleTimeoutSeconds` (3600, the C8s front door's limit for a
+  request with no data); the chart refuses a value at or above it. A
+  non-streaming response is bounded by `nonStreamTimeoutSeconds` (default
+  3500, also below the front door's limit; the gateway answers 504
+  `upstream_timeout`), not by this value. A stream gets an SSE comment
+  (`: keep-alive`) after each `streamKeepAliveSeconds` (default 15) of
+  silence, and a stream that fails ends with an error event. When the
+  router's response headers do not come within `streamHeaderWaitSeconds`
+  (default 5, 0 = off), the gateway answers 200 itself and sends keep-alives
+  until they do; a refusal after that is the API's error event, not an HTTP
+  status, and is not billed. With 0, no byte can reach the client before the
+  router's headers, and the router's queue counts against
+  `c8s.frontDoorIdleTimeoutSeconds` and `upstreamTimeoutSeconds`.
+  `c8s.frontDoorIdleTimeoutSeconds` must equal the deployed C8s front door's
+  limit: raise both in the same release.
+  The default was 3600. A
+  deployment that queues long prompts (context near 1M tokens, or many more
+  requests than run at once) must set it from section 6 of
+  `docs/long-context-sizing.md` before it upgrades, or its streams end after
+  30 minutes without a first chunk.
+  `upstreamTimeoutSeconds` (default 14400) is the whole request.
+- `router.requestTimeoutSeconds` (default 14460) must be at least
+  `upstreamTimeoutSeconds`.
+- `router.maxConcurrentRequests` (default 0, off) must be at least
+  `inference.replicas` x the worker's `--max-running-requests`.
+- `inference.contextLength` and `inference.maxRunningRequests` (default 0:
+  the model's own value) set the worker flags.
+
+A request whose `model` the deployment does not serve gets 404
+`model_not_found` (before: 401 `model_not_authorized`). The served models are
+the same for every API key.
+
+The gateway sets a per-API-key cache salt on every inference request. The
+worker keys its prefix cache by the salt, so a request can only hit the cache
+of the same key's earlier requests. Responses therefore report cache hits:
+`usage.prompt_tokens_details.cached_tokens` (Chat Completions and
+Completions), `usage.input_tokens_details.cached_tokens` (Responses) and
+`usage.cache_read_input_tokens` (Messages, where `input_tokens` leaves the
+cache reads out). A worker reports them with `--enable-cache-report`; the
+chart sets it on the aggregated worker, and a pair's launch plan must set it.
+
+The gateway derives its own `X-SMG-Routing-Key` when it can identify a
+conversation and ignores the caller's routing header. The aggregated router's
+`cache_aware` policy picks a worker by prefix match and load.

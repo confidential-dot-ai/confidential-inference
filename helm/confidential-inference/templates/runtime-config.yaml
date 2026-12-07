@@ -14,8 +14,49 @@
 {{- if .Values.router.enabled }}
 {{- $_ := set $settings "routerService" (include "confidential-inference.routerService" .) }}
 {{- end }}
-{{- range $key := list "maximumBodyBytes" "upstreamTimeoutSeconds" "bodyTimeoutSeconds" "streamIdleTimeoutSeconds" "globalRequestConcurrency" "perAddressConcurrency" "inferenceConcurrency" "inferenceQueue" "queueTimeoutSeconds" "perKeyConcurrency" "attestationConcurrency" "requestsPerAddressPerSecond" }}
+{{- range $key := list "maximumBodyBytes" "bodyMemoryBytes" "upstreamTimeoutSeconds" "firstTokenTimeoutSeconds" "bodyTimeoutSeconds" "streamIdleTimeoutSeconds" "nonStreamTimeoutSeconds" "globalRequestConcurrency" "perAddressConcurrency" "inferenceConcurrency" "inferenceQueue" "queueTimeoutSeconds" "perKeyConcurrency" "attestationConcurrency" "requestsPerAddressPerSecond" }}
 {{- $_ := set $settings $key (index $.Values.gateway.protection $key) }}
+{{- end }}
+{{- /* Only when set, so the settings of a chart without them stay the same. */}}
+{{- if hasKey .Values.gateway.protection "streamHeaderWaitSeconds" }}
+{{- $_ := set $settings "streamHeaderWaitSeconds" .Values.gateway.protection.streamHeaderWaitSeconds }}
+{{- end }}
+{{- with .Values.gateway.protection.streamKeepAliveSeconds }}
+{{- $_ := set $settings "streamKeepAliveSeconds" . }}
+{{- end }}
+{{- with .Values.gateway.unsupportedParameters }}
+{{- $_ := set $settings "unsupportedParameters" . }}
+{{- end }}
+{{- with .Values.gateway.providerFeed }}
+{{- if .models }}
+{{- if not .frontDoorMaxRequestBodyBytes }}
+{{- fail "gateway.providerFeed: set frontDoorMaxRequestBodyBytes, the C8s front door's request body limit of the worker launch (docs/request-body-limit.md)" }}
+{{- end }}
+{{- $bodyLimit := min (int64 $.Values.gateway.protection.maximumBodyBytes) (int64 .frontDoorMaxRequestBodyBytes) }}
+{{- $models := list }}
+{{- range .models }}
+{{- $model := deepCopy . }}
+{{- if not (hasKey $model "huggingFaceId") }}
+{{- $_ := set $model "huggingFaceId" $.Values.inference.model.name }}
+{{- end }}
+{{- if not (hasKey $model "maxContextTokens") }}
+{{- if le (int64 $.Values.inference.contextLength) 0 }}
+{{- fail (printf "gateway.providerFeed: set maxContextTokens of %s (inference.contextLength is not set)" $model.id) }}
+{{- end }}
+{{- $_ := set $model "maxContextTokens" (int64 $.Values.inference.contextLength) }}
+{{- end }}
+{{- /* About 4 bytes a token is the least JSON text takes: a smaller body
+       limit on the path refuses prompts the feed would advertise. */}}
+{{- if gt (mul 4 (int64 $model.maxContextTokens)) $bodyLimit }}
+{{- fail (printf "gateway.providerFeed: maxContextTokens of %s needs 4 bytes a token in both gateway.protection.maximumBodyBytes and frontDoorMaxRequestBodyBytes (docs/request-body-limit.md)" $model.id) }}
+{{- end }}
+{{- if gt (int64 $model.maxOutputTokens) (int64 $model.maxContextTokens) }}
+{{- fail (printf "gateway.providerFeed: maxOutputTokens of %s is more than its maxContextTokens" $model.id) }}
+{{- end }}
+{{- $models = append $models $model }}
+{{- end }}
+{{- $_ := set $settings "providerFeed" (dict "models" $models "supportedParameters" (.supportedParameters | default dict)) }}
+{{- end }}
 {{- end }}
 {{- toJson $settings }}
 {{- end }}

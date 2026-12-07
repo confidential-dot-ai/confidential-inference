@@ -22,9 +22,11 @@ def channel(tag, allow_beta=False):
 
 def signer(tag, allow_beta=False):
     branch = channel(tag, allow_beta)
-    return f"https://github.com/confidential-dot-ai/C8s/.github/workflows/semver-tag.yml@refs/heads/{branch}"
+    return f"https://github.com/{C8S_REPOSITORY}/.github/workflows/semver-tag.yml@refs/heads/{branch}"
 
+import hashlib
 import json
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -32,11 +34,11 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
-C8S_REPOSITORY = "confidential-dot-ai/c8s"
-C8S_SIGNED_REPOSITORY = "confidential-dot-ai/C8s"
+C8S_REPOSITORY = "confidential-dot-ai/confidential-kubernetes"
 C8S_STATEMENT = "release-statement.json"
 C8S_BUNDLE = "release-statement.sigstore.json"
 C8S_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
+SHA256 = re.compile(r"[0-9a-f]{64}")
 CHART = re.compile(r"ghcr\.io/confidential-dot-ai/charts/c8s-cloud@sha256:[0-9a-f]{64}")
 
 
@@ -115,6 +117,9 @@ def verify_c8s_tag(tag: str, run: Callable[..., subprocess.CompletedProcess[str]
     return {**result, "releaseSignature": "verified"}
 
 
+STATEMENT_FIELDS = {"repository", "tag", "commit", "allowlistSeeds", "componentSets", "chart", "cli", "images"}
+
+
 def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.CompletedProcess[str]],
                      cosign: str | None, allow_beta: bool) -> dict[str, Any]:
     """Download the release statement and its bundle of the c8s tag into
@@ -140,12 +145,69 @@ def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.Co
     except (OSError, ValueError) as error:
         raise ReleaseError(f"the c8s {tag} release statement is not JSON: {error}") from error
     # Statements from C8s #1070 list the allowlist seed assets; later ones name the chart instead,
-    # and from C8s #1685 the CLI binaries.
-    if (not isinstance(signed, dict) or set(signed) - {"repository", "tag", "commit", "allowlistSeeds", "chart", "cli"}
-            or signed.get("repository") != C8S_SIGNED_REPOSITORY or signed.get("tag") != tag
+    # from C8s #1685 the CLI binaries, and from C8s #2078 the component image digests.
+    if (not isinstance(signed, dict) or set(signed) - STATEMENT_FIELDS
+            or signed.get("repository") != C8S_REPOSITORY or signed.get("tag") != tag
             or not isinstance(signed.get("commit"), str)):
-        raise ReleaseError(f"the signed c8s {tag} statement {signed} does not name {C8S_SIGNED_REPOSITORY} {tag}")
+        raise ReleaseError(f"the signed c8s {tag} statement {signed} does not name {C8S_REPOSITORY} {tag}")
     if "chart" in signed and CHART.fullmatch(str(signed["chart"])) is None:
         raise ReleaseError(f"the signed c8s {tag} statement names no digest-pinned C8s chart: {signed['chart']}")
     return signed
 
+
+def signed_component_set_sha256(signed: dict[str, Any], platform: str) -> str:
+    """The SHA-256, in hex, that a signed statement gives the component set file of the CPU TEE."""
+    sets = signed.get("componentSets")
+    entry = sets.get(platform) if isinstance(sets, dict) else None
+    if (not isinstance(entry, dict) or entry.get("asset") != f"component-set-{platform}.json"
+            or SHA256.fullmatch(str(entry.get("sha256"))) is None):
+        raise ReleaseError(f"the signed c8s {signed['tag']} statement names no component set for {platform}")
+    return entry["sha256"]
+
+
+def host_platform() -> str:
+    """The C8s release platform name of this host, for example linux-amd64."""
+    machine = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
+        platform.machine().lower(), platform.machine().lower())
+    return f"{platform.system().lower()}-{machine}"
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def signed_cli(tag: str, commit: str, directory: Path,
+               run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+               cosign: str | None = None, allow_beta: bool = False, target: str | None = None,
+               download: bool = False) -> tuple[dict[str, str], Path | None]:
+    """Return the CLI entry of the signed statement of the c8s tag for the platform.
+
+    cosign verifies the statement against the release workflow identity
+    (signed_statement), and the statement must name the C8s repository, the
+    tag and `commit`. From C8s #1685 it names each CLI binary with its SHA-256.
+    With `download`, also download the binary into `directory` and require
+    its SHA-256 to equal the signed one; return its path.
+    """
+    target = target or host_platform()
+    signed = signed_statement(tag, directory, run, cosign, allow_beta)
+    if signed["commit"] != commit:
+        raise ReleaseError(f"the signed c8s {tag} statement does not name commit {commit}")
+    entry = (signed.get("cli") or {}).get(target) if isinstance(signed.get("cli"), dict) else None
+    if (not isinstance(entry, dict) or entry.get("asset") != f"c8s-{target}"
+            or SHA256.fullmatch(str(entry.get("sha256"))) is None):
+        raise ReleaseError(f"the signed c8s {tag} statement names no c8s CLI for {target}")
+    if not download:
+        return entry, None
+    fetched = run(["gh", "release", "download", tag, "--repo", C8S_REPOSITORY, "--dir", str(directory),
+                   "--pattern", entry["asset"]], text=True, capture_output=True, check=False)
+    if fetched.returncode:
+        raise ReleaseError(f"cannot download the c8s {tag} CLI {entry['asset']}: {fetched.stderr.strip()}")
+    binary = directory / entry["asset"]
+    if file_sha256(binary) != entry["sha256"]:
+        raise ReleaseError(f"the c8s {tag} CLI {entry['asset']} does not match the SHA-256 of the signed statement")
+    binary.chmod(0o755)
+    return entry, binary

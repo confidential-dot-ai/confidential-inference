@@ -1,5 +1,11 @@
 environment: example
 
+# The deployment name, for example staging-0123456789ab: one immutable
+# snapshot of the environment. Only scripts/render-allowlist.py sets it
+# (--deployment); a deployment values file cannot. The telemetry collector
+# writes it in every log record (docs/telemetry-egress.md).
+deployment: ""
+
 # The final staging release declares its in-cluster validation client.
 stagingValidation:
   enabled: false
@@ -10,19 +16,31 @@ imagePullSecret:
 scheduling:
   gatewayNodeName: gateway-node
   inferenceNodeName: inference-node
-  # One node per inference worker, by worker index. An empty list places every
-  # worker on inferenceNodeName.
+  # The nodes that hold a C8s model volume. The workers run only on these
+  # nodes; an empty list places every worker on inferenceNodeName. Not used
+  # with inference.model.download, where the scheduler places the workers.
   inferenceNodeNames: []
+  # With inference.model.download: the node labels a worker node must have,
+  # for example {inference.confidential.ai/role: gpu}. Empty: any node with
+  # a free GPU (inference.gpusPerReplica).
+  inferenceNodeSelector: {}
   # The router node. Empty uses inferenceNodeName.
   routerNodeName: ""
+  # How long the cache-aware router, the PD routers, the prefill/decode pairs
+  # and the aggregated workers stay bound to a node that the control plane marks unreachable or
+  # not ready (the node.kubernetes.io/unreachable and not-ready NoExecute
+  # tolerations). After that, Kubernetes evicts them; a pair then reloads
+  # its model, 15 minutes or more. 300 is Kubernetes' default. The
+  # environment sets it: a node that loses the control plane for minutes
+  # but keeps serving should keep its pods.
+  nodeLossTolerationSeconds: 300
 
 images:
   gateway: ghcr.io/confidential-dot-ai/confidential-inference/gateway@sha256:13334810afe09f9ec722eed6fc19c4a64e87b406e926ce383a54dd2ede01fea1
-  sglang: ghcr.io/confidential-dot-ai/confidential-inference/sglang@sha256:2c9d540bd0b61648fb2e50d3a0ec244d0671f7314a8f9b43c51e91135739f81b
-  sglangWorker: ghcr.io/confidential-dot-ai/confidential-inference/sglang@sha256:2c9d540bd0b61648fb2e50d3a0ec244d0671f7314a8f9b43c51e91135739f81b
+  sglangConfidential: ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential@sha256:89ae64d326ca7f81232ea05e878375f8dca6ac4f24e134c51bf43efd1b727114
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849  # 0.163.2
   nodeExporter: quay.io/prometheus/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a
-  kubeStateMetrics: ghcr.io/confidential-dot-ai/confidential-inference/kube-state-metrics@sha256:89c1fe0bbd01800eb7475825467b29d0268273e7c5be7b574c72b3370b5fc3f0
+  kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:44cfc22900bf545fb9a073adea2132b80558b7e9b6a6f687a8f23b4d7fc438c9
   c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:1468ac37566b0f198c41c56c098c32133c09279c08d549f7a57263d8b09d2b89
 
 c8s:
@@ -37,11 +55,17 @@ c8s:
   # `c8s-router` from v0.66.0 (c8s #814 runs the router as a mesh member in
   # its own namespace).
   frontDoorNamespace: c8s-system
-  # The CDS the injected credential clients dial. It runs as its own VM
+  # The C8s front door ends a request that sends no data for this long
+  # (router nginx proxy_read_timeout and ta-attest --backend-timeout, 3600 s
+  # in C8s v0.124.3) with its own 504. The chart keeps
+  # gateway.protection.firstTokenTimeoutSeconds below it, so the gateway's
+  # own timeout comes first. Raise it only with the C8s value.
+  frontDoorIdleTimeoutSeconds: 3600
+  # The Trust Authority the injected credential clients dial. It runs as its own VM
   # outside the cluster, on 8443 unless it was started on another port. The
-  # CDS address is a deployment value: set it here as a /32. The default is a
-  # documentation address (RFC 5737) that reaches no CDS.
-  cds:
+  # Trust Authority address is a deployment value: set it here as a /32. The default is a
+  # documentation address (RFC 5737) that reaches no Trust Authority.
+  ta:
     port: 8443
     cidrs: [192.0.2.1/32]
 
@@ -82,7 +106,20 @@ runtimeConfig:
 gateway:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: gateway
+  # Upgrade slots (README.md, "Gateway slots"). A slot names the Deployment and
+  # its allowlist entry gateway-<slot>, so a new gateway version gets a new
+  # entry next to the serving one. previousDeployment keeps the serving
+  # Deployment (gateway or gateway-<slot>) exactly as it runs until the route
+  # has moved and it has drained.
+  slot: ""
+  previousDeployment: ""
   # Kubernetes waits longer than the gateway's graceful shutdown deadline.
+  # The chart uses at least gateway.protection.upstreamTimeoutSeconds, and a
+  # termination grace of at least endpointDrainSeconds + that + 25 (room for
+  # the 20 s usage flush after the drain), so a restart does not cut the
+  # longest request. 10 s before the deadline, a stream still open ends with
+  # the API's error event; a non-streaming request stays bounded by its own
+  # nonStreamTimeoutSeconds.
   shutdownGraceSeconds: 900
   # CoreDNS keeps a removed gateway address for up to 30 seconds. Continue to
   # serve that address for five additional seconds after SIGTERM.
@@ -115,6 +152,69 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+  # The request parameters the served model does not support: a recipe sets
+  # them (behavior.unsupportedParameters, scripts/recipe-values.py). Each is
+  # {name, allowed: [values]}; the gateway answers a request that sets one to
+  # any value but null or an allowed one with 400 unsupported_parameter.
+  unsupportedParameters: []
+  # The provider models feed, GET /v1/provider/models: strict V2 model
+  # documents for a model router that resells this endpoint
+  # (services/gateway/src/provider_feed.rs). The route is public, with no
+  # API key, like /v1/models: everything listed here is published. No
+  # models: no feed (404).
+  # Each model:
+  #   id                          a served model ID (the client's `model`)
+  #   name                        the display name
+  #   pricingUsdPerMillionTokens  {prompt, completion, optional cachedPrompt
+  #                               and internalReasoning}: quoted decimal
+  #                               strings; the feed states them per token
+  #   maxOutputTokens             the largest completion, at most
+  #                               maxContextTokens
+  #   isReady                     false hides the endpoint at the router.
+  #                               A static statement of the operator, not a
+  #                               live readiness check: keep it false until
+  #                               the model's workers are rolled out
+  #   huggingFaceId               default inference.model.name
+  #   maxContextTokens            default inference.contextLength
+  #   quantization                int4, int8, fp4, mxfp4, nvfp4, fp6, fp8,
+  #                               mxfp8, fp16, bf16 or fp32
+  #   datacenters                 where the GPUs that serve this deployment
+  #                               run: ISO 3166-1 alpha-2 countryCode and an
+  #                               optional region name, e.g. [{countryCode:
+  #                               US}]. The chart does not derive them from
+  #                               the infrastructure; an empty list leaves
+  #                               the field out of the feed.
+  # frontDoorMaxRequestBodyBytes is required with models: the C8s front
+  # door's request body limit, which the worker launch sets
+  # (c8s worker new --router-max-request-body-bytes; 1048576 by default).
+  # The chart cannot read it. The render fails unless both it and
+  # gateway.protection.maximumBodyBytes carry 4 bytes a token of every
+  # maxContextTokens (docs/request-body-limit.md).
+  # supportedParameters holds V2 capability descriptors for every model. The
+  # gateway leaves out the ones unsupportedParameters names and writes
+  # max_tokens from maxOutputTokens.
+  providerFeed:
+    models: []
+    # frontDoorMaxRequestBodyBytes: 1048576
+    supportedParameters:
+      temperature: {type: range, min: 0, max: 2}
+      top_p: {type: range, min: 0, max: 1}
+      top_k: {type: integer, min: 1}
+      min_p: {type: range, min: 0, max: 1}
+      frequency_penalty: {type: range, min: -2, max: 2}
+      presence_penalty: {type: range, min: -2, max: 2}
+      repetition_penalty: {type: range, min: 0, max: 2}
+      seed: {type: integer}
+      stop: {type: array, maxItems: 16}
+      logit_bias: {type: boolean}
+      logprobs: {type: boolean}
+      top_logprobs: {type: integer, min: 0, max: 20}
+      tools: {type: boolean}
+      tool_choice: {type: boolean}
+      response_format: {type: boolean}
+      structured_outputs: {type: boolean}
+      reasoning: {type: boolean}
+      include_reasoning: {type: boolean}
   usage:
     # Send one usage event per request to the admin.
     enabled: false
@@ -125,11 +225,55 @@ gateway:
     maximumHeaders: 64
     maximumHeaderBytes: 16384
     maximumUriBytes: 2048
+    # The largest request body, in bytes (at most 67108864, 64 MiB). For a
+    # 1M-token context, use 33554432 (32 MiB), bodyTimeoutSeconds 60, and
+    # a larger bodyMemoryBytes and gateway memory. The C8s front door has its
+    # own limit, which the worker launch file sets. See
+    # docs/request-body-limit.md.
     maximumBodyBytes: 2097152
+    # The memory budget of all request bodies in progress together, in
+    # bytes. A request reserves 4 x its body before the read, and 1 x after
+    # the parse until the router answers; above the budget it waits up to
+    # queueTimeoutSeconds, then gets 429 body_memory_capacity. At least
+    # 5 x maximumBodyBytes. Set gateway.resources.memory to 256Mi plus this
+    # value or more. See docs/long-context-sizing.md.
+    bodyMemoryBytes: 268435456
     headerTimeoutSeconds: 5
     bodyTimeoutSeconds: 10
-    upstreamTimeoutSeconds: 900
+    # The total time of one upstream request, its stream included (at most
+    # 86400). router.requestTimeoutSeconds must be at least this value.
+    upstreamTimeoutSeconds: 14400
+    # The total time of one non-streaming request (the gateway uses the
+    # smaller of this and upstreamTimeoutSeconds). Its response has no bytes until it
+    # is whole, so it must end before c8s.frontDoorIdleTimeoutSeconds: the
+    # gateway then answers 504 upstream_timeout, not the front door. A stream
+    # sends keep-alives and can run up to upstreamTimeoutSeconds.
+    nonStreamTimeoutSeconds: 3500
+    # The wait from the router's response headers to the first body chunk
+    # (at most 14400, and not more than upstreamTimeoutSeconds). For a stream
+    # the worker sends its headers when it takes the request, so this covers
+    # the worker's queue and the prefill; the router's own queue comes before
+    # the headers and counts against upstreamTimeoutSeconds. The router sends
+    # a non-streaming response's headers with its whole body, so this value
+    # does not bound it. The C8s front door (v0.124.3) ends a request with no
+    # data for 3600 seconds. 30 minutes suits a deployment with little worker
+    # queueing; a long-context one sets this from docs/long-context-sizing.md,
+    # section 6.
+    firstTokenTimeoutSeconds: 1800
+    # The wait for each later chunk of a stream.
     streamIdleTimeoutSeconds: 60
+    # A stream with no data for this long gets an SSE comment line, so the
+    # front door, load balancers, and clients keep the connection during a
+    # long prefill (1 to 60; the gateway default is 15).
+    # It does not extend the two timeouts above.
+    # streamKeepAliveSeconds: 15
+    # A streaming request waits this long for the router's response headers
+    # (0 to 60; the gateway default is 5). Then the gateway answers 200
+    # itself and sends keep-alives until they come, so a request in the
+    # router's queue is not silent. A refusal or failure after that is the
+    # API's error event in the stream, and the request is not billed; a fast
+    # refusal keeps its own status. 0 waits for the router's headers.
+    # streamHeaderWaitSeconds: 5
     globalRequestConcurrency: 256
     perAddressConcurrency: 256
     inferenceConcurrency: 48
@@ -162,7 +306,15 @@ inference:
   # file that omits the field would silently take the default and run the
   # wrong backend. values.schema.json lists mode as required, so an omitted
   # field now fails the render with "inference: mode is required".
+  # The replicas: the deployment's environment sets the count; a recipe does
+  # not (recipes/README.md). Each replica is one unit of inference.layout.
   replicas: 2
+  # What one replica is (a recipe sets it, scripts/recipe-values.py):
+  #   worker  one aggregated SGLang worker pod (templates/inference-workers.yaml)
+  #   pair    one prefill/decode pair pod and its own PD router pod
+  #           (templates/inference-pairs.yaml, inference.pair below)
+  layout: worker
+  # The GPUs of one replica: of its worker pod, or of its pair pod.
   gpusPerReplica: 0
   # Required when GPUs are enabled. This policy is copied into the release
   # bundle and checked by the c8s NVIDIA verifier.
@@ -173,11 +325,13 @@ inference:
   # evidence enumerates every device visible in the CVM. 0 means the
   # evidence must show exactly gpusPerReplica devices.
   attestedGpuCount: 0
-  # Keep the pod identity stable. Use these names to select exact c8s launch
-  # policies during an old/new worker overlap.
-  attestedWorkloads:
-    - inference-worker-0
-    - inference-worker-1
+  # The C8s allowlist entry of every worker pod (the confidential.ai/cw
+  # annotation). One StatefulSet runs inference.replicas pods, and all of
+  # them claim this one entry.
+  attestedWorkload: inference-worker
+  # Unused: the chart ran one StatefulSet per worker before. The key stays
+  # so that existing environment values still render.
+  attestedWorkloads: []
   autoscaling:
     enabled: false
     maxReplicas: 0
@@ -185,6 +339,8 @@ inference:
     name: example/model
     revision: "0000000000000000000000000000000000000000"
     c8sVolumeSource: /example/volumes/model
+    # The model directory name below volumeDirectory. Every worker uses the
+    # first name; the others are unused.
     volumeNames:
       - model
     volumeDirectory: /mnt/c8s-data/models
@@ -197,8 +353,9 @@ inference:
       # expectedFileList: a list of {path, sha256} that replaces expectedFiles
       # (see the confidential-inference.expectedFiles helper).
     # The plain model cache (a hostPath models disk that fetch-model fills)
-    # is unsupported on C8s v0.99.29, which mounts that disk read-only. The
-    # chart refuses to render with it enabled. Use download instead.
+    # is unsupported from C8s v0.99.29, whose worker mounts that disk
+    # read-only. The chart refuses to render with it enabled. Use download
+    # instead.
     cache:
       enabled: false
     # Download the model at each start into the worker's encrypted scratch
@@ -208,15 +365,25 @@ inference:
     # wait-for-model. The README of this chart ("Model download") explains it.
     download:
       enabled: false
-      # The HTTPS model source, in the order fetch-model meets them: the first
+      # The model server, in the order fetch-model meets them: the first
       # serves <repository>/resolve/<revision>/<file>, the others are hosts it
       # redirects to. Each address is pinned with hostAliases and is one
-      # allowlist exit on port 443, so the deployment's allowlist policy must
-      # declare `egress: {port: 443}` for every inference workload. C8s
+      # allowlist exit on `port`, so the deployment's allowlist policy must
+      # declare `egress: {port: <port>}` for every inference workload. C8s
       # admits at most 8 exits.
       #   - serverName: models.example.invalid
       #     address: 192.0.2.20
       hosts: []
+      # "https" or "http". Plain HTTP is safe for the model bytes: fetch-model
+      # checks every file against the byte manifest, whose SHA-256 the release
+      # pins, and wait-for-model checks every file again before the server
+      # starts. A changed byte stops the worker. The weights are public, so
+      # plain HTTP discloses nothing secret. Use it for a model server on an
+      # internal address.
+      scheme: https
+      # The port of the model server and of the allowlist exits. 0 means the
+      # scheme's default: 443 for https, 80 for http.
+      port: 0
       # The byte manifest (`fetch-model manifest`). Its SHA-256 must be the
       # mountVerification pin of revisionMetadata.
       manifest: ""
@@ -234,15 +401,39 @@ inference:
   toolCallParser: deepseekv4
   speculativeAlgorithm: DSPARK
   moeRunnerBackend: flashinfer_mxfp4
+  # Set FLASHINFER_DISABLE_JIT=1 on the model worker. FlashInfer 0.7.2 then
+  # raises MissingJITCacheError instead of compiling a kernel that the image
+  # does not carry (flashinfer/jit/core.py). A run-time compile stalls the
+  # SGLang scheduler: on 2026-11-19 a 67-second sampling compile let the
+  # liveness probe kill both staging workers. A compiled kernel is also not
+  # part of the measured image. Keep false until the worker image carries
+  # every FlashInfer kernel the model uses (today's image has no prebuilt JIT
+  # cache, so true stops the first sampling request). The C8s allowlist pins
+  # the worker env, so a change needs a new release render.
+  flashinferDisableJit: false
   workerExtraArgs: []
+  # Unused: wait-for-model always keeps SGLang's output in memory and writes
+  # only the fixed worker events (images/sglang-confidential/README.md). The
+  # key stays so that existing environment values still render.
   privateServerOutput: false
   gpuMetricsEnabled: true
   # On SIGTERM SGLang answers /health with 503 and finishes its in-flight
-  # requests; Kubernetes kills the pod after this many seconds.
+  # requests; Kubernetes kills the pod after this many seconds. The chart
+  # uses at least gateway.protection.upstreamTimeoutSeconds + 60, so a roll
+  # does not cut a running request.
   terminationGracePeriodSeconds: 600
   resources:
     cpu: "2"
     memory: 8Gi
+  # The model worker's --context-length, in tokens. 0 renders no flag: the
+  # worker uses the context length of the model's configuration. Do not also
+  # put --context-length in workerExtraArgs.
+  contextLength: 0
+  # The model worker's --max-running-requests: the requests one worker
+  # decodes at the same time. 0 renders no flag: SGLang sizes it from the
+  # KV cache. Size gateway.protection.inferenceConcurrency from replicas x
+  # this value (docs/long-context-sizing.md).
+  maxRunningRequests: 0
   simulator:
     # Mount and verify the release model before the CPU simulator starts.
     # Staging enables this to exercise the model path of the deployment (the
@@ -252,69 +443,172 @@ inference:
     maxTotalTokens: 8192
     maxRunningRequests: 48
     chatTemplate: chatml
-  # Prefill/decode disaggregation (templates/inference-pd.yaml). Off keeps
-  # the aggregated inference-worker-N StatefulSets above. On replaces them
-  # with one StatefulSet, inference-pd, whose single pod holds the Engram
-  # page-cache holder and one container per prefill or decode worker, and
-  # switches the router to PD mode. Its workers share the pod's model mount,
-  # page cache, /dev/shm and IPC namespace, as on one host. The README of
-  # this chart ("Prefill/decode layout") lists what it requires of the node.
+  # Prefill/decode disaggregation was removed: the chart runs aggregated
+  # workers only. The key stays so that existing environment values, which
+  # set `pd: {enabled: false}`, still render; true fails the render.
   pd:
     enabled: false
-    # The pod's c8s workload (confidential.ai/cw).
-    attestedWorkload: inference-pd-0
-    # Two independent pairs. Each pair runs both workers in one application
-    # container; C8s support containers keep their own process namespaces.
-    paired:
-      enabled: false
-      transport: tcp
-      pairs: []
-      statusPort: 8050
-      progressTimeoutSeconds: 90
-      startupTimeoutSeconds: 7200
-      shutdownTimeoutSeconds: 30
-    # The interpreter of images.sglangWorker that runs every PD container.
+  # inference.layout: pair. One replica is one pair pod, inference-pair-<i> of
+  # the StatefulSet inference-pair: one sglang-pair container with the prefill
+  # and the decode worker (KV over NVLink, CUDA IPC needs one process
+  # namespace with both workers' GPUs), the model download and check, and the
+  # Engram holder; and one PD router pod, pd-router-<i>, which sends each
+  # request to that pair's prefill and decode. The cache-aware router
+  # (templates/sglang-router.yaml) routes between the replicas' PD routers.
+  pair:
+    # From the recipe: scripts/recipe-values.py fills these from the launch
+    # plan that the engine image bakes (/opt/sglang/layouts/<plan>.json), less
+    # the flags the chart sets (--model-path, --served-model-name, --host,
+    # --warmups). Not environment values.
+    plan: ""
+    layoutSha256: ""
     python: /opt/dsv41/bin/python
-    # The workers, in start order. A worker starts after the previous one
-    # answers /health, as the launcher starts them. args is the worker's
-    # exact argv after `python -m sglang.launch_server`; the chart checks
-    # its --model-path, --host, --port, --served-model-name and (prefill)
-    # --disaggregation-bootstrap-port against the fields below.
-    #   - name: prefill-0          # container name
-    #     role: prefill            # prefill or decode
-    #     gpus: 2
-    #     port: 8041
-    #     bootstrapPort: 8999      # prefill only
-    #     args: [--model-path, /mnt/c8s-data/models/dsv41, ...]
-    #     env: {SGLANG_PP_LAYER_PARTITION: "8,13"}
-    #     resources: {cpu: "16", memory: 96Gi}
-    workers: []
-    # Verifies the model mount (wait-for-model), then keeps the checkpoint's
-    # Engram shards locked in the page cache that every worker reads. The
-    # workers start after its ready file exists.
-    engramHolder:
-      script: /opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py
-      # mlock the Engram shards (needs RLIMIT_MEMLOCK above their size, ~189
-      # GiB for DeepSeek-V4.1). false leaves them unlocked in the page cache.
-      mlock: true
-      resources:
-        cpu: "2"
-        memory: 200Gi
-    # One writable JIT kernel cache for the pod's workers (an emptyDir: it
-    # never outlives the pod and is never shared with the host).
-    cacheDirectory: /var/cache/dsv41
-    cacheSizeLimit: 128Gi
+    engramHolder: /opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py
+    # prefill: {gpus, port, bootstrapPort, args, env}; decode: {gpus, port,
+    # maxRunningRequests, args, env}; router: {port, metricsPort, args}.
+    # A plan with several prefill workers (dsv41-b300-4x-ced: two TP1 encoder
+    # prefills and one TP2 decode) renders them as prefills, a list of prefill
+    # entries in launch order, and leaves prefill empty.
+    prefill: {}
+    prefills: []
+    decode: {}
+    router: {}
+    # The pair's status endpoint (sglang-pair /startupz, /readyz, /livez).
+    statusPort: 8050
+    # sglang-pair: a ready worker whose ranks show no progress for this long
+    # fails the pair (the pod restarts).
+    progressTimeoutSeconds: 90
+    # The model download and check, the Engram lock, and both workers' load
+    # and cold-path warmup must finish within this time.
+    startupTimeoutSeconds: 10800
+    # After SIGTERM, sglang-pair waits this long for its workers to finish
+    # their requests, then kills them. The chart uses at least
+    # gateway.protection.upstreamTimeoutSeconds.
+    shutdownTimeoutSeconds: 30
+    # Start prefill and decode together once the model gate is ready, instead
+    # of decode after prefill is warm (sglang-pair parallelStart,
+    # confidential-sglang #30). dsv41-262k on a 4x B200 with a warm kernel
+    # cache (2026-11-23): sequential 18 min 12 s to /readyz, parallel 10 min
+    # 47 s and 11 min 1 s; host RAM peak 345 GiB of 881, no OOM. false starts
+    # decode after prefill is ready.
+    parallelStart: true
+    # The C8s allowlist entry of every pair pod (confidential.ai/cw).
+    attestedWorkload: inference-pair
+    # The pair pod's request. Conservative, not measured: the Engram holder
+    # pins about 198 GiB of host memory and the workers need more. Set it in
+    # the environment from a measured run.
+    resources:
+      cpu: "8"
+      memory: 64Gi
     shmSizeLimit: 64Gi
-    # Router arguments after --pd-disaggregation and the worker URLs.
-    routerArgs: []
+    # /tmp of the pair: HOME, the plan's kernel caches, sglang-pair's run files.
+    scratchSizeLimit: 128Gi
+    # Seed the plan's kernel caches (Triton, Inductor, CUDA, FlashInfer and
+    # SGLang under planDirectory, about 145 MB for dsv41-262k) from a model
+    # server before the workers start. A warm cache brings a 4x B200 pair up
+    # in about 9 minutes instead of 26. The README of this chart ("Kernel
+    # cache seed") explains why the chart seeds from a model server and does
+    # not keep the cache on the node.
+    kernelCache:
+      # The plan's cache root (paths.kernel_cache_dir of the plan), in the
+      # /tmp emptyDir. The seed is fetched here. scripts/recipe-values.py
+      # renders it from the plan; with the seed on, the chart refuses a
+      # directory that is not the workers' SGLANG_CACHE_DIR, or a worker
+      # cache (CUDA, FlashInfer, Inductor, Triton) outside it.
+      planDirectory: /tmp/dsv41/kernel-cache
+      seed:
+        enabled: false
+        # The fetch-model byte manifest of the cache tree on the model mirror
+        # (scripts/kernel-cache-manifest.py). fetch-model downloads
+        # <repository>/resolve/<immutable_revision>/<path> of each file from
+        # the seed hosts in order and checks its SHA-256 and size;
+        # the manifest's own SHA-256 is in the pair's attested argv. Its
+        # immutable_revision must be sha256-<engine image digest>-<plan>: the
+        # chart refuses a seed of another engine image or plan. A seed that no
+        # host gives is skipped, and the pair compiles its kernels as before.
+        manifest: ""
+        # The seed's model servers, in order, each as an
+        # inference.model.download host ({serverName, address}, optional
+        # scheme and port; https on 443 by default). Each address goes into
+        # the pair's hostAliases and is one allowlist exit on its port, so
+        # the allowlist policy of the pair must declare that egress port.
+        # Empty: the inference.model.download hosts. Required with the C8s
+        # model volume (no download).
+        hosts: []
+    # Each replica's PD router (the router image). Its C8s allowlist entry is
+    # <attestedWorkloadPrefix>-<i>: the routers differ in the pair they reach.
+    pdRouter:
+      attestedWorkloadPrefix: pd-router
+      resources:
+        cpu: "1"
+        memory: 1Gi
 
 router:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: sglang-router
   enabled: true
+  # The router finds the Ready worker pods with Kubernetes service discovery
+  # (templates/sglang-router.yaml). A C8s mesh member cannot reach the
+  # Kubernetes API through its Service address, which is in a cluster range.
+  # The router dials the API server's own address instead: one allowlist
+  # exit, so the deployment's allowlist policy must declare
+  # `egress: {port: <port>}` for the router entry.
+  discovery:
+    apiServer:
+      # The API server's IPv4 address, outside the pod and Service ranges.
+      # The default is a documentation address (RFC 5737) that reaches no
+      # API server.
+      address: 192.0.2.30
+      # The IPv4 ranges that the address can be in, for an environment that
+      # sets the address only at deploy time, after the release render of
+      # the allowlist. Each range is one allowlist exit on the port, in place
+      # of the exact address. Each is a.b.c.d/n with n from 16 to 32 (C8s
+      # refuses an exit broader than /16), at most 8. The router's node must
+      # not be in a range: C8s refuses an exit to the node's own address.
+      # Empty: the exit is the exact address.
+      cidrs: []
+      port: 6443
+      # The name the router checks in the API server's certificate. Every
+      # API server certificate names kubernetes.default.svc.
+      serverName: kubernetes.default.svc
   replicas: 1
   port: 30000
   metricsPort: 29000
+  # --request-timeout-secs: the total time of one request to a worker, its
+  # stream included. It must be at least
+  # gateway.protection.upstreamTimeoutSeconds, so the gateway, not the
+  # router, ends a long request. The upstream default is 1800. With
+  # inference.layout pair the PD routers get the same flag after the plan's
+  # router args, so this value overrides the plan's own, and the order
+  # gateway < cluster router = PD router holds. endpointDrainSeconds and
+  # shutdownGraceSeconds below apply to the PD routers too.
+  requestTimeoutSeconds: 14460
+  # Router admission (images/sglang-router, admission-caps.patch). 0 renders
+  # no flag: the router admits every request and the workers queue them.
+  # A value above 0 is a concurrency ceiling (429 above it, after a wait in a
+  # queue of queueSize for up to queueTimeoutSeconds); the chart refuses a
+  # value below inference.replicas x the worker's maxRunningRequests.
+  maxConcurrentRequests: 0
+  queueSize: 100
+  queueTimeoutSeconds: 60
+  # A router roll must not cut streams. The old pod leaves the Service at
+  # once but keeps serving for endpointDrainSeconds (a preStop sleep: C8s
+  # admits a sleep hook, not exec or httpGet), so the gateway's DNS and
+  # pooled connections move to the new pod. Then SIGTERM: the router takes
+  # no new connections and lets running requests finish for up to
+  # shutdownGraceSeconds (--shutdown-grace-period-secs, upstream default 180);
+  # the chart uses at least gateway.protection.upstreamTimeoutSeconds, so a
+  # roll does not cut the longest request. The same applies to the PD
+  # routers. The pod's terminationGracePeriodSeconds is the drain plus that
+  # grace plus 15. A roll
+  # starts a ready router first (maxUnavailable 0); a node drain or
+  # scale-down does not, and any drain still ends a request longer than
+  # both values together (a stream then ends with its error event). The
+  # preStop sleep needs Kubernetes 1.30 or later.
+  endpointDrainSeconds: 35
+  shutdownGraceSeconds: 900
+  # The router parses each request body: size its memory like the gateway's
+  # bodyMemoryBytes (docs/long-context-sizing.md).
   resources:
     cpu: "1"
     memory: 1Gi
@@ -322,10 +616,14 @@ router:
 
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
 # OpenTelemetry Collector and the only workload with an exit. It scrapes the
-# gateway, the router and the workers over the mesh, receives gateway logs
-# and SGLang traces over OTLP, and sends everything to one relay. The relay
-# address is the collector's allowlist egress (C8s #1047), so it is public in
-# the served allowlist.
+# gateway, the router and the workers over the mesh, receives the node log
+# agents' records and SGLang traces over OTLP, and sends everything to one
+# relay. The relay address is the collector's allowlist egress (C8s #1047),
+# so it is public in the served allowlist. With telemetry on, the chart also
+# runs the node log agent (templates/node-log-agent.yaml) on every node: it
+# reads the container output under /var/log/pods, keeps only the reviewed
+# records of templates/_log-policy.tpl, and sends them to the collector over
+# the mesh. It has no exit and no secret.
 telemetry:
   enabled: false
   attestedWorkload: telemetry-collector
@@ -354,13 +652,23 @@ telemetry:
     enabled: false
   # C8s's platform kube-state-metrics, host:port (empty = not scraped). Set
   # it with the c8s release that gives members an exit to it; the address is
-  # not settled yet (C8s: probably a node address and port, like CDS).
+  # not settled yet (C8s: probably a node address and port, like the Trust Authority).
   kubeStateMetrics:
     target: ""
     # The families the stock Kubernetes dashboard (grafana.com 13332) and the
     # kubernetes-mixin alerts read. C8s exports no Secrets or ConfigMaps and
     # no object labels or annotations.
     metrics: kube_(node|pod|deployment|statefulset|daemonset|job|persistentvolumeclaim|namespace)_.*
+  # The node log agent (templates/node-log-agent.yaml). A DaemonSet of the
+  # same pinned collector image.
+  nodeAgent:
+    attestedWorkload: node-log-agent
+    healthPort: 13134
+    # The agent's own otelcol_* metrics, on loopback, scraped by itself.
+    metricsPort: 8889
+    resources:
+      cpu: 100m
+      memory: 128Mi
   scrapeInterval: 15s
   otlpGrpcPort: 4317
   otlpHttpPort: 4318

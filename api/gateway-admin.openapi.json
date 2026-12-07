@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Confidential Inference Gateway Admin API",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "description": "The gateway keeps no state on disk. The admin key registry is the only key store. The gateway pulls the key snapshot from the admin (GET /api/gateway/key-snapshot, served by the admin) and holds it in memory. The admin may also push the same snapshot to the gateway as a fast path. Every route under /admin/v1 is served by the gateway through c8s tls-lb and requires an admin API key or the v1 request signature."
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
@@ -121,13 +121,13 @@
       "servers": [
         {
           "url": "https://admin.example.invalid",
-          "description": "The admin origin: the origin of `endpoint` in the gateway's CDS secret /confidential-inference/gateway/product-usage. Its host is the TLS name the gateway checks."
+          "description": "The admin origin: the origin of `endpoint` in the gateway's Trust Authority secret /confidential-inference/gateway/product-usage. Its host is the TLS name the gateway checks."
         }
       ],
       "get": {
         "operationId": "getGatewayKeySnapshot",
         "summary": "Pull the key registry snapshot (served by the admin)",
-        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token. The gateway pulls at startup, every 5 seconds until the first snapshot is applied, then every 30 seconds. It follows no redirect, reads at most 4 MiB, and, when the CDS secret sets `tls_ca_pem`, trusts only that CA. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Until the first snapshot is applied, the gateway's `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
+        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token. The gateway pulls at startup, every 5 seconds until the first snapshot is applied, then every 30 seconds. It follows no redirect, reads at most 4 MiB, and, when the Trust Authority secret sets `tls_ca_pem`, trusts only that CA. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Until the first snapshot is applied, the gateway's `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
         "security": [
           {
             "gatewayBearerToken": []
@@ -191,7 +191,7 @@
       "gatewayBearerToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The `token` of the gateway's CDS secret /confidential-inference/gateway/product-usage, 32 to 256 URL-safe characters. The admin maps it to one environment and key realm. The same token authenticates usage ingest (product-usage.md)."
+        "description": "The `token` of the gateway's Trust Authority secret /confidential-inference/gateway/product-usage, 32 to 256 URL-safe characters. The admin maps it to one environment and key realm. The same token authenticates usage ingest (product-usage.md)."
       }
     },
     "schemas": {
@@ -336,12 +336,20 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 512,
-            "description": "Base64url, no padding, of HMAC-SHA256(pepper, plaintext). It never discloses the plaintext key or the pepper."
+            "description": "Base64url, no padding, of the digest `hashAlgorithm` names. It never discloses the plaintext key or the pepper."
+          },
+          "hashAlgorithm": {
+            "enum": [
+              "hmac-sha256",
+              "sha256"
+            ],
+            "default": "hmac-sha256",
+            "description": "How `keyHash` was made. `hmac-sha256` is HMAC-SHA256(pepper, plaintext). `sha256` is SHA-256(plaintext), for a key drawn at random from at least 256 bits. A key matches only a row of the algorithm its digest was made with. The gateway refuses a snapshot that names another algorithm. `sha256` is only for keys of at least 256 random bits that the admin generates. The gateway cannot check how a key was made; the admin must enforce this."
           },
           "pepperFingerprint": {
             "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "Binds this hash to one pepper. The gateway skips and counts a row whose fingerprint differs from its own."
+            "pattern": "^([0-9a-f]{64})?$",
+            "description": "Binds an `hmac-sha256` hash to one pepper. The gateway skips and counts a row whose fingerprint differs from its own. A `sha256` row names no pepper and leaves this empty: the gateway refuses a snapshot whose `sha256` row names one, and a gateway built before `hashAlgorithm` skips and counts the row."
           },
           "tags": {
             "type": "array",
@@ -352,11 +360,35 @@
             }
           },
           "rateLimit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RateLimit"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The request rate limit of the key. Absent or null: no limit."
+          },
+          "tokenBudget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TokenBudget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The token budget of the key. Absent or null: no limit."
+          },
+          "concurrency": {
             "type": [
-              "object",
+              "integer",
               "null"
             ],
-            "description": "Reserved. Always null in this release. The gateway accepts and ignores it."
+            "minimum": 1,
+            "maximum": 65536,
+            "description": "The requests of the key in flight on each gateway replica, in place of the deployment's perKeyConcurrency, higher or lower. A full key gets 429 inference_capacity with Retry-After. Absent or null: the deployment's value."
           },
           "createdAt": {
             "type": "string",
@@ -426,6 +458,9 @@
             "items": {
               "$ref": "#/components/schemas/KeyRegistrySnapshotKey"
             }
+          },
+          "tokenUsage": {
+            "$ref": "#/components/schemas/TokenUsage"
           }
         }
       },
@@ -477,6 +512,94 @@
               "gateway_credentials_disabled",
               "registry_unavailable"
             ]
+          }
+        }
+      },
+      "RateLimit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestsPerMinute"
+        ],
+        "description": "A token bucket for one key on each gateway replica. The bucket holds at most `burst` requests and refills at `requestsPerMinute / 60` requests per second. The gateway keeps no shared state, so N replicas admit up to N times this rate. A gateway restart refills the bucket. A refused request gets `429 rate_limit_exceeded` with `Retry-After`.",
+        "properties": {
+          "requestsPerMinute": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          },
+          "burst": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000,
+            "description": "The largest number of requests at once after an idle period. Absent: `requestsPerMinute`."
+          }
+        }
+      },
+      "TokenBudget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tokens",
+          "window"
+        ],
+        "description": "The largest number of tokens (input tokens plus output tokens of the usage events) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`).",
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000000000000
+          },
+          "window": {
+            "enum": [
+              "day",
+              "month"
+            ],
+            "description": "`day`: from 00:00 UTC. `month`: from 00:00 UTC on the first day of the month."
+          }
+        }
+      },
+      "TokenUsage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "asOf",
+          "keys"
+        ],
+        "description": "The spend the admin measured from the stored usage events of all gateways. The gateway applies it from every snapshot it does not refuse, also from one that repeats the held revision, when `asOf` is newer than the spend it holds. The gateway adds the tokens it counted itself after `asOf` minus 30 seconds. A key with a budget and no entry has a spend of 0 from the admin. An entry for another window counts nothing.",
+        "properties": {
+          "asOf": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The admin's time of the count. The count holds every usage event the admin stored before this time."
+          },
+          "keys": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "windowStart",
+                "tokens"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/Identifier"
+                },
+                "windowStart": {
+                  "type": "string",
+                  "format": "date-time",
+                  "description": "The start of the budget window of the count."
+                },
+                "tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The sum of input and output tokens of the key's usage events that ended in the window."
+                }
+              }
+            }
           }
         }
       }
