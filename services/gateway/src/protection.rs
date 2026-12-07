@@ -45,6 +45,10 @@ pub struct ProtectionConfig {
     /// The memory budget of all request bodies in progress together
     /// (`crate::request_body`).
     pub body_memory_bytes: usize,
+    /// The largest request body the gateway accepts (`maximum_body_bytes`).
+    /// A refusal drains a body up to this size so the connection can stay
+    /// open.
+    pub maximum_body_bytes: usize,
     pub global_request_concurrency: usize,
     pub per_address_concurrency: usize,
     pub inference_concurrency: usize,
@@ -68,6 +72,7 @@ impl Default for ProtectionConfig {
             non_stream_timeout: Duration::from_secs(3_500),
             stream_header_wait: Duration::from_secs(5),
             body_memory_bytes: 256 << 20,
+            maximum_body_bytes: 32 << 20,
             global_request_concurrency: 256,
             per_address_concurrency: 16,
             inference_concurrency: 64,
@@ -210,7 +215,7 @@ pub async fn enforce_public_limits(
     match admit(&state, &request) {
         // The permits are held until the response is returned.
         Ok(_permits) => next.run(request).await,
-        Err(refusal) => refuse_unread(request, *refusal).await,
+        Err(refusal) => refuse_unread(&state.config, request, *refusal).await,
     }
 }
 
@@ -299,21 +304,22 @@ fn admit(
     Ok((global_permit, address_permit))
 }
 
-/// The largest request body a refusal reads before it answers.
-const REFUSAL_DRAIN_BYTES: usize = 64 * 1024;
-
-/// How long a refusal waits for that body.
-const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-
 /// Answers a request refused before its body was read. hyper closes the
-/// connection after the response when the body has not fully arrived, and
-/// closing it with request bytes unread resets it, which can cut off the
-/// client's write and the refusal itself. So a small body is read first and
-/// the connection stays open; a larger, chunked or late one is not read, and
-/// the response says the connection closes, so a client that pools
-/// connections does not send its next request on it.
-async fn refuse_unread(request: Request, mut refusal: Response<Body>) -> Response<Body> {
-    if !drain_small_body(request).await {
+/// connection after the response, and closing it with request bytes still
+/// unread resets it, which can cut off the client's write and the refusal
+/// itself. A client that pools connections (the c8s router) then either sees
+/// a dropped connection or, when it already picked the connection the gateway
+/// is tearing down, a failed next request it reports as a 502 "backend
+/// unavailable". So the body is drained first and the connection stays open to
+/// carry the 429; only a body larger than the gateway accepts, a chunked one,
+/// or one that does not arrive in time is left unread, and then the response
+/// says the connection closes.
+async fn refuse_unread(
+    config: &ProtectionConfig,
+    request: Request,
+    mut refusal: Response<Body>,
+) -> Response<Body> {
+    if !drain_body(config, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -321,9 +327,12 @@ async fn refuse_unread(request: Request, mut refusal: Response<Body>) -> Respons
     refusal
 }
 
-/// Reads and drops a body of at most `REFUSAL_DRAIN_BYTES` that arrives within
-/// `REFUSAL_DRAIN_TIMEOUT`, and reports whether it did.
-async fn drain_small_body(request: Request) -> bool {
+/// Reads and drops the request body, up to `maximum_body_bytes` arriving
+/// within `body_timeout`, and reports whether it reached the end. The body is
+/// streamed and dropped frame by frame, so a refusal holds no more memory than
+/// one frame and does not draw on the body-memory budget. A chunked body, one
+/// whose declared length is over the cap, or one that stalls is not drained.
+async fn drain_body(config: &ProtectionConfig, request: Request) -> bool {
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
@@ -339,17 +348,33 @@ async fn drain_small_body(request: Request) -> bool {
             None => return false,
         },
     };
-    if length > REFUSAL_DRAIN_BYTES {
+    if length > config.maximum_body_bytes {
         return false;
     }
     matches!(
         tokio::time::timeout(
-            REFUSAL_DRAIN_TIMEOUT,
-            axum::body::to_bytes(request.into_body(), REFUSAL_DRAIN_BYTES),
+            config.body_timeout,
+            discard(request.into_body(), config.maximum_body_bytes)
         )
         .await,
-        Ok(Ok(_))
+        Ok(true)
     )
+}
+
+/// Reads and drops body frames up to `cap` bytes, returning whether it reached
+/// the end of the body within the cap and without a read error.
+async fn discard(body: Body, cap: usize) -> bool {
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let mut read = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { return false };
+        read = read.saturating_add(chunk.len());
+        if read > cap {
+            return false;
+        }
+    }
+    true
 }
 
 fn client_address(
@@ -566,6 +591,7 @@ mod tests {
     async fn early_refusals_close_the_connection_only_when_the_body_is_left_unread() {
         let config = ProtectionConfig {
             requests_per_address_per_second: 1,
+            maximum_body_bytes: 256 * 1024,
             ..ProtectionConfig::default()
         };
         let state = Arc::new(ProtectionState::new(config));
@@ -601,21 +627,25 @@ mod tests {
         assert_eq!(admitted.status(), StatusCode::OK);
         assert!(admitted.headers().get(header::CONNECTION).is_none());
 
-        let small = vec![b'x'; 8 * 1024];
+        // A body within the accepted size is drained whole, even past the
+        // single-frame size, so the connection stays open to carry the 429.
+        let drained = vec![b'x'; 200 * 1024];
         let refused = app
             .clone()
-            .oneshot(post(Body::from(small.clone()), Some(small.len())))
+            .oneshot(post(Body::from(drained.clone()), Some(drained.len())))
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(
             refused.headers().get(header::CONNECTION).is_none(),
-            "a refusal that read the whole small body keeps the connection"
+            "a refusal that drained the whole body keeps the connection"
         );
 
-        let large = vec![b'x'; REFUSAL_DRAIN_BYTES + 1];
+        // A body larger than the gateway accepts is left unread, so the
+        // refusal says the connection closes rather than reset it.
+        let over_cap = 256 * 1024 + 1;
         let refused = app
-            .oneshot(post(Body::from(large.clone()), Some(large.len())))
+            .oneshot(post(Body::from(vec![b'x'; 16]), Some(over_cap)))
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -708,7 +738,10 @@ mod tests {
         let mut stream = tokio::net::TcpStream::connect(address)
             .await
             .unwrap_or_else(|_| unreachable!());
-        let body = vec![b'x'; 8 * 1024];
+        // Larger than the single-frame drain of earlier versions, so the
+        // refusal has to drain the whole body to keep the connection: this is
+        // the large request a burst refuses.
+        let body = vec![b'x'; 200 * 1024];
         let admitted = exchange(&mut stream, b"{}", false).await;
         assert!(admitted.starts_with("HTTP/1.1 200"), "{admitted}");
         let refused = exchange(&mut stream, &body, true).await;
