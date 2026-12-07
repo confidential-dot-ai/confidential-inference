@@ -215,9 +215,36 @@ pub async fn enforce_public_limits(
     match admit(&state, &request) {
         // The permits are held until the response is returned.
         Ok(_permits) => next.run(request).await,
-        Err(refusal) => refuse_unread(&state.config, request, *refusal).await,
+        Err(refusal) => {
+            // A public inference refusal drains for the full body timeout so
+            // the c8s router's pooled connection is never reset. The admin
+            // router shares these limits; an admin refusal caps the drain so a
+            // stalled admin upload does not hold the connection that long.
+            let drain_timeout = if request.extensions().get::<AdminRoute>().is_some() {
+                state.config.body_timeout.min(ADMIN_REFUSAL_DRAIN_TIMEOUT)
+            } else {
+                state.config.body_timeout
+            };
+            refuse_unread(&state.config, drain_timeout, request, *refusal).await
+        }
     }
 }
+
+/// Marks a request handled by the admin router, which shares the public
+/// request limits (`lib::router_with_admin`). A refusal drains an admin body
+/// with `ADMIN_REFUSAL_DRAIN_TIMEOUT` rather than the full body timeout.
+#[derive(Clone, Copy)]
+pub struct AdminRoute;
+
+pub async fn mark_admin_route(mut request: Request, next: Next) -> Response<Body> {
+    request.extensions_mut().insert(AdminRoute);
+    next.run(request).await
+}
+
+/// The longest an admin refusal drains its body. An admin request is only
+/// refused when the shared public limits are full, and its connection need not
+/// be protected like the router's, so it is not held for the full body timeout.
+const ADMIN_REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The permits of an admitted request, or the refusal of one the limits turn
 /// away before its body is read.
@@ -304,22 +331,27 @@ fn admit(
     Ok((global_permit, address_permit))
 }
 
-/// Answers a request refused before its body was read. hyper closes the
-/// connection after the response, and closing it with request bytes still
-/// unread resets it, which can cut off the client's write and the refusal
-/// itself. A client that pools connections (the c8s router) then either sees
-/// a dropped connection or, when it already picked the connection the gateway
-/// is tearing down, a failed next request it reports as a 502 "backend
-/// unavailable". So the body is drained first and the connection stays open to
+/// Answers a request refused before its body was read, draining the body
+/// first so the connection can carry the refusal. hyper closes the connection
+/// after the response, and closing it with request bytes still unread resets
+/// it, which can cut off the client's write and the refusal itself. A client
+/// that pools connections (the c8s router) then either sees a dropped
+/// connection or, when it already picked the connection the gateway is tearing
+/// down, a failed next request it reports as a 502 "backend unavailable". So
+/// the body is drained within `drain_timeout` and the connection stays open to
 /// carry the 429; only a body larger than the gateway accepts, a chunked one,
 /// or one that does not arrive in time is left unread, and then the response
-/// says the connection closes.
-async fn refuse_unread(
+/// says the connection closes. The inference handler reuses this for the
+/// refusals it raises after the middleware admits a request but before it
+/// reads the body (a per-key limit, the key store not ready, or the body-
+/// memory budget).
+pub async fn refuse_unread(
     config: &ProtectionConfig,
+    drain_timeout: Duration,
     request: Request,
     mut refusal: Response<Body>,
 ) -> Response<Body> {
-    if !drain_body(config, request).await {
+    if !drain_body(config, drain_timeout, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -328,11 +360,11 @@ async fn refuse_unread(
 }
 
 /// Reads and drops the request body, up to `maximum_body_bytes` arriving
-/// within `body_timeout`, and reports whether it reached the end. The body is
+/// within `drain_timeout`, and reports whether it reached the end. The body is
 /// streamed and dropped frame by frame, so a refusal holds no more memory than
 /// one frame and does not draw on the body-memory budget. A chunked body, one
 /// whose declared length is over the cap, or one that stalls is not drained.
-async fn drain_body(config: &ProtectionConfig, request: Request) -> bool {
+async fn drain_body(config: &ProtectionConfig, drain_timeout: Duration, request: Request) -> bool {
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
@@ -353,7 +385,7 @@ async fn drain_body(config: &ProtectionConfig, request: Request) -> bool {
     }
     matches!(
         tokio::time::timeout(
-            config.body_timeout,
+            drain_timeout,
             discard(request.into_body(), config.maximum_body_bytes)
         )
         .await,
@@ -627,8 +659,8 @@ mod tests {
         assert_eq!(admitted.status(), StatusCode::OK);
         assert!(admitted.headers().get(header::CONNECTION).is_none());
 
-        // A body within the accepted size is drained whole, even past the
-        // single-frame size, so the connection stays open to carry the 429.
+        // A body within the accepted size is drained whole, past the previous
+        // 64 KiB drain cap, so the connection stays open to carry the 429.
         let drained = vec![b'x'; 200 * 1024];
         let refused = app
             .clone()
@@ -641,10 +673,12 @@ mod tests {
             "a refusal that drained the whole body keeps the connection"
         );
 
-        // A body larger than the gateway accepts is left unread, so the
-        // refusal says the connection closes rather than reset it.
+        // A body whose declared length is larger than the gateway accepts is
+        // left unread, so the refusal says the connection closes rather than
+        // reset it.
         let over_cap = 256 * 1024 + 1;
         let refused = app
+            .clone()
             .oneshot(post(Body::from(vec![b'x'; 16]), Some(over_cap)))
             .await
             .unwrap_or_else(|_| unreachable!());
@@ -652,6 +686,20 @@ mod tests {
         assert_eq!(
             refused.headers().get(header::CONNECTION),
             Some(&HeaderValue::from_static("close"))
+        );
+
+        // A body whose declared length is absent (or under the cap) but that
+        // streams more than the gateway accepts is caught by the drain's own
+        // byte cap, not the declared length, so the refusal still closes.
+        let refused = app
+            .oneshot(post(Body::from(vec![b'x'; 256 * 1024 + 1]), None))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close")),
+            "a body that streams past the cap with no declared length still closes"
         );
     }
 
@@ -738,9 +786,9 @@ mod tests {
         let mut stream = tokio::net::TcpStream::connect(address)
             .await
             .unwrap_or_else(|_| unreachable!());
-        // Larger than the single-frame drain of earlier versions, so the
-        // refusal has to drain the whole body to keep the connection: this is
-        // the large request a burst refuses.
+        // Larger than the previous 64 KiB drain cap, so the refusal has to
+        // drain the whole body to keep the connection: this is the large
+        // request a burst refuses.
         let body = vec![b'x'; 200 * 1024];
         let admitted = exchange(&mut stream, b"{}", false).await;
         assert!(admitted.starts_with("HTTP/1.1 200"), "{admitted}");
@@ -754,6 +802,57 @@ mod tests {
         assert!(
             again.starts_with("HTTP/1.1 429"),
             "the connection did not carry a request after a refusal: {again:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_refusal_caps_the_body_drain_below_the_body_timeout() {
+        // The admin router shares these limits, so a refusal there would reuse
+        // the full body timeout; the cap keeps a stalled admin body from
+        // holding the connection that long.
+        let config = ProtectionConfig {
+            maximum_uri_bytes: 1,
+            maximum_body_bytes: 256 * 1024,
+            body_timeout: Duration::from_secs(30),
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new()
+            .route("/admin", axum::routing::post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                enforce_public_limits,
+            ))
+            .layer(axum::middleware::from_fn(mark_admin_route));
+        // A body that never ends, so the drain can only stop on its timeout.
+        let body = Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/admin")
+            .header(header::CONTENT_LENGTH, "1024")
+            .body(body)
+            .unwrap_or_else(|_| unreachable!());
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            "192.0.2.1".parse().unwrap_or_else(|_| unreachable!()),
+            1234,
+        )));
+        let started = std::time::Instant::now();
+        let refused = app
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let waited = started.elapsed();
+        assert_eq!(refused.status(), StatusCode::URI_TOO_LONG);
+        assert_eq!(
+            refused.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close")),
+            "a stalled admin body is left unread once the cap passes"
+        );
+        assert!(
+            waited < Duration::from_secs(10),
+            "the admin drain waited {waited:?}, not the ~1s cap below the 30s body timeout"
         );
     }
 }
