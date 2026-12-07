@@ -4,7 +4,7 @@ This image contains the router at the exact upstream source in `source.lock`:
 upstream SGLang `a7fd2e1` (2026-10-19), the commit the DeepSeek-V4.1 worker
 source (`images/sglang-confidential`) is based on. Every deployment uses this one
 router, in regular mode for the aggregated workers and in prefill/decode mode
-for `inference.pd`. The build applies six patches, in the order
+for `inference.pd`. The build applies eight patches, in the order
 `source.lock` lists them; each later patch is a diff on the tree the earlier
 ones produce:
 
@@ -37,6 +37,9 @@ ones produce:
    client with its `Retry-After`, does not retry it, and does not count it.
    The prefill/decode router already ignored 4xx; the patch adds a test for
    each mode.
+8. `explicit-kube-config.patch` builds service discovery's Kubernetes client
+   from four pinned environment values, without a kubeconfig. See
+   [Kubernetes client](#kubernetes-client).
 
 `tests/images/sglang-router` checks each patch against its `source.lock`
 digest, the order the Dockerfile applies them in, and the image labels that
@@ -103,6 +106,45 @@ download credential, or encryption key.
 The built-image test checks mixed groups, request model rewriting, and an
 open stream across a worker drain. These local checks do not replace the
 candidate worker/model rehearsal.
+
+## Kubernetes client
+
+With `--service-discovery`, `explicit-kube-config.patch` builds the router's
+Kubernetes API client from these environment values only:
+
+| Variable | Value |
+| --- | --- |
+| `CI_ROUTER_KUBE_API_SERVER` | The API server URL; it must be `https` |
+| `CI_ROUTER_KUBE_TLS_SERVER_NAME` | The name the API server certificate must hold |
+| `CI_ROUTER_KUBE_CA_FILE` | A PEM file of the CA certificates the router trusts for the API server, and no others |
+| `CI_ROUTER_KUBE_TOKEN_FILE` | The bearer token file |
+
+The namespace is `--service-discovery-namespace`, as before.
+
+The router does not read a kubeconfig: not `KUBECONFIG`, not
+`~/.kube/config`, not the in-cluster service account files, and not the
+client's `KUBE_RS_DEBUG_*` overrides. A kubeconfig can name a command that
+the Kubernetes client runs to get credentials (`users[].user.exec`, or the
+`gcp` auth provider's `cmd-path`); this is documented Kubernetes behaviour,
+and the client library has no option to turn it off. A router that read a
+kubeconfig would therefore run any command that a file it can read, or an
+environment value naming such a file, tells it to. Building the client from
+four values leaves no such path. The patch's test starts discovery with
+`KUBECONFIG` naming a kubeconfig whose command creates a file, and fails if
+the file appears; `run_router_tests.sh` also fails if the patched router
+source calls the client's kubeconfig or default loaders.
+
+The client re-reads the token file about once a minute, so a projected
+service account token that the kubelet rotates keeps working. The token file
+must exist when the router starts.
+
+If a value is missing or invalid, the router logs the error and runs without
+discovery, so it has no workers. Discovery does not retry.
+
+The CA and token files come from a volume that the cluster supplies, so the
+TLS check proves only that the router talks to the API server the cluster
+chose. The API server stays outside the trust boundary, as the
+[chart README](../../helm/confidential-inference/README.md) describes.
 
 ## Development publication
 

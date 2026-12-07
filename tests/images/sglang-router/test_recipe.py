@@ -29,6 +29,8 @@ EXPECTED_PATCHES = [
     ("patches/private-errors.patch", "645f17a966d2476663052cf7be423eba06d55571abfbf47726217ca7494f6aa8"),
     # A worker's 4xx is not a worker fault in the regular router.
     ("patches/client-errors.patch", "5e280bc5ac5e294208dc4bc7103182885bc34736941f4ad2bd66daa49559526b"),
+    # The router builds its Kubernetes client without a kubeconfig.
+    ("patches/explicit-kube-config.patch", "35f661957224a955276770c5becafcb4be905f2e53ddb2350125b235c43b909d"),
 ]
 
 
