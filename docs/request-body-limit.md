@@ -164,6 +164,16 @@ finish within the hour: the gateway ends it at `nonStreamTimeoutSeconds` with
 its own 504 before the front door does. `c8s.frontDoorIdleTimeoutSeconds`
 must equal the front door's limit: raise both together.
 
+These limits bound a slow but live router. A dead router — a crashed or
+force-killed pod — is caught sooner: the gateway's router client runs HTTP/2
+with a 10 s keep-alive ping, so a pod that stops answering fails an in-flight
+request in about 10-20 s with a retryable 503 or 504 (or, for a stream already
+at 200, the SSE `server_error` event), well before these timeouts. The gateway
+reaches the router over cleartext HTTP/2 (h2c), so an `http://` router endpoint
+must carry HTTP/2: the c8s mesh and the loopback workload-proxy hop are
+transparent L4 forwarders, and an HTTP/1.1-only proxy on that hop would refuse
+the connection.
+
 ## Steps for a 1M-token deployment
 
 1. In the deployment values, set:

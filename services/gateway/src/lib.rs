@@ -180,13 +180,20 @@ pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 /// request timeout. A cleartext upstream (the mesh carries RA-TLS under it)
 /// takes HTTP/2 by prior knowledge; an `https` upstream negotiates it over ALPN.
 ///
-/// The failure takes one of two shapes. A request still waiting for the
-/// router's headers — a non-streaming request, or a streaming one before
-/// `stream_header_wait` — fails with a retryable 503 or 504. A streaming
-/// request that has already answered 200 (`early_stream` or `relay_stream`)
-/// ends its SSE body with the API's `server_error` event (`upstream_timeout`
-/// for a timed-out send, `upstream_unreachable` for a dropped connection) and
-/// closes the stream.
+/// The failure takes one of two shapes. A non-streaming request, or a
+/// streaming one with `stream_header_wait` zero, is still waiting for the
+/// router's headers and fails with a retryable 503 (unreachable) or 504
+/// (timed out) and a closed connection. A streaming request that has already
+/// answered 200 after a non-zero `stream_header_wait` (the default 5 s;
+/// `early_stream`, or `relay_stream` once headers arrive) ends its SSE body
+/// with the API's `server_error` event (`upstream_timeout` for a timed-out
+/// send, `upstream_unreachable` for a dropped connection) and closes the
+/// stream. A ping that fails before any headers sets `upstream_reachable`
+/// false.
+///
+/// `http2_keep_alive_while_idle` also pings a pooled connection with no
+/// in-flight request; a failed ping discards that connection, so the next
+/// request re-dials within `connect_timeout` rather than reusing a dead one.
 ///
 /// # Errors
 ///

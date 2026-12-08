@@ -189,7 +189,9 @@ refusal or failure after that early 200 comes as the API's error event, not
 as an HTTP status, and the request is not billed; a refusal within the 5 s
 keeps its status. With `streamHeaderWaitSeconds: 0` no byte reaches the client
 before the router's headers, and the router's queue must stay below
-`c8s.frontDoorIdleTimeoutSeconds`.
+`c8s.frontDoorIdleTimeoutSeconds`. These waits apply to a slow but live router; a
+dead router pod is caught in about 10-20 s by the gateway's HTTP/2 keep-alive
+ping, not at these timeouts.
 The gateway sends a keep-alive only between two events, never inside one:
 an event is written as soon as its last line arrives, so this adds no wait.
 
