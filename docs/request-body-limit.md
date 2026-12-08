@@ -174,6 +174,49 @@ must carry HTTP/2: the c8s mesh and the loopback workload-proxy hop are
 transparent L4 forwarders, and an HTTP/1.1-only proxy on that hop would refuse
 the connection.
 
+## Oversize body: 413 with a lingering close
+
+A request whose declared `Content-Length` is over `maximumBodyBytes` is
+refused with 413 `request_too_large` before the gateway reads its body. If the
+gateway then closed the connection while the client was still uploading, the
+close would reset it (a TCP reset with request bytes unread), and the C8s front
+door would serve its own bare `502 Bad Gateway` instead of the gateway's JSON
+413.
+
+To avoid that, the gateway drains first: it reads and discards the body, up to
+the drain bound `min(2 x maximumBodyBytes, 64 MiB)` within `bodyTimeoutSeconds`,
+then sends the 413 on the same connection. A body over that bound, a chunked
+one, or one that does not finish within `bodyTimeoutSeconds` is left unread and
+the response closes the connection, so a client cannot hold a connection open
+longer than `bodyTimeoutSeconds`. A declared `Content-Length` over the 64 MiB
+`MAXIMUM_BODY_BYTES_CEILING` is rejected by the gateway's `RequestBodyLimitLayer`
+with a bare 413 before this handler runs, so it is never drained; that is why
+the drain bound never exceeds 64 MiB.
+
+The client gets this clean gateway 413 only when the front-door cap
+(`router.maxRequestBodyBytes`) sits above `maximumBodyBytes` but within the
+drain bound, that is `maximumBodyBytes < router.maxRequestBodyBytes <=
+min(2 x maximumBodyBytes, 64 MiB)`. Then every oversize body the front door can
+relay is within the drain bound. When the two caps are equal the front door
+refuses an oversize body first with its own nginx 413 — also a clean 413, but
+from the front door, not the gateway; a front-door cap below `maximumBodyBytes`
+does the same. By default the caps are not in that range: the front-door cap is
+1 MiB (fixed at 1 MiB in the cloud chart, see the limits table) while the chart
+default `maximumBodyBytes` is 2 MiB, so the front door refuses first. A
+front-door cap above the drain bound would let the front door relay a body the
+gateway cannot drain, which closes the connection, so keep it within the range
+above.
+
+The drain streams the body frame by frame and drops each frame, so it holds at
+most one frame and does not draw on `bodyMemoryBytes`. The gateway releases its
+public-concurrency slots (global and per-address) before the drain, so a
+drained oversize attempt holds no concurrency slot, only its one connection,
+for at most `bodyTimeoutSeconds`. When sizing concurrency and timeouts, count
+one held connection per in-flight oversize attempt for up to
+`bodyTimeoutSeconds`. The per-connection drain volume is bounded by
+`min(2 x maximumBodyBytes, 64 MiB)`, at most 64 MiB, streamed and dropped frame
+by frame.
+
 ## Steps for a 1M-token deployment
 
 1. In the deployment values, set:
