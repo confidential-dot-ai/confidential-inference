@@ -31,22 +31,40 @@ impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
 }
 
-/// A router stand-in: a stream with one chunk, then silence; or, with
-/// `slow`, no response headers for 30 s.
-async fn start_upstream(slow: bool) -> String {
+/// How a router stand-in answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Upstream {
+    /// One chunk, then silence.
+    Streaming,
+    /// No response headers for 30 s.
+    Slow,
+    /// One chunk and the end of the stream (`[DONE]`), then the body stays
+    /// open past the shutdown signal before it closes.
+    Done,
+}
+
+/// A router stand-in for `mode`.
+async fn start_upstream(mode: Upstream) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     let stream = move |_: Bytes| async move {
-        if slow {
+        if mode == Upstream::Slow {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
         let chunks = async_stream::stream! {
             yield Ok::<_, std::io::Error>(Bytes::from_static(
                 b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
             ));
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            if mode == Upstream::Done {
+                yield Ok(Bytes::from_static(
+                    b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ));
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
         };
         Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -139,31 +157,38 @@ async fn body_text(response: Response<Body>) -> String {
 // One test: the signal is process-wide, so every stream is open before it.
 #[tokio::test]
 async fn the_shutdown_deadline_ends_open_streams_with_the_error_event() {
-    // Per API, a stream with output, and one still waiting for the router's
-    // headers after its early 200.
+    // Per API: a stream with output, one still waiting for the router's
+    // headers after its early 200, and one past its terminal event whose
+    // body is still open.
     let apis = [
         (
             "/v1/chat/completions",
             r#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
             "\"code\":\"upstream_error\"",
+            "data: [DONE]\n\n",
+            "\"error\"",
         ),
         (
             "/v1/responses",
             r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
             "\"code\":\"server_error\"",
+            "event: response.completed",
+            "response.failed",
         ),
         (
             "/v1/messages",
             r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
             "api_error",
+            "event: message_stop",
+            "event: error",
         ),
     ];
     let mut open_streams = Vec::new();
-    for (path, body, event) in apis {
-        for slow in [false, true] {
-            let response = open_api(start_upstream(slow).await, path, body.to_owned()).await;
+    for (path, body, event, terminal, error) in apis {
+        for mode in [Upstream::Streaming, Upstream::Slow, Upstream::Done] {
+            let response = open_api(start_upstream(mode).await, path, body.to_owned()).await;
             assert_eq!(response.status(), StatusCode::OK, "{path}");
-            open_streams.push((path, slow, event, response));
+            open_streams.push((path, mode, event, terminal, error, response));
         }
     }
     tokio::spawn(async {
@@ -172,20 +197,35 @@ async fn the_shutdown_deadline_ends_open_streams_with_the_error_event() {
     });
     let started = std::time::Instant::now();
     // Read every body at once, as the server sends them.
-    let bodies =
-        futures_util::future::join_all(open_streams.into_iter().map(
-            |(path, slow, event, response)| async move {
-                (path, slow, event, body_text(response).await)
-            },
-        ))
-        .await;
-    for (path, slow, event, body) in bodies {
-        assert!(body.contains(event), "{path} slow={slow}: {body}");
-        assert!(!body.contains("body error"), "{path} slow={slow}: {body}");
-        if slow {
-            assert!(body.starts_with(": keep-alive\n\n"), "{path}: {body}");
-        } else {
-            assert!(body.contains("hi"), "{path}: {body}");
+    let bodies = futures_util::future::join_all(open_streams.into_iter().map(
+        |(path, mode, event, terminal, error, response)| async move {
+            (
+                path,
+                mode,
+                event,
+                terminal,
+                error,
+                body_text(response).await,
+            )
+        },
+    ))
+    .await;
+    for (path, mode, event, terminal, error, body) in bodies {
+        assert!(!body.contains("body error"), "{path} {mode:?}: {body}");
+        match mode {
+            Upstream::Streaming => {
+                assert!(body.contains("hi"), "{path}: {body}");
+                assert!(body.contains(event), "{path} {mode:?}: {body}");
+            }
+            Upstream::Slow => {
+                assert!(body.starts_with(": keep-alive\n\n"), "{path}: {body}");
+                assert!(body.contains(event), "{path} {mode:?}: {body}");
+            }
+            // A stream past its terminal event closes cleanly.
+            Upstream::Done => {
+                assert!(body.contains(terminal), "{path} {mode:?}: {body}");
+                assert!(!body.contains(error), "{path} {mode:?}: {body}");
+            }
         }
     }
     assert!(started.elapsed() < Duration::from_secs(10));
