@@ -1,8 +1,9 @@
-//! The gateway's outbound TLS clients must send an X25519MLKEM768 key share
-//! in their first `ClientHello`. A server that accepts only that group then
-//! completes a full handshake without a `HelloRetryRequest`, which needs the
-//! rustls `prefer-post-quantum` feature. The tests install no process-wide
-//! rustls provider, so the clients use the one the gateway's features select.
+//! The inference client sends an X25519MLKEM768 key share in its first
+//! `ClientHello` (the rustls `prefer-post-quantum` feature). The admin client
+//! is the one exception: it offers only classical key-exchange groups so its
+//! hello stays small enough to cross the mesh egress path (`admin_client`).
+//! The tests install no process-wide rustls provider, so the clients use the
+//! one the gateway's features select.
 
 use std::{
     io::{Read as _, Write as _},
@@ -23,14 +24,17 @@ use serde_json::json;
 
 type Handshake = (Option<HandshakeKind>, Option<NamedGroup>);
 
-/// Accepts one TLS 1.3 connection with only X25519MLKEM768 and reports how
+/// Accepts one TLS 1.3 connection offering only `kx_groups` and reports how
 /// the handshake went. A completed handshake gets a 418 response.
-fn serve_once(certified: &CertifiedKey<rcgen::KeyPair>) -> (SocketAddr, JoinHandle<Handshake>) {
-    let hybrid_only = CryptoProvider {
-        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+fn serve_once(
+    certified: &CertifiedKey<rcgen::KeyPair>,
+    kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) -> (SocketAddr, JoinHandle<Handshake>) {
+    let provider = CryptoProvider {
+        kx_groups,
         ..aws_lc_rs::default_provider()
     };
-    let config = ServerConfig::builder_with_provider(Arc::new(hybrid_only))
+    let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .and_then(|builder| {
             builder.with_no_client_auth().with_single_cert(
@@ -79,11 +83,15 @@ fn handshake(server: JoinHandle<Handshake>) -> Handshake {
 }
 
 const HYBRID_FIRST: Handshake = (Some(HandshakeKind::Full), Some(NamedGroup::X25519MLKEM768));
+const CLASSICAL: Handshake = (Some(HandshakeKind::Full), Some(NamedGroup::X25519));
 
 #[tokio::test]
-async fn the_admin_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>> {
+async fn the_admin_client_uses_classical_key_exchange() -> Result<(), Box<dyn std::error::Error>> {
+    // A classical-only server: the admin client completes because it offers
+    // classical groups, and the negotiated group is classical, not
+    // post-quantum, so its hello stays small for the mesh egress path.
     let certified = rcgen::generate_simple_self_signed(vec!["admin.test".to_owned()])?;
-    let (address, server) = serve_once(&certified);
+    let (address, server) = serve_once(&certified, vec![aws_lc_rs::kx_group::X25519]);
     let config: Config = serde_json::from_value(json!({
         "endpoint": format!("https://admin.test:{}/api/usage/ingest", address.port()),
         "token": "t".repeat(32),
@@ -93,7 +101,25 @@ async fn the_admin_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn st
     let client = AdminClient::new(&config)?;
     // "http_status" means the TLS handshake passed and the 418 was the only failure.
     assert_eq!(client.key_snapshot().await.err(), Some("http_status"));
-    assert_eq!(handshake(server), HYBRID_FIRST);
+    assert_eq!(handshake(server), CLASSICAL);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_admin_client_does_not_offer_post_quantum() -> Result<(), Box<dyn std::error::Error>> {
+    // A server that accepts only X25519MLKEM768: the admin client offers no
+    // such group, so the handshake cannot complete.
+    let certified = rcgen::generate_simple_self_signed(vec!["admin.test".to_owned()])?;
+    let (address, server) = serve_once(&certified, vec![aws_lc_rs::kx_group::X25519MLKEM768]);
+    let config: Config = serde_json::from_value(json!({
+        "endpoint": format!("https://admin.test:{}/api/usage/ingest", address.port()),
+        "token": "t".repeat(32),
+        "tls_ca_pem": certified.cert.pem(),
+        "connect_address": "127.0.0.1",
+    }))?;
+    let client = AdminClient::new(&config)?;
+    assert_eq!(client.key_snapshot().await.err(), Some("unreachable"));
+    assert_eq!(handshake(server).0, None);
     Ok(())
 }
 
@@ -101,7 +127,7 @@ async fn the_admin_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn st
 async fn the_inference_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>>
 {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
-    let (address, server) = serve_once(&certified);
+    let (address, server) = serve_once(&certified, vec![aws_lc_rs::kx_group::X25519MLKEM768]);
     let client = confidential_gateway::inference_client(Duration::from_secs(5))?;
     // The client does not trust the test certificate, so the request fails
     // after the key exchange.

@@ -67,6 +67,46 @@ pub struct AdminClient {
     token: String,
 }
 
+/// The admin client's TLS: classical key-exchange groups only, so its
+/// `ClientHello` stays small enough to cross the mesh egress path (see
+/// `AdminClient::new`). Every other outbound client keeps the process default
+/// (post-quantum). Roots are the image's trust store, or `tls_ca_pem` for a
+/// test against a local admin.
+fn classical_admin_tls(ca_pem: Option<&str>) -> Result<rustls::ClientConfig, String> {
+    use rustls::crypto::aws_lc_rs;
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: vec![
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::SECP256R1,
+            aws_lc_rs::kx_group::SECP384R1,
+        ],
+        ..aws_lc_rs::default_provider()
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(pem) = ca_pem {
+        for certificate in rustls_pemfile::certs(&mut pem.as_bytes()) {
+            let certificate = certificate.map_err(|_| "the admin CA is invalid")?;
+            roots
+                .add(certificate)
+                .map_err(|_| "the admin CA is invalid")?;
+        }
+    } else {
+        let native = rustls_native_certs::load_native_certs();
+        if native.certs.is_empty() {
+            return Err("the admin client has no trust roots".to_owned());
+        }
+        for certificate in native.certs {
+            let _ = roots.add(certificate);
+        }
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "the admin TLS provider is invalid")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
 impl AdminClient {
     /// # Errors
     ///
@@ -96,18 +136,21 @@ impl AdminClient {
         }
         let mut key_snapshot_url = events_url.clone();
         key_snapshot_url.set_path(KEY_SNAPSHOT_PATH);
+        // The admin key-snapshot pull leaves the pod through an L4 mesh egress
+        // whose tunnel MTU is below the pod's and clamps no MSS, so the single
+        // large post-quantum ClientHello (#391) is black-holed and the pull
+        // never completes. This client offers only classical key-exchange
+        // groups, keeping its hello small enough to cross that path; mesh and
+        // inference keep post-quantum. The lasting fix is an MSS clamp in the
+        // mesh network, after which this exception can go.
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20));
+            .timeout(Duration::from_secs(20))
+            .use_preconfigured_tls(classical_admin_tls(config.tls_ca_pem.as_deref())?);
         if let Some(address) = config.connect_address {
             let port = events_url.port_or_known_default().unwrap_or(443);
             builder = builder.resolve(&host, std::net::SocketAddr::new(address, port));
-        }
-        if let Some(pem) = &config.tls_ca_pem {
-            let certificate = reqwest::Certificate::from_pem(pem.as_bytes())
-                .map_err(|_| "the admin CA is invalid")?;
-            builder = builder.tls_certs_only([certificate]);
         }
         Ok(Self {
             http: builder
