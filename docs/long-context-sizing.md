@@ -191,7 +191,10 @@ keeps its status. With `streamHeaderWaitSeconds: 0` no byte reaches the client
 before the router's headers, and the router's queue must stay below
 `c8s.frontDoorIdleTimeoutSeconds`. These waits apply to a slow but live router; a
 dead router pod is caught in about 10-20 s by the gateway's HTTP/2 keep-alive
-ping, not at these timeouts.
+ping, not at these timeouts. The ping detects only a dead or unresponsive
+router pod; a hung or crashed worker behind a still-live router keeps answering
+the ping, so that request runs to `firstTokenTimeoutSeconds` /
+`upstreamTimeoutSeconds` — size those for the worker-fault case.
 The gateway sends a keep-alive only between two events, never inside one:
 an event is written as soon as its last line arrives, so this adds no wait.
 

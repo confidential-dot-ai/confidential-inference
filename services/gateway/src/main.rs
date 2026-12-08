@@ -31,6 +31,12 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 // The gateway must never dial the router Service directly. The c8s
 // workload-proxy client owns this loopback port and provides the authenticated
 // hop to the named router workload.
+//
+// The gateway reaches the router over cleartext HTTP/2 (h2c; see
+// `confidential_gateway::inference_client`), so a cleartext `http://` upstream
+// hop — this loopback proxy or the direct meshed router — must be a transparent
+// L4 forwarder that carries HTTP/2 unchanged. An HTTP/1.1-only proxy on the hop
+// refuses the h2c connection. See `docs/request-body-limit.md`.
 const INFERENCE_UPSTREAM_URL: &str = "http://127.0.0.1:30001";
 // Inside the termination grace the chart leaves after the HTTP drain.
 const USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(20);

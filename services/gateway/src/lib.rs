@@ -186,10 +186,11 @@ pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 /// (timed out) and a closed connection. A streaming request that has already
 /// answered 200 after a non-zero `stream_header_wait` (the default 5 s;
 /// `early_stream`, or `relay_stream` once headers arrive) ends its SSE body
-/// with the API's `server_error` event (`upstream_timeout` for a timed-out
-/// send, `upstream_unreachable` for a dropped connection) and closes the
-/// stream. A ping that fails before any headers sets `upstream_reachable`
-/// false.
+/// with a `type` `server_error` event, `code` `upstream_timeout` for a
+/// timed-out send or `upstream_error` for a dropped connection (`early_stream`
+/// records the metric reason `timeout` or `upstream_unreachable`), and closes
+/// the stream. A connect or transport failure, or a 503 from the router, sets
+/// `upstream_reachable` false; a timed-out send does not, since it returns 504.
 ///
 /// `http2_keep_alive_while_idle` also pings a pooled connection with no
 /// in-flight request; a failed ping discards that connection, so the next
