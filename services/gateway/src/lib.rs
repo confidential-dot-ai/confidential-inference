@@ -170,15 +170,34 @@ pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 /// The client for `GATEWAY_INFERENCE_URL`, which may be an `https` URL in
 /// direct-router mode.
 ///
+/// The connection to the router runs over HTTP/2 so an in-flight request
+/// survives on an HTTP/2 keep-alive ping. A force-killed router pod sends no
+/// RST, and the hop is an L4 ratls-mesh tunnel, so a TCP keep-alive on the
+/// local mesh socket would answer from the live node mesh and never see the
+/// dead router. The HTTP/2 ping travels end to end to the router, which serves
+/// cleartext h2c, and goes unanswered once the pod is gone, so an in-flight
+/// request fails in seconds with a retryable status instead of waiting out the
+/// request timeout. A cleartext upstream (the mesh carries RA-TLS under it)
+/// takes HTTP/2 by prior knowledge; an `https` upstream negotiates it over ALPN.
+///
 /// # Errors
 ///
 /// Returns an error when reqwest cannot build the client.
-pub fn inference_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+pub fn inference_client(timeout: Duration, upstream_url: &str) -> reqwest::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .tcp_keepalive(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
+    let builder = if upstream_url.starts_with("http://") {
+        builder.http2_prior_knowledge()
+    } else {
+        builder
+    };
+    builder.build()
 }
 
 pub fn router(
