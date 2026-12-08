@@ -80,15 +80,26 @@ async fn start_upstream(received: Arc<AtomicUsize>) -> String {
 }
 
 async fn app(maximum_body_bytes: usize, received: Arc<AtomicUsize>) -> Router {
+    app_with_caps(maximum_body_bytes, maximum_body_bytes, received).await
+}
+
+/// Builds the app with the gateway cap (the oversize decision) and the
+/// protection cap (other pre-body refusal drains) set separately, so a test can
+/// show the oversize drain follows the gateway cap.
+async fn app_with_caps(
+    gateway_cap: usize,
+    protection_cap: usize,
+    received: Arc<AtomicUsize>,
+) -> Router {
     router(
         GatewayConfig {
             catalog_model_ids: vec!["deepseek".to_owned()],
             inference_model_ids: vec!["deepseek".to_owned()],
             upstream_base_url: start_upstream(received).await,
-            maximum_body_bytes,
+            maximum_body_bytes: gateway_cap,
             upstream_timeout: Duration::from_secs(30),
             protection: ProtectionConfig {
-                maximum_body_bytes,
+                maximum_body_bytes: protection_cap,
                 body_timeout: Duration::from_secs(30),
                 ..ProtectionConfig::default()
             },
@@ -263,5 +274,93 @@ async fn an_oversize_declared_body_gets_a_json_413_without_a_reset() {
         again.starts_with("HTTP/1.1 413"),
         "the connection did not survive the oversize refusal: {again:?}"
     );
+    assert_eq!(received.load(Ordering::SeqCst), 0);
+}
+
+/// A declared body past twice the cap is over the lingering drain bound, so the
+/// gateway answers 413 and closes the connection (`Connection: close`) rather
+/// than draining — the full handler-to-`refuse_oversize` wiring at the upper
+/// bound.
+#[tokio::test]
+async fn a_declared_body_past_twice_the_cap_is_413_and_closes() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let app = app(1_024, received.clone()).await;
+    let size = 2 * 1_024 + 1;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, "Bearer valid")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, size.to_string())
+        .body(Body::from(vec![b'x'; size]))
+        .unwrap_or_else(|_| unreachable!());
+    let response = app
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|value| value.to_str().ok()),
+        Some("close"),
+        "a body past twice the cap is not drained, so the connection closes"
+    );
+    let bytes = to_bytes(response.into_body(), 4_096)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert!(String::from_utf8_lossy(&bytes).contains("request_too_large"));
+    assert_eq!(received.load(Ordering::SeqCst), 0);
+}
+
+/// The oversize drain bound follows the gateway cap used for the oversize
+/// decision, not `ProtectionConfig.maximum_body_bytes`. With a smaller
+/// protection cap, a body within twice the gateway cap still drains (413, no
+/// `Connection: close`); the old wiring used the 512-byte protection cap, whose
+/// `2x` bound is 1024, and would have closed the connection on the 1536-byte
+/// body.
+#[tokio::test]
+async fn the_oversize_drain_follows_the_gateway_cap() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let app = app_with_caps(1_024, 512, received.clone()).await;
+    let declared = |size: usize| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer valid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, size.to_string())
+            .body(Body::from(vec![b'x'; size]))
+            .unwrap_or_else(|_| unreachable!())
+    };
+    let connection = |response: &axum::http::Response<Body>| {
+        response
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    // Over the gateway cap (1024) but within its 2x bound (2048): drained.
+    let drained = app
+        .clone()
+        .oneshot(declared(1_536))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(drained.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        connection(&drained),
+        None,
+        "a body within twice the gateway cap drains, so the connection stays open"
+    );
+
+    // Past twice the gateway cap: not drained, the connection closes.
+    let closed = app
+        .oneshot(declared(2 * 1_024 + 1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(closed.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(connection(&closed).as_deref(), Some("close"));
     assert_eq!(received.load(Ordering::SeqCst), 0);
 }

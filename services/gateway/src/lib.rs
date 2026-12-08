@@ -488,8 +488,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // per-address slot.
         release_capacity(&request);
         return protection::refuse_oversize(
-            &config.protection,
             config.protection.body_timeout,
+            config.maximum_body_bytes,
             request,
             refusal,
         )
