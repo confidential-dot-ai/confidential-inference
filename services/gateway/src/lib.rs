@@ -170,15 +170,50 @@ pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 /// The client for `GATEWAY_INFERENCE_URL`, which may be an `https` URL in
 /// direct-router mode.
 ///
+/// The connection to the router runs over HTTP/2 so an in-flight request
+/// survives on an HTTP/2 keep-alive ping. A force-killed router pod sends no
+/// RST, and the hop is an L4 ratls-mesh tunnel, so a TCP keep-alive on the
+/// local mesh socket would answer from the live node mesh and never see the
+/// dead router. The HTTP/2 ping travels end to end to the router, which serves
+/// cleartext h2c, and goes unanswered once the pod is gone, so an in-flight
+/// request fails in seconds with a retryable status instead of waiting out the
+/// request timeout. A cleartext upstream (the mesh carries RA-TLS under it)
+/// takes HTTP/2 by prior knowledge; an `https` upstream negotiates it over ALPN.
+///
+/// The failure takes one of two shapes. A non-streaming request, or a
+/// streaming one with `stream_header_wait` zero, is still waiting for the
+/// router's headers and fails with a retryable 503 (unreachable) or 504
+/// (timed out) and a closed connection. A streaming request that has already
+/// answered 200 after a non-zero `stream_header_wait` (the default 5 s;
+/// `early_stream`, or `relay_stream` once headers arrive) ends its SSE body
+/// with a `type` `server_error` event, `code` `upstream_timeout` for a
+/// timed-out send or `upstream_error` for a dropped connection (`early_stream`
+/// records the metric reason `timeout` or `upstream_unreachable`), and closes
+/// the stream. A connect or transport failure, or a 503 from the router, sets
+/// `upstream_reachable` false; a timed-out send does not, since it returns 504.
+///
+/// `http2_keep_alive_while_idle` also pings a pooled connection with no
+/// in-flight request; a failed ping discards that connection, so the next
+/// request re-dials within `connect_timeout` rather than reusing a dead one.
+///
 /// # Errors
 ///
 /// Returns an error when reqwest cannot build the client.
-pub fn inference_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+pub fn inference_client(timeout: Duration, upstream_url: &str) -> reqwest::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .tcp_keepalive(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
+    let builder = if upstream_url.starts_with("http://") {
+        builder.http2_prior_knowledge()
+    } else {
+        builder
+    };
+    builder.build()
 }
 
 pub fn router(
@@ -443,7 +478,22 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if declared.is_some_and(|length| length > config.maximum_body_bytes) {
-        return client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        // The body is refused before it is read. Drain a body that is only
+        // somewhat over the cap first, so the client receives the JSON 413
+        // instead of a reset (`protection::refuse_oversize`); the front door
+        // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
+        let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        // Release the capacity slots first (same as the other handler
+        // refusals) so draining a slow oversize upload holds no global or
+        // per-address slot.
+        release_capacity(&request);
+        return protection::refuse_oversize(
+            &config.protection,
+            config.protection.body_timeout,
+            request,
+            refusal,
+        )
+        .await;
     }
     // The body's share of the memory budget, held until the router answers
     // (`crate::request_body`).
@@ -886,7 +936,7 @@ fn relay_stream<H: Send + 'static>(
             };
             let waited = tokio::select! {
                 biased;
-                _ = ending.wait_for(|ending| *ending), if is_event_stream => None,
+                _ = ending.wait_for(|ending| *ending), if is_event_stream && !model_response.stream_done() => None,
                 next = tokio::time::timeout_at(tick, upstream_stream.next()) => Some(next),
             };
             // The gateway is about to end its graceful shutdown: end the
@@ -1783,41 +1833,145 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_handler_refusal_releases_capacity_before_draining() {
-        // Global capacity of 1: if a handler refusal held its slot while
-        // draining a slow refused body, a second request would be turned away
-        // with request_capacity instead of reaching the per-key limit.
-        let app = app_with_protection(
-            Arc::new(RateLimitedKeys),
-            ProtectionConfig {
-                global_request_concurrency: 1,
-                maximum_body_bytes: 256 * 1024,
-                ..ProtectionConfig::default()
-            },
-        );
-        // A body that never ends, so the first request stays in its drain.
-        let stalled = Body::from_stream(futures_util::stream::pending::<
-            Result<axum::body::Bytes, std::io::Error>,
-        >());
-        let mut draining = Box::pin(app.clone().oneshot(post_with_body(stalled, 1_024)));
-        // Drive it into the drain; by now it has released the capacity slot.
-        assert!(futures_util::poll!(&mut draining).is_pending());
-        // The second request admits (the slot is free) and is refused by the
-        // per-key limit, not by request_capacity.
+    // Each handler refusal that drains the body (a per-key limit, the key store
+    // not ready, the body-memory budget) must release its capacity permits
+    // before the drain, so a slow refused upload does not hold a global or
+    // per-address slot. Both global and per-address capacity are pinned to 1,
+    // so a second request reaches its own refusal only if the first released
+    // both; otherwise the middleware turns it away with request_capacity or
+    // address_capacity before the handler runs.
+    async fn a_refusal_releases_capacity_before_draining(
+        keys: Arc<dyn ApiKeyVerifier>,
+        protection: ProtectionConfig,
+        refusal_code: &str,
+    ) {
+        let app = app_with_protection(keys, protection);
+        // The first request's body signals when the drain first reads it, then
+        // never ends. The drain is reached only after the refusal released its
+        // capacity permit, so the signal is an explicit "capacity released"
+        // marker, not an inference from a pending poll.
+        let (drain_started, mut drain_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signalled = false;
+        let signalling_body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            if !signalled {
+                signalled = true;
+                let _ = drain_started.send(());
+            }
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }));
+        let refused = tokio::spawn(app.clone().oneshot(post_with_body(signalling_body, 1_024)));
+        drain_started_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| unreachable!("the refusal began draining the body"));
+        // The slot is free now, so this request reaches the handler and its own
+        // refusal rather than request_capacity from the middleware.
         let second = app
             .oneshot(post_with_body(Body::from("{}"), 2))
             .await
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         let body = to_bytes(second.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
-            "rate_limit_exceeded",
-            "the second request reached the per-key limit, so the first released its capacity slot"
+            refusal_code,
+            "the second request reached its own refusal, so the draining one released its capacity"
         );
-        drop(draining);
+        refused.abort();
+    }
+
+    #[tokio::test]
+    async fn a_per_key_refusal_releases_capacity_before_draining() {
+        a_refusal_releases_capacity_before_draining(
+            Arc::new(RateLimitedKeys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                per_address_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+            "rate_limit_exceeded",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_not_ready_refusal_releases_capacity_before_draining() {
+        a_refusal_releases_capacity_before_draining(
+            Arc::new(NotReadyKeys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                per_address_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+            "key_registry_not_ready",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_body_memory_refusal_releases_capacity_before_draining() {
+        // A budget below any request's read cost refuses every body for memory,
+        // so both the draining first request and the second are refused there.
+        a_refusal_releases_capacity_before_draining(
+            Arc::new(Keys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                per_address_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                body_memory_bytes: 1,
+                ..ProtectionConfig::default()
+            },
+            "request_too_large",
+        )
+        .await;
+    }
+
+    // The oversize refusal (a declared length over the cap) also releases its
+    // capacity before the bounded lingering drain, so a second oversize request
+    // reaches its own 413 rather than request_capacity from the middleware.
+    #[tokio::test]
+    async fn an_oversize_refusal_releases_capacity_before_draining() {
+        let protection = ProtectionConfig {
+            global_request_concurrency: 1,
+            per_address_concurrency: 1,
+            maximum_body_bytes: 512,
+            ..ProtectionConfig::default()
+        };
+        let app = app_with_protection(Arc::new(Keys), protection);
+        // A declared length over the cap takes the oversize path. The body
+        // signals when the drain first reads it, then never ends, so the drain
+        // is reached only after the refusal released its capacity permit.
+        let (drain_started, mut drain_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signalled = false;
+        let signalling_body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            if !signalled {
+                signalled = true;
+                let _ = drain_started.send(());
+            }
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }));
+        let refused = tokio::spawn(app.clone().oneshot(post_with_body(signalling_body, 600)));
+        drain_started_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| unreachable!("the oversize refusal began draining the body"));
+        // The slot is free now, so this oversize request reaches the handler's
+        // own 413 rather than request_capacity from the middleware.
+        let second = app
+            .oneshot(post_with_body(Body::from(vec![b'x'; 600]), 600))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let body = to_bytes(second.into_body(), 1_024)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
+            "request_too_large",
+            "the second oversize request reached its own 413, so the draining one released its capacity"
+        );
+        refused.abort();
     }
 }
