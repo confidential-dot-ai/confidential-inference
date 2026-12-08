@@ -45,9 +45,10 @@ x509-parser = "0.18.1"
 
 [dev-dependencies]
 axum-server = { version = "0.7.2", features = ["tls-rustls"] }
+h2 = "=0.4.19"
 rcgen = "0.14.7"
 regex = "1.13.1"
-tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "net", "sync"] }
+tokio = { version = "1.49.0", features = ["macros", "rt-multi-thread", "net", "sync", "io-util", "time"] }
 
 [lints]
 workspace = true
