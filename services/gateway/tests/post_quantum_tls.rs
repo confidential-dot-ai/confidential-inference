@@ -102,7 +102,8 @@ async fn the_inference_client_offers_x25519mlkem768_first() -> Result<(), Box<dy
 {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let (address, server) = serve_once(&certified);
-    let client = confidential_gateway::inference_client(Duration::from_secs(5))?;
+    let client =
+        confidential_gateway::inference_client(Duration::from_secs(5), "https://router.invalid")?;
     // The client does not trust the test certificate, so the request fails
     // after the key exchange.
     assert!(
