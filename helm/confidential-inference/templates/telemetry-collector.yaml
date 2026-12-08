@@ -405,8 +405,13 @@ metadata:
     app.kubernetes.io/component: gateway
 spec:
   clusterIP: None
+  # The gateway is rolled as a slot Deployment (zero-error roll) whose
+  # app.kubernetes.io/part-of is rewritten to the slot name (ci-gateway-<slot>),
+  # so select on the slot-stable component label only. Selecting on part-of here
+  # leaves this Service with no endpoints after the first gateway slot roll, which
+  # silently drops all gateway metrics from Prometheus.
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 4 }}
+    app.kubernetes.io/component: gateway
   ports:
     - {name: metrics, port: {{ .Values.gateway.containerPorts.metrics }}}
 ---
