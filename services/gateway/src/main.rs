@@ -256,7 +256,7 @@ async fn main() -> Result<()> {
         metrics.clone(),
     ));
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
-    let http = confidential_gateway::inference_client(timeout)
+    let http = confidential_gateway::inference_client(timeout, &args.inference_url)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
     let usage = args.usage_enabled.then(|| {
