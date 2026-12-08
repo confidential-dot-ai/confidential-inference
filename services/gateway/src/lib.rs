@@ -180,6 +180,14 @@ pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 /// request timeout. A cleartext upstream (the mesh carries RA-TLS under it)
 /// takes HTTP/2 by prior knowledge; an `https` upstream negotiates it over ALPN.
 ///
+/// The failure takes one of two shapes. A request still waiting for the
+/// router's headers — a non-streaming request, or a streaming one before
+/// `stream_header_wait` — fails with a retryable 503 or 504. A streaming
+/// request that has already answered 200 (`early_stream` or `relay_stream`)
+/// ends its SSE body with the API's `server_error` event (`upstream_timeout`
+/// for a timed-out send, `upstream_unreachable` for a dropped connection) and
+/// closes the stream.
+///
 /// # Errors
 ///
 /// Returns an error when reqwest cannot build the client.

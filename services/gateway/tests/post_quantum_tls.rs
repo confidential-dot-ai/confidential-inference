@@ -116,3 +116,57 @@ async fn the_inference_client_offers_x25519mlkem768_first() -> Result<(), Box<dy
     assert_eq!(handshake(server), HYBRID_FIRST);
     Ok(())
 }
+
+/// Accepts one TLS 1.3 connection that offers both `h2` and `http/1.1` in
+/// ALPN and reports the protocol it negotiated with the client.
+fn serve_once_with_alpn(
+    certified: &CertifiedKey<rcgen::KeyPair>,
+) -> (SocketAddr, JoinHandle<Option<Vec<u8>>>) {
+    let hybrid_only = CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+        ..aws_lc_rs::default_provider()
+    };
+    let mut config = ServerConfig::builder_with_provider(Arc::new(hybrid_only))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .and_then(|builder| {
+            builder.with_no_client_auth().with_single_cert(
+                vec![certified.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+            )
+        })
+        .unwrap_or_else(|error| panic!("server config: {error}"));
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|error| panic!("bind: {error}"));
+    let address = listener
+        .local_addr()
+        .unwrap_or_else(|error| panic!("address: {error}"));
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener
+            .accept()
+            .unwrap_or_else(|error| panic!("accept: {error}"));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut tls = ServerConnection::new(Arc::new(config))
+            .unwrap_or_else(|error| panic!("server connection: {error}"));
+        // ALPN is settled in the server's first flight, before the client
+        // rejects the untrusted certificate and ends the handshake.
+        while tls.is_handshaking() && tls.complete_io(&mut tcp).is_ok() {}
+        tls.alpn_protocol().map(<[u8]>::to_vec)
+    });
+    (address, server)
+}
+
+#[tokio::test]
+async fn the_inference_client_offers_h2_in_alpn_for_https() -> Result<(), Box<dyn std::error::Error>>
+{
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let (address, server) = serve_once_with_alpn(&certified);
+    let client =
+        confidential_gateway::inference_client(Duration::from_secs(5), "https://router.invalid")?;
+    // The client rejects the test certificate, but ALPN is negotiated first.
+    let _ = client.get(format!("https://{address}/")).send().await;
+    let negotiated = server
+        .join()
+        .unwrap_or_else(|_| panic!("the test server panicked"));
+    assert_eq!(negotiated.as_deref(), Some(b"h2".as_slice()));
+    Ok(())
+}
