@@ -410,13 +410,21 @@ const OVERSIZE_LINGER_FACTOR: usize = 2;
 /// `OVERSIZE_LINGER_FACTOR` times the cap, a chunked one, or one that stalls is
 /// left unread and the response closes the connection.
 ///
-/// The lingering close lasts at most `drain_timeout`, which this caps at
-/// `ADMIN_REFUSAL_DRAIN_TIMEOUT` for a request marked `AdminRoute` (as
+/// `maximum_body_bytes` is the same limit the caller used to decide the request
+/// was oversize, so the decision and the `OVERSIZE_LINGER_FACTOR x` drain bound
+/// share one value: a body up to the drain bound always drains rather than
+/// closing. The lingering close lasts at most `drain_timeout`, which this caps
+/// at `ADMIN_REFUSAL_DRAIN_TIMEOUT` for a request marked `AdminRoute` (as
 /// `enforce_public_limits` caps `refuse_unread`), so an admin connection is
 /// never held for the full body timeout. No admin route calls this today.
+///
+/// `refuse_unread` still drains its non-oversize pre-body refusals (a per-key
+/// limit, the key store not ready, the body-memory budget) up to
+/// `ProtectionConfig.maximum_body_bytes`; those are not gated on the oversize
+/// decision, so they need no coupling to the gateway cap this takes.
 pub async fn refuse_oversize(
-    config: &ProtectionConfig,
     drain_timeout: Duration,
+    maximum_body_bytes: usize,
     request: Request,
     mut refusal: Response<Body>,
 ) -> Response<Body> {
@@ -425,9 +433,7 @@ pub async fn refuse_oversize(
     } else {
         drain_timeout
     };
-    let linger = config
-        .maximum_body_bytes
-        .saturating_mul(OVERSIZE_LINGER_FACTOR);
+    let linger = maximum_body_bytes.saturating_mul(OVERSIZE_LINGER_FACTOR);
     if !drain_body(drain_timeout, linger, request).await {
         refusal
             .headers_mut()
@@ -800,8 +806,8 @@ mod tests {
         // Over the cap but within the lingering bound: the body is drained and
         // the connection stays open to carry the 413.
         let within = refuse_oversize(
-            &config,
             config.body_timeout,
+            config.maximum_body_bytes,
             oversize(config.maximum_body_bytes * 2),
             refusal(),
         )
@@ -810,8 +816,8 @@ mod tests {
         assert!(within.headers().get(header::CONNECTION).is_none());
         // Far over the cap: left unread, the connection closes.
         let beyond = refuse_oversize(
-            &config,
             config.body_timeout,
+            config.maximum_body_bytes,
             oversize(config.maximum_body_bytes * 2 + 1),
             refusal(),
         )
@@ -845,7 +851,13 @@ mod tests {
         request.extensions_mut().insert(AdminRoute);
         let refusal = error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None);
         let started = Instant::now();
-        let response = refuse_oversize(&config, config.body_timeout, request, refusal).await;
+        let response = refuse_oversize(
+            config.body_timeout,
+            config.maximum_body_bytes,
+            request,
+            refusal,
+        )
+        .await;
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the admin cap bounded the drain well below body_timeout"
