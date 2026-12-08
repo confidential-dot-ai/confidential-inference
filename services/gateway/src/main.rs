@@ -431,6 +431,7 @@ fn protection_config(args: &Args) -> ProtectionConfig {
         non_stream_timeout: Duration::from_secs(args.non_stream_timeout_seconds),
         stream_header_wait: Duration::from_secs(args.stream_header_wait_seconds),
         body_memory_bytes: args.body_memory_bytes,
+        maximum_body_bytes: args.maximum_body_bytes,
         global_request_concurrency: args.global_request_concurrency,
         per_address_concurrency: args.per_address_concurrency,
         inference_concurrency: args.inference_concurrency,

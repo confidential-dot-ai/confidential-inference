@@ -269,7 +269,11 @@ pub fn router_with_admin(
                 ])),
         )
         .with_state(state)
-        .merge(admin.layer(limits))
+        .merge(
+            admin
+                .layer(limits)
+                .layer(middleware::from_fn(protection::mark_admin_route)),
+        )
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response<Body> {
@@ -400,7 +404,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     if !state.keys.is_ready() {
         state.metrics.record_rejection("key_registry_not_ready");
-        return client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
+        let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
+        return protection::refuse_unread(
+            &config.protection,
+            config.protection.body_timeout,
+            request,
+            refusal,
+        )
+        .await;
     }
     let (key_id, salt) = match authenticate(&state, request.headers()) {
         Authentication::Active(key_id, salt) => (key_id, salt),
@@ -408,7 +419,17 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Authentication::Invalid => return unauthorized(&state),
     };
     if let Err(rejection) = state.keys.admit(&key_id) {
-        return limit_rejected(&state, &key_id, rejection);
+        // The handler, not the middleware, refuses a per-key limit after the
+        // body arrives, so it drains the body itself (same as the middleware)
+        // to keep the connection and the router's pool healthy.
+        let refusal = limit_rejected(&state, &key_id, rejection);
+        return protection::refuse_unread(
+            &config.protection,
+            config.protection.body_timeout,
+            request,
+            refusal,
+        )
+        .await;
     }
     let started = Instant::now();
     let router_request = state.metrics.router_request(&state.router_label);
@@ -431,7 +452,16 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .await
     {
         Ok(reservation) => reservation,
-        Err(error) => return body_memory_refused(&state, &error),
+        Err(error) => {
+            let refusal = body_memory_refused(&state, &error);
+            return protection::refuse_unread(
+                &config.protection,
+                config.protection.body_timeout,
+                request,
+                refusal,
+            )
+            .await;
+        }
     };
     let body = match tokio::time::timeout(
         config.protection.body_timeout,
@@ -1596,5 +1626,145 @@ mod tests {
         assert!(rendered.contains("gen_ai_client_token_usage"));
         assert!(!rendered.contains("SENSITIVE_OUTPUT_123"));
         assert!(!rendered.contains("SENSITIVE_OUTPUT_456"));
+    }
+
+    /// A key store that authenticates one bearer and then refuses it with a
+    /// per-key rate limit, the refusal a burst on the candidate hits.
+    struct RateLimitedKeys;
+    impl ApiKeyVerifier for RateLimitedKeys {
+        fn verify_bearer(&self, value: &str) -> Option<String> {
+            (value == "accepted").then(|| "key_record_1".to_owned())
+        }
+
+        fn admit(&self, _key_id: &str) -> Result<(), key_limits::LimitRejection> {
+            Err(key_limits::LimitRejection::RateLimited {
+                retry_after_seconds: 1,
+            })
+        }
+    }
+
+    fn app_with_protection(keys: Arc<dyn ApiKeyVerifier>, protection: ProtectionConfig) -> Router {
+        router(
+            GatewayConfig {
+                catalog_model_ids: vec!["deepseek".to_owned()],
+                inference_model_ids: vec!["deepseek".to_owned()],
+                upstream_base_url: "http://127.0.0.1:1".to_owned(),
+                maximum_body_bytes: protection.maximum_body_bytes,
+                upstream_timeout: Duration::from_secs(1),
+                protection,
+                unsupported_parameters: Vec::new(),
+                provider_feed: None,
+            },
+            keys,
+            Arc::new(Audit),
+            Arc::new(GatewayMetrics::new("test")),
+            reqwest::Client::new(),
+        )
+    }
+
+    fn post_with_body(body: Body, declared: usize) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(authorization().0, authorization().1)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&declared.to_string()).unwrap_or_else(|_| unreachable!()),
+            )
+            .body(body)
+            .unwrap_or_else(|_| unreachable!())
+    }
+
+    #[tokio::test]
+    async fn a_per_key_limit_refusal_drains_the_body_and_keeps_the_connection() {
+        // The handler, not the middleware, raises the per-key refusal, so it is
+        // the handler that must drain the body for the connection to survive.
+        let app = app_with_protection(
+            Arc::new(RateLimitedKeys),
+            ProtectionConfig {
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+        );
+        let body = vec![b'x'; 200 * 1024];
+        let response = app
+            .oneshot(post_with_body(Body::from(body.clone()), body.len()))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        assert!(
+            response.headers().get(header::CONNECTION).is_none(),
+            "a per-key refusal that drained the body keeps the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_per_key_limit_refusal_closes_an_oversized_body() {
+        // A body whose declared length is over the accepted size is left
+        // unread, so the per-key refusal says the connection closes.
+        let app = app_with_protection(
+            Arc::new(RateLimitedKeys),
+            ProtectionConfig {
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+        );
+        let response = app
+            .oneshot(post_with_body(Body::from(vec![b'x'; 16]), 256 * 1024 + 1))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_not_ready_refusal_drains_the_body_and_keeps_the_connection() {
+        let app = app_with_protection(
+            Arc::new(NotReadyKeys),
+            ProtectionConfig {
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+        );
+        let body = vec![b'x'; 200 * 1024];
+        let response = app
+            .oneshot(post_with_body(Body::from(body.clone()), body.len()))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            response.headers().get(header::CONNECTION).is_none(),
+            "a not-ready refusal that drained the body keeps the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_memory_refusal_drains_the_body_and_keeps_the_connection() {
+        // A tiny budget refuses the request's memory cost, but the wire body is
+        // within the accepted size, so the refusal drains it and keeps the
+        // connection.
+        let app = app_with_protection(
+            Arc::new(Keys),
+            ProtectionConfig {
+                maximum_body_bytes: 256 * 1024,
+                body_memory_bytes: 1_000,
+                ..ProtectionConfig::default()
+            },
+        );
+        let body = vec![b'x'; 200 * 1024];
+        let response = app
+            .oneshot(post_with_body(Body::from(body.clone()), body.len()))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            response.headers().get(header::CONNECTION).is_none(),
+            "a body-memory refusal that drained the body keeps the connection"
+        );
     }
 }
