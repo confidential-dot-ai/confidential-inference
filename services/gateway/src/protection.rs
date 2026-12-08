@@ -209,12 +209,24 @@ impl ProtectionState {
 
 pub async fn enforce_public_limits(
     State(state): State<Arc<ProtectionState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response<Body> {
     match admit(&state, &request) {
-        // The permits are held until the response is returned.
-        Ok(_permits) => next.run(request).await,
+        Ok(permits) => {
+            // The capacity permits are shared with the inference handler so a
+            // refusal it raises before reading the body can release them before
+            // draining, instead of holding a global or per-address slot for the
+            // whole drain. The normal path keeps them until the response is
+            // returned.
+            let permits = Arc::new(Mutex::new(Some(permits)));
+            request
+                .extensions_mut()
+                .insert(CapacityPermits(permits.clone()));
+            let response = next.run(request).await;
+            drop(permits);
+            response
+        }
         Err(refusal) => {
             // A public inference refusal drains for the full body timeout so
             // the c8s router's pooled connection is never reset. The admin
@@ -226,6 +238,24 @@ pub async fn enforce_public_limits(
                 state.config.body_timeout
             };
             refuse_unread(&state.config, drain_timeout, request, *refusal).await
+        }
+    }
+}
+
+/// The capacity permits of an admitted request, shared with the inference
+/// handler. A refusal the handler raises before it reads the body releases them
+/// before draining, so a slow refused upload does not hold a global or
+/// per-address slot for the whole drain; the normal path keeps them until the
+/// response returns.
+#[derive(Clone)]
+pub struct CapacityPermits(Arc<Mutex<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>>>);
+
+impl CapacityPermits {
+    /// Release the capacity slots now. Idempotent, so the normal path dropping
+    /// its own reference afterwards is harmless.
+    pub fn release(&self) {
+        if let Ok(mut permits) = self.0.lock() {
+            *permits = None;
         }
     }
 }
@@ -851,7 +881,7 @@ mod tests {
             "a stalled admin body is left unread once the cap passes"
         );
         assert!(
-            waited < Duration::from_secs(10),
+            waited < Duration::from_secs(2),
             "the admin drain waited {waited:?}, not the ~1s cap below the 30s body timeout"
         );
     }

@@ -405,6 +405,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if !state.keys.is_ready() {
         state.metrics.record_rejection("key_registry_not_ready");
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
+        release_capacity(&request);
         return protection::refuse_unread(
             &config.protection,
             config.protection.body_timeout,
@@ -420,9 +421,12 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     };
     if let Err(rejection) = state.keys.admit(&key_id) {
         // The handler, not the middleware, refuses a per-key limit after the
-        // body arrives, so it drains the body itself (same as the middleware)
-        // to keep the connection and the router's pool healthy.
+        // middleware admitted the request, so it drains the body itself (same
+        // as the middleware) to keep the connection and the router's pool
+        // healthy. It releases the capacity slots first so the drain of a slow
+        // refused upload does not hold a global or per-address slot.
         let refusal = limit_rejected(&state, &key_id, rejection);
+        release_capacity(&request);
         return protection::refuse_unread(
             &config.protection,
             config.protection.body_timeout,
@@ -454,6 +458,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Ok(reservation) => reservation,
         Err(error) => {
             let refusal = body_memory_refused(&state, &error);
+            release_capacity(&request);
             return protection::refuse_unread(
                 &config.protection,
                 config.protection.body_timeout,
@@ -1051,6 +1056,16 @@ fn stream_failure(
         };
         axum::body::Bytes::from([start, &frame].concat())
     })
+}
+
+/// Releases the capacity permits of a request the handler refuses before it
+/// reads the body (`protection::CapacityPermits`), so the drain that follows
+/// does not hold a global or per-address slot. A request refused by the
+/// middleware before the handler ran carries no permits, so this is a no-op.
+fn release_capacity(request: &Request) {
+    if let Some(permits) = request.extensions().get::<protection::CapacityPermits>() {
+        permits.release();
+    }
 }
 
 fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> Response<Body> {
@@ -1766,5 +1781,43 @@ mod tests {
             response.headers().get(header::CONNECTION).is_none(),
             "a body-memory refusal that drained the body keeps the connection"
         );
+    }
+
+    #[tokio::test]
+    async fn a_handler_refusal_releases_capacity_before_draining() {
+        // Global capacity of 1: if a handler refusal held its slot while
+        // draining a slow refused body, a second request would be turned away
+        // with request_capacity instead of reaching the per-key limit.
+        let app = app_with_protection(
+            Arc::new(RateLimitedKeys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+        );
+        // A body that never ends, so the first request stays in its drain.
+        let stalled = Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let mut draining = Box::pin(app.clone().oneshot(post_with_body(stalled, 1_024)));
+        // Drive it into the drain; by now it has released the capacity slot.
+        assert!(futures_util::poll!(&mut draining).is_pending());
+        // The second request admits (the slot is free) and is refused by the
+        // per-key limit, not by request_capacity.
+        let second = app
+            .oneshot(post_with_body(Body::from("{}"), 2))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = to_bytes(second.into_body(), 1_024)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
+            "rate_limit_exceeded",
+            "the second request reached the per-key limit, so the first released its capacity slot"
+        );
+        drop(draining);
     }
 }
