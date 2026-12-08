@@ -381,7 +381,7 @@ pub async fn refuse_unread(
     request: Request,
     mut refusal: Response<Body>,
 ) -> Response<Body> {
-    if !drain_body(config, drain_timeout, request).await {
+    if !drain_body(drain_timeout, config.maximum_body_bytes, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -389,12 +389,48 @@ pub async fn refuse_unread(
     refusal
 }
 
-/// Reads and drops the request body, up to `maximum_body_bytes` arriving
-/// within `drain_timeout`, and reports whether it reached the end. The body is
+/// How far past `maximum_body_bytes` a 413 refusal reads and discards an
+/// oversize body before it answers. A declared length over the cap is
+/// otherwise left unread, and closing the connection while the client is still
+/// uploading resets it, so the front door never sees the 413 and serves a bare
+/// 502 instead (OR-TRAFFIC-TESTS T5). The front door caps the body above the
+/// gateway's own cap, so draining up to twice the cap covers every body it can
+/// relay, and the client receives the JSON 413 on the same connection. A body
+/// larger than this is draining the gateway on purpose, so it is left unread
+/// and the connection closes; either way the drain is bounded by
+/// `drain_timeout`.
+const OVERSIZE_LINGER_FACTOR: usize = 2;
+
+/// Answers a 413 for a body whose declared length is over `maximum_body_bytes`,
+/// draining a body that is only somewhat over the cap first (a bounded
+/// lingering close) so the client receives the JSON 413 rather than a reset
+/// (`refuse_unread` explains why the reset matters). A body more than
+/// `OVERSIZE_LINGER_FACTOR` times the cap, a chunked one, or one that stalls is
+/// left unread and the response closes the connection.
+pub async fn refuse_oversize(
+    config: &ProtectionConfig,
+    drain_timeout: Duration,
+    request: Request,
+    mut refusal: Response<Body>,
+) -> Response<Body> {
+    let linger = config
+        .maximum_body_bytes
+        .saturating_mul(OVERSIZE_LINGER_FACTOR);
+    if !drain_body(drain_timeout, linger, request).await {
+        refusal
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    refusal
+}
+
+/// Reads and drops the request body, up to `drain_cap` bytes arriving within
+/// `drain_timeout`, and reports whether it reached the end. The body is
 /// streamed and dropped frame by frame, so a refusal holds no more memory than
 /// one frame and does not draw on the body-memory budget. A chunked body, one
-/// whose declared length is over the cap, or one that stalls is not drained.
-async fn drain_body(config: &ProtectionConfig, drain_timeout: Duration, request: Request) -> bool {
+/// whose declared length is over `drain_cap`, or one that stalls is not
+/// drained.
+async fn drain_body(drain_timeout: Duration, drain_cap: usize, request: Request) -> bool {
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
@@ -410,15 +446,11 @@ async fn drain_body(config: &ProtectionConfig, drain_timeout: Duration, request:
             None => return false,
         },
     };
-    if length > config.maximum_body_bytes {
+    if length > drain_cap {
         return false;
     }
     matches!(
-        tokio::time::timeout(
-            drain_timeout,
-            discard(request.into_body(), config.maximum_body_bytes)
-        )
-        .await,
+        tokio::time::timeout(drain_timeout, discard(request.into_body(), drain_cap)).await,
         Ok(true)
     )
 }
@@ -730,6 +762,52 @@ mod tests {
             refused.headers().get(header::CONNECTION),
             Some(&HeaderValue::from_static("close")),
             "a body that streams past the cap with no declared length still closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversize_refusal_drains_a_body_only_somewhat_over_the_cap() {
+        let config = ProtectionConfig {
+            maximum_body_bytes: 1_024,
+            body_timeout: Duration::from_secs(5),
+            ..ProtectionConfig::default()
+        };
+        let refusal = || error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None);
+        let oversize = |length: usize| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(Body::from(vec![b'x'; length]))
+                .unwrap_or_else(|_| unreachable!());
+            request.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&length.to_string()).unwrap_or_else(|_| unreachable!()),
+            );
+            request
+        };
+        // Over the cap but within the lingering bound: the body is drained and
+        // the connection stays open to carry the 413.
+        let within = refuse_oversize(
+            &config,
+            config.body_timeout,
+            oversize(config.maximum_body_bytes * 2),
+            refusal(),
+        )
+        .await;
+        assert_eq!(within.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(within.headers().get(header::CONNECTION).is_none());
+        // Far over the cap: left unread, the connection closes.
+        let beyond = refuse_oversize(
+            &config,
+            config.body_timeout,
+            oversize(config.maximum_body_bytes * 2 + 1),
+            refusal(),
+        )
+        .await;
+        assert_eq!(beyond.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            beyond.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
         );
     }
 

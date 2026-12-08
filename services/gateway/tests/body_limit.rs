@@ -3,6 +3,7 @@
 //! 413 `request_too_large` and never reaches the router.
 
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -168,5 +169,98 @@ async fn a_body_over_the_ceiling_is_413_whatever_the_setting() {
         .await
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(received.load(Ordering::SeqCst), 0);
+}
+
+/// Sends one request with the given declared `Content-Length`, holding part of
+/// the body back until after the server has decided, as a client still
+/// uploading does, and reads the whole response. An empty answer means the
+/// connection was reset.
+async fn send_oversize(stream: &mut tokio::net::TcpStream, body: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: gateway\r\nAuthorization: Bearer valid\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return String::new();
+    }
+    let (first, rest) = body.split_at(body.len() / 2);
+    if stream.write_all(first).await.is_err() {
+        return String::new();
+    }
+    // The rest arrives after the refusal has decided, behind its headers.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if stream.write_all(rest).await.is_err() {
+        return String::new();
+    }
+    let mut answer = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read =
+            match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+                Ok(Ok(read)) => read,
+                _ => 0,
+            };
+        if read == 0 {
+            break;
+        }
+        answer.extend_from_slice(&buffer[..read]);
+        let text = String::from_utf8_lossy(&answer);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if answer.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// A declared body over the cap but within the lingering bound gets the JSON
+/// 413 on a connection that is not reset while the client is still uploading,
+/// so the front door relays the 413 instead of a bare 502 (OR-TRAFFIC-TESTS
+/// T5). The connection stays reusable.
+#[tokio::test]
+async fn an_oversize_declared_body_gets_a_json_413_without_a_reset() {
+    let received = Arc::new(AtomicUsize::new(0));
+    let app = app(1_024, received.clone()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    // 1.5x the cap: over the limit, within the lingering bound.
+    let body = vec![b'x'; 1_536];
+
+    let refused = send_oversize(&mut stream, &body).await;
+    assert!(refused.starts_with("HTTP/1.1 413"), "{refused:?}");
+    assert!(refused.contains("request_too_large"), "{refused:?}");
+    assert!(
+        !refused.to_ascii_lowercase().contains("connection: close"),
+        "{refused:?}"
+    );
+
+    let again = send_oversize(&mut stream, &body).await;
+    assert!(
+        again.starts_with("HTTP/1.1 413"),
+        "the connection did not survive the oversize refusal: {again:?}"
+    );
     assert_eq!(received.load(Ordering::SeqCst), 0);
 }

@@ -443,7 +443,18 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if declared.is_some_and(|length| length > config.maximum_body_bytes) {
-        return client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        // The body is refused before it is read. Drain a body that is only
+        // somewhat over the cap first, so the client receives the JSON 413
+        // instead of a reset (`protection::refuse_oversize`); the front door
+        // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
+        let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        return protection::refuse_oversize(
+            &config.protection,
+            config.protection.body_timeout,
+            request,
+            refusal,
+        )
+        .await;
     }
     // The body's share of the memory budget, held until the router answers
     // (`crate::request_body`).
