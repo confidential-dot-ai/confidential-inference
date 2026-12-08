@@ -361,7 +361,7 @@ async fn gateway_normalizes_an_unavailable_inference_router() {
         .await
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+    assert_eq!(response.headers()[header::RETRY_AFTER], "2");
     let body = axum::body::to_bytes(response.into_body(), 1_024)
         .await
         .unwrap_or_else(|_| unreachable!());
