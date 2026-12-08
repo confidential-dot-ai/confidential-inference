@@ -920,6 +920,13 @@ def main() -> None:
     # A larger termination grace than the chart's floor stays.
     raised = Gateway(render("--set", "gateway.terminationGracePeriodSeconds=20000"))
     assert raised.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 20000
+    # A shutdown grace above the request cap is the one used.
+    longer = Gateway(render("--set", "gateway.shutdownGraceSeconds=20000",
+                            "--set", "gateway.terminationGracePeriodSeconds=20100",
+                            "--set", "gateway.protection.upstreamTimeoutSeconds=1000",
+                            "--set", "gateway.protection.firstTokenTimeoutSeconds=900"))
+    assert longer.env["GATEWAY_SHUTDOWN_GRACE_SECONDS"] == "20000"
+    assert longer.deployment["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] >= 35 + 20000 + 25
     for workload in workloads:
         for container in workload["spec"]["template"]["spec"]["containers"]:
             assert PINNED.fullmatch(container["image"]), container["image"]
