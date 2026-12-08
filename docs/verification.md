@@ -185,12 +185,14 @@ have approved none yet. Download each one:
 DIGESTS=$(grep -o 'measured policies\( sha256:[0-9a-f]\{64\}\)*' status.txt | grep -o 'sha256:[0-9a-f]\{64\}')
 test -n "$DIGESTS"
 POLICIES=
-for digest in $DIGESTS; do
+while IFS= read -r digest; do
   file="policy-${digest#sha256:}.json"
   curl -fsSL "${ENDPOINT%/}/allowlist/objects/sha256/${digest#sha256:}" -o "$file"
   test "$(sha256sum < "$file" | cut -d' ' -f1)" = "${digest#sha256:}"
   POLICIES="${POLICIES:+$POLICIES,}$file"
-done
+done <<EOF
+$DIGESTS
+EOF
 echo "$POLICIES"
 ```
 
@@ -218,10 +220,11 @@ jq -r '.workloads.gateway.containers[0].env.values | .CI_FRAMEWORK_RELEASE, .CI_
 
 The release name must equal `$RELEASE`. The digest must be `sha256:`
 followed by the `sha256sum` value of `release-bundle.json` from step 2. An
-earlier policy can name an earlier release. Verify that release as in steps 1
-and 2, and run the checks for that policy with its `release-bundle.json`. If
-you do not approve a policy, stop: the node ran under it, and its history
-starts again only when the node restarts.
+earlier policy can name an earlier release. Verify that release as in step 2,
+in another directory so that you keep this release's `release-bundle.json`,
+and run the checks for that policy with the earlier bundle. If you do not
+approve a policy, stop: the node ran under it, and its history starts again
+only when the node restarts.
 
 A policy has three sections: `schema`, `workloads`, and
 `components`. `components` must hold the component set of the pinned C8s
