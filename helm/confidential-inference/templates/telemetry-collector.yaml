@@ -21,6 +21,12 @@ first; the collector applies it again to every record they send.
 {{- $svc := `resource.attributes["service.name"]` -}}
 {{- $sources := concat (list "gateway") (keys $p.structured | sortAlpha) $p.textSources -}}
 {{- $gatewayEvents := concat (list "gateway_request_completed") $p.gatewayMessages -}}
+{{- $isSource := list -}}
+{{- range $sources }}{{ $isSource = append $isSource (printf "%s == %s" $svc (toJson .)) }}{{ end -}}
+{{- /* The namespaces the node log agents read a source from (templates/node-log-agent.yaml). */ -}}
+{{- $namespaces := list $ns .Values.c8s.frontDoorNamespace "c8s-system" "c8s-router" | uniq -}}
+{{- range $namespaces }}{{ if not (regexMatch $p.names.namespace .) }}{{ fail (printf "%q is no namespace name" .) }}{{ end }}{{ end -}}
+{{- $resourceNames := dict "k8s.namespace.name" (dict "string" (printf "^(%s)$" (join "|" $namespaces))) "k8s.pod.name" (dict "string" $p.names.pod) "k8s.container.name" (dict "string" $p.names.container) -}}
 extensions:
   health_check:
     endpoint: 0.0.0.0:{{ $t.healthPort }}
@@ -134,12 +140,18 @@ receivers:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.kubeStateMetrics)) | quote }}}
         {{- end }}
         {{- end }}
-  otlp:
+  # One receiver per sender, so the port that takes the workers' traces
+  # feeds no log or metric pipeline.
+  otlp/agents:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:{{ $t.otlpHttpPort }}
+  {{- if $t.traces.enabled }}
+  otlp/traces:
     protocols:
       grpc:
         endpoint: 0.0.0.0:{{ $t.otlpGrpcPort }}
-      http:
-        endpoint: 0.0.0.0:{{ $t.otlpHttpPort }}
+  {{- end }}
 processors:
   memory_limiter:
     check_interval: 1s
@@ -167,21 +179,43 @@ processors:
   # The node log agents (templates/node-log-agent.yaml) send only reviewed
   # records: a JSON body of the fields of templates/_log-policy.tpl. These
   # statements are a second gate (docs/telemetry-egress.md):
-  # - Every attribute goes, except service.name and the pod identity.
+  # - Every attribute goes, except service.name and the pod identity. A
+  #   service.name that is no source becomes "unlisted". A namespace the
+  #   agents read no source from goes, and so does a pod or container that
+  #   is no Kubernetes name.
+  # - Every other field of a record goes: severity, trace and span, event
+  #   name, scope name and version, schema URLs.
   # - A body leaves only when it is a JSON object of a known source with an
   #   event of that source, or a message of a text source. Only that
   #   source's keys stay. The keep mark is set first, so a statement that
   #   fails drops the body.
-  # - The collector adds the environment, the deployment and the framework
-  #   release to every body.
+  # - A level is one of the fixed codes and a node is a Kubernetes name. The
+  #   collector sets service, namespace, pod and container from the checked
+  #   attributes, and adds the environment, the deployment and the framework
+  #   release.
   # - Bearer tokens and IP addresses in a body are replaced.
   # - Times are cut to whole seconds.
   transform/logs:
     error_mode: silent
     log_statements:
       - 'keep_keys(resource.attributes, ["service.name", "k8s.namespace.name", "k8s.pod.name", "k8s.container.name"])'
+      - {{ printf "set(%s, \"unlisted\") where not (%s)" $svc (join " or " $isSource) | toJson }}
+      {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" "resource.attributes" "when" (printf "%s != nil" $svc) "fields" $resourceNames) | nindent 6 }}
       - 'keep_keys(log.attributes, [])'
       - 'keep_keys(instrumentation_scope.attributes, [])'
+      - 'set(log.severity_text, "")'
+      - 'set(log.severity_number, SEVERITY_NUMBER_UNSPECIFIED)'
+      - 'set(log.trace_id, TraceID(0x00000000000000000000000000000000))'
+      - 'set(log.span_id, SpanID(0x0000000000000000))'
+      - 'set(log.flags, 0)'
+      - 'set(log.event_name, "")'
+      - 'set(log.dropped_attributes_count, 0)'
+      - 'set(instrumentation_scope.name, "")'
+      - 'set(instrumentation_scope.version, "")'
+      - 'set(instrumentation_scope.dropped_attributes_count, 0)'
+      - 'set(instrumentation_scope.schema_url, "")'
+      - 'set(resource.dropped_attributes_count, 0)'
+      - 'set(resource.schema_url, "")'
       - {{ printf "set(%s, ParseJSON(log.body)) where IsString(log.body) and IsMatch(log.body, \"^[{]\")" $b | toJson }}
       {{- range $source := $sources }}
       {{- $when := printf "%s == %s and IsMap(%s)" $svc (toJson $source) $b }}
@@ -203,6 +237,13 @@ processors:
       {{- end }}
       {{- end }}
       - {{ printf "keep_keys(%s, %s) where %s" $b (include "confidential-inference.logPolicy.keys" (dict "policy" $p "source" $source)) $when | toJson }}
+      {{- end }}
+      {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" (printf "IsMap(%s)" $b) "fields" (dict "level" (dict "string" $p.level) "node" (dict "string" $p.names.node))) | nindent 6 }}
+      - {{ printf "set(%s[\"service\"], %s) where log.cache[\"keep\"] == true" $b $svc | toJson }}
+      {{- range $key := list "namespace" "pod" "container" }}
+      {{- $attribute := printf "resource.attributes[%s]" (toJson (printf "k8s.%s.name" $key)) }}
+      - {{ printf "delete_key(%s, %s) where IsMap(%s)" $b (toJson $key) $b | toJson }}
+      - {{ printf "set(%s[%s], %s) where log.cache[\"keep\"] == true and %s != nil" $b (toJson $key) $attribute $attribute | toJson }}
       {{- end }}
       - {{ printf "set(%s[\"environment\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.environment) | toJson }}
       - {{ printf "set(%s[\"deployment\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.deployment) | toJson }}
@@ -277,7 +318,7 @@ service:
       exporters: [prometheusremotewrite]
     {{- if $t.traces.enabled }}
     traces:
-      receivers: [otlp]
+      receivers: [otlp/traces]
       processors: [memory_limiter, transform/traces]
       exporters: [spanmetrics]
     metrics/spans:
@@ -286,11 +327,11 @@ service:
       exporters: [prometheusremotewrite]
     {{- end }}
     metrics/agents:
-      receivers: [otlp]
+      receivers: [otlp/agents]
       processors: [memory_limiter, filter/agent-metrics, transform/agent-metrics, resource/identity, batch]
       exporters: [prometheusremotewrite]
     logs:
-      receivers: [otlp]
+      receivers: [otlp/agents]
       processors: [memory_limiter, transform/logs, resource/identity, resource/logs, batch]
       exporters: [otlphttp/loki]
 {{- end -}}
@@ -354,7 +395,9 @@ spec:
             runAsUser: 10001
             runAsGroup: 10001
           ports:
+            {{- if $t.traces.enabled }}
             - {name: otlp-grpc, containerPort: {{ $t.otlpGrpcPort }}}
+            {{- end }}
             - {name: otlp-http, containerPort: {{ $t.otlpHttpPort }}}
             - {name: health, containerPort: {{ $t.healthPort }}}
           resources:
@@ -393,7 +436,9 @@ spec:
   selector:
     {{- include "confidential-inference.selector" (dict "root" . "component" "telemetry-collector") | nindent 4 }}
   ports:
+    {{- if $t.traces.enabled }}
     - {name: otlp-grpc, port: {{ $t.otlpGrpcPort }}, targetPort: otlp-grpc}
+    {{- end }}
     - {name: otlp-http, port: {{ $t.otlpHttpPort }}, targetPort: otlp-http}
 ---
 apiVersion: v1

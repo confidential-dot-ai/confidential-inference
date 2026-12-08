@@ -71,9 +71,11 @@ stdout or disk, and writes only fixed events (`wait-for-model` in
 | Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend` and `error_class`); `msg` is instead bounded by the next row (token and address replacement and the 256-character cut). A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
 | Node log agent | In a message of a text source, replaces Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses, and cuts it to 256 characters. | `transform/classify` |
 | Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. | `count` connector |
-| Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. | `transform/logs` |
+| Collector | Takes logs and agent metrics only on the OTLP/HTTP port, and traces only on the OTLP/gRPC port, which it opens only with `telemetry.traces.enabled`. A sender on the trace port reaches no log or metric pipeline. | receivers `otlp/agents` and `otlp/traces` |
+| Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. A `service.name` that is no log source becomes `unlisted`. A namespace that the agents read no source from is removed, and so is a pod or container that is no Kubernetes name. | `transform/logs` |
+| Collector | Clears every field of a record outside its time and body: severity, trace and span IDs, flags, event name, scope name and version, and schema URLs. | `transform/logs` |
 | Collector | Replaces a body that is not a JSON object of a listed source with a listed event (or a text source's message), and removes the fields that the log policy does not list for that source. If a statement fails, the body is replaced. | `transform/logs` |
-| Collector | Adds `environment`, `deployment` and `framework_release` to every body. | `transform/logs` |
+| Collector | Removes a `level` that is no level code and a `node` that is no Kubernetes name. Sets `service`, `namespace`, `pod` and `container` in every body from the checked attributes, and adds `environment`, `deployment` and `framework_release`. | `transform/logs` |
 | Collector | Replaces Bearer tokens and IPv4 and IPv6 addresses in all log bodies. | `transform/logs` |
 | Collector | Cuts log times to whole seconds. | `transform/logs` |
 | Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`). | `telemetry.labels` in `values.yaml` |
@@ -342,3 +344,10 @@ events keep millisecond time for billing.
   Loki. Follow-up: a journal reader for these units.
 - kube-system pods (Cilium, CoreDNS, kube-proxy): dropped and counted as
   `unlisted`.
+- A forged text record. A sender that reaches the collector's OTLP/HTTP port
+  can name itself a text source (`c8s`, `telemetry-collector`,
+  `node-log-agent`) and send 256 characters of free text as `msg`, or a pod,
+  container or node name of its choice. A NetworkPolicy admits only the node
+  log agents to that port, and the Kubernetes control plane, which is outside
+  the TEE, holds that policy. Follow-up: an exact list of the messages of the
+  text sources.

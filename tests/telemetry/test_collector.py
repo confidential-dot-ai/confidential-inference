@@ -5,7 +5,8 @@ The test renders the chart, validates the exact collector argument with the
 pinned image, then runs the same pipeline with the two relay exporters
 replaced by file exporters. A local target serves metrics with an extra label;
 OTLP inputs carry a prompt attribute, a request id, a span event, and a
-Bearer token. None of them may reach the output.
+Bearer token. Forged records carry text in every field a sender names. None
+of them may reach the output.
 
 Needs a container runtime (CONTAINER_RUNTIME, default docker) and network
 access to pull the pinned image.
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -96,6 +98,10 @@ OTHER_BODIES = [
     ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
              '"backend":"agent.c8s.svc:8443/x?q=%s","error_class":"timeout"}' % SECRET}),
 ]
+AGENT_NAMES = [{"key": f"k8s.{key}.name", "value": {"stringValue": value}} for key, value in
+               (("namespace", "default"), ("pod", "node-log-agent-abc12"), ("container", "otelcol"))]
+AGENT_RECORD = ('{"msg":"exporting failed","level":"warn","service":"node-log-agent","namespace":"default",'
+                '"pod":"node-log-agent-abc12","container":"otelcol","node":"node-1.example"}')
 METRICS = (
     "# TYPE gateway_requests counter\n"
     'gateway_requests{model="m",key_id="k1",status="200",prompt="%s"} 3\n' % SECRET
@@ -129,7 +135,9 @@ def local_pipeline(config: dict, target: str) -> dict:
         job["static_configs"] = [{"targets": ["127.0.0.1:18888" if own else target], "labels": labels}]
         job["scrape_interval"] = "1s"
     config["service"]["telemetry"]["metrics"]["readers"][0]["pull"]["exporter"]["prometheus"]["port"] = 18888
-    config["receivers"]["otlp"]["protocols"] = {"http": {"endpoint": "127.0.0.1:14318"}}
+    config["receivers"]["otlp/agents"]["protocols"] = {"http": {"endpoint": "127.0.0.1:14318"}}
+    # The workers send traces over gRPC; the test posts them over HTTP.
+    config["receivers"]["otlp/traces"]["protocols"] = {"http": {"endpoint": "127.0.0.1:14319"}}
     config["extensions"]["health_check"]["endpoint"] = "127.0.0.1:14133"
     for name in ("oauth2client", "basicauth/loki"):
         config["extensions"].pop(name)
@@ -164,8 +172,8 @@ class Target(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def post(path: str, document: dict) -> None:
-    request = urllib.request.Request("http://127.0.0.1:14318" + path, data=json.dumps(document).encode(),
+def post(path: str, document: dict, port: int = 14318) -> None:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(document).encode(),
                                      headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(request, timeout=5) as response:
         assert response.status == 200, response.status
@@ -173,6 +181,29 @@ def post(path: str, document: dict) -> None:
 
 def attribute(key: str, value: str) -> dict:
     return {"key": key, "value": {"stringValue": value}}
+
+
+def forged(now: str) -> list[dict]:
+    """Records of a sender that is no node log agent: text in every field it names."""
+    text = f"the prompt was {SECRET}"
+    names = [attribute("k8s.namespace.name", "other"), attribute("k8s.pod.name", text),
+             attribute("k8s.container.name", text)]
+    claimed = {key: text for key in ("level", "service", "namespace", "pod", "container", "node")}
+    return [
+        {"resource": {"attributes": [attribute("service.name", "gateway"), *names]}, "schemaUrl": text,
+         "scopeLogs": [{"scope": {"name": text, "version": text}, "schemaUrl": text, "logRecords": [{
+             "timeUnixNano": now, "severityText": text, "severityNumber": 9, "eventName": text, "flags": 1,
+             "traceId": "ab" * 16, "spanId": "cd" * 8,
+             "body": {"stringValue": json.dumps({"event": "the gateway is ready", **claimed})}}]}]},
+        {"resource": {"attributes": [attribute("service.name", text)]},
+         "scopeLogs": [{"logRecords": [{"timeUnixNano": now, "body": {"stringValue": '{"msg":"ok"}'}}]}]},
+        {"resource": {"attributes": [attribute("service.name", "c8s")]},
+         "scopeLogs": [{"logRecords": [{"timeUnixNano": now, "body": {"stringValue": json.dumps(
+             {"msg": "ok", "level": {"text": text}, "node": 7, "pod": [text]})}}]}]},
+        # What a node log agent sends: its names pass.
+        {"resource": {"attributes": [attribute("service.name", "node-log-agent"), *AGENT_NAMES]},
+         "scopeLogs": [{"logRecords": [{"timeUnixNano": now, "body": {"stringValue": AGENT_RECORD}}]}]},
+    ]
 
 
 class CollectorTests(unittest.TestCase):
@@ -205,13 +236,17 @@ class CollectorTests(unittest.TestCase):
                         time.sleep(0.5)
                 now = str(time.time_ns())
                 resource = {"attributes": [attribute("service.name", "sglang"), attribute("host.name", SECRET)]}
-                post("/v1/traces", {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [{
+                spans = {"resourceSpans": [{"resource": resource, "scopeSpans": [{"spans": [{
                     "traceId": "0" * 31 + "1", "spanId": "0" * 15 + "1", "name": "request",
                     "startTimeUnixNano": now, "endTimeUnixNano": now,
                     "attributes": [attribute("prompt", SECRET), attribute("gen_ai.request.id", SECRET),
                                    {"key": "gen_ai.usage.prompt_tokens", "value": {"intValue": "7"}}],
                     "events": [{"timeUnixNano": now, "name": "abort", "attributes": [attribute("matched", SECRET)]}],
-                }]}]}]})
+                }]}]}]}
+                post("/v1/traces", spans, port=14319)
+                # The workers' port takes traces only.
+                with self.assertRaises(urllib.error.HTTPError):
+                    post("/v1/logs", {"resourceLogs": forged(now)}, port=14319)
                 post("/v1/logs", {"resourceLogs": [{"resource": resource, "scopeLogs": [{"logRecords": [{
                     "timeUnixNano": now, "severityText": "INFO",
                     "body": {"stringValue": '{"msg":"auth Bearer %s done"}' % SECRET},
@@ -228,6 +263,7 @@ class CollectorTests(unittest.TestCase):
                         "attributes": [attribute("client.address", CLIENT_ADDRESS),
                                        attribute("http.request.body", SECRET)],
                     } for body in GATEWAY_BODIES]}]}]})
+                post("/v1/logs", {"resourceLogs": forged(now)})
                 time.sleep(8)
             finally:
                 logs = subprocess.run([RUNTIME, "logs", name], text=True, capture_output=True)
@@ -254,6 +290,8 @@ class CollectorTests(unittest.TestCase):
         bodies: dict[str, list[str]] = {}
         for line in text.splitlines():
             for resource in json.loads(line)["resourceLogs"]:
+                self.assertLessEqual(set(resource), {"resource", "scopeLogs"}, resource)
+                self.assertLessEqual(set(resource["resource"]), {"attributes"}, resource)
                 attributes = {item["key"] for item in resource["resource"].get("attributes", [])}
                 self.assertLessEqual(attributes, {"service.name", "deployment.environment", "service.namespace",
                                                   "k8s.cluster.name", "k8s.namespace.name", "k8s.pod.name",
@@ -261,9 +299,10 @@ class CollectorTests(unittest.TestCase):
                 service = next(item["value"]["stringValue"] for item in resource["resource"]["attributes"]
                                if item["key"] == "service.name")
                 for scope in resource["scopeLogs"]:
-                    self.assertFalse(scope.get("scope", {}).get("attributes"))
+                    self.assertLessEqual(set(scope), {"scope", "logRecords"}, scope)
+                    self.assertFalse(scope.get("scope"), scope)
                     for record in scope["logRecords"]:
-                        self.assertFalse(record.get("attributes"), record)
+                        self.assertLessEqual(set(record), {"timeUnixNano", "observedTimeUnixNano", "body"}, record)
                         for field in ("timeUnixNano", "observedTimeUnixNano"):
                             if record.get(field):
                                 self.assertEqual(int(record[field]) % 1_000_000_000, 0, record)
@@ -274,31 +313,39 @@ class CollectorTests(unittest.TestCase):
         def parsed(values: list[str]) -> list:
             return [value if value == dropped else json.loads(value) for value in values]
 
-        def kept(body: str, **fields) -> dict:
-            return {**json.loads(body), **identity, **fields}
+        def kept(service: str, body: str) -> dict:
+            return {**json.loads(body), **identity, "service": service}
 
         for values in bodies.values():
             for value in values:
                 if value != dropped:
                     self.assertEqual(value, json.dumps(json.loads(value), sort_keys=True, separators=(",", ":")))
         gateway = parsed(bodies["gateway"])
-        self.assertEqual(gateway[:len(GATEWAY_KEPT)], [json.loads(value) for value in GATEWAY_KEPT])
-        self.assertEqual(gateway[len(GATEWAY_KEPT):-1], [dropped] * len(GATEWAY_DROPPED))
+        self.assertEqual(gateway[:len(GATEWAY_KEPT)], [kept("gateway", value) for value in GATEWAY_KEPT])
+        self.assertEqual(gateway[len(GATEWAY_KEPT):-2], [dropped] * len(GATEWAY_DROPPED))
         # An unreviewed field and a value that fails its pattern go; the record stays.
-        self.assertEqual(gateway[-1], kept('{"event":"gateway_request_completed","status":200}'))
-        # service.name sglang is no reviewed source.
-        self.assertEqual(bodies["sglang"], [dropped])
-        self.assertEqual(parsed(bodies["c8s"]), [kept('{"msg":"peer [ip] and [ip] and [ip] failed"}'), dropped,
-                                                 kept('{"msg":"auth Bearer [REDACTED] done"}'),
-                                                 kept('{"msg":"backend request failed","level":"warn",'
-                                                      '"backend":"[ip]:443","error_class":"connection_refused"}'),
-                                                 kept('{"msg":"backend request failed","level":"warn",'
-                                                      '"backend":"agent.c8s.svc:8443"}'),
-                                                 kept('{"msg":"backend request failed","level":"warn",'
-                                                      '"error_class":"timeout"}')])
-        self.assertEqual(parsed(bodies["sglang-router"]),
-                         [kept(ROUTER_RECORD), kept('{"event":"worker_request_failed","role":"router"}')])
-        self.assertEqual(parsed(bodies["inference-worker"]), [kept('{"event":"worker_ready"}')])
+        self.assertEqual(gateway[-2], kept("gateway", '{"event":"gateway_request_completed","status":200}'))
+        # A forged record keeps its reviewed event and nothing its sender named.
+        self.assertEqual(gateway[-1], kept("gateway", '{"event":"the gateway is ready"}'))
+        # A service.name that is no reviewed source, sglang or free text.
+        self.assertEqual(bodies["unlisted"], [dropped, dropped])
+        self.assertEqual(set(bodies), {"gateway", "unlisted", "c8s", "sglang-router", "inference-worker",
+                                       "node-log-agent"})
+        self.assertFalse('"other"' in text, "a namespace the agents read no source from left")
+        c8s = lambda body: kept("c8s", body)
+        self.assertEqual(parsed(bodies["c8s"]), [c8s('{"msg":"peer [ip] and [ip] and [ip] failed"}'), dropped,
+                                                 c8s('{"msg":"auth Bearer [REDACTED] done"}'),
+                                                 c8s('{"msg":"backend request failed","level":"warn",'
+                                                     '"backend":"[ip]:443","error_class":"connection_refused"}'),
+                                                 c8s('{"msg":"backend request failed","level":"warn",'
+                                                     '"backend":"agent.c8s.svc:8443"}'),
+                                                 c8s('{"msg":"backend request failed","level":"warn",'
+                                                     '"error_class":"timeout"}'),
+                                                 c8s('{"msg":"ok"}')])
+        self.assertEqual(parsed(bodies["sglang-router"]), [kept("sglang-router", ROUTER_RECORD), kept(
+            "sglang-router", '{"event":"worker_request_failed","role":"router"}')])
+        self.assertEqual(parsed(bodies["inference-worker"]), [kept("inference-worker", '{"event":"worker_ready"}')])
+        self.assertEqual(parsed(bodies["node-log-agent"]), [kept("node-log-agent", AGENT_RECORD)])
 
 
 if __name__ == "__main__":
