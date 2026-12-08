@@ -478,7 +478,22 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
     if declared.is_some_and(|length| length > config.maximum_body_bytes) {
-        return client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        // The body is refused before it is read. Drain a body that is only
+        // somewhat over the cap first, so the client receives the JSON 413
+        // instead of a reset (`protection::refuse_oversize`); the front door
+        // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
+        let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+        // Release the capacity slots first (same as the other handler
+        // refusals) so draining a slow oversize upload holds no global or
+        // per-address slot.
+        release_capacity(&request);
+        return protection::refuse_oversize(
+            &config.protection,
+            config.protection.body_timeout,
+            request,
+            refusal,
+        )
+        .await;
     }
     // The body's share of the memory budget, held until the router answers
     // (`crate::request_body`).
@@ -1912,5 +1927,51 @@ mod tests {
             "request_too_large",
         )
         .await;
+    }
+
+    // The oversize refusal (a declared length over the cap) also releases its
+    // capacity before the bounded lingering drain, so a second oversize request
+    // reaches its own 413 rather than request_capacity from the middleware.
+    #[tokio::test]
+    async fn an_oversize_refusal_releases_capacity_before_draining() {
+        let protection = ProtectionConfig {
+            global_request_concurrency: 1,
+            per_address_concurrency: 1,
+            maximum_body_bytes: 512,
+            ..ProtectionConfig::default()
+        };
+        let app = app_with_protection(Arc::new(Keys), protection);
+        // A declared length over the cap takes the oversize path. The body
+        // signals when the drain first reads it, then never ends, so the drain
+        // is reached only after the refusal released its capacity permit.
+        let (drain_started, mut drain_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signalled = false;
+        let signalling_body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            if !signalled {
+                signalled = true;
+                let _ = drain_started.send(());
+            }
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }));
+        let refused = tokio::spawn(app.clone().oneshot(post_with_body(signalling_body, 600)));
+        drain_started_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| unreachable!("the oversize refusal began draining the body"));
+        // The slot is free now, so this oversize request reaches the handler's
+        // own 413 rather than request_capacity from the middleware.
+        let second = app
+            .oneshot(post_with_body(Body::from(vec![b'x'; 600]), 600))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let body = to_bytes(second.into_body(), 1_024)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
+            "request_too_large",
+            "the second oversize request reached its own 413, so the draining one released its capacity"
+        );
+        refused.abort();
     }
 }
