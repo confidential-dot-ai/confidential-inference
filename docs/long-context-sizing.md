@@ -80,10 +80,10 @@ gateway:
     globalRequestConcurrency: <N plus the expected short requests, at least>
 ```
 
-`perKeyConcurrency` and `perAddressConcurrency` each accept 1 to 1024.
-A value above `globalRequestConcurrency` has no extra effect, because the
-global limit admits a request first, so raise `globalRequestConcurrency` to
-match.
+`perKeyConcurrency` and `perAddressConcurrency` each accept 1 to 1024, and
+both are bounded by `globalRequestConcurrency`: a per-key or per-address value
+above it has no extra effect, because the global limit admits a request first.
+Raise `globalRequestConcurrency` to match when you raise either one.
 
 `inferenceQueue` holds a request at the gateway for `queueTimeoutSeconds`
 (30 s at most). A long request waits longer than that, so let the worker
