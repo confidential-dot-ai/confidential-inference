@@ -75,7 +75,7 @@ gateway:
     inferenceConcurrency: <N>
     inferenceQueue: 0
     # One client or key can use all of N, for a load test or a large tenant.
-    perKeyConcurrency: <min(N, 128)>
+    perKeyConcurrency: <min(N, 1024)>
     perAddressConcurrency: <N or more>
     globalRequestConcurrency: <N plus the expected short requests, at least>
 ```
