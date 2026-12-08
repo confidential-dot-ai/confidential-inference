@@ -74,8 +74,8 @@ stdout or disk, and writes only fixed events (`wait-for-model` in
 | Collector | Takes logs and agent metrics only on the OTLP/HTTP port, and traces only on the OTLP/gRPC port, which it opens only with `telemetry.traces.enabled`. A sender on the trace port reaches no log or metric pipeline. | receivers `otlp/agents` and `otlp/traces` |
 | Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. A `service.name` that is no log source becomes `unlisted`. A namespace that the agents read no source from is removed, and so is a pod or container that is no Kubernetes name. | `transform/logs` |
 | Collector | Clears every field of a record outside its time and body: severity, trace and span IDs, flags, event name, scope name and version, and schema URLs. | `transform/logs` |
-| Collector | Replaces a body that is not a JSON object of a listed source with a listed event (or a text source's message), and removes the fields that the log policy does not list for that source. If a statement fails, the body is replaced. | `transform/logs` |
-| Collector | Removes a `level` that is no level code and a `node` that is no Kubernetes name. Sets `service`, `namespace`, `pod` and `container` in every body from the checked attributes, and adds `environment`, `deployment` and `framework_release`. | `transform/logs` |
+| Collector | Replaces a body that is not a JSON object of a listed source with a listed event (or a text source's message), removes the fields that the log policy does not list for that source, and removes a listed field that fails its pattern. If a statement fails, the body is replaced. | `transform/logs` |
+| Collector | Removes a `level` that is no level code and a `node` that is no Kubernetes name. Sets `service` in every body from `service.name`, and `namespace`, `pod` and `container` from the checked `k8s.namespace.name`, `k8s.pod.name` and `k8s.container.name`. A `node` stays the name that the sender wrote. Adds `environment`, `deployment` and `framework_release`. | `transform/logs` |
 | Collector | Replaces Bearer tokens and IPv4 and IPv6 addresses in all log bodies. | `transform/logs` |
 | Collector | Cuts log times to whole seconds. | `transform/logs` |
 | Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`). | `telemetry.labels` in `values.yaml` |
@@ -351,3 +351,7 @@ events keep millisecond time for billing.
   log agents to that port, and the Kubernetes control plane, which is outside
   the TEE, holds that policy. Follow-up: an exact list of the messages of the
   text sources.
+- A forged agent metric. The same sender can post a `node_log_agent.records`
+  or `otelcol_process_*` metric with free text in the `source`, `kept`,
+  `receiver` or `exporter` label, or in the rest of an `otelcol_process_*`
+  name. Follow-up: value patterns for these labels and an exact name list.
