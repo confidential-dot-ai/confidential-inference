@@ -391,7 +391,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "telemetry-collector") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "telemetry-collector") | nindent 4 }}
   ports:
     - {name: otlp-grpc, port: {{ $t.otlpGrpcPort }}, targetPort: otlp-grpc}
     - {name: otlp-http, port: {{ $t.otlpHttpPort }}, targetPort: otlp-http}
@@ -405,13 +405,8 @@ metadata:
     app.kubernetes.io/component: gateway
 spec:
   clusterIP: None
-  # The gateway is rolled as a slot Deployment (zero-error roll) whose
-  # app.kubernetes.io/part-of is rewritten to the slot name (ci-gateway-<slot>),
-  # so select on the slot-stable component label only. Selecting on part-of here
-  # leaves this Service with no endpoints after the first gateway slot roll, which
-  # silently drops all gateway metrics from Prometheus.
   selector:
-    app.kubernetes.io/component: gateway
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "gateway") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.gateway.containerPorts.metrics }}}
 ---
@@ -425,7 +420,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "sglang-router") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "sglang-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.router.metricsPort }}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
@@ -440,7 +435,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "pd-router") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "pd-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.inference.pair.router.metricsPort }}}
 {{- end }}
