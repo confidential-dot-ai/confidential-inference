@@ -573,6 +573,23 @@ def check_node_log_agent() -> None:
     assert set(config["receivers"]) == {"filelog", "prometheus/self"}
     assert config["receivers"]["filelog"]["include"] == ["/var/log/pods/*/*/*.log"]
     assert config["processors"]["transform/classify"]["error_mode"] == "silent"
+    # The ordered errorClasses render as first-match OTTL set statements in the
+    # declared precedence, each with a valid RE2 pattern, then the unknown
+    # fallback. A container is not needed to pin this (and `error_mode: silent`
+    # would otherwise drop a mistyped pattern without failing a test).
+    classify = config["processors"]["transform/classify"]["log_statements"]
+    error_sets = [s for s in classify
+                  if 'set(log.cache["out"]["error_class"]' in s and "IsMatch" in s]
+    codes = [re.search(r'"error_class"\], "([a-z_]+)"', s).group(1) for s in error_sets]
+    assert codes == ["connection_refused", "connection_reset", "timeout", "dns",
+                     "tls", "eof", "protocol", "response_too_large"], codes
+    for statement in error_sets:
+        pattern = re.search(r'IsMatch\(log\.cache\["r"\]\["error"\], (".*")\)\s*$', statement)
+        re.compile(json.loads(pattern.group(1)))  # raises on an invalid RE2 pattern
+    unknown = [s for s in classify
+               if 'set(log.cache["out"]["error_class"], "unknown")' in s]
+    assert len(unknown) == 1 and "IsMatch" not in unknown[0], unknown
+    assert classify.index(unknown[0]) > classify.index(error_sets[-1])
     pipelines = config["service"]["pipelines"]
     assert pipelines["logs"]["processors"][:2] == ["filter/unreviewed", "transform/egress"]
     assert pipelines["logs/read"]["exporters"] == ["count", "forward/kept"]
