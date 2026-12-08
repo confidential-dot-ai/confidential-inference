@@ -1783,41 +1783,99 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_handler_refusal_releases_capacity_before_draining() {
-        // Global capacity of 1: if a handler refusal held its slot while
-        // draining a slow refused body, a second request would be turned away
-        // with request_capacity instead of reaching the per-key limit.
-        let app = app_with_protection(
-            Arc::new(RateLimitedKeys),
-            ProtectionConfig {
-                global_request_concurrency: 1,
-                maximum_body_bytes: 256 * 1024,
-                ..ProtectionConfig::default()
-            },
-        );
-        // A body that never ends, so the first request stays in its drain.
-        let stalled = Body::from_stream(futures_util::stream::pending::<
-            Result<axum::body::Bytes, std::io::Error>,
-        >());
-        let mut draining = Box::pin(app.clone().oneshot(post_with_body(stalled, 1_024)));
-        // Drive it into the drain; by now it has released the capacity slot.
-        assert!(futures_util::poll!(&mut draining).is_pending());
-        // The second request admits (the slot is free) and is refused by the
-        // per-key limit, not by request_capacity.
+    // Each handler refusal that drains the body (a per-key limit, the key store
+    // not ready, the body-memory budget) must release its capacity permits
+    // before the drain, so a slow refused upload does not hold a global or
+    // per-address slot. Both global and per-address capacity are pinned to 1,
+    // so a second request reaches its own refusal only if the first released
+    // both; otherwise the middleware turns it away with request_capacity or
+    // address_capacity before the handler runs.
+    async fn a_refusal_releases_capacity_before_draining(
+        keys: Arc<dyn ApiKeyVerifier>,
+        protection: ProtectionConfig,
+        refusal_code: &str,
+    ) {
+        let app = app_with_protection(keys, protection);
+        // The first request's body signals when the drain first reads it, then
+        // never ends. The drain is reached only after the refusal released its
+        // capacity permit, so the signal is an explicit "capacity released"
+        // marker, not an inference from a pending poll.
+        let (drain_started, mut drain_started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut signalled = false;
+        let signalling_body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            if !signalled {
+                signalled = true;
+                let _ = drain_started.send(());
+            }
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }));
+        let refused = tokio::spawn(app.clone().oneshot(post_with_body(signalling_body, 1_024)));
+        drain_started_rx
+            .recv()
+            .await
+            .unwrap_or_else(|| unreachable!("the refusal began draining the body"));
+        // The slot is free now, so this request reaches the handler and its own
+        // refusal rather than request_capacity from the middleware.
         let second = app
             .oneshot(post_with_body(Body::from("{}"), 2))
             .await
             .unwrap_or_else(|_| unreachable!());
-        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
         let body = to_bytes(second.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
-            "rate_limit_exceeded",
-            "the second request reached the per-key limit, so the first released its capacity slot"
+            refusal_code,
+            "the second request reached its own refusal, so the draining one released its capacity"
         );
-        drop(draining);
+        refused.abort();
+    }
+
+    #[tokio::test]
+    async fn a_per_key_refusal_releases_capacity_before_draining() {
+        a_refusal_releases_capacity_before_draining(
+            Arc::new(RateLimitedKeys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                per_address_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+            "rate_limit_exceeded",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_not_ready_refusal_releases_capacity_before_draining() {
+        a_refusal_releases_capacity_before_draining(
+            Arc::new(NotReadyKeys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                per_address_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                ..ProtectionConfig::default()
+            },
+            "key_registry_not_ready",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_body_memory_refusal_releases_capacity_before_draining() {
+        // A budget below any request's read cost refuses every body for memory,
+        // so both the draining first request and the second are refused there.
+        a_refusal_releases_capacity_before_draining(
+            Arc::new(Keys),
+            ProtectionConfig {
+                global_request_concurrency: 1,
+                per_address_concurrency: 1,
+                maximum_body_bytes: 256 * 1024,
+                body_memory_bytes: 1,
+                ..ProtectionConfig::default()
+            },
+            "request_too_large",
+        )
+        .await;
     }
 }
