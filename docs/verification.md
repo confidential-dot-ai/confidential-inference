@@ -19,8 +19,8 @@ If a check fails, TEErminator blocks the request.
 
 Client verification uses a signed framework release, an exact reviewed
 allowlist, the worker's launch file, the front-door workload, an approved
-route digest, and Intel TCB status. It does not require an operator public
-key.
+route digest, the deployment's mesh CA, and Intel TCB status. It does not
+require an operator public key.
 
 ## Inputs from the deployment owner
 
@@ -32,10 +32,12 @@ trust:
 - the front-door workload name in the deployment's policy;
 - the approved route digest: the SHA-256 of the reviewed route manifest,
   64 lowercase hexadecimal characters without `sha256:`;
-- the deployment's `worker.yaml` and `cds-config.yaml`.
+- the deployment's `worker.yaml` and `cds-config.yaml`;
+- the deployment's mesh CA certificate, `mesh-ca.pem`.
 
 Review the route configuration before you accept its digest. Do not copy a
-digest from an unverified live endpoint and treat it as approved. The signed
+digest or a mesh CA certificate from an unverified live endpoint and treat it
+as approved. The signed
 framework release does not approve deployment-specific routes. Stop until the
 deployment owner supplies these values.
 
@@ -48,20 +50,20 @@ deployment owner supplies these values.
 
 ## 1. Install TEErminator
 
-Download TEErminator `v0.0.4` and check it against the published checksums.
+Download TEErminator `v0.0.6` and check it against the published checksums.
 
 macOS (Apple silicon; for Intel Macs use `darwin_amd64`):
 
 ```sh
-curl -fsSL --remote-name-all https://github.com/confidential-dot-ai/TEErminator/releases/download/v0.0.4/{checksums.txt,teerminator_0.0.4_darwin_arm64.tar.gz}
-shasum -a 256 -c --ignore-missing checksums.txt && tar -xzf teerminator_0.0.4_darwin_arm64.tar.gz teerminator
+curl -fsSL --remote-name-all https://github.com/confidential-dot-ai/TEErminator/releases/download/v0.0.6/{checksums.txt,teerminator_0.0.6_darwin_arm64.tar.gz}
+shasum -a 256 -c --ignore-missing checksums.txt && tar -xzf teerminator_0.0.6_darwin_arm64.tar.gz teerminator
 ```
 
 Linux (x86-64; for ARM use `linux_arm64`):
 
 ```sh
-curl -fsSL --remote-name-all https://github.com/confidential-dot-ai/TEErminator/releases/download/v0.0.4/{checksums.txt,teerminator_0.0.4_linux_amd64.tar.gz}
-sha256sum -c --ignore-missing checksums.txt && tar -xzf teerminator_0.0.4_linux_amd64.tar.gz teerminator
+curl -fsSL --remote-name-all https://github.com/confidential-dot-ai/TEErminator/releases/download/v0.0.6/{checksums.txt,teerminator_0.0.6_linux_amd64.tar.gz}
+sha256sum -c --ignore-missing checksums.txt && tar -xzf teerminator_0.0.6_linux_amd64.tar.gz teerminator
 ```
 
 The checksum line must print `OK`. `checksums.txt` is not signed, so it only
@@ -135,9 +137,6 @@ runs the pinned worker image under another Trust Authority passes.
 
 The worker extends RTMR[3] from this seed with each allowlist policy it
 applies (C8s `docs/measurements.md`), and TEErminator replays that history.
-TEErminator `v0.0.4` has not yet been run against a v0.99.29 endpoint.
-`c8s verify` of the pinned C8s release takes the same pins as
-`--image-manifest` and `--rtmr 3=<SEED>`.
 
 ## 4. Review the route
 
@@ -160,24 +159,56 @@ route digest to equal the approved digest.
 
 ## 5. Verify the endpoint and the live allowlist
 
-Configure the image, launch, route, and Intel status pins. Then fetch and pin
-the live allowlist:
+Pin the mesh CA. Then configure the image, launch, route, and Intel status
+pins:
 
 ```sh
+./teerminator certs add mesh-ca.pem
 ./teerminator remote add 127.0.0.1:8080 "$ENDPOINT" \
   --mode attest-lb --image-manifest release-bundle.json \
   --workload "$FRONT_DOOR_WORKLOAD" \
   --expected-rtmr3 "$RTMR3_SEED" \
   --route-digest "$APPROVED_ROUTE_DIGEST" \
   --tdx-tcb-status UpToDate
+./teerminator status > status.txt
+```
+
+`status.txt` reports `Partial`. The worker measured each policy it applied
+since boot into RTMR[3]. TEErminator replayed them from the seed and lists
+them after `measured policies`, but you have approved none yet. Download each
+one:
+
+```sh
+for digest in $(grep -o 'measured policies\( sha256:[0-9a-f]\{64\}\)*' status.txt | grep -o 'sha256:[0-9a-f]*'); do
+  curl -fsSL "${ENDPOINT%/}/allowlist/objects/sha256/${digest#sha256:}" -o "policy-${digest#sha256:}.json"
+done
+sha256sum policy-*.json
+```
+
+The SHA-256 of each file must equal the digest in its name. The last policy
+in the list is the live allowlist. Review every file with the checks that the
+rest of this step applies to `allowlist-live.json`: an earlier policy counts
+too, because its component set can give a container host privilege on the
+worker. Then replace the remote with one that pins the reviewed files, and
+fetch and pin the live allowlist:
+
+```sh
+./teerminator remote rm 127.0.0.1:8080
+./teerminator remote add 127.0.0.1:8080 "$ENDPOINT" \
+  --mode attest-lb --image-manifest release-bundle.json \
+  --workload "$FRONT_DOOR_WORKLOAD" \
+  --expected-rtmr3 "$RTMR3_SEED" \
+  --pin-policy "$(ls policy-*.json | paste -sd, -)" \
+  --route-digest "$APPROVED_ROUTE_DIGEST" \
+  --tdx-tcb-status UpToDate
 ./teerminator allowlist fetch 127.0.0.1:8080 --output allowlist-live.json --pin
 ./teerminator status
 ```
 
-Require `Verified`, `tdx tcb status UpToDate`, and route check `pinned`.
-`teerminator status` exits with 0 even when a check fails, so read the
-output. Do not drop a pin or accept more TCB statuses just to get
-`Verified`.
+Require `Verified`, `policy history pinned`, `tdx tcb status UpToDate`, and
+the route digest marked `(pinned)`. `teerminator status` exits with a
+non-zero status when a remote is `Failed` or `Partial`. Do not drop a pin,
+accept more TCB statuses, or pass `--allow-partial` to get requests through.
 
 The live allowlist names its framework release. Read the release name and
 the digest of its bundle from the gateway:
@@ -257,7 +288,10 @@ that fail. Direct HTTPS does not enforce these client pins.
 TEErminator obtains fresh nonce-bound C8s evidence and binds it to the exact
 public TLS certificate. It verifies the node image measurements (MRTD, RTMR1,
 RTMR2) and RTMR3, that the front door runs the named workload under the
-pinned policy, and that the attested route digest equals your pin. With
+pinned policy, and that the attested route digest equals your pin. It replays
+the policies that the node measured into RTMR[3] since boot and requires each
+one to be a policy that you pinned. The mesh CA vouches for the workload's
+policy stamp, so TEErminator requires the CA to be the one that you pinned. With
 `--tdx-tcb-status`, it also fetches Intel's TCB information, QE identity, and
 revocation lists, and rejects revoked credentials and statuses that you did
 not accept. A mismatched pin blocks requests.
@@ -276,11 +310,11 @@ a planned transition. Remove old digests when that transition ends. This mode
 does not track signed route revisions; it permits any route digest that
 remains in the approved set.
 
-This procedure does not prove that every policy enforced since boot was
-approved. That includes an earlier component set. A C8s operator key writes a
-component set, and a set can give a container host privilege on a worker;
-step 5 of this procedure checks the set of the policy that you pin, and no
-earlier one. TEErminator caches a passing verdict for one minute, bounded by the
+The worker measures each policy it applies into RTMR[3]. TEErminator replays
+that history from the launch seed and fails unless you pinned every policy in
+it. Review the component set of each one: a C8s operator key writes a
+component set, and a set can give a container host privilege on a worker. The
+history is that of the node that serves the front door. TEErminator caches a passing verdict for one minute, bounded by the
 serving certificate's expiry and exact certificate identity. A workload stamp
 states the policy used at certificate issuance. Fresh connection evidence does
 not turn that stamp into an instantaneous read of the current Trust Authority policy.

@@ -139,7 +139,10 @@ egress policy remain security-sensitive configuration.
 
 The release-signing identity, the mesh CA, and the Kubernetes client CA have
 different roles. New manifests do not require one fixed deployment mesh CA.
-A client can choose additional pins and must understand their scope.
+The mesh CA vouches for the policy stamp in a workload certificate, so
+TEErminator reports `Partial` for a pinned stamp until the client pins the
+deployment's mesh CA. A client can choose additional pins and must understand
+their scope.
 
 ## Operator authority and client policy
 
@@ -154,9 +157,10 @@ channel the client already trusts. A live endpoint's own digest is not an
 independent approval. A release signature does not approve a deployment's
 routes. The deployment owner must supply the reviewed route digest.
 
-This procedure does not check operator signatures on route manifests. It does
-not verify the complete policy history since boot. It checks the policy
-recorded in the serving workload certificate. Route changes require explicit
+This procedure does not check operator signatures on route manifests. It
+requires every policy that the front-door node measured since boot to be one
+that the client pinned. It checks the policy recorded in the serving workload
+certificate under the pinned mesh CA. Route changes require explicit
 approval of a new digest. This does not provide the revision tracking of the
 operator-signature verification mode.
 
