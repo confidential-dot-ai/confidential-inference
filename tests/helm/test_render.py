@@ -1190,6 +1190,16 @@ def check_long_request_limits(production: list[dict]) -> None:
     assert '--request-timeout-secs=14460' in args, args
     assert not any(arg.startswith(('--max-concurrent-requests', '--queue-size', '--queue-timeout-secs'))
                    for arg in args), args
+    # More than one worker: keep the breaker but make a single request unable
+    # to open it. The failure threshold must stay strictly above the retry
+    # count so a request's own retries cannot self-trip a breaker and cascade.
+    assert '--retry-max-retries=2' in args, args
+    assert '--cb-failure-threshold=5' in args, args
+    assert '--cb-timeout-duration-secs=5' in args, args
+    assert '--disable-circuit-breaker' not in args, args
+    cb = int(next(a.split('=')[1] for a in args if a.startswith('--cb-failure-threshold=')))
+    retries = int(next(a.split('=')[1] for a in args if a.startswith('--retry-max-retries=')))
+    assert cb > retries, (cb, retries, args)
     production_files = ('-f', str(ROOT / 'tests/fixtures/deployments/production-values.yaml'),
                         '-f', str(ROOT / 'tests/release-v1/fixtures/release-values.yaml'))
 
@@ -1212,7 +1222,8 @@ def check_long_request_limits(production: list[dict]) -> None:
     accepted = attempt('--set', 'inference.replicas=1')
     assert accepted.returncode == 0, accepted.stderr
     args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
-    assert '--disable-circuit-breaker' in args and '--cb-failure-threshold=2' not in args, args
+    assert '--disable-circuit-breaker' in args and not any(
+        a.startswith('--cb-failure-threshold=') for a in args), args
     # The first token cannot wait longer than the whole request.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
                        '--set', 'router.requestTimeoutSeconds=86400',
