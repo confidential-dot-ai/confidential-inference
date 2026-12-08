@@ -37,9 +37,9 @@ trust:
 
 Review the route configuration before you accept its digest. Do not copy a
 digest or a mesh CA certificate from an unverified live endpoint and treat it
-as approved. The signed
-framework release does not approve deployment-specific routes. Stop until the
-deployment owner supplies these values.
+as approved. The signed framework release does not approve
+deployment-specific routes. Stop until the deployment owner supplies these
+values.
 
 ```sh
 : "${ENDPOINT:?Set the endpoint URL from the deployment owner}"
@@ -130,10 +130,10 @@ runs the pinned worker image under another Trust Authority passes.
    echo "$RTMR3_SEED"
    ```
 
-6. In step 5, pass the seed as `--expected-rtmr3`, beside `--image-manifest
-   release-bundle.json`.
-7. Repeat the check in step 5 with the seed of a `worker.yaml` that differs
-   by one byte. It must fail.
+6. In step 5, pass the seed as `--expected-rtmr3` in both `remote add`
+   commands, beside `--image-manifest release-bundle.json`.
+7. Repeat step 5 with the seed of a `worker.yaml` that differs by one byte.
+   The first `teerminator status` must report `Failed`, not `Partial`.
 
 The worker extends RTMR[3] from this seed with each allowlist policy it
 applies (C8s `docs/measurements.md`), and TEErminator replays that history.
@@ -159,8 +159,9 @@ route digest to equal the approved digest.
 
 ## 5. Verify the endpoint and the live allowlist
 
-Pin the mesh CA. Then configure the image, launch, route, and Intel status
-pins:
+Pin the mesh CA. Then configure the image, workload, launch, route, and
+Intel status pins. You add the policy pins after you review the measured
+policies:
 
 ```sh
 ./teerminator certs add mesh-ca.pem
@@ -170,57 +171,59 @@ pins:
   --expected-rtmr3 "$RTMR3_SEED" \
   --route-digest "$APPROVED_ROUTE_DIGEST" \
   --tdx-tcb-status UpToDate
-./teerminator status > status.txt
+./teerminator status > status.txt || true
+grep -w Partial status.txt
 ```
 
-`status.txt` reports `Partial`. The worker measured each policy it applied
-since boot into RTMR[3]. TEErminator replayed them from the seed and lists
-them after `measured policies`, but you have approved none yet. Download each
-one:
+`status.txt` must report `Partial`, so `teerminator status` exits with a
+non-zero status here. The worker measured each policy it applied since boot
+into RTMR[3]. TEErminator replayed them from the seed and lists them in
+`status.txt` as `measured policies sha256:<digest> sha256:<digest>`, but you
+have approved none yet. Download each one:
 
 ```sh
-for digest in $(grep -o 'measured policies\( sha256:[0-9a-f]\{64\}\)*' status.txt | grep -o 'sha256:[0-9a-f]*'); do
-  curl -fsSL "${ENDPOINT%/}/allowlist/objects/sha256/${digest#sha256:}" -o "policy-${digest#sha256:}.json"
+DIGESTS=$(grep -o 'measured policies\( sha256:[0-9a-f]\{64\}\)*' status.txt | grep -o 'sha256:[0-9a-f]\{64\}')
+test -n "$DIGESTS"
+POLICIES=
+for digest in $DIGESTS; do
+  file="policy-${digest#sha256:}.json"
+  curl -fsSL "${ENDPOINT%/}/allowlist/objects/sha256/${digest#sha256:}" -o "$file"
+  test "$(sha256sum < "$file" | cut -d' ' -f1)" = "${digest#sha256:}"
+  POLICIES="${POLICIES:+$POLICIES,}$file"
 done
-sha256sum policy-*.json
+echo "$POLICIES"
 ```
 
-The SHA-256 of each file must equal the digest in its name. The last policy
-in the list is the live allowlist. Review every file with the checks that the
-rest of this step applies to `allowlist-live.json`: an earlier policy counts
+Each `test` must succeed: the list is not empty, and the SHA-256 of each file
+equals the digest in its name. `POLICIES` names one file for each digest in
+`status.txt`. If a download fails, stop.
+
+### Review each measured policy
+
+The last policy in the list is the live allowlist. An earlier policy counts
 too, because its component set can give a container host privilege on the
-worker. Then replace the remote with one that pins the reviewed files, and
-fetch and pin the live allowlist:
+worker. Run the checks in this section once for each file in `POLICIES`.
+Set `POLICY` to the file; replace `POLICY_FILE` with its name:
 
 ```sh
-./teerminator remote rm 127.0.0.1:8080
-./teerminator remote add 127.0.0.1:8080 "$ENDPOINT" \
-  --mode attest-lb --image-manifest release-bundle.json \
-  --workload "$FRONT_DOOR_WORKLOAD" \
-  --expected-rtmr3 "$RTMR3_SEED" \
-  --pin-policy "$(ls policy-*.json | paste -sd, -)" \
-  --route-digest "$APPROVED_ROUTE_DIGEST" \
-  --tdx-tcb-status UpToDate
-./teerminator allowlist fetch 127.0.0.1:8080 --output allowlist-live.json --pin
-./teerminator status
+POLICY=POLICY_FILE
 ```
 
-Require `Verified`, `policy history pinned`, `tdx tcb status UpToDate`, and
-the route digest marked `(pinned)`. `teerminator status` exits with a
-non-zero status when a remote is `Failed` or `Partial`. Do not drop a pin,
-accept more TCB statuses, or pass `--allow-partial` to get requests through.
-
-The live allowlist names its framework release. Read the release name and
-the digest of its bundle from the gateway:
+The policy names its framework release. Read the release name and the digest
+of its bundle from the gateway:
 
 ```sh
-jq -r '.workloads.gateway.containers[0].env.values | .CI_FRAMEWORK_RELEASE, .CI_FRAMEWORK_RELEASE_BUNDLE_SHA256' allowlist-live.json
+jq -r '.workloads.gateway.containers[0].env.values | .CI_FRAMEWORK_RELEASE, .CI_FRAMEWORK_RELEASE_BUNDLE_SHA256' "$POLICY"
 ```
 
 The release name must equal `$RELEASE`. The digest must be `sha256:`
-followed by the `sha256sum` value of `release-bundle.json` from step 2.
+followed by the `sha256sum` value of `release-bundle.json` from step 2. An
+earlier policy can name an earlier release. Verify that release as in steps 1
+and 2, and run the checks for that policy with its `release-bundle.json`. If
+you do not approve a policy, stop: the node ran under it, and its history
+starts again only when the node restarts.
 
-The live allowlist has three sections: `schema`, `workloads`, and
+A policy has three sections: `schema`, `workloads`, and
 `components`. `components` must hold the component set of the pinned C8s
 release and nothing else. A component set admits the containers that C8s
 runs in every pod and on every worker, and grants them their platform roles;
@@ -232,9 +235,9 @@ C8S_RELEASE=$(jq -r .c8s.release release-bundle.json)
 SET=$(jq -r .c8s.componentSet.asset release-bundle.json)
 curl -fsSLO "https://github.com/confidential-dot-ai/confidential-kubernetes/releases/download/$C8S_RELEASE/$SET"
 test "sha256:$(sha256sum < "$SET" | cut -d' ' -f1)" = "$(jq -r .c8s.componentSet.sha256 release-bundle.json)"
-jq -n -e '[inputs] | length == 1 and (.[0] | type == "object" and keys == ["components", "schema", "workloads"])' allowlist-live.json
-jq -n -e --slurpfile live allowlist-live.json --slurpfile set "$SET" '$live[0].components == $set[0].components'
-jq -n -e --slurpfile live allowlist-live.json '$live[0] | .workloads as $workloads | [.components[].entries | to_entries[] | select($workloads[.key] != null) | $workloads[.key] == (.value | del(.nodeService))] | all'
+jq -n -e '[inputs] | length == 1 and (.[0] | type == "object" and keys == ["components", "schema", "workloads"])' "$POLICY"
+jq -n -e --slurpfile live "$POLICY" --slurpfile set "$SET" '$live[0].components == $set[0].components'
+jq -n -e --slurpfile live "$POLICY" '$live[0] | .workloads as $workloads | [.components[].entries | to_entries[] | select($workloads[.key] != null) | $workloads[.key] == (.value | del(.nodeService))] | all'
 ```
 
 `test` must succeed and each `jq` must print `true`. The last command checks
@@ -246,16 +249,41 @@ Then check that the workloads run only images of that release:
 
 ```sh
 jq -r '[.images[], .c8s.coreImages[], .c8s.seedImages[]] | map(split("@")[1]) | unique[]' release-bundle.json > release-digests.txt
-jq -r '[.workloads[] | ((.initContainers // []) + (.containers // []))[] | .digest] | unique[]' allowlist-live.json > live-digests.txt
+jq -r '[.workloads[] | ((.initContainers // []) + (.containers // []))[] | .digest] | unique[]' "$POLICY" > live-digests.txt
 comm -13 release-digests.txt live-digests.txt
 ```
 
-`comm` must print nothing. Then review the rest of each workload in
-`allowlist-live.json`: commands, arguments, environment, mounts, secret
-reads, and egress. These come from the deployment's environment. They can
-change what the approved code does within its own limits. A release
-signature does not cover them. If a check in this step fails, stop: do not
-start the proxy.
+`comm` must print nothing. Then review the rest of each workload in the
+policy: commands, arguments, environment, mounts, secret reads, and egress.
+These come from the deployment's environment. They can change what the
+approved code does within its own limits. A release signature does not cover
+them.
+
+### Pin the reviewed policies
+
+Replace the remote with one that pins the reviewed files. Keep every flag of
+the first `remote add`. Then fetch and pin the live allowlist:
+
+```sh
+./teerminator remote rm 127.0.0.1:8080
+./teerminator remote add 127.0.0.1:8080 "$ENDPOINT" \
+  --mode attest-lb --image-manifest release-bundle.json \
+  --workload "$FRONT_DOOR_WORKLOAD" \
+  --expected-rtmr3 "$RTMR3_SEED" \
+  --pin-policy "$POLICIES" \
+  --route-digest "$APPROVED_ROUTE_DIGEST" \
+  --tdx-tcb-status UpToDate
+./teerminator allowlist fetch 127.0.0.1:8080 --output allowlist-live.json --pin
+cmp allowlist-live.json "${POLICIES##*,}"
+./teerminator status
+```
+
+`cmp` must print nothing: the live allowlist is the last policy that you
+reviewed. Require `Verified`, `policy history pinned`, `tdx tcb status
+UpToDate`, and the route digest marked `(pinned)`. `teerminator status` exits
+with a non-zero status when a remote is `Failed` or `Partial`. Do not drop a
+pin, accept more TCB statuses, or pass `--allow-partial` to get requests
+through. If a check in this step fails, stop: do not start the proxy.
 
 > **macOS:** if the TCB check times out (`unable to receive tcbInfo: ...
 > context deadline exceeded`), your system may be missing the Sectigo R46
@@ -314,10 +342,11 @@ The worker measures each policy it applies into RTMR[3]. TEErminator replays
 that history from the launch seed and fails unless you pinned every policy in
 it. Review the component set of each one: a C8s operator key writes a
 component set, and a set can give a container host privilege on a worker. The
-history is that of the node that serves the front door. TEErminator caches a passing verdict for one minute, bounded by the
-serving certificate's expiry and exact certificate identity. A workload stamp
-states the policy used at certificate issuance. Fresh connection evidence does
-not turn that stamp into an instantaneous read of the current Trust Authority policy.
+history is that of the node that serves the front door. TEErminator caches a
+passing verdict for one minute, bounded by the serving certificate's expiry
+and exact certificate identity. A workload stamp states the policy used at
+certificate issuance. Fresh connection evidence does not turn that stamp
+into an instantaneous read of the current Trust Authority policy.
 Do not claim that an allowlist write immediately closes all existing streams.
 
 Review changes before replacing your local policy file. Do not automatically
