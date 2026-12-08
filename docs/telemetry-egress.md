@@ -354,4 +354,6 @@ events keep millisecond time for billing.
 - A forged agent metric. The same sender can post a `node_log_agent.records`
   or `otelcol_process_*` metric with free text in the `source`, `kept`,
   `receiver` or `exporter` label, or in the rest of an `otelcol_process_*`
-  name. Follow-up: value patterns for these labels and an exact name list.
+  name. In the `node` label, the collector only replaces the characters
+  outside `a-z`, `0-9`, `.` and `-`. Follow-up: value patterns for these
+  labels and an exact name list.
