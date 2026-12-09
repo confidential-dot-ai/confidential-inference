@@ -15,6 +15,8 @@ DIGEST = "sha256:" + "a" * 64
 PUBLIC = f"ghcr.io/example/public@{DIGEST}"
 PRIVATE = f"ghcr.io/example/private@{DIGEST}"
 HUB = f"nginx/nginx-unprivileged@{DIGEST}"
+TAGGED = f"ghcr.io/example/public:v1.0@{DIGEST}"
+OFFICIAL = f"nginx@{DIGEST}"
 CHALLENGE = 'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:{}:pull"'
 
 
@@ -22,9 +24,9 @@ class Response(io.BytesIO):
     status = 200
 
 
-def refusal(request, code, challenge=""):
+def refusal(request, code, *challenges):
     headers = email.message.Message()
-    if challenge:
+    for challenge in challenges:
         headers["WWW-Authenticate"] = challenge
     return urllib.error.HTTPError(request.full_url, code, "refused", headers, None)
 
@@ -41,21 +43,23 @@ def registry(request):
     name = url.removeprefix("https://ghcr.io/v2/").split("/manifests/")[0]
     if request.get_header("Authorization") == "Bearer anonymous":
         return Response()
-    raise refusal(request, 401, CHALLENGE.format(name))
+    raise refusal(request, 401, 'Basic realm="ghcr.io"', CHALLENGE.format(name))
 
 
 class PublicImagesTests(unittest.TestCase):
     def test_references_are_the_digest_pinned_strings_once_each(self):
         document = {
-            "images": {"gateway": PUBLIC, "again": PUBLIC},
-            "c8s": {"coreImages": [HUB]},
+            "images": {"gateway": PUBLIC, "again": PUBLIC, "tagged": TAGGED},
+            "c8s": {"coreImages": [HUB, OFFICIAL]},
             "chart": {"reference": "ghcr.io/example/charts/chart:0.1.0", "sha256": DIGEST},
         }
-        self.assertEqual(CHECK["references"](document), sorted([PUBLIC, HUB]))
+        self.assertEqual(CHECK["references"](document), sorted([PUBLIC, TAGGED, HUB, OFFICIAL]))
 
     def test_manifest_url_names_the_registry(self):
         for reference, url in (
             (PUBLIC, f"https://ghcr.io/v2/example/public/manifests/{DIGEST}"),
+            (TAGGED, f"https://ghcr.io/v2/example/public/manifests/{DIGEST}"),
+            (OFFICIAL, f"https://registry-1.docker.io/v2/library/nginx/manifests/{DIGEST}"),
             (HUB, f"https://registry-1.docker.io/v2/nginx/nginx-unprivileged/manifests/{DIGEST}"),
             (f"docker.io/otel/collector@{DIGEST}", f"https://registry-1.docker.io/v2/otel/collector/manifests/{DIGEST}"),
         ):
@@ -63,7 +67,7 @@ class PublicImagesTests(unittest.TestCase):
                 self.assertEqual(CHECK["manifest_url"](reference), url)
 
     def test_pull_status(self):
-        for reference, want in ((PUBLIC, 200), (HUB, 200), (PRIVATE, 401)):
+        for reference, want in ((PUBLIC, 200), (TAGGED, 200), (HUB, 200), (PRIVATE, 401)):
             with self.subTest(reference=reference):
                 self.assertEqual(CHECK["pull_status"](reference, registry), want)
 
@@ -72,10 +76,13 @@ class PublicImagesTests(unittest.TestCase):
         self.assertEqual(CHECK["private"](document, registry), [f"{PRIVATE}: HTTP 401"])
 
     def test_private_reports_a_registry_that_does_not_answer(self):
-        def unreachable(request):
-            raise urllib.error.URLError("no route")
+        for error, reason in ((urllib.error.URLError("no route"), "no route"),
+                              (ConnectionResetError("reset by peer"), "reset by peer")):
+            with self.subTest(error=error):
+                def unreachable(request, error=error):
+                    raise error
 
-        self.assertEqual(CHECK["private"]({"image": PUBLIC}, unreachable), [f"{PUBLIC}: no route"])
+                self.assertEqual(CHECK["private"]({"image": PUBLIC}, unreachable), [f"{PUBLIC}: {reason}"])
 
 
 if __name__ == "__main__":

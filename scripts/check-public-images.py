@@ -22,7 +22,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-REFERENCE = re.compile(r"^([a-z0-9][a-z0-9._:-]*(?:/[a-z0-9][a-z0-9._-]*)+)@(sha256:[0-9a-f]{64})$")
+# imageReference of api/release-manifest-v2.schema.json: a repository, an optional tag, and a digest.
+REFERENCE = re.compile(r"^([a-z0-9./_-]+)(?::[A-Za-z0-9._-]+)?@(sha256:[0-9a-f]{64})$")
 CHALLENGE = re.compile(r'(realm|service|scope)="([^"]*)"')
 ACCEPT = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -55,10 +56,12 @@ def manifest_url(reference: str) -> str:
     """Return the registry URL of the manifest. A reference with no registry host is on Docker Hub."""
     repository, digest = REFERENCE.match(reference).groups()
     host, _, path = repository.partition("/")
-    if "." not in host and ":" not in host and host != "localhost":
+    if not path or ("." not in host and host != "localhost"):
         host, path = "docker.io", repository
     if host == "docker.io":
         host = "registry-1.docker.io"
+        if "/" not in path:
+            path = f"library/{path}"
     return f"https://{host}/v2/{path}/manifests/{digest}"
 
 
@@ -72,7 +75,8 @@ def status(request: urllib.request.Request, open: Open) -> tuple[int, str]:
         with open(request) as response:
             return response.status, ""
     except urllib.error.HTTPError as error:
-        return error.code, error.headers.get("WWW-Authenticate", "")
+        challenges = error.headers.get_all("WWW-Authenticate") or []
+        return error.code, next((value for value in challenges if value.startswith("Bearer ")), "")
 
 
 def anonymous_token(challenge: str, open: Open) -> str | None:
@@ -84,7 +88,7 @@ def anonymous_token(challenge: str, open: Open) -> str | None:
     try:
         with open(urllib.request.Request(f"{fields['realm']}?{query}")) as response:
             body = json.loads(response.read())
-    except (urllib.error.URLError, ValueError):
+    except (OSError, ValueError):
         return None
     return body.get("token") or body.get("access_token")
 
@@ -108,8 +112,8 @@ def private(document: Any, open: Open = urlopen) -> list[str]:
     for reference in references(document):
         try:
             code = pull_status(reference, open)
-        except urllib.error.URLError as error:
-            failures.append(f"{reference}: {error.reason}")
+        except OSError as error:
+            failures.append(f"{reference}: {getattr(error, 'reason', error)}")
             continue
         if code != 200:
             failures.append(f"{reference}: HTTP {code}")
@@ -129,7 +133,7 @@ def main() -> int:
     for failure in failures:
         print(f"not public: {failure}", file=sys.stderr)
     if failures:
-        print("Make each package public, or remove it from release/spec.yaml.", file=sys.stderr)
+        print("The release names images that a client cannot pull. Make each package public.", file=sys.stderr)
         return 1
     print(f"an anonymous client can pull all {len(found)} images")
     return 0
