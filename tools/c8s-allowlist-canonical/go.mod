@@ -1,6 +1,6 @@
 module github.com/confidential-dot-ai/confidential-inference/tools/c8s-allowlist-canonical
 
-go 1.27.3
+go 1.27.4
 
 require github.com/confidential-dot-ai/confidential-kubernetes v0.137.4
 
