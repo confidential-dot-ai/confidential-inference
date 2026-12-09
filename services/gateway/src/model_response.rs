@@ -569,8 +569,10 @@ mod tests {
                 rate_limited: false,
             }))
             .unwrap();
-        assert!(String::from_utf8(other)
-            .unwrap()
-            .contains("\"code\":\"upstream_error\""));
+        assert!(
+            String::from_utf8(other)
+                .unwrap()
+                .contains("\"code\":\"upstream_error\"")
+        );
     }
 }
