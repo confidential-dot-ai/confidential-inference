@@ -456,7 +456,7 @@
         },
         "responses": {
           "200": {
-            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `invalid_request_error` for a 4xx refusal (not 429), `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
+            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `rate_limit_error` with a wait-then-retry message for a late 429, `invalid_request_error` for a 4xx refusal other than 429, `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1014,7 +1014,7 @@
           "usage": {"$ref": "#/components/schemas/ResponsesUsage"},
           "error": {
             "type": "object",
-            "description": "Only on a `failed` response: `rate_limited` (type `rate_limit_error`) with a wait-then-retry message when the upstream refuses with a 429 after the early 200, `invalid_request` when the upstream refused the request inside the stream (such as a prompt over the context length), otherwise `server_error`. The upstream text never passes.",
+            "description": "Only on a `failed` response: `rate_limited` with a wait-then-retry message when the upstream refuses with a 429 after the early 200, `invalid_request` when the upstream refused the request inside the stream (such as a prompt over the context length), otherwise `server_error`. The upstream text never passes.",
             "properties": {"code": {"type": "string", "enum": ["invalid_request", "rate_limited", "server_error"]}, "message": {"type": "string"}}
           }
         }
@@ -1032,7 +1032,7 @@
       },
       "ResponsesEventStream": {
         "type": "string",
-        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event. A `response.failed` event's `response.error.code` is `rate_limited` (type `rate_limit_error`) with a wait-then-retry message for a late 429 after the early 200, `invalid_request` for a request the upstream refused inside the stream, otherwise `server_error`. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments; a refusal after that is `response.failed`. A refusal after the early 200 is `response.failed` with `rate_limited` for a late 429, `invalid_request` for a 4xx other than 429, otherwise `server_error`; a stream still open 10 s before the gateway's shutdown deadline also ends with `response.failed` (`server_error`)."
+        "description": "A `text/event-stream` body. Each event is `event: <type>\\ndata: <JSON with the same type>\\n\\n`. Events that carry a `response` object (`response.created`, `response.in_progress`, and the terminal event) have its `model` set to the public model name. The stream ends with one terminal `response.completed`, `response.incomplete`, or `response.failed` event, whose `response.usage` holds the token counts. There is no `data: [DONE]` event. A `response.failed` event's `response.error.code` is `rate_limited` with a wait-then-retry message for a late 429 after the early 200, `invalid_request` for a request the upstream refused inside the stream, otherwise `server_error`. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments; a refusal after that is `response.failed`. A refusal after the early 200 is `response.failed` with `rate_limited` for a late 429, `invalid_request` for a 4xx other than 429, otherwise `server_error`; a stream still open 10 s before the gateway's shutdown deadline also ends with `response.failed` (`server_error`)."
       },
       "Usage": {
         "type": "object",

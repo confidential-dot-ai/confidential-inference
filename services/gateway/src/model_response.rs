@@ -575,4 +575,16 @@ mod tests {
                 .contains("\"code\":\"upstream_error\"")
         );
     }
+
+    #[test]
+    fn an_in_stream_429_error_object_renders_a_rate_limit_event() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(OpenAiOutput::new(false, true));
+        let error = response
+            .push(b"data: {\"error\":{\"message\":\"x\",\"code\":429}}\n\n")
+            .unwrap_err();
+        let text = String::from_utf8(response.failure(error).unwrap()).unwrap();
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+    }
 }
