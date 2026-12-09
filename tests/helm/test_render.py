@@ -789,6 +789,7 @@ def main() -> None:
     assert production_settings['streamIdleTimeoutSeconds'] == 60
     check_long_request_limits(production)
     check_provider_feed()
+    check_gateway_concurrency_caps()
     check_flashinfer_disable_jit(production)
     check_cold_path_warmup(production)
     check_worker_probes(production)
@@ -1189,6 +1190,16 @@ def check_long_request_limits(production: list[dict]) -> None:
     assert '--request-timeout-secs=14460' in args, args
     assert not any(arg.startswith(('--max-concurrent-requests', '--queue-size', '--queue-timeout-secs'))
                    for arg in args), args
+    # More than one worker: keep the breaker but make a single request unable
+    # to open it. The failure threshold must stay strictly above the retry
+    # count so a request's own retries cannot self-trip a breaker and cascade.
+    assert '--retry-max-retries=2' in args, args
+    assert '--cb-failure-threshold=5' in args, args
+    assert '--cb-timeout-duration-secs=5' in args, args
+    assert '--disable-circuit-breaker' not in args, args
+    cb = int(next(a.split('=')[1] for a in args if a.startswith('--cb-failure-threshold=')))
+    retries = int(next(a.split('=')[1] for a in args if a.startswith('--retry-max-retries=')))
+    assert cb > retries, (cb, retries, args)
     production_files = ('-f', str(ROOT / 'tests/fixtures/deployments/production-values.yaml'),
                         '-f', str(ROOT / 'tests/release-v1/fixtures/release-values.yaml'))
 
@@ -1211,7 +1222,8 @@ def check_long_request_limits(production: list[dict]) -> None:
     accepted = attempt('--set', 'inference.replicas=1')
     assert accepted.returncode == 0, accepted.stderr
     args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
-    assert '--disable-circuit-breaker' in args and '--cb-failure-threshold=2' not in args, args
+    assert '--disable-circuit-breaker' in args and not any(
+        a.startswith('--cb-failure-threshold=') for a in args), args
     # The first token cannot wait longer than the whole request.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
                        '--set', 'router.requestTimeoutSeconds=86400',
@@ -1284,6 +1296,16 @@ def check_provider_feed() -> None:
     assert "prompt" in render_values(values, success=False)
     values["gateway"]["providerFeed"] = {**feed, "supportedParameters": {"top_k": {"type": "integer", "min": 1.5}}}
     assert "min" in render_values(values, success=False)
+
+
+def check_gateway_concurrency_caps() -> None:
+    """The chart schema accepts per-key and per-address concurrency up to 1024,
+    matching the gateway's validate_args, and rejects anything above it."""
+    render_values({"gateway": {"protection": {"perKeyConcurrency": 1024, "perAddressConcurrency": 1024}}})
+    assert "perKeyConcurrency" in render_values(
+        {"gateway": {"protection": {"perKeyConcurrency": 1025}}}, success=False)
+    assert "perAddressConcurrency" in render_values(
+        {"gateway": {"protection": {"perAddressConcurrency": 1025}}}, success=False)
 
 
 def check_cold_path_warmup(production: list[dict]) -> None:

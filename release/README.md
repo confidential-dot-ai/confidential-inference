@@ -170,7 +170,8 @@ Do those steps by hand. Review the full diff before you commit.
 ## Move a deployment from a release before C8s v0.99.29
 
 A release that pins C8s v0.99.29 or later runs only on workers of the
-pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.132.0.
+pinned C8s release with the Trust Authority on its own VM. `c8s.release` in
+`spec.yaml` names the C8s release this source pins.
 From v0.99.38 each GPU worker runs the NVIDIA device plugin and
 dcgm-exporter as static pods (C8s #1700). The old cluster's Trust Authority state does
 not carry over: a new Trust Authority keeps its secrets in process memory, starts empty,
@@ -319,6 +320,18 @@ file again and fails unless the bytes are equal, and fails unless the
 allowlist holds the schema, the workloads and that set, and no other
 section. A workload that has the name of a set entry must equal that
 entry, as the seed's router and volumed entries do.
+
+From C8s v0.137.0 a node gives a container its pod's service-account volume
+only when the container's mounts policy declares it with `serviceAccount`
+(C8s #2118). The generator sets it on each container of a pod that mounts the
+volume: the pod's `automountServiceAccountToken`, else its ServiceAccount's,
+else on. An injected container keeps `any`, which takes no `serviceAccount`.
+`c8s allowlist derive` never adds the member itself. Readers before C8s
+v0.136.0 (C8s #2125) refuse a document that carries it, so the Trust
+Authority, every worker and the `c8s` CLI of a deployment must run a release
+that reads it before the deployment takes an allowlist that has it. A
+deployment on an older C8s moves through such a release first, or starts
+again on the new one.
 
 The allowlist pins the `kubernetes` Service address `10.53.0.1`. From C8s
 v0.99.29 the control plane runs outside the TEE and the worker's launch file

@@ -1187,11 +1187,12 @@
         }
       },
       "InferenceUnavailable": {
-        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 30`). A gateway that has not yet applied its first key snapshot from the admin answers `key_registry_not_ready` without `Retry-After`.",
+        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). A gateway that has not yet applied its first key snapshot from the admin answers `key_registry_not_ready` without `Retry-After`.",
         "headers": {
           "Retry-After": {
-            "description": "The number of seconds to wait before a retry. Sent with `inference_unavailable`.",
-            "schema": {"const": "30"}
+            "description": "The number of seconds to wait before a retry. Sent with `inference_unavailable`; absent for `key_registry_not_ready`.",
+            "required": false,
+            "schema": {"const": "2"}
           }
         },
         "content": {

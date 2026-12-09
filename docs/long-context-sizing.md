@@ -75,10 +75,15 @@ gateway:
     inferenceConcurrency: <N>
     inferenceQueue: 0
     # One client or key can use all of N, for a load test or a large tenant.
-    perKeyConcurrency: <min(N, 128)>
-    perAddressConcurrency: <N or more>
+    perKeyConcurrency: <min(N, 1024)>
+    perAddressConcurrency: <N or more, at most 1024>
     globalRequestConcurrency: <N plus the expected short requests, at least>
 ```
+
+`perKeyConcurrency` and `perAddressConcurrency` each accept 1 to 1024, and
+both are bounded by `globalRequestConcurrency`: a per-key or per-address value
+above it has no extra effect, because the global limit admits a request first.
+Raise `globalRequestConcurrency` to match when you raise either one.
 
 `inferenceQueue` holds a request at the gateway for `queueTimeoutSeconds`
 (30 s at most). A long request waits longer than that, so let the worker

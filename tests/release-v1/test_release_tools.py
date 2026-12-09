@@ -351,6 +351,40 @@ class MountTests(unittest.TestCase):
         obj["spec"]["template"]["metadata"]["annotations"] = {}
         self.assertEqual(GEN.container_mounts(obj, container, None, c8s_release="v0.44.6"), [])
 
+    def test_service_account_volume_follows_the_pod_then_its_account(self):
+        accounts = {"quiet": {"automountServiceAccountToken": False}, "reader": {"automountServiceAccountToken": True}}
+        self.assertFalse(GEN.automounts_service_account({"serviceAccountName": "quiet"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({"serviceAccountName": "reader"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({"serviceAccountName": "unrendered"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({}, accounts))
+        self.assertFalse(GEN.automounts_service_account(
+            {"serviceAccountName": "reader", "automountServiceAccountToken": False}, accounts))
+        self.assertTrue(GEN.automounts_service_account(
+            {"serviceAccountName": "quiet", "automountServiceAccountToken": True}, accounts))
+        # A null flag falls back to the ServiceAccount; the deprecated serviceAccount names it too.
+        self.assertFalse(GEN.automounts_service_account(
+            {"serviceAccountName": "quiet", "automountServiceAccountToken": None}, accounts))
+        self.assertFalse(GEN.automounts_service_account({"serviceAccount": "quiet"}, accounts))
+        self.assertFalse(GEN.automounts_service_account({"serviceAccountName": "", "serviceAccount": "quiet"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({"serviceAccountName": None}, {"default": {}}))
+
+    def test_only_c8s_from_v0_137_declares_the_service_account_volume(self):
+        app = {"name": "app", "image": IMAGE, "command": ["/a"]}
+        injected = {"name": "c8s-cert", "image": CORE, "command": ["/c8s"], "args": ["get-cert"]}
+        obj = controller(container=app, initContainers=[injected])
+        configs = {IMAGE: {"env": ["PATH=/bin"], "entrypoint": ["/a"], "cmd": []}}
+        core = {CORE.split("@")[1]}
+        for release, declared in (("v0.134.0", False), ("v0.136.0", False), ("v0.137.0", True), ("v0.137.4", True)):
+            with self.subTest(release):
+                errors: list[str] = []
+                _env, mounts = GEN.container_policies(obj, {}, configs, POLICY, None, {"release": release}, core, errors)
+                self.assertEqual(errors, [])
+                self.assertEqual(mounts["c8s-cert"], {"policy": "any"})
+                self.assertEqual(mounts["app"].get("serviceAccount", False), declared)
+        obj["spec"]["template"]["spec"]["automountServiceAccountToken"] = False
+        _env, mounts = GEN.container_policies(obj, {}, configs, POLICY, None, {"release": "v0.137.4"}, core, [])
+        self.assertNotIn("serviceAccount", mounts["app"])
+
     def test_host_path_pins_source_and_mode(self):
         container = {"name": "app", "image": IMAGE, "volumeMounts": [{"name": "proc", "mountPath": "/host/proc", "readOnly": True}]}
         obj = controller(container=container, volumes=[{"name": "proc", "hostPath": {"path": "/proc"}}])
@@ -374,6 +408,35 @@ class GatewaySlotTests(unittest.TestCase):
         self.assertNotIn("gateway", workloads)
         self.assertEqual(workloads["gateway-update-agent"], "Deployment/gateway-update-agent")
         self.assertEqual(set(workloads.values()), set(documents))
+
+
+class ServiceAccountVolumeTests(unittest.TestCase):
+    def test_the_staging_allowlist_declares_the_volume_exactly_where_a_pod_mounts_it(self):
+        allowlist = json.loads(STAGING_ALLOWLIST.read_text())["workloads"]
+        documents = rendered(STAGING)
+        accounts = {item["metadata"]["name"]: item for item in documents if item.get("kind") == "ServiceAccount"}
+        controllers = GEN.controllers(documents)
+        policy = REN.read_allowlist_policy(STAGING.policy)
+        mounting = set()
+        for item in GEN.slot_workloads(policy["workloads"], controllers):
+            automounts = GEN.automounts_service_account(controllers[item["controller"]]["spec"]["template"]["spec"], accounts)
+            if automounts:
+                mounting.add(item["name"])
+            for container in GEN.entry_containers(allowlist[item["name"]]):
+                with self.subTest(workload=item["name"], container=container.get("digest")):
+                    mounts = container["mounts"]
+                    self.assertEqual(mounts.get("serviceAccount", False), automounts and mounts["policy"] != "any")
+        self.assertIn("gateway-update-agent", mounting)
+        self.assertNotIn("sglang-router", mounting)
+        for name, entry in allowlist.items():
+            for container in GEN.entry_containers(entry):
+                if container["mounts"]["policy"] == "any":
+                    self.assertNotIn("serviceAccount", container["mounts"], name)
+        # The router reads its projected token at a data path, which its data rule admits.
+        router = GEN.entry_containers(allowlist["sglang-router"])
+        self.assertTrue(any({"destination": "/mnt/c8s-data/kubernetes", "kind": "data"} in c["mounts"].get("rules", [])
+                            for c in router))
+        self.assertTrue(all("serviceAccount" not in c["mounts"] for c in router))
 
 
 class StagingValidationTests(unittest.TestCase):
@@ -1349,7 +1412,7 @@ class RenderTests(unittest.TestCase):
         changed = framework_manifest()
         for key in ("coreImages", "seedImages"):
             changed["c8s"][key] = [image for image in changed["c8s"][key] if "nginx-unprivileged" not in image]
-        with self.assertRaisesRegex(REN.ManifestError, "does not name: \\['sha256:8432c57a"):
+        with self.assertRaisesRegex(REN.ManifestError, "does not name: \\['sha256:b0e2380a"):
             render_deployment(manifest=changed)
 
     def test_the_live_allowlist_names_the_framework_release(self):
