@@ -486,7 +486,9 @@ impl Output for MessagesOutput {
     }
     fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            let status = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+            let status = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::BAD_GATEWAY
@@ -855,5 +857,24 @@ mod tests {
             .find("\"index\":1,\"type\":\"content_block_start\"")
             .unwrap();
         assert!(stop0 < start1);
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_rate_limit_error_event() {
+        let mut response = decoder();
+        let text = String::from_utf8(
+            response
+                .failure(io::Error::other(
+                    crate::model_response::UpstreamErrorEvent {
+                        client_error: false,
+                        rate_limited: true,
+                    },
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("event: error"), "{text}");
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(!text.contains("api_error"), "{text}");
     }
 }

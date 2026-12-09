@@ -206,14 +206,18 @@ an event is written as soon as its last line arrives, so this adds no wait.
 A stream that misses `firstTokenTimeoutSeconds` or `streamIdleTimeoutSeconds`,
 or whose upstream fails, ends after its headers (status 200) with an error
 event and a clean end of the body, not a cut connection: Chat Completions and
-Completions with `data: {"error": {"code": "upstream_timeout" | "upstream_error", ...}}`
+Completions with `data: {"error": {"code": "upstream_timeout" | "upstream_error" | "rate_limited", ...}}`
 and no `[DONE]`, Responses with `response.failed`, Messages with
-`event: error`. An error object the upstream sends inside the stream (such as
-a prompt over the context length found after the stream began) ends it the
-same way, never with the upstream text: code `invalid_request` (type
-`invalid_request_error`) for a 4xx-class upstream code, otherwise
-`upstream_error`; Responses `response.error.code` `invalid_request` or
-`server_error`; Messages `invalid_request_error` or `api_error` (`services/gateway/src/lib.rs`, `model_response.rs`,
+`event: error`. A late 429 after the early 200 is a retryable rate-limit error:
+Chat/Completions `rate_limited` (type `rate_limit_error`, wait then retry),
+Responses `response.error.code` `rate_limited`, Messages `rate_limit_error`. An
+error object the upstream sends inside the stream (such as a prompt over the
+context length found after the stream began) ends it the same way, never with
+the upstream text: code `invalid_request` (type `invalid_request_error`) for a
+4xx-class upstream code other than 429, `rate_limited` for a 429, otherwise
+`upstream_error`; Responses `response.error.code` `invalid_request`,
+`rate_limited`, or `server_error`; Messages `invalid_request_error`,
+`rate_limit_error`, or `api_error` (`services/gateway/src/lib.rs`, `model_response.rs`,
 `responses.rs`, `messages.rs`).
 
 The gateway waits for requests in flight when it stops, for

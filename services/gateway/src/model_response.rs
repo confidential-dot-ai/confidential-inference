@@ -344,12 +344,12 @@ impl<W: Output> ModelResponse<W> {
         let mut value: Value = serde_json::from_slice(payload)
             .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
         if value.get("choices").is_none() && value.get("error").is_some_and(Value::is_object) {
-            let client_error = value["error"]["code"]
-                .as_u64()
-                .is_some_and(|code| (400..500).contains(&code));
+            let code = value["error"]["code"].as_u64();
+            let rate_limited = code == Some(429);
+            let client_error = code.is_some_and(|code| (400..500).contains(&code) && code != 429);
             return Err(io::Error::other(UpstreamErrorEvent {
                 client_error,
-                rate_limited: false,
+                rate_limited,
             }));
         }
         let final_usage = value
