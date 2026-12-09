@@ -456,7 +456,7 @@
         },
         "responses": {
           "200": {
-            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `rate_limit_error` with a wait-then-retry message for a late 429, `invalid_request_error` for a 4xx refusal other than 429, `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
+            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `rate_limit_error` for a late 429, `invalid_request_error` for a 4xx refusal other than 429, `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
             "content": {
               "application/json": {
                 "schema": {
