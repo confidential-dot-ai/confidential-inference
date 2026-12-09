@@ -753,9 +753,12 @@ async fn a_late_upstream_429_streams_a_retryable_rate_limit_error_and_counts_it(
         1_024,
         metrics.clone(),
     );
-    let (status, text) = finish(refusal, request("a", CHAT, None)).await;
+    let (status, body) = finish(refusal, request("a", CHAT, None)).await;
     assert_eq!(status, StatusCode::OK);
-    let text = text.unwrap();
+    let text = match body {
+        Ok(text) => text,
+        Err(error) => panic!("stream body was not readable: {error}"),
+    };
     assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
     assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
     assert!(!text.contains("[DONE]"), "{text}");
