@@ -554,11 +554,11 @@ fn validate_args(args: &Args) -> Result<()> {
         || !(1..=MAXIMUM_UPSTREAM_TIMEOUT_SECONDS).contains(&args.non_stream_timeout_seconds)
         || args.stream_header_wait_seconds > 60
         || !(1..=4_096).contains(&args.global_request_concurrency)
-        || !(1..=256).contains(&args.per_address_concurrency)
+        || !(1..=1_024).contains(&args.per_address_concurrency)
         || !(1..=1_024).contains(&args.inference_concurrency)
         || args.inference_queue > 4_096
         || !(1..=30).contains(&args.queue_timeout_seconds)
-        || !(1..=128).contains(&args.per_key_concurrency)
+        || !(1..=1_024).contains(&args.per_key_concurrency)
         || !(1..=10_000).contains(&args.requests_per_address_per_second)
     {
         bail!("the public protection limits are outside the safe range");
@@ -929,6 +929,21 @@ mod tests {
         value.body_memory_bytes = confidential_gateway::request_body::MAXIMUM_BODY_MEMORY_BYTES;
         assert!(validate_args(&value).is_ok());
         value.body_memory_bytes += 1;
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn per_key_and_per_address_concurrency_accept_up_to_1024() {
+        let mut value = args();
+        value.per_key_concurrency = 1_024;
+        value.per_address_concurrency = 1_024;
+        assert!(validate_args(&value).is_ok());
+        value.per_key_concurrency = 1_025;
+        assert!(validate_args(&value).is_err());
+        value.per_key_concurrency = 1_024;
+        value.per_address_concurrency = 1_025;
+        assert!(validate_args(&value).is_err());
+        value.per_address_concurrency = 0;
         assert!(validate_args(&value).is_err());
     }
 
