@@ -386,13 +386,14 @@ def effective_process(container: dict[str, Any], config: dict[str, Any]) -> dict
 def automounts_service_account(pod: dict[str, Any], accounts: dict[str, dict[str, Any]]) -> bool:
     """Whether the kubelet mounts the pod's service-account volume.
 
-    The pod's automountServiceAccountToken wins; without it, its ServiceAccount's.
-    A ServiceAccount the chart does not render (such as `default`) mounts it.
+    The pod's automountServiceAccountToken wins when set; otherwise its
+    ServiceAccount's: serviceAccountName, else the deprecated serviceAccount,
+    else `default`. A ServiceAccount the chart does not render mounts it.
     """
-    if "automountServiceAccountToken" in pod:
+    if pod.get("automountServiceAccountToken") is not None:
         return pod["automountServiceAccountToken"] is not False
-    account = accounts.get(pod.get("serviceAccountName", "default"), {})
-    return account.get("automountServiceAccountToken") is not False
+    name = pod.get("serviceAccountName") or pod.get("serviceAccount") or "default"
+    return accounts.get(name, {}).get("automountServiceAccountToken") is not False
 
 
 def requests_gpu(container: dict[str, Any]) -> bool:
@@ -780,6 +781,45 @@ def canonicalize(document: dict[str, Any], tool: Path | None) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def container_policies(
+    controller: dict[str, Any],
+    accounts: dict[str, dict[str, Any]],
+    image_env: dict[str, Any],
+    policy: dict[str, Any],
+    cdi: dict[str, Any] | None,
+    c8s: dict[str, Any],
+    core_digests: set[str],
+    errors: list[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The env and mounts policy of each container of the controller, by name.
+
+    An injected container (is_carved_out) takes `any`. From c8s v0.137.0 every
+    other container of a pod that mounts its service-account volume declares
+    it. A container whose inputs are not pinned adds its error to `errors`.
+    """
+    pod = controller["spec"]["template"]["spec"]
+    service_account = (c8s_at_least(feature_release(c8s), SERVICE_ACCOUNT_DECLARED_SINCE)
+                       and automounts_service_account(pod, accounts))
+    env_policies: dict[str, Any] = {}
+    mount_policies: dict[str, Any] = {}
+    for container in pod.get("initContainers", []) + pod.get("containers", []):
+        name = container["name"]
+        if is_carved_out(effective_process(container, image_env.get(container["image"], {})),
+                         core_digests, feature_release(c8s)):
+            env_policies[name] = {"policy": "any"}
+            mount_policies[name] = {"policy": "any"}
+            continue
+        try:
+            env_policies[name] = env_policy(container_env(controller, container, image_env, policy, cdi))
+            rules = container_mounts(controller, container, cdi, c8s_release=feature_release(c8s))
+            mount_policies[name] = {"policy": "exact", "rules": rules} if rules else {"policy": "deny"}
+            if service_account:
+                mount_policies[name]["serviceAccount"] = True
+        except GenerationError as error:
+            errors.append(str(error))
+    return env_policies, mount_policies
+
+
 def generate(
     deployment: release_spec.Deployment,
     executable: Path,
@@ -803,7 +843,6 @@ def generate(
     documents = render_chart(policy, deployment, overlay)
     rendered = controllers(documents)
     accounts = {item["metadata"]["name"]: item for item in documents if item.get("kind") == "ServiceAccount"}
-    declares_service_account = c8s_at_least(feature_release(c8s), SERVICE_ACCOUNT_DECLARED_SINCE)
     policy["workloads"] = slot_workloads(policy["workloads"], rendered)
     expected = {item["controller"] for item in policy["workloads"]}
     if set(rendered) != expected:
@@ -817,26 +856,8 @@ def generate(
     errors: list[str] = []
     for item in sorted(policy["workloads"], key=lambda value: value["name"]):
         controller = rendered[item["controller"]]
-        pod = controller["spec"]["template"]["spec"]
-        containers = {c["name"]: c for c in pod.get("initContainers", []) + pod.get("containers", [])}
-        env_policies: dict[str, Any] = {}
-        mount_policies: dict[str, Any] = {}
-        service_account = declares_service_account and automounts_service_account(pod, accounts)
-        for container_name, container in containers.items():
-            if is_carved_out(effective_process(container, image_env.get(container["image"], {})),
-                             core_digests, feature_release(c8s)):
-                env_policies[container_name] = {"policy": "any"}
-                mount_policies[container_name] = {"policy": "any"}
-                continue
-            try:
-                env_policies[container_name] = env_policy(
-                    container_env(controller, container, image_env, policy, cdi))
-                rules = container_mounts(controller, container, cdi, c8s_release=feature_release(c8s))
-                mount_policies[container_name] = {"policy": "exact", "rules": rules} if rules else {"policy": "deny"}
-                if service_account:
-                    mount_policies[container_name]["serviceAccount"] = True
-            except GenerationError as error:
-                errors.append(str(error))
+        env_policies, mount_policies = container_policies(
+            controller, accounts, image_env, policy, cdi, c8s, core_digests, errors)
         if errors:
             continue
         reads = sorted(set(item.get("secretReads", [])) | set(volume_reads(controller)))
