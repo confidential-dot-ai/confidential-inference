@@ -1,7 +1,7 @@
 github.com/confidential-dot-ai/attestation-go v0.8.4 h1:5vgzhcBz4UtkpNy1aZhj0O8Yhe4wzbRK5Mc0hKvVtnQ=
 github.com/confidential-dot-ai/attestation-go v0.8.4/go.mod h1:7luQNoTMU2oBLpE80es/Vctg+Nx8sMCeX9SYW/cZfQM=
-github.com/confidential-dot-ai/confidential-kubernetes v0.137.4 h1:dSKLQJwbT8fqnj7LYred0mD84jW2cGIBjResLyjlwP8=
-github.com/confidential-dot-ai/confidential-kubernetes v0.137.4/go.mod h1:iz0fJcJO2IkUDWeOtQjr/bVWbFueq1NpGFPhm4Iuq+c=
+github.com/confidential-dot-ai/confidential-kubernetes v0.138.0 h1:Qe+QzMGARVgJZTKQ7tNTgig5ZQ49zMWl5U4/Gjg4Cew=
+github.com/confidential-dot-ai/confidential-kubernetes v0.138.0/go.mod h1:iz0fJcJO2IkUDWeOtQjr/bVWbFueq1NpGFPhm4Iuq+c=
 github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6uWE=
 github.com/fxamacker/cbor/v2 v2.10.0/go.mod h1:uSwlToFuT9BZAKRxxVm3qQC8DR4tlWl7D6pf20iRYH4=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
