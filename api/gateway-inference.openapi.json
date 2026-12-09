@@ -696,6 +696,24 @@
         }
       }
     },
+    "/allowlist/objects/sha256/{digest}": {
+      "get": {
+        "operationId": "getAllowlistObject",
+        "tags": ["tls-lb-static"],
+        "summary": "Read one c8s allowlist policy by its digest",
+        "description": "Nginx proxies this path straight to the internal c8s evidence service on port 8801. It never forwards these to the gateway process. The service answers for the active allowlist and for each earlier policy in its history.",
+        "parameters": [
+          {"name": "digest", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "The exact bytes of the policy. Their SHA-256 is the digest in the path.",
+            "content": {"application/json": {"schema": {"type": "object"}}}
+          },
+          "404": {"description": "The history holds no policy with this digest."}
+        }
+      }
+    },
     "/readyz": {
       "get": {
         "operationId": "getTlsLbReadyz",
