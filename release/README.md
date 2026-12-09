@@ -48,6 +48,10 @@ evidence:
 | `ta-manifest.json` | The C8s `manifest.json` of the pinned Trust Authority guest image (`release/ta-manifest.json`). The manifest binds its SHA-256 as `taImage.manifestSha256` |
 | `recipes.json` | Every recipe of `recipes/` with its files (`recipes/README.md`). The manifest binds its SHA-256 as `recipes.sha256` and the SHA-256 of each `recipe.yaml` |
 
+Before it signs, the workflow asks each registry for every image digest of
+the manifest with no credentials (`check-public-images.py`). A release fails
+when a client cannot pull one of its images to review it.
+
 The build takes the image digests from two signed sources:
 
 1. The image publication evidence. The workflow takes the artifact

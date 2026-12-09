@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Check that anyone can pull every image that a release bundle names.
+
+A client reviews the images of a signed release. It can do that only when
+each registry serves each digest without credentials. This check reads every
+`<repository>@sha256:<digest>` reference in the bundle and asks its registry
+for the manifest as an anonymous client: with no credentials, and with the
+anonymous pull token when the registry asks for one.
+
+    check-public-images.py dist/release-bundle.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+REFERENCE = re.compile(r"^([a-z0-9][a-z0-9._:-]*(?:/[a-z0-9][a-z0-9._-]*)+)@(sha256:[0-9a-f]{64})$")
+CHALLENGE = re.compile(r'(realm|service|scope)="([^"]*)"')
+ACCEPT = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+))
+TIMEOUT = 60
+
+Open = Callable[[urllib.request.Request], Any]
+
+
+def references(document: Any) -> list[str]:
+    """Return every digest-pinned image reference in the document, sorted, once each."""
+
+    def strings(value: Any) -> Iterator[str]:
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for member in value.values():
+                yield from strings(member)
+        elif isinstance(value, list):
+            for member in value:
+                yield from strings(member)
+
+    return sorted({value for value in strings(document) if REFERENCE.match(value)})
+
+
+def manifest_url(reference: str) -> str:
+    """Return the registry URL of the manifest. A reference with no registry host is on Docker Hub."""
+    repository, digest = REFERENCE.match(reference).groups()
+    host, _, path = repository.partition("/")
+    if "." not in host and ":" not in host and host != "localhost":
+        host, path = "docker.io", repository
+    if host == "docker.io":
+        host = "registry-1.docker.io"
+    return f"https://{host}/v2/{path}/manifests/{digest}"
+
+
+def urlopen(request: urllib.request.Request) -> Any:
+    return urllib.request.urlopen(request, timeout=TIMEOUT)
+
+
+def status(request: urllib.request.Request, open: Open) -> tuple[int, str]:
+    """Return the HTTP status of the request and the registry's token challenge, if any."""
+    try:
+        with open(request) as response:
+            return response.status, ""
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers.get("WWW-Authenticate", "")
+
+
+def anonymous_token(challenge: str, open: Open) -> str | None:
+    """Return the pull token the registry gives a client with no credentials, or None."""
+    fields = dict(CHALLENGE.findall(challenge))
+    if not challenge.startswith("Bearer ") or "realm" not in fields:
+        return None
+    query = urllib.parse.urlencode({key: fields[key] for key in ("service", "scope") if key in fields})
+    try:
+        with open(urllib.request.Request(f"{fields['realm']}?{query}")) as response:
+            body = json.loads(response.read())
+    except (urllib.error.URLError, ValueError):
+        return None
+    return body.get("token") or body.get("access_token")
+
+
+def pull_status(reference: str, open: Open = urlopen) -> int:
+    """Return the status an anonymous client gets for the manifest of the reference."""
+    url = manifest_url(reference)
+    code, challenge = status(urllib.request.Request(url, method="HEAD", headers={"Accept": ACCEPT}), open)
+    if code != 401:
+        return code
+    token = anonymous_token(challenge, open)
+    if token is None:
+        return code
+    headers = {"Accept": ACCEPT, "Authorization": f"Bearer {token}"}
+    return status(urllib.request.Request(url, method="HEAD", headers=headers), open)[0]
+
+
+def private(document: Any, open: Open = urlopen) -> list[str]:
+    """Return a line for each image of the document that an anonymous client cannot pull."""
+    failures = []
+    for reference in references(document):
+        try:
+            code = pull_status(reference, open)
+        except urllib.error.URLError as error:
+            failures.append(f"{reference}: {error.reason}")
+            continue
+        if code != 200:
+            failures.append(f"{reference}: HTTP {code}")
+    return failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("bundle", type=Path, help="release-bundle.json")
+    args = parser.parse_args()
+    document = json.loads(args.bundle.read_text(encoding="utf-8"))
+    found = references(document)
+    if not found:
+        print(f"{args.bundle}: no digest-pinned image reference", file=sys.stderr)
+        return 1
+    failures = private(document)
+    for failure in failures:
+        print(f"not public: {failure}", file=sys.stderr)
+    if failures:
+        print("Make each package public, or remove it from release/spec.yaml.", file=sys.stderr)
+        return 1
+    print(f"an anonymous client can pull all {len(found)} images")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
