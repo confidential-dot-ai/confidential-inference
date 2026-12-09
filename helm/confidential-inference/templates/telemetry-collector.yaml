@@ -391,7 +391,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "telemetry-collector") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "telemetry-collector") | nindent 4 }}
   ports:
     - {name: otlp-grpc, port: {{ $t.otlpGrpcPort }}, targetPort: otlp-grpc}
     - {name: otlp-http, port: {{ $t.otlpHttpPort }}, targetPort: otlp-http}
@@ -406,7 +406,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "gateway") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.gateway.containerPorts.metrics }}}
 ---
@@ -420,7 +420,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "sglang-router") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "sglang-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.router.metricsPort }}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
@@ -435,7 +435,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "pd-router") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "pd-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.inference.pair.router.metricsPort }}}
 {{- end }}

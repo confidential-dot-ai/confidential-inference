@@ -14,6 +14,18 @@ app.kubernetes.io/part-of: {{ include "confidential-inference.name" .root }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
+{{- /* Selector for the headless telemetry scrape Services. It omits
+app.kubernetes.io/part-of on purpose: a workload rolled as a slot Deployment
+(zero-error roll) has its part-of rewritten to the slot name (ci-<name>-<slot>),
+so a part-of selector would match no pods after the first slot roll and the
+scrape target would silently go empty. component is unique per workload in the
+release, so it keeps matching across slots. Do not use this for a Deployment or
+StatefulSet .spec.selector (that selector is immutable and must match the pod
+labels, part-of included). */}}
+{{- define "confidential-inference.scrapeSelector" -}}
+app.kubernetes.io/component: {{ .component }}
+{{- end }}
+
 {{- /* The gateway Deployment and its allowlist entry: `gateway`, or
 `gateway-<slot>` with gateway.slot. The C8s operator names the Deployment's
 route Service c8s-<Deployment>. */}}
