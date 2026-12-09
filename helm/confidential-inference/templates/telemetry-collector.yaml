@@ -198,6 +198,9 @@ processors:
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" $when "fields" $spec.fields) | nindent 6 }}
       {{- else }}
       - {{ printf "set(log.cache[\"keep\"], true) where %s and IsString(%s[\"msg\"]) and Len(%s[\"msg\"]) <= 256" $when $b $b | toJson }}
+      {{- if eq $source "c8s" }}
+      {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" $when "fields" $p.c8sTextFields) | nindent 6 }}
+      {{- end }}
       {{- end }}
       - {{ printf "keep_keys(%s, %s) where %s" $b (include "confidential-inference.logPolicy.keys" (dict "policy" $p "source" $source)) $when | toJson }}
       {{- end }}
@@ -388,7 +391,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "telemetry-collector") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "telemetry-collector") | nindent 4 }}
   ports:
     - {name: otlp-grpc, port: {{ $t.otlpGrpcPort }}, targetPort: otlp-grpc}
     - {name: otlp-http, port: {{ $t.otlpHttpPort }}, targetPort: otlp-http}
@@ -403,7 +406,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "gateway") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "gateway") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.gateway.containerPorts.metrics }}}
 ---
@@ -417,7 +420,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "sglang-router") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "sglang-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.router.metricsPort }}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
@@ -432,7 +435,7 @@ metadata:
 spec:
   clusterIP: None
   selector:
-    {{- include "confidential-inference.selector" (dict "root" . "component" "pd-router") | nindent 4 }}
+    {{- include "confidential-inference.scrapeSelector" (dict "component" "pd-router") | nindent 4 }}
   ports:
     - {name: metrics, port: {{ .Values.inference.pair.router.metricsPort }}}
 {{- end }}

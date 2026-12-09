@@ -75,10 +75,15 @@ gateway:
     inferenceConcurrency: <N>
     inferenceQueue: 0
     # One client or key can use all of N, for a load test or a large tenant.
-    perKeyConcurrency: <min(N, 128)>
-    perAddressConcurrency: <N or more>
+    perKeyConcurrency: <min(N, 1024)>
+    perAddressConcurrency: <N or more, at most 1024>
     globalRequestConcurrency: <N plus the expected short requests, at least>
 ```
+
+`perKeyConcurrency` and `perAddressConcurrency` each accept 1 to 1024, and
+both are bounded by `globalRequestConcurrency`: a per-key or per-address value
+above it has no extra effect, because the global limit admits a request first.
+Raise `globalRequestConcurrency` to match when you raise either one.
 
 `inferenceQueue` holds a request at the gateway for `queueTimeoutSeconds`
 (30 s at most). A long request waits longer than that, so let the worker
@@ -189,7 +194,12 @@ refusal or failure after that early 200 comes as the API's error event, not
 as an HTTP status, and the request is not billed; a refusal within the 5 s
 keeps its status. With `streamHeaderWaitSeconds: 0` no byte reaches the client
 before the router's headers, and the router's queue must stay below
-`c8s.frontDoorIdleTimeoutSeconds`.
+`c8s.frontDoorIdleTimeoutSeconds`. These waits apply to a slow but live router; a
+dead router pod is caught in about 10-20 s by the gateway's HTTP/2 keep-alive
+ping, not at these timeouts. The ping detects only a dead or unresponsive
+router pod; a hung or crashed worker behind a still-live router keeps answering
+the ping, so that request runs to `firstTokenTimeoutSeconds` /
+`upstreamTimeoutSeconds` — size those for the worker-fault case.
 The gateway sends a keep-alive only between two events, never inside one:
 an event is written as soon as its last line arrives, so this adds no wait.
 

@@ -40,7 +40,7 @@ images:
   sglangConfidential: ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential@sha256:89ae64d326ca7f81232ea05e878375f8dca6ac4f24e134c51bf43efd1b727114
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f  # 0.166.0
   nodeExporter: quay.io/prometheus/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a
-  kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:44cfc22900bf545fb9a073adea2132b80558b7e9b6a6f687a8f23b4d7fc438c9
+  kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b  # v2.20.0
   c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:1468ac37566b0f198c41c56c098c32133c09279c08d549f7a57263d8b09d2b89
 
 c8s:
@@ -682,7 +682,7 @@ telemetry:
   commonLabels: [__name__, job, instance, component, replica, le, quantile]
   labels:
     # env is the gateway registry's constant label.
-    gateway: [env, model, key_id, status, reason, event, router, cache_status, type]
+    gateway: [env, model, key_id, status, reason, event, router, cache_status, type, api]
     # sgl-model-gateway (router 0.3.2) observability/metrics.rs.
     router: [attempt, backend_type, branch, connection_mode, endpoint, error_code, error_type, from, method, model,
              operation, outcome, path, policy, reason, result, router_type, source, stage, status_code, storage_type,
