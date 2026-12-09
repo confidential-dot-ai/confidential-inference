@@ -125,6 +125,7 @@ fn app(provider_feed: Option<Value>) -> axum::Router {
             upstream_timeout: Duration::from_secs(2),
             protection: ProtectionConfig::default(),
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed,
         },
         Arc::new(Keys),

@@ -27,6 +27,9 @@
 {{- with .Values.gateway.unsupportedParameters }}
 {{- $_ := set $settings "unsupportedParameters" . }}
 {{- end }}
+{{- if .Values.gateway.textOnly }}
+{{- $_ := set $settings "textOnly" true }}
+{{- end }}
 {{- with .Values.gateway.providerFeed }}
 {{- if .models }}
 {{- if not .frontDoorMaxRequestBodyBytes }}

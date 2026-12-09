@@ -96,6 +96,7 @@ fn app_with_metrics(
                 ..protection
             },
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed: None,
         },
         Arc::new(Keys),
@@ -580,6 +581,7 @@ async fn a_slow_refusal_after_the_early_200_is_not_billed() {
                 ..ProtectionConfig::default()
             },
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed: None,
         },
         Arc::new(Keys),

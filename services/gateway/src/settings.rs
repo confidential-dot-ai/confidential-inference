@@ -55,6 +55,10 @@ pub struct GatewaySettings {
     // Optional: a chart without the field has none.
     #[serde(default)]
     pub unsupported_parameters: Vec<UnsupportedParameter>,
+    /// When true, refuse non-text (multimodal) request content before it
+    /// reaches the inference engine.
+    #[serde(default)]
+    pub text_only: bool,
     /// The provider models feed (`crate::provider_feed`). Absent: none.
     #[serde(default)]
     pub provider_feed: Option<crate::provider_feed::ProviderFeed>,
