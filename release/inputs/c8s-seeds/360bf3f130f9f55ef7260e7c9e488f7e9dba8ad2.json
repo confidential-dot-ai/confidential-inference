@@ -1,25 +1,25 @@
 {
-  "sourceCommit": "85049342dfb67d1a7256d8c35c0e8f22521e8e39",
+  "sourceCommit": "360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2",
   "coreImages": [
-    "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-    "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
-    "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:a1fd6b146b8f8f28798e71dd1a5102a17d821e3ae8eaa8cd908458cc61561ae8",
-    "ghcr.io/confidential-dot-ai/volumed@sha256:05cb77bdcdeca2b88b9adea4a11ba455506e1c711cbf3410e61b793afdf4bdc2",
-    "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61"
+    "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+    "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+    "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:b0a34f8f76548e9b2dd094df5e97ee5b7c911b263b26e3512a5e9f39770e386c",
+    "ghcr.io/confidential-dot-ai/volumed@sha256:1917595c260835d45a2b78a4f1f93ca313f2dd664017dd634aa930644e702006",
+    "nginx/nginx-unprivileged@sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b"
   ],
   "hardwarePlatform": "tdx",
-  "kubeVersion": "v1.36.6",
+  "kubeVersion": "v1.36.7",
   "helmVersion": "v3.14.4",
   "allowlist": {
     "schema": "c8s.allowlist/v1",
     "workloads": {
-      "armtls-mesh-c34e9a64516a-337ee54d": {
-        "label": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
+      "armtls-mesh-c2f43fb87ec3-53ed801b": {
+        "label": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
         "initContainers": [],
         "containers": [
           {
-            "digest": "sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
-            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
+            "digest": "sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
             "command": {
               "policy": "exact",
               "argv": [
@@ -84,8 +84,8 @@
             }
           },
           {
-            "digest": "sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
-            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
+            "digest": "sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
             "command": {
               "policy": "exact",
               "argv": [
@@ -147,8 +147,8 @@
             }
           },
           {
-            "digest": "sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
-            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c34e9a64516a2b55b4fbbe59f2850c360ab9c5776fee5a141cf304aff861610d",
+            "digest": "sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
             "command": {
               "policy": "exact",
               "argv": [
@@ -211,13 +211,13 @@
           }
         ]
       },
-      "c8s-operator-738c08ea7c19-67381f69": {
-        "label": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+      "c8s-operator-c67708a534a5-7166cd5e": {
+        "label": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
         "initContainers": [],
         "containers": [
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -293,8 +293,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -366,8 +366,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -447,8 +447,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -524,8 +524,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -601,8 +601,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -674,8 +674,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -744,8 +744,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -810,8 +810,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -895,8 +895,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -963,8 +963,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -989,7 +989,7 @@
                 "--discovery-public-tls-hostnames-file=/run/c8s-node/router/hostnames",
                 "--discovery-mesh-ca-url=/.well-known/mesh-ca.pem",
                 "--ca-watch-interval=10s",
-                "--expected-workload=c8s-router-089ea951d33c"
+                "--expected-workload=c8s-router-db52780d94b5"
               ]
             },
             "mounts": {
@@ -1057,8 +1057,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1123,8 +1123,8 @@
             }
           },
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1177,7 +1177,8 @@
                   "source": "/run/nri-image-policy",
                   "readOnly": true
                 }
-              ]
+              ],
+              "serviceAccount": true
             },
             "env": {
               "policy": "match",
@@ -1220,11 +1221,11 @@
           }
         ]
       },
-      "c8s-router-089ea951d33c": {
+      "c8s-router-db52780d94b5": {
         "initContainers": [
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1310,104 +1311,8 @@
         ],
         "containers": [
           {
-            "digest": "sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:738c08ea7c1930ad0aa6f58fcabc794f6e51c67f7608e36b0a9634e68ef91ae2",
-            "command": {
-              "policy": "exact",
-              "argv": [
-                "/c8s"
-              ]
-            },
-            "args": {
-              "policy": "exact",
-              "argv": [
-                "ta-attest",
-                "--host=127.0.0.1",
-                "--port=8800",
-                "--platform=tdx",
-                "--generation=",
-                "--attestation-api-url=unix:///run/nri-image-policy/attestation-api.sock",
-                "--front-door-mode-file=/run/c8s-node/router/front-door-mode",
-                "--serving-cert-file=/etc/c8s/certs/tls.crt",
-                "--acme-serving-cert-file=/etc/c8s-acme-tls/cert.pem",
-                "--measured-policies-file=/run/nri-image-policy/measured-policies",
-                "--image-policy-file=/run/c8s-node/ta.json",
-                "--operator-keys-file=/run/c8s-node/operator-pubkey",
-                "--routes-poll-interval=30s",
-                "--routing-host=127.0.0.1",
-                "--routing-port=8802",
-                "--backend-timeout=1h",
-                "--reserved-paths=/allowlist,/.well-known/c8s/,/.well-known/acme-challenge/,/v1/discovery,/.well-known/ta-cert.pem,/.well-known/mesh-ca.pem,/readyz,/healthz",
-                "--publish-routes"
-              ]
-            },
-            "mounts": {
-              "policy": "exact",
-              "rules": [
-                {
-                  "destination": "/etc/c8s-acme-tls",
-                  "kind": "emptyDir"
-                },
-                {
-                  "destination": "/etc/c8s/certs",
-                  "kind": "emptyDir"
-                },
-                {
-                  "destination": "/run/c8s-node",
-                  "kind": "host",
-                  "source": "/run/c8s-node",
-                  "readOnly": true
-                },
-                {
-                  "destination": "/run/nri-image-policy",
-                  "kind": "host",
-                  "source": "/run/nri-image-policy",
-                  "readOnly": true
-                }
-              ]
-            },
-            "env": {
-              "policy": "match",
-              "variables": {
-                "HOSTNAME": {
-                  "present": true
-                },
-                "KUBERNETES_PORT": {
-                  "present": true
-                },
-                "KUBERNETES_PORT_443_TCP": {
-                  "present": true
-                },
-                "KUBERNETES_PORT_443_TCP_ADDR": {
-                  "present": true
-                },
-                "KUBERNETES_PORT_443_TCP_PORT": {
-                  "exact": "443"
-                },
-                "KUBERNETES_PORT_443_TCP_PROTO": {
-                  "exact": "tcp"
-                },
-                "KUBERNETES_SERVICE_HOST": {
-                  "present": true
-                },
-                "KUBERNETES_SERVICE_PORT": {
-                  "exact": "443"
-                },
-                "KUBERNETES_SERVICE_PORT_HTTPS": {
-                  "exact": "443"
-                },
-                "PATH": {
-                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-                },
-                "SSL_CERT_FILE": {
-                  "exact": "/etc/ssl/certs/ca-certificates.crt"
-                }
-              }
-            }
-          },
-          {
-            "digest": "sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
-            "image": "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+            "digest": "sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b",
+            "image": "nginx/nginx-unprivileged@sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1497,13 +1402,110 @@
                   "exact": "443"
                 },
                 "NGINX_VERSION": {
-                  "exact": "1.30.7"
+                  "exact": "1.30.8"
                 },
                 "PATH": {
                   "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
                 },
                 "PKG_RELEASE": {
                   "exact": "1"
+                }
+              }
+            }
+          },
+          {
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "command": {
+              "policy": "exact",
+              "argv": [
+                "/c8s"
+              ]
+            },
+            "args": {
+              "policy": "exact",
+              "argv": [
+                "ta-attest",
+                "--host=127.0.0.1",
+                "--port=8800",
+                "--platform=tdx",
+                "--generation=",
+                "--attestation-api-url=unix:///run/nri-image-policy/attestation-api.sock",
+                "--front-door-mode-file=/run/c8s-node/router/front-door-mode",
+                "--serving-cert-file=/etc/c8s/certs/tls.crt",
+                "--acme-serving-cert-file=/etc/c8s-acme-tls/cert.pem",
+                "--measured-policies-file=/run/nri-image-policy/measured-policies",
+                "--image-policy-file=/run/c8s-node/ta.json",
+                "--operator-keys-file=/run/c8s-node/operator-pubkey",
+                "--routes-poll-interval=30s",
+                "--routing-host=127.0.0.1",
+                "--routing-port=8802",
+                "--backend-timeout=1h",
+                "--reserved-paths=/allowlist,/.well-known/c8s/,/.well-known/acme-challenge/,/v1/discovery,/.well-known/ta-cert.pem,/.well-known/mesh-ca.pem,/readyz,/healthz",
+                "--publish-routes"
+              ]
+            },
+            "mounts": {
+              "policy": "exact",
+              "rules": [
+                {
+                  "destination": "/etc/c8s-acme-tls",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/etc/c8s/certs",
+                  "kind": "emptyDir"
+                },
+                {
+                  "destination": "/run/c8s-node",
+                  "kind": "host",
+                  "source": "/run/c8s-node",
+                  "readOnly": true
+                },
+                {
+                  "destination": "/run/nri-image-policy",
+                  "kind": "host",
+                  "source": "/run/nri-image-policy",
+                  "readOnly": true
+                }
+              ],
+              "serviceAccount": true
+            },
+            "env": {
+              "policy": "match",
+              "variables": {
+                "HOSTNAME": {
+                  "present": true
+                },
+                "KUBERNETES_PORT": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_ADDR": {
+                  "present": true
+                },
+                "KUBERNETES_PORT_443_TCP_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_PORT_443_TCP_PROTO": {
+                  "exact": "tcp"
+                },
+                "KUBERNETES_SERVICE_HOST": {
+                  "present": true
+                },
+                "KUBERNETES_SERVICE_PORT": {
+                  "exact": "443"
+                },
+                "KUBERNETES_SERVICE_PORT_HTTPS": {
+                  "exact": "443"
+                },
+                "PATH": {
+                  "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                },
+                "SSL_CERT_FILE": {
+                  "exact": "/etc/ssl/certs/ca-certificates.crt"
                 }
               }
             }
@@ -1532,12 +1534,12 @@
           }
         ]
       },
-      "c8s-volumed-800833e6c947": {
+      "c8s-volumed-b110e6610de4": {
         "initContainers": null,
         "containers": [
           {
-            "digest": "sha256:05cb77bdcdeca2b88b9adea4a11ba455506e1c711cbf3410e61b793afdf4bdc2",
-            "image": "ghcr.io/confidential-dot-ai/volumed@sha256:05cb77bdcdeca2b88b9adea4a11ba455506e1c711cbf3410e61b793afdf4bdc2",
+            "digest": "sha256:1917595c260835d45a2b78a4f1f93ca313f2dd664017dd634aa930644e702006",
+            "image": "ghcr.io/confidential-dot-ai/volumed@sha256:1917595c260835d45a2b78a4f1f93ca313f2dd664017dd634aa930644e702006",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1628,13 +1630,13 @@
           }
         ]
       },
-      "nginx-unprivileged-8432c57ac86f-7a2212e4": {
-        "label": "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+      "nginx-unprivileged-b0e2380aaf8e-db5ec5bb": {
+        "label": "nginx/nginx-unprivileged@sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b",
         "initContainers": [],
         "containers": [
           {
-            "digest": "sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
-            "image": "nginx/nginx-unprivileged@sha256:8432c57ac86f178741af2b89948bd9087cb9df1c415bc1ab4d23735c4f0e3e61",
+            "digest": "sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b",
+            "image": "nginx/nginx-unprivileged@sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1724,7 +1726,7 @@
                   "exact": "443"
                 },
                 "NGINX_VERSION": {
-                  "exact": "1.30.7"
+                  "exact": "1.30.8"
                 },
                 "PATH": {
                   "exact": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
