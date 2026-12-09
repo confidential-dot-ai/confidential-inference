@@ -12,8 +12,12 @@ const MAXIMUM_TOKENS: u64 = 9_007_199_254_740_991;
 /// API's own fixed error event; the upstream text never passes.
 #[derive(Debug)]
 pub(crate) struct UpstreamErrorEvent {
-    /// The upstream status was 4xx: the request, not the service, failed.
+    /// The upstream status was 4xx other than 429: the request, not the
+    /// service, failed.
     pub(crate) client_error: bool,
+    /// The upstream status was 429: a retryable rate-limit refusal, which
+    /// becomes an in-stream rate-limit error rather than a server error.
+    pub(crate) rate_limited: bool,
 }
 
 impl std::fmt::Display for UpstreamErrorEvent {
@@ -107,15 +111,22 @@ impl Output for OpenAiOutput {
         if !self.streaming {
             return Err(error);
         }
-        let (code, kind) = if error.kind() == io::ErrorKind::TimedOut {
-            ("upstream_timeout", "server_error")
+        let incomplete = "The inference response failed before it was complete.";
+        let (message, code, kind) = if error.kind() == io::ErrorKind::TimedOut {
+            (incomplete, "upstream_timeout", "server_error")
+        } else if upstream_error_event(&error).is_some_and(|event| event.rate_limited) {
+            (
+                "The service is busy. Wait, then retry the request.",
+                "rate_limited",
+                "rate_limit_error",
+            )
         } else if upstream_error_event(&error).is_some_and(|event| event.client_error) {
-            ("invalid_request", "invalid_request_error")
+            (incomplete, "invalid_request", "invalid_request_error")
         } else {
-            ("upstream_error", "server_error")
+            (incomplete, "upstream_error", "server_error")
         };
         let event = serde_json::json!({"error": {
-            "message": "The inference response failed before it was complete.",
+            "message": message,
             "type": kind,
             "code": code,
         }});
@@ -336,7 +347,10 @@ impl<W: Output> ModelResponse<W> {
             let client_error = value["error"]["code"]
                 .as_u64()
                 .is_some_and(|code| (400..500).contains(&code));
-            return Err(io::Error::other(UpstreamErrorEvent { client_error }));
+            return Err(io::Error::other(UpstreamErrorEvent {
+                client_error,
+                rate_limited: false,
+            }));
         }
         let final_usage = value
             .get("choices")
@@ -530,5 +544,33 @@ mod tests {
         response.finish().unwrap();
         assert!(response.observation().input.is_none());
         assert!(!response.observation().final_usage);
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_in_stream_rate_limit_error() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(OpenAiOutput::new(false, true));
+        let event = response
+            .failure(io::Error::other(UpstreamErrorEvent {
+                client_error: false,
+                rate_limited: true,
+            }))
+            .unwrap();
+        let text = String::from_utf8(event).unwrap();
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+        assert!(!text.contains("server_error"), "{text}");
+        // A non-429 upstream failure after the early 200 stays a server error.
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(OpenAiOutput::new(false, true));
+        let other = response
+            .failure(io::Error::other(UpstreamErrorEvent {
+                client_error: false,
+                rate_limited: false,
+            }))
+            .unwrap();
+        assert!(String::from_utf8(other)
+            .unwrap()
+            .contains("\"code\":\"upstream_error\""));
     }
 }
