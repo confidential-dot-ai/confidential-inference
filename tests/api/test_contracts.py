@@ -61,6 +61,7 @@ class GatewayInferenceContractTests(unittest.TestCase):
         "/.well-known/mesh-ca.pem",
         "/.well-known/c8s/{path}",
         "/allowlist",
+        "/allowlist/objects/sha256/{digest}",
         "/readyz",
         "/healthz",
     }

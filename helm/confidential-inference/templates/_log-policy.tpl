@@ -18,7 +18,10 @@ container name from the log file path (no Kubernetes API access):
 - text sources (c8s, telemetry-collector, node-log-agent): the level and the
   message of a JSON or slog text line, with Bearer tokens, addresses and user
   agents replaced and the message cut to 256 characters. These components
-  never read request content.
+  never read request content. The c8s source additionally keeps the router's
+  backend (the upstream host[:port], pattern-checked by c8sTextFields) and
+  error_class (a fixed code derived from the raw error via errorClasses; the
+  raw error text never leaves) — see errorClasses and c8sTextFields below.
 
 Every other record, and every other field, is dropped and counted
 (node_log_agent.records{kept="false"}).
@@ -184,6 +187,42 @@ structured:
       size_bytes: {int: true}
       downloaded: {int: true}
       kept: {int: true}
+# c8s router diagnostic fields (confidential-kubernetes#2115). The router's
+# `backend request failed` warn (internal/routing/proxy.go) names which
+# upstream failed and why, but the text path kept only level and msg, so the
+# 502 `backend unavailable` cause was unreadable in Loki. These fields leave
+# for the c8s source only, and both are safe by construction:
+# - backend: the matched route's upstream address (route.Backend.Address, from
+#   the route manifest or agent discovery). A client cannot set it, and the
+#   host[:port] pattern drops anything with a path, query, space or quote.
+# - error_class: a fixed code. The router's error is a net/http *url.Error that
+#   embeds the outbound URL (the client's path AND query), so the raw error is
+#   client-controlled and must NOT leave. The node agent instead matches the
+#   error text to one of these codes and ships only the code; the matched text
+#   never reaches the body.
+# Left out on purpose: the request path and the Host header (a client controls
+# both) and the raw error string.
+errorClasses:
+  # Ordered list of {code, pattern}. First match wins: the rendered OTTL
+  # sets error_class in this order while it is still nil, so a list is
+  # required (text/template sorts map keys, which would silently reorder
+  # precedence). pattern is an RE2 pattern matched (case-insensitive)
+  # against the raw error text. Classification is best-effort: the patterns
+  # are substring matches on the raw *url.Error text (which can embed client
+  # path/query bytes), so an ambiguous error resolves to the first matching
+  # code in this listed order; an error that matches none ships as
+  # "unknown". Only the fixed code leaves; the matched text never does.
+  - {code: connection_refused, pattern: 'connection refused'}
+  - {code: connection_reset, pattern: 'connection reset|broken pipe'}
+  - {code: timeout, pattern: 'timeout|timed out|deadline exceeded'}
+  - {code: dns, pattern: 'no such host|server misbehaving|lookup '}
+  - {code: tls, pattern: 'tls:|handshake|x509|certificate'}
+  - {code: eof, pattern: '\bEOF\b'}
+  - {code: protocol, pattern: 'switched protocols'}
+  - {code: response_too_large, pattern: 'response exceeds'}
+c8sTextFields:
+  backend: {string: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$'}
+  error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|unknown)$'}
 textSources: [c8s, telemetry-collector, node-log-agent]
 # The containers C8s injects into a member pod (C8s pkg/workloadclaims at the
 # pinned release). The front door's namespace (c8s.frontDoorNamespace) and
@@ -201,6 +240,8 @@ identity: [service, namespace, pod, container, node, environment, deployment, fr
 {{- $keys = concat (list "event" "level") (keys $p.auditFields) -}}
 {{- else if hasKey $p.structured .source -}}
 {{- $keys = concat (list "event") (keys (get $p.structured .source).fields) -}}
+{{- else if eq .source "c8s" -}}
+{{- $keys = concat (list "level" "msg") (keys $p.c8sTextFields) -}}
 {{- else -}}
 {{- $keys = list "level" "msg" -}}
 {{- end -}}
@@ -224,4 +265,26 @@ is the source condition. */ -}}
 - {{ printf "delete_key(%s, %s) where %s and IsString(%s) and not IsMatch(%s, %s)" $path (toJson $name) $when $value $value (toJson $rule.string) | toJson }}
 {{- end }}
 {{- end }}
+{{- end -}}
+
+{{- /* OTTL statements (node agent) that add the c8s router diagnostic fields
+to the record at `.out` from the parsed record at `.record`, when `.when`.
+backend is the upstream address, copied and then pattern-checked by the caller.
+error_class is derived here from the raw error text (a net/http *url.Error that
+embeds the client path and query, so the raw text must never leave): the text
+is matched against errorClasses and only the fixed code is set; a non-empty
+error that matches none becomes "unknown". The raw error is never written to
+the body. */ -}}
+{{- define "confidential-inference.logPolicy.c8sTextFields.classify" -}}
+{{- $out := .out -}}
+{{- $rec := .record -}}
+{{- $when := .when -}}
+{{- $p := .policy -}}
+{{- $ec := printf "%s[\"error_class\"]" $out -}}
+{{- $err := printf "%s[\"error\"]" $rec -}}
+- {{ printf "set(%s[\"backend\"], %s[\"backend\"]) where %s and IsString(%s[\"backend\"]) and %s[\"backend\"] != \"\"" $out $rec $when $rec $rec | toJson }}
+{{- range $entry := $p.errorClasses }}
+- {{ printf "set(%s, %s) where %s and %s == nil and IsString(%s) and IsMatch(%s, %s)" $ec (toJson $entry.code) $when $ec $err $err (toJson (printf "(?i)%s" $entry.pattern)) | toJson }}
+{{- end }}
+- {{ printf "set(%s, \"unknown\") where %s and %s == nil and IsString(%s) and %s != \"\"" $ec $when $ec $err $err | toJson }}
 {{- end -}}

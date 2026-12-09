@@ -14,7 +14,7 @@ use axum::{
 };
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
-    metrics::GatewayMetrics,
+    metrics::{GatewayMetrics, MetricsSource},
     protection::ProtectionConfig,
     request_body, router, router_with_usage,
     usage::{MAX_PENDING_EVENTS, Model, Outcome, Recorder},
@@ -70,6 +70,20 @@ async fn start_upstream(first: Duration, then: Duration) -> String {
 }
 
 fn app(upstream: String, protection: ProtectionConfig, maximum_body_bytes: usize) -> Router {
+    app_with_metrics(
+        upstream,
+        protection,
+        maximum_body_bytes,
+        Arc::new(GatewayMetrics::new("test")),
+    )
+}
+
+fn app_with_metrics(
+    upstream: String,
+    protection: ProtectionConfig,
+    maximum_body_bytes: usize,
+    metrics: Arc<GatewayMetrics>,
+) -> Router {
     router(
         GatewayConfig {
             catalog_model_ids: vec!["deepseek".to_owned()],
@@ -86,7 +100,7 @@ fn app(upstream: String, protection: ProtectionConfig, maximum_body_bytes: usize
         },
         Arc::new(Keys),
         Arc::new(Audit),
-        Arc::new(GatewayMetrics::new("test")),
+        metrics,
         reqwest::Client::new(),
     )
 }
@@ -584,6 +598,55 @@ async fn a_slow_refusal_after_the_early_200_is_not_billed() {
     assert_eq!(events[0].outcome, Outcome::Failed);
     assert_eq!(events[0].input_tokens, None);
     assert_eq!(events[0].output_tokens, None);
+}
+
+#[tokio::test]
+async fn gateway_stream_errors_counts_a_post_200_failure_but_not_a_clean_stream() {
+    let metrics = Arc::new(GatewayMetrics::new("test"));
+    // A refusal after the early 200 fails the stream and is counted.
+    let refusal = app_with_metrics(
+        start_slow_upstream(Duration::from_millis(600), StatusCode::BAD_REQUEST).await,
+        ProtectionConfig {
+            stream_header_wait: Duration::from_millis(200),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+        metrics.clone(),
+    );
+    let (status, text) = finish(refusal, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.is_ok_and(|text| text.contains("invalid_request")));
+    let rendered = metrics.render_prometheus();
+    assert!(
+        rendered.contains(
+            "gateway_stream_errors{api=\"chat_completions\",reason=\"upstream_refused\",env=\"test\"} 1\n"
+        ),
+        "{rendered}"
+    );
+    // A clean stream through the same registry does not add any count.
+    let clean = app_with_metrics(
+        start_slow_upstream(Duration::ZERO, StatusCode::OK).await,
+        ProtectionConfig::default(),
+        1_024,
+        metrics.clone(),
+    );
+    let (status, text) = finish(clean, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.is_ok_and(|text| text.contains("[DONE]")));
+    let rendered = metrics.render_prometheus();
+    // The clean stream adds no count: the refusal's series is still exactly 1
+    // (a reused reason would bump it to 2), and no other series appeared.
+    assert!(
+        rendered.contains(
+            "gateway_stream_errors{api=\"chat_completions\",reason=\"upstream_refused\",env=\"test\"} 1\n"
+        ),
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("gateway_stream_errors{").count(),
+        1,
+        "{rendered}"
+    );
 }
 
 /// A chat body of `size` bytes, mostly one string.

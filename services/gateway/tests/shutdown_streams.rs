@@ -31,22 +31,40 @@ impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
 }
 
-/// A router stand-in: a stream with one chunk, then silence; or, with
-/// `slow`, no response headers for 30 s.
-async fn start_upstream(slow: bool) -> String {
+/// How a router stand-in answers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Upstream {
+    /// One chunk, then silence.
+    Streaming,
+    /// No response headers for 30 s.
+    Slow,
+    /// One chunk and the end of the stream (`[DONE]`), then the body stays
+    /// open past the shutdown signal before it closes.
+    Done,
+}
+
+/// A router stand-in for `mode`.
+async fn start_upstream(mode: Upstream) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     let stream = move |_: Bytes| async move {
-        if slow {
+        if mode == Upstream::Slow {
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
         let chunks = async_stream::stream! {
             yield Ok::<_, std::io::Error>(Bytes::from_static(
                 b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
             ));
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            if mode == Upstream::Done {
+                yield Ok(Bytes::from_static(
+                    b"data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ));
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
         };
         Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
@@ -90,11 +108,14 @@ async fn start_json_upstream() -> String {
     format!("http://{address}")
 }
 
-async fn open_stream(upstream: String) -> Response<Body> {
-    open(upstream, true).await
+async fn open(upstream: String, stream: bool) -> Response<Body> {
+    let body = format!(
+        r#"{{"model":"deepseek","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    open_api(upstream, "/v1/chat/completions", body).await
 }
 
-async fn open(upstream: String, stream: bool) -> Response<Body> {
+async fn open_api(upstream: String, path: &str, body: String) -> Response<Body> {
     let app = router(
         GatewayConfig {
             catalog_model_ids: vec!["deepseek".to_owned()],
@@ -116,12 +137,10 @@ async fn open(upstream: String, stream: bool) -> Response<Body> {
     );
     let request = Request::builder()
         .method("POST")
-        .uri("/v1/chat/completions")
+        .uri(path)
         .header(header::AUTHORIZATION, "Bearer valid")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(
-            r#"{{"model":"deepseek","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
-        )))
+        .body(Body::from(body))
         .unwrap_or_else(|_| unreachable!());
     app.oneshot(request)
         .await
@@ -135,28 +154,81 @@ async fn body_text(response: Response<Body>) -> String {
     )
 }
 
-// One test: the signal is process-wide, so both streams are open before it.
+// One test: the signal is process-wide, so every stream is open before it.
 #[tokio::test]
 async fn the_shutdown_deadline_ends_open_streams_with_the_error_event() {
-    // A stream with output, and one still waiting for the router's headers
-    // after its early 200.
-    let streaming = open_stream(start_upstream(false).await).await;
-    let waiting = open_stream(start_upstream(true).await).await;
-    assert_eq!(streaming.status(), StatusCode::OK);
-    assert_eq!(waiting.status(), StatusCode::OK);
+    // Per API: a stream with output, one still waiting for the router's
+    // headers after its early 200, and one past its terminal event whose
+    // body is still open.
+    let apis = [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"deepseek","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            "\"code\":\"upstream_error\"",
+            "data: [DONE]\n\n",
+            "\"error\"",
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"deepseek","stream":true,"input":"hi"}"#,
+            "\"code\":\"server_error\"",
+            "event: response.completed",
+            "response.failed",
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"deepseek","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+            "api_error",
+            "event: message_stop",
+            "event: error",
+        ),
+    ];
+    let mut open_streams = Vec::new();
+    for (path, body, event, terminal, error) in apis {
+        for mode in [Upstream::Streaming, Upstream::Slow, Upstream::Done] {
+            let response = open_api(start_upstream(mode).await, path, body.to_owned()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            open_streams.push((path, mode, event, terminal, error, response));
+        }
+    }
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(600)).await;
         end_streams();
     });
     let started = std::time::Instant::now();
-    let (streaming, waiting) = tokio::join!(body_text(streaming), body_text(waiting));
-    assert!(started.elapsed() < Duration::from_secs(10));
-    for body in [&streaming, &waiting] {
-        assert!(body.ends_with("\"type\":\"server_error\"}}\n\n"), "{body}");
-        assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
+    // Read every body at once, as the server sends them.
+    let bodies = futures_util::future::join_all(open_streams.into_iter().map(
+        |(path, mode, event, terminal, error, response)| async move {
+            (
+                path,
+                mode,
+                event,
+                terminal,
+                error,
+                body_text(response).await,
+            )
+        },
+    ))
+    .await;
+    for (path, mode, event, terminal, error, body) in bodies {
+        assert!(!body.contains("body error"), "{path} {mode:?}: {body}");
+        match mode {
+            Upstream::Streaming => {
+                assert!(body.contains("hi"), "{path}: {body}");
+                assert!(body.contains(event), "{path} {mode:?}: {body}");
+            }
+            Upstream::Slow => {
+                assert!(body.starts_with(": keep-alive\n\n"), "{path}: {body}");
+                assert!(body.contains(event), "{path} {mode:?}: {body}");
+            }
+            // A stream past its terminal event closes cleanly.
+            Upstream::Done => {
+                assert!(body.contains(terminal), "{path} {mode:?}: {body}");
+                assert!(!body.contains(error), "{path} {mode:?}: {body}");
+            }
+        }
     }
-    assert!(streaming.contains("\"content\":\"hi\""), "{streaming}");
-    assert!(waiting.starts_with(": keep-alive\n\n"), "{waiting}");
+    assert!(started.elapsed() < Duration::from_secs(10));
     // A non-streaming response still finishes after the signal.
     let whole = body_text(open(start_json_upstream().await, false).await).await;
     assert!(whole.contains("\"content\":\"whole\""), "{whole}");
