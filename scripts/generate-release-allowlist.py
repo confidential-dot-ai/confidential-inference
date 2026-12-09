@@ -97,6 +97,9 @@ CLAIMS_SOCKET_PLATFORM_SINCE = (0, 50, 0)
 # The first c8s release with the per-pod mesh (C8s #809): the webhook mounts the
 # certificate volume only into its own sidecars, so no workload container has it.
 PER_POD_MESH_SINCE = (0, 64, 0)
+# c8s >= v0.137.0 (C8s #2118) admits a pod's service-account volume only into
+# containers whose mounts policy declares it with `serviceAccount`.
+SERVICE_ACCOUNT_DECLARED_SINCE = (0, 137, 0)
 CLAIMS_SOCKET_SOURCE = "/var/run/nri-image-policy"
 CLAIMS_SOCKET_DESTINATION = "/run/c8s/workload-claims"
 
@@ -378,6 +381,18 @@ def effective_process(container: dict[str, Any], config: dict[str, Any]) -> dict
     if not merged["args"]:
         merged.pop("args", None)
     return merged
+
+
+def automounts_service_account(pod: dict[str, Any], accounts: dict[str, dict[str, Any]]) -> bool:
+    """Whether the kubelet mounts the pod's service-account volume.
+
+    The pod's automountServiceAccountToken wins; without it, its ServiceAccount's.
+    A ServiceAccount the chart does not render (such as `default`) mounts it.
+    """
+    if "automountServiceAccountToken" in pod:
+        return pod["automountServiceAccountToken"] is not False
+    account = accounts.get(pod.get("serviceAccountName", "default"), {})
+    return account.get("automountServiceAccountToken") is not False
 
 
 def requests_gpu(container: dict[str, Any]) -> bool:
@@ -785,7 +800,10 @@ def generate(
         raise GenerationError(f"{deployment.relative(deployment.policy)} has the wrong schema")
     verify_c8s_binary(executable, c8s["sourceCommit"], c8s["release"])
     node_image = f"{c8s['nodeImage']['reference']}@{c8s['nodeImage']['digest']}"
-    rendered = controllers(render_chart(policy, deployment, overlay))
+    documents = render_chart(policy, deployment, overlay)
+    rendered = controllers(documents)
+    accounts = {item["metadata"]["name"]: item for item in documents if item.get("kind") == "ServiceAccount"}
+    declares_service_account = c8s_at_least(feature_release(c8s), SERVICE_ACCOUNT_DECLARED_SINCE)
     policy["workloads"] = slot_workloads(policy["workloads"], rendered)
     expected = {item["controller"] for item in policy["workloads"]}
     if set(rendered) != expected:
@@ -803,6 +821,7 @@ def generate(
         containers = {c["name"]: c for c in pod.get("initContainers", []) + pod.get("containers", [])}
         env_policies: dict[str, Any] = {}
         mount_policies: dict[str, Any] = {}
+        service_account = declares_service_account and automounts_service_account(pod, accounts)
         for container_name, container in containers.items():
             if is_carved_out(effective_process(container, image_env.get(container["image"], {})),
                              core_digests, feature_release(c8s)):
@@ -814,6 +833,8 @@ def generate(
                     container_env(controller, container, image_env, policy, cdi))
                 rules = container_mounts(controller, container, cdi, c8s_release=feature_release(c8s))
                 mount_policies[container_name] = {"policy": "exact", "rules": rules} if rules else {"policy": "deny"}
+                if service_account:
+                    mount_policies[container_name]["serviceAccount"] = True
             except GenerationError as error:
                 errors.append(str(error))
         if errors:

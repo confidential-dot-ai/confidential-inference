@@ -351,6 +351,17 @@ class MountTests(unittest.TestCase):
         obj["spec"]["template"]["metadata"]["annotations"] = {}
         self.assertEqual(GEN.container_mounts(obj, container, None, c8s_release="v0.44.6"), [])
 
+    def test_service_account_volume_follows_the_pod_then_its_account(self):
+        accounts = {"quiet": {"automountServiceAccountToken": False}, "reader": {"automountServiceAccountToken": True}}
+        self.assertFalse(GEN.automounts_service_account({"serviceAccountName": "quiet"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({"serviceAccountName": "reader"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({"serviceAccountName": "unrendered"}, accounts))
+        self.assertTrue(GEN.automounts_service_account({}, accounts))
+        self.assertFalse(GEN.automounts_service_account(
+            {"serviceAccountName": "reader", "automountServiceAccountToken": False}, accounts))
+        self.assertTrue(GEN.automounts_service_account(
+            {"serviceAccountName": "quiet", "automountServiceAccountToken": True}, accounts))
+
     def test_host_path_pins_source_and_mode(self):
         container = {"name": "app", "image": IMAGE, "volumeMounts": [{"name": "proc", "mountPath": "/host/proc", "readOnly": True}]}
         obj = controller(container=container, volumes=[{"name": "proc", "hostPath": {"path": "/proc"}}])
