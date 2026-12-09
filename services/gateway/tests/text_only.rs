@@ -227,7 +227,7 @@ async fn non_text_inputs_get_400_before_the_router() {
     }
 
     assert_eq!(gateway.hits.load(Ordering::SeqCst), 0);
-    let metrics = gateway.metrics.render();
+    let metrics = gateway.metrics.render_prometheus();
     assert!(
         metrics
             .lines()
