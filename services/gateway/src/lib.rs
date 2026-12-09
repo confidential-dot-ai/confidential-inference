@@ -140,6 +140,9 @@ pub struct GatewayConfig {
     /// The request parameters the served model does not support
     /// (`GATEWAY_RUNTIME_CONFIG` `unsupportedParameters`).
     pub unsupported_parameters: Vec<settings::UnsupportedParameter>,
+    /// Refuse non-text (multimodal) request content before it reaches the
+    /// inference engine (`GATEWAY_RUNTIME_CONFIG` `textOnly`).
+    pub text_only: bool,
     /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
     /// `None`: the route answers 404.
     pub provider_feed: Option<Value>,
@@ -574,6 +577,12 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         }
     };
     let exclude_reasoning = prepared.exclude_reasoning;
+    if config.text_only && inference_api::has_non_text_content(&payload) {
+        state
+            .metrics
+            .record_key_rejection("unsupported_modality", &key_id);
+        return inference_api::unsupported_modality_response();
+    }
     // The worker would refuse these only after it tokenizes the whole
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
     // checked, so a field the API translation drops is not refused.
@@ -1352,6 +1361,7 @@ mod tests {
                 upstream_timeout: Duration::from_secs(1),
                 protection: ProtectionConfig::default(),
                 unsupported_parameters: Vec::new(),
+                text_only: false,
                 provider_feed: None,
             },
             keys,
@@ -1382,6 +1392,7 @@ mod tests {
                     ..ProtectionConfig::default()
                 },
                 unsupported_parameters: Vec::new(),
+                text_only: false,
                 provider_feed: None,
             },
             Arc::new(Keys),
@@ -1725,6 +1736,7 @@ mod tests {
                 upstream_timeout: Duration::from_secs(1),
                 protection,
                 unsupported_parameters: Vec::new(),
+                text_only: false,
                 provider_feed: None,
             },
             keys,

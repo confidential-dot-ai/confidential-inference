@@ -157,6 +157,10 @@ gateway:
   # {name, allowed: [values]}; the gateway answers a request that sets one to
   # any value but null or an allowed one with 400 unsupported_parameter.
   unsupportedParameters: []
+  # Refuse non-text (multimodal) request content at the gateway with 400
+  # unsupported_modality before it reaches the inference engine. Set false to
+  # allow image/multimodal inputs.
+  textOnly: true
   # The provider models feed, GET /v1/provider/models: strict V2 model
   # documents for a model router that resells this endpoint
   # (services/gateway/src/provider_feed.rs). The route is public, with no

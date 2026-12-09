@@ -154,6 +154,7 @@ async fn gateway() -> Gateway {
             upstream_timeout: Duration::from_secs(5),
             protection: ProtectionConfig::default(),
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed: None,
         },
         Arc::new(Keys),

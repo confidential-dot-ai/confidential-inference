@@ -128,6 +128,7 @@ async fn open_api(upstream: String, path: &str, body: String) -> Response<Body> 
                 ..ProtectionConfig::default()
             },
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed: None,
         },
         Arc::new(Keys),

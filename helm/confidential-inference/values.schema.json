@@ -470,6 +470,7 @@
             }
           }
         },
+        "textOnly": {"type": "boolean"},
         "usage": {
           "type": "object",
           "additionalProperties": false,

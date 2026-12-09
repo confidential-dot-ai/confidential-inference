@@ -220,6 +220,7 @@ async fn main() -> Result<()> {
     let mut catalog_model_ids = vec![args.model.clone()];
     let mut inference_model_ids = vec![args.model.clone()];
     let mut unsupported_parameters = Vec::new();
+    let mut text_only = false;
     let mut provider_feed = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
@@ -229,6 +230,7 @@ async fn main() -> Result<()> {
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         unsupported_parameters = settings.unsupported_parameters;
+        text_only = settings.text_only;
     }
     validate_args(&args)?;
     tracing::info!("gateway configuration validated");
@@ -306,6 +308,7 @@ async fn main() -> Result<()> {
             upstream_timeout: timeout,
             protection,
             unsupported_parameters,
+            text_only,
             provider_feed,
         },
         keys,

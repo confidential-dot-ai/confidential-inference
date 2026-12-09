@@ -435,6 +435,52 @@ pub(crate) fn unsupported_parameter_response(name: &str) -> Response<Body> {
     )
 }
 
+/// Whether a prepared upstream request carries non-text (multimodal) input.
+///
+/// Checks both top-level engine media fields (`image_data`, `video_data`,
+/// `audio_data`) and `messages[*].content` array parts (every part must be an
+/// object with `type == "text"`). Because `/v1/messages` and `/v1/responses`
+/// translate their image blocks into Chat Completions `messages[*].content`
+/// before this check runs, one check covers every API.
+#[must_use]
+pub(crate) fn has_non_text_content(payload: &Value) -> bool {
+    for key in ["image_data", "video_data", "audio_data"] {
+        if payload.get(key).is_some_and(|value| !value.is_null()) {
+            return true;
+        }
+    }
+    payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|part| part.get("type").and_then(Value::as_str) != Some("text"))
+                    })
+            })
+        })
+}
+
+/// 400 `unsupported_modality`. Fixed message; never quotes caller data.
+pub(crate) fn unsupported_modality_response() -> Response<Body> {
+    tag_error(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":{
+                "code":"unsupported_modality",
+                "message":"Only text input is supported; image and other multimodal inputs are disabled.",
+            }})),
+        )
+            .into_response(),
+        "unsupported_modality",
+    )
+}
+
 /// The selected writer owns only the state needed by that client format.
 pub(crate) enum ClientOutput {
     OpenAi(OpenAiOutput),

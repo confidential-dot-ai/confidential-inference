@@ -104,6 +104,7 @@ async fn app_with_caps(
                 ..ProtectionConfig::default()
             },
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed: None,
         },
         Arc::new(Keys),

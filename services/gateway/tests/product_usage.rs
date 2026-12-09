@@ -214,6 +214,7 @@ async fn keys_come_from_the_admin_and_usage_goes_back_as_events()
             upstream_timeout: Duration::from_secs(5),
             protection: ProtectionConfig::default(),
             unsupported_parameters: Vec::new(),
+            text_only: false,
             provider_feed: None,
         },
         keys.clone(),
