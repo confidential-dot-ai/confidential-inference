@@ -1268,9 +1268,16 @@ fn inference_unavailable() -> Response<Body> {
     response
         .extensions_mut()
         .insert(inference_api::ErrorCode("inference_unavailable"));
+    // How long a worker stays unavailable is set by the router, not here: an
+    // open circuit sheds it for the breaker cooldown (the chart's
+    // --cb-timeout-duration-secs; the breaker is off with a single worker),
+    // and otherwise the active health checker clears a recovered worker after
+    // a few check intervals. A static 30 told every client to wait far longer
+    // than that. 2 is a floor: long enough to avoid a tight retry loop, short
+    // enough that a client retries promptly once the worker is back.
     response
         .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
     response
 }
 
@@ -1546,7 +1553,7 @@ mod tests {
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
         let body = to_bytes(response.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
