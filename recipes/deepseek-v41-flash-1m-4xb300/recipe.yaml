@@ -121,3 +121,4 @@ behavior:
     - {name: echo}
     - {name: suffix}
     - {name: service_tier}
+    - {name: modalities}
