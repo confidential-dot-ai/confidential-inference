@@ -34,9 +34,9 @@ images:
   # model: workers get the model from a model server or a C8s model volume.
   sglangConfidential: ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential
   sglangRouter: ghcr.io/confidential-dot-ai/confidential-inference/sglang-router
-  telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+  telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849
   nodeExporter: quay.io/prometheus/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a
-  kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b
+  kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:44cfc22900bf545fb9a073adea2132b80558b7e9b6a6f687a8f23b4d7fc438c9
   c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d
 # The engine and router images of confidential-dot-ai/confidential-sglang,
 # pinned like C8s: by the confidential-sglang release record, not by our own
