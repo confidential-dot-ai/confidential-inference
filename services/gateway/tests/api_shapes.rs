@@ -247,8 +247,7 @@ async fn responses_full_shape_json_stream_images_tools_and_reasoning() {
         "tool_choice": {"type": "function", "name": "get_time"},
         "input": [
             {"type": "message", "role": "user", "content": [
-                {"type": "input_text", "text": "describe"},
-                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+                {"type": "input_text", "text": "describe"}
             ]},
             {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "prior-thought"}]},
             {"type": "function_call", "call_id": "call_0", "name": "get_time", "arguments": "{}"},
@@ -286,10 +285,7 @@ async fn responses_full_shape_json_stream_images_tools_and_reasoning() {
 
     let sent = h.received.lock().unwrap();
     assert_eq!(sent[0]["messages"][0]["role"], "system");
-    assert_eq!(
-        sent[0]["messages"][1]["content"][1]["image_url"]["url"],
-        "data:image/png;base64,aGVsbG8="
-    );
+    assert_eq!(sent[0]["messages"][1]["content"][0]["text"], "describe");
     assert_eq!(sent[0]["messages"][2]["reasoning_content"], "prior-thought");
     assert_eq!(sent[0]["messages"][3]["role"], "tool");
     assert_eq!(sent[0]["reasoning_effort"], "xhigh");
@@ -297,7 +293,7 @@ async fn responses_full_shape_json_stream_images_tools_and_reasoning() {
 }
 
 #[tokio::test]
-async fn messages_full_shape_json_stream_images_tools_and_thinking() {
+async fn messages_full_shape_json_stream_tools_and_thinking() {
     let h = harness().await;
     let body = json!({
         "model": PUBLIC_MODEL,
@@ -309,8 +305,7 @@ async fn messages_full_shape_json_stream_images_tools_and_thinking() {
         "tool_choice": {"type": "tool", "name": "get_time"},
         "messages": [
             {"role": "user", "content": [
-                {"type": "text", "text": "describe"},
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+                {"type": "text", "text": "describe"}
             ]},
             {"role": "assistant", "content": [
                 {"type": "thinking", "thinking": "prior-thought", "signature": ""},
@@ -347,14 +342,179 @@ async fn messages_full_shape_json_stream_images_tools_and_thinking() {
 
     let sent = h.received.lock().unwrap();
     assert_eq!(sent[0]["messages"][0]["role"], "system");
-    assert_eq!(
-        sent[0]["messages"][1]["content"][1]["image_url"]["url"],
-        "data:image/png;base64,aGVsbG8="
-    );
+    assert_eq!(sent[0]["messages"][1]["content"][0]["text"], "describe");
     assert_eq!(sent[0]["messages"][2]["reasoning_content"], "prior-thought");
     assert_eq!(sent[0]["reasoning_effort"], "high");
     assert_eq!(
         sent[0]["chat_template_kwargs"],
         json!({"thinking": true, "enable_thinking": true})
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn non_text_modalities_are_rejected_across_all_apis() {
+    let h = harness().await;
+
+    // Chat Completions: base64 image_url, https image_url, input_audio, file, video_url, non-text/empty modalities, audio output.
+    for body in [
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,AAAA"}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "modalities": ["text", "audio"]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "modalities": []
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "modalities": "audio"
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "audio": {"voice": "alloy", "format": "wav"}
+        }),
+    ] {
+        let (status, bytes) = post_json(&h, "/v1/chat/completions", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["error"]["code"], "unsupported_modality");
+    }
+
+    // Malformed content parts return invalid_chat_content rather than unsupported_modality.
+    for body in [
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": {"type": "image_url"}}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "messages": [{"role": "user", "content": [{}]}]
+        }),
+    ] {
+        let (status, bytes) = post_json(&h, "/v1/chat/completions", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["error"]["code"], "invalid_chat_content");
+    }
+
+    // Messages API: image block (top-level and inside tool_result).
+    for body in [
+        json!({
+            "model": PUBLIC_MODEL,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "max_tokens": 64,
+            "messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call-1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call-1", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}}
+                ]}]}
+            ]
+        }),
+    ] {
+        let (status, bytes) = post_json(&h, "/v1/messages", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["type"], "error");
+        assert_eq!(resp["error"]["type"], "invalid_request_error");
+        assert_eq!(resp["error"]["message"], "unsupported_modality");
+    }
+
+    // Responses API: input_image (top-level and inside function_call_output), input_audio, input_file.
+    for body in [
+        json!({
+            "model": PUBLIC_MODEL,
+            "input": [{"role": "user", "content": [
+                {"type": "input_text", "text": "describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "input": [
+                {"type": "function_call", "call_id": "call_0", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_0", "output": [
+                    {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+                ]}
+            ]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "input": [{"role": "user", "content": [
+                {"type": "input_file", "filename": "a.pdf", "file_data": "AAAA"}
+            ]}]
+        }),
+    ] {
+        let (status, bytes) = post_json(&h, "/v1/responses", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["error"]["code"], "unsupported_modality");
+    }
+
+    // Nothing reached the inference upstream.
+    assert!(h.received.lock().unwrap().is_empty());
+
+    // Text-only Chat Completions with array content, modalities: ["text"], and assistant refusal history passes.
+    let (status, _) = post_json(
+        &h,
+        "/v1/chat/completions",
+        &json!({
+            "model": PUBLIC_MODEL,
+            "modalities": ["text"],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+                {"role": "assistant", "content": [{"type": "refusal", "refusal": "cannot comply"}]},
+                {"role": "user", "content": "ok then"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let sent = h.received.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0]["messages"][1]["content"][0],
+        json!({"type": "text", "text": "cannot comply"})
     );
 }

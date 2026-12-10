@@ -48,24 +48,7 @@ fn content_part(block: &Value) -> Result<Value, Invalid> {
         Some("text") => Ok(
             json!({"type":"text", "text":block["text"].as_str().ok_or("invalid_messages_content")?}),
         ),
-        Some("image") => {
-            let source = &block["source"];
-            let url = match source["type"].as_str() {
-                Some("url") => text(source, "url")?,
-                Some("base64") => {
-                    let media = text(source, "media_type")?;
-                    if !matches!(
-                        media.as_str(),
-                        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-                    ) {
-                        return Err("unsupported_messages_image");
-                    }
-                    format!("data:{media};base64,{}", text(source, "data")?)
-                }
-                _ => return Err("unsupported_messages_image"),
-            };
-            Ok(json!({"type":"image_url", "image_url":{"url":url}}))
-        }
+        Some("image") => Err("unsupported_modality"),
         _ => Err("unsupported_messages_content"),
     }
 }

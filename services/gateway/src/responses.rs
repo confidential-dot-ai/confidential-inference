@@ -96,25 +96,8 @@ fn parse_content_part(part: &Value) -> Result<Value, ResponsesError> {
                 .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
             Ok(json!({"type": "text", "text": text}))
         }
-        Some("input_image") => {
-            let url = match part.get("image_url") {
-                Some(Value::String(s)) if !s.is_empty() => s.as_str(),
-                Some(Value::Object(obj)) => obj
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(ResponsesError::Invalid("invalid_responses_image"))?,
-                _ => return Err(ResponsesError::Invalid("invalid_responses_image")),
-            };
-            let mut image_url = json!({"url": url});
-            if let Some(detail) = part.get("detail").and_then(Value::as_str).or_else(|| {
-                part.get("image_url")
-                    .and_then(|v| v.get("detail"))
-                    .and_then(Value::as_str)
-            }) {
-                image_url["detail"] = json!(detail);
-            }
-            Ok(json!({"type": "image_url", "image_url": image_url}))
+        Some("input_image" | "input_audio" | "input_file") => {
+            Err(ResponsesError::Invalid("unsupported_modality"))
         }
         _ => Err(ResponsesError::Invalid("unsupported_responses_content")),
     }
@@ -1197,7 +1180,7 @@ mod tests {
     }
 
     #[test]
-    fn request_translates_reasoning_images_tools_and_text_format() {
+    fn request_translates_reasoning_tools_and_text_format() {
         let body = json!({
             "model": "public",
             "instructions": "Be brief.",
@@ -1208,8 +1191,7 @@ mod tests {
             "tool_choice": {"type": "function", "name": "calc"},
             "input": [
                 {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": "describe"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=", "detail": "high"}
+                    {"type": "input_text", "text": "describe"}
                 ]},
                 {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "step 1"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "calc", "arguments": "{}"},
@@ -1222,8 +1204,8 @@ mod tests {
             json!({"role": "system", "content": "Be brief."})
         );
         assert_eq!(
-            chat["messages"][1]["content"][1],
-            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8=", "detail": "high"}})
+            chat["messages"][1]["content"][0],
+            json!({"type": "text", "text": "describe"})
         );
         assert_eq!(chat["messages"][2]["role"], "assistant");
         assert_eq!(chat["messages"][2]["reasoning_content"], "step 1");
