@@ -114,6 +114,9 @@ jobs:
             --image-publication dist/image-publication-manifest.json \
             --output-dir dist
 
+      - name: check that every image is public
+        run: python3 scripts/check-public-images.py dist/release-bundle.json
+
       - name: sign bundle
         run: |
           cosign sign-blob --yes \
