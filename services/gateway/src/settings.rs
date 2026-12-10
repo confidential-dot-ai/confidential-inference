@@ -33,6 +33,7 @@ pub const DEFAULT_SUPPORTED_PARAMETER_NAMES: &[&str] = &[
     "max_tokens",
     "messages",
     "min_p",
+    "modalities",
     "model",
     "n",
     "parallel_tool_calls",
