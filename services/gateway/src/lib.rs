@@ -162,9 +162,11 @@ struct AppState {
 ///
 /// A 1M-token (1,048,576-token) text request needs about 12 MiB of JSON in a
 /// realistic worst case, and the recommended limit for a 1M-token context is
-/// 32 MiB. The ceiling leaves room for image input. A request can use about
-/// four times its body size in gateway memory, so size the memory before you
-/// raise the limit. See `docs/request-body-limit.md`.
+/// 32 MiB. The 64 MiB ceiling leaves headroom for larger multi-part text
+/// payloads (non-text modalities are rejected at the gateway with 400
+/// `unsupported_modality`). A request can use about four times its body size in
+/// gateway memory, so size the memory before you raise the limit. See
+/// `docs/request-body-limit.md`.
 pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 
 /// The client for `GATEWAY_INFERENCE_URL`, which may be an `https` URL in

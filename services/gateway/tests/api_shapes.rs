@@ -482,6 +482,12 @@ async fn non_text_modalities_are_rejected_across_all_apis() {
         json!({
             "model": PUBLIC_MODEL,
             "input": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}
+            ]}]
+        }),
+        json!({
+            "model": PUBLIC_MODEL,
+            "input": [{"role": "user", "content": [
                 {"type": "input_file", "filename": "a.pdf", "file_data": "AAAA"}
             ]}]
         }),
