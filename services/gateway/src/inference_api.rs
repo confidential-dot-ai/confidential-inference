@@ -192,6 +192,58 @@ fn parse_chat_effort(value: &Value, error: &'static str) -> Result<ParsedEffort,
     Err(error)
 }
 
+/// Reject non-text content parts and non-text output modalities on Chat
+/// Completions so multimodal payloads never reach the inference worker.
+/// Normalizes valid `OpenAI` assistant `refusal` text parts into `text` parts
+/// (matching `/v1/responses`), because `sgl-model-gateway` only accepts `text`.
+fn reject_non_text_chat_content(
+    object: &mut serde_json::Map<String, Value>,
+) -> Result<(), &'static str> {
+    if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            let is_assistant = message
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"));
+            match message.get_mut("content") {
+                None | Some(Value::Null | Value::String(_)) => {}
+                Some(Value::Array(parts)) => {
+                    for part in parts {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => {}
+                            Some("refusal") if is_assistant => {
+                                let Some(text) = part
+                                    .get("refusal")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                else {
+                                    return Err("invalid_chat_content");
+                                };
+                                *part = json!({"type": "text", "text": text});
+                            }
+                            Some(_) => return Err("unsupported_modality"),
+                            None => return Err("invalid_chat_content"),
+                        }
+                    }
+                }
+                Some(_) => return Err("invalid_chat_content"),
+            }
+        }
+    }
+    if let Some(modalities) = object.get("modalities").filter(|v| !v.is_null()) {
+        let Some(items) = modalities.as_array() else {
+            return Err("unsupported_modality");
+        };
+        if items.is_empty() || items.iter().any(|m| m.as_str() != Some("text")) {
+            return Err("unsupported_modality");
+        }
+    }
+    if object.get("audio").is_some_and(|v| !v.is_null()) {
+        return Err("unsupported_modality");
+    }
+    Ok(())
+}
+
 /// Normalize Chat Completions reasoning parameters into the canonical upstream
 /// fields (`reasoning_effort` string + `chat_template_kwargs`) so
 /// `sgl-model-gateway` forwards them cleanly without custom schema extensions.
@@ -212,6 +264,8 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
             exclude_reasoning: false,
         });
     };
+
+    reject_non_text_chat_content(object)?;
 
     let has_reasoning_effort = object.get("reasoning_effort").is_some_and(|v| !v.is_null());
     let has_reasoning = object.get("reasoning").is_some_and(|v| !v.is_null());

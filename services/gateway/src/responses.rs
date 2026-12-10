@@ -96,25 +96,8 @@ fn parse_content_part(part: &Value) -> Result<Value, ResponsesError> {
                 .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
             Ok(json!({"type": "text", "text": text}))
         }
-        Some("input_image") => {
-            let url = match part.get("image_url") {
-                Some(Value::String(s)) if !s.is_empty() => s.as_str(),
-                Some(Value::Object(obj)) => obj
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(ResponsesError::Invalid("invalid_responses_image"))?,
-                _ => return Err(ResponsesError::Invalid("invalid_responses_image")),
-            };
-            let mut image_url = json!({"url": url});
-            if let Some(detail) = part.get("detail").and_then(Value::as_str).or_else(|| {
-                part.get("image_url")
-                    .and_then(|v| v.get("detail"))
-                    .and_then(Value::as_str)
-            }) {
-                image_url["detail"] = json!(detail);
-            }
-            Ok(json!({"type": "image_url", "image_url": image_url}))
+        Some("input_image" | "input_audio" | "input_file") => {
+            Err(ResponsesError::Invalid("unsupported_modality"))
         }
         _ => Err(ResponsesError::Invalid("unsupported_responses_content")),
     }
@@ -686,7 +669,9 @@ impl Output for ResponsesOutput {
 
     fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            let code = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+            let code = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+                "rate_limited"
+            } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
                 "invalid_request"
             } else {
                 "server_error"
@@ -1180,8 +1165,12 @@ impl ResponsesStream {
             &[],
             &Value::Null,
         );
-        failed["error"] =
-            json!({"code": code, "message": "The response failed before it was complete."});
+        let message = if code == "rate_limited" {
+            "The service is busy. Wait, then retry the request."
+        } else {
+            "The response failed before it was complete."
+        };
+        failed["error"] = json!({"code": code, "message": message});
         self.emit("response.failed", json!({"response": failed}))
     }
 }
@@ -1197,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn request_translates_reasoning_images_tools_and_text_format() {
+    fn request_translates_reasoning_tools_and_text_format() {
         let body = json!({
             "model": "public",
             "instructions": "Be brief.",
@@ -1208,8 +1197,7 @@ mod tests {
             "tool_choice": {"type": "function", "name": "calc"},
             "input": [
                 {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": "describe"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=", "detail": "high"}
+                    {"type": "input_text", "text": "describe"}
                 ]},
                 {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "step 1"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "calc", "arguments": "{}"},
@@ -1222,8 +1210,8 @@ mod tests {
             json!({"role": "system", "content": "Be brief."})
         );
         assert_eq!(
-            chat["messages"][1]["content"][1],
-            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8=", "detail": "high"}})
+            chat["messages"][1]["content"][0],
+            json!({"type": "text", "text": "describe"})
         );
         assert_eq!(chat["messages"][2]["role"], "assistant");
         assert_eq!(chat["messages"][2]["reasoning_content"], "step 1");
@@ -1345,5 +1333,25 @@ mod tests {
         assert!(text.contains("event: response.function_call_arguments.delta"));
         assert!(text.contains("event: response.function_call_arguments.done"));
         assert!(text.contains("event: response.completed"));
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_response_failed_event() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(ResponsesOutput::new(true));
+        let text = String::from_utf8(
+            response
+                .failure(io::Error::other(
+                    crate::model_response::UpstreamErrorEvent {
+                        client_error: false,
+                        rate_limited: true,
+                    },
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("event: response.failed"), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+        assert!(!text.contains("server_error"), "{text}");
     }
 }

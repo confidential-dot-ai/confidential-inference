@@ -215,12 +215,14 @@ are the measured worker's admission and runtime controls.
 
 ## Request media
 
-The worker accepts request images, audio and video only as inline data. It
-refuses media URLs, `file://` URLs and paths before any network or file
-access. Pillow decodes only JPEG, PNG, WEBP and GIF. FFmpeg receives only
-bytes that start with an allowlisted binary container and contain no
-playlist or manifest marker. FFmpeg and Pillow still parse request bytes in
-the worker process, so a decoder defect remains in scope for review.
+The gateway rejects non-text content parts (images, audio, video and files) and
+non-text output modalities with HTTP `400` (`unsupported_modality`) across
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses` before requests
+reach the inference router or workers. As defense-in-depth, the worker also
+accepts request images, audio and video only as inline data and refuses media
+URLs, `file://` URLs and paths before any network or file access; Pillow
+decodes only JPEG, PNG, WEBP and GIF, and FFmpeg receives only bytes that start
+with an allowlisted binary container and contain no playlist or manifest marker.
 
 ## Worker listeners
 
