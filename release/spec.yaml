@@ -38,3 +38,15 @@ images:
   nodeExporter: quay.io/prometheus/node-exporter@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7
   kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b
   c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e
+# The engine and router images of confidential-dot-ai/confidential-sglang,
+# pinned like C8s: by the confidential-sglang release record, not by our own
+# image publication. `record` names the record (images-<first 12 hex of its
+# source commit>); release/inputs/confidential-sglang/<record>.json holds its
+# bytes, and the release build adds both images as images.confidentialSglangEngine
+# and images.confidentialSglangRouter. Pin a record with
+# `scripts/confidential_sglang_release.py pin images-<12hex>`; it changes the
+# record line only (docs/confidential-sglang-images.md).
+# images-000000000000 is the PLACEHOLDER until confidential-sglang publishes
+# its first record. The release build refuses to build a release with it.
+confidentialSglang:
+  record: images-c780b3ba387b
