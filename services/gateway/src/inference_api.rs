@@ -518,7 +518,9 @@ pub(crate) fn unsupported_parameter_response(name: &str) -> Response<Body> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
     let message = if safe_name {
-        format!("The model does not support the request parameter `{name}` with this value. Remove it.")
+        format!(
+            "The model does not support the request parameter `{name}` with this value. Remove it."
+        )
     } else {
         "The model does not support an unknown request parameter. Remove it.".to_owned()
     };

@@ -580,8 +580,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     // The worker would refuse these only after it tokenizes the whole
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
     // checked, so a field the API translation drops is not refused.
-    if let Some(name) =
-        inference_api::unsupported_parameter(&payload, &config.supported_parameters)
+    if let Some(name) = inference_api::unsupported_parameter(&payload, &config.supported_parameters)
     {
         state
             .metrics
