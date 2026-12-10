@@ -494,10 +494,7 @@ fn client_address(
     connection: Option<&ConnectInfo<SocketAddr>>,
     config: &ProtectionConfig,
 ) -> Result<IpAddr, ()> {
-    let forwarded = headers.get("x-forwarded-for");
-    if headers.contains_key("forwarded") {
-        return Err(());
-    }
+    let forwarded = headers.get_all("x-forwarded-for").iter().next_back();
     let peer = connection.map(|value| value.0.ip());
     let Some(value) = forwarded else {
         return Ok(peer.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
@@ -514,10 +511,11 @@ fn client_address(
         return Ok(peer);
     }
     let text = value.to_str().map_err(|_| ())?;
-    if text.contains(',') || text.trim() != text {
-        return Err(());
-    }
-    let address: IpAddr = text.parse().map_err(|_| ())?;
+    // The trusted front door appends `$remote_addr` to `X-Forwarded-For`, so
+    // the rightmost entry is the peer it observed; earlier entries are
+    // client-supplied and ignored.
+    let rightmost = text.rsplit(',').next().map(str::trim).ok_or(())?;
+    let address: IpAddr = rightmost.parse().map_err(|_| ())?;
     if let Some(real_ip) = headers.get("x-real-ip") {
         let real_ip = real_ip.to_str().map_err(|_| ())?;
         if real_ip.trim() != real_ip
@@ -696,6 +694,72 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!())
                 .status(),
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn trusts_rightmost_address_in_comma_separated_xff_from_configured_proxy() {
+        let config = ProtectionConfig {
+            trusted_proxy_cidrs: vec!["192.0.2.0/24".parse().unwrap_or_else(|_| unreachable!())],
+            requests_per_address_per_second: 1,
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, enforce_public_limits),
+        );
+        for (xff, expected) in [
+            ("1.2.3.4, 198.51.100.2", StatusCode::OK),
+            ("5.6.7.8, 198.51.100.2", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let mut request = request("/", "192.0.2.1".parse().unwrap_or_else(|_| unreachable!()));
+            request.headers_mut().insert(
+                "x-forwarded-for",
+                HeaderValue::from_str(xff).unwrap_or_else(|_| unreachable!()),
+            );
+            request
+                .headers_mut()
+                .insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+            assert_eq!(
+                app.clone()
+                    .oneshot(request)
+                    .await
+                    .unwrap_or_else(|_| unreachable!())
+                    .status(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uses_last_xff_header_and_ignores_forwarded_header() {
+        let config = ProtectionConfig {
+            trusted_proxy_cidrs: vec!["192.0.2.0/24".parse().unwrap_or_else(|_| unreachable!())],
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, enforce_public_limits),
+        );
+        let mut request = request("/", "192.0.2.1".parse().unwrap_or_else(|_| unreachable!()));
+        request
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        request
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("198.51.100.2"));
+        request
+            .headers_mut()
+            .insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+        request
+            .headers_mut()
+            .insert("forwarded", HeaderValue::from_static("for=1.2.3.4"));
+        assert_eq!(
+            app.oneshot(request)
+                .await
+                .unwrap_or_else(|_| unreachable!())
+                .status(),
+            StatusCode::OK
         );
     }
 

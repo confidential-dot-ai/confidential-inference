@@ -282,7 +282,7 @@ gateway:
     perKeyConcurrency: 128
     attestationConcurrency: 4
     requestsPerAddressPerSecond: 256
-    # Add only an outer proxy which overwrites X-Forwarded-For with one address.
+    # Add only a trusted front door that appends $remote_addr to X-Forwarded-For (and overwrites X-Real-IP).
     trustedProxyCidrs:
       - 10.52.0.0/16
   secrets:

@@ -48,6 +48,12 @@ evidence:
 | `ta-manifest.json` | The C8s `manifest.json` of the pinned Trust Authority guest image (`release/ta-manifest.json`). The manifest binds its SHA-256 as `taImage.manifestSha256` |
 | `recipes.json` | Every recipe of `recipes/` with its files (`recipes/README.md`). The manifest binds its SHA-256 as `recipes.sha256` and the SHA-256 of each `recipe.yaml` |
 
+Before it signs, the workflow asks each registry for every image digest of
+the manifest with no credentials (`check-public-images.py`). It refuses to
+sign a manifest that names an image a client cannot pull. To run the same
+check on a downloaded release: `python3 scripts/check-public-images.py
+release-bundle.json`.
+
 The build takes the image digests from two signed sources:
 
 1. The image publication evidence. The workflow takes the artifact
@@ -82,7 +88,9 @@ so the build does not use it.
    platform digests. It then pushes the first audited OCI archive, so the
    pushed digest is the audited digest. The run writes one publication
    artifact, `release-image-publication-<commit>`. When no image changed
-   since the newest image run, skip this step.
+   since the newest image run, skip this step. A package that the run
+   creates is private: make it public before you tag, or the release
+   workflow refuses to sign.
 3. Tag the commit `vX.Y.Z` and push the tag. The release workflow builds,
    signs, and publishes the release. A fix is a new patch version. Tags never
    move, so a failed release uses the next patch number.
