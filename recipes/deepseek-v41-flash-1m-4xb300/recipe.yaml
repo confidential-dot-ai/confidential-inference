@@ -85,13 +85,39 @@ behavior:
     responses: {minOutputTokens: 16}
     messages: {}
   # As deepseek-v41-flash-1m-4xb200, the same engine stack.
-  unsupportedParameters:
-    # Quoted: in YAML 1.1 a bare n is false.
-    - {name: "n", allowed: [1]}
-    # Completions only.
-    - {name: best_of, allowed: [1]}
+  supportedParameters:
+    - {name: model}
+    - {name: messages}
+    - {name: prompt}
+    - {name: stream}
+    - {name: stream_options}
+    - {name: max_tokens}
+    - {name: max_completion_tokens}
+    - {name: temperature}
+    - {name: top_p}
+    - {name: top_k}
     - {name: min_p, allowed: [0]}
+    - {name: frequency_penalty}
+    - {name: presence_penalty}
+    - {name: repetition_penalty}
+    - {name: seed}
+    - {name: stop}
+    - {name: logit_bias}
     # Chat: a boolean. Completions: a count, where 0 still returns logprobs.
     # Responses: an include of message.output_text.logprobs counts as true.
     - {name: logprobs, allowed: [false]}
     - {name: top_logprobs, allowed: [0]}
+    # Quoted: in YAML 1.1 a bare n is false.
+    - {name: "n", allowed: [1]}
+    # Completions only.
+    - {name: best_of, allowed: [1]}
+    - {name: tools}
+    - {name: tool_choice}
+    - {name: parallel_tool_calls}
+    - {name: response_format}
+    - {name: reasoning_effort}
+    - {name: chat_template_kwargs}
+    - {name: user}
+    - {name: echo}
+    - {name: suffix}
+    - {name: service_tier}

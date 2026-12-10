@@ -91,7 +91,7 @@ fn app(upstream: String, upstream_timeout: Duration, metrics: Arc<GatewayMetrics
                 requests_per_address_per_second: 10_000,
                 ..ProtectionConfig::default()
             },
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),

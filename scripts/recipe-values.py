@@ -219,27 +219,28 @@ def check(recipe: Any, directory_name: str) -> None:
         require(routing.get("image") == "confidentialSglangRouter",
                 "a pair replica needs routing.image confidentialSglangRouter: its PD router runs that image")
 
-    behavior = fields(recipe["behavior"], "behavior", {"apis"}, {"unsupportedParameters"})
+    behavior = fields(recipe["behavior"], "behavior", {"apis"}, {"supportedParameters"})
     apis = behavior["apis"]
     require(isinstance(apis, dict) and apis and set(apis) <= set(APIS), f"behavior.apis keys must be from {list(APIS)}")
     for name, api in apis.items():
         fields(api if api is not None else {}, f"behavior.apis.{name}", set(), {"minOutputTokens"})
         if api and "minOutputTokens" in api:
             integer(api["minOutputTokens"], f"behavior.apis.{name}.minOutputTokens", 1, context)
-    if "unsupportedParameters" in behavior:
-        unsupported_parameters(behavior["unsupportedParameters"])
+    if "supportedParameters" in behavior:
+        supported_parameters(behavior["supportedParameters"])
     # No warm-up field: the chart runs confidential-sglang's warmup on every worker
     # (--warmups=confidential_cold_path), before the server listens.
 
 
-def unsupported_parameters(items: Any) -> None:
-    """behavior.unsupportedParameters: what services/gateway/src/settings.rs accepts."""
-    where = "behavior.unsupportedParameters"
-    require(isinstance(items, list) and 0 < len(items) <= 64, f"{where} must be a list of 1 to 64 entries")
+def supported_parameters(items: Any) -> None:
+    """behavior.supportedParameters: what services/gateway/src/settings.rs accepts."""
+    where = "behavior.supportedParameters"
+    require(isinstance(items, list) and 0 < len(items) <= 128, f"{where} must be a list of 1 to 128 entries")
     names = []
     for index, item in enumerate(items):
         entry = fields(item, f"{where}[{index}]", {"name"}, {"allowed"})
         text(entry["name"], f"{where}[{index}].name", PARAMETER)
+        require(entry["name"] != "chat_template", f"{where}[{index}].name must not allow chat_template")
         names.append(entry["name"])
         if "allowed" in entry:
             allowed = entry["allowed"]
@@ -498,10 +499,10 @@ def values(recipe: dict[str, Any], images: dict[str, Any], layout: dict[str, Any
         "download": {"manifest": recipe["_modelManifest"]},
     }
     rendered: dict[str, Any] = {"inference": inference}
-    parameters = recipe["behavior"].get("unsupportedParameters")
+    parameters = recipe["behavior"].get("supportedParameters")
     if parameters:
-        # The gateway refuses them (GATEWAY_RUNTIME_CONFIG unsupportedParameters).
-        rendered["gateway"] = {"unsupportedParameters": [
+        # The gateway enforces this allowlist (GATEWAY_RUNTIME_CONFIG supportedParameters).
+        rendered["gateway"] = {"supportedParameters": [
             {"name": item["name"], **({"allowed": list(item["allowed"])} if "allowed" in item else {})}
             for item in parameters]}
     if "image" in routing:

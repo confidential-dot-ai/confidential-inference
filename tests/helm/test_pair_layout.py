@@ -162,22 +162,24 @@ class PairLayoutTests(unittest.TestCase):
             "/opt/dsv41/bin/python", "/opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py",
             "--model", MODEL_PATH, "--ready-file", "/run/dsv41/engram.ready"])
 
-    def test_the_gateway_settings_carry_the_unsupported_parameters(self):
+    def test_the_gateway_settings_carry_the_supported_parameters(self):
         container = named(self.documents, "Deployment", "gateway")["spec"]["template"]["spec"]["containers"][0]
         env = {item["name"]: item.get("value") for item in container["env"]}
         settings = json.loads(env["GATEWAY_RUNTIME_CONFIG"])
-        self.assertEqual(settings["unsupportedParameters"], [
-            {"name": "n", "allowed": [1]},
-            {"name": "best_of", "allowed": [1]},
-            {"name": "min_p", "allowed": [0]},
-            {"name": "logprobs", "allowed": [False]},
-            {"name": "top_logprobs", "allowed": [0]},
-        ])
+        by_name = {item["name"]: item for item in settings["supportedParameters"]}
+        self.assertIn("model", by_name)
+        self.assertIn("messages", by_name)
+        self.assertNotIn("chat_template", by_name)
+        self.assertEqual(by_name["n"], {"name": "n", "allowed": [1]})
+        self.assertEqual(by_name["best_of"], {"name": "best_of", "allowed": [1]})
+        self.assertEqual(by_name["min_p"], {"name": "min_p", "allowed": [0]})
+        self.assertEqual(by_name["logprobs"], {"name": "logprobs", "allowed": [False]})
+        self.assertEqual(by_name["top_logprobs"], {"name": "top_logprobs", "allowed": [0]})
         # The chart schema checks the shape.
-        bad = {**self.values, "gateway": {"unsupportedParameters": [{"name": "n", "when": 2}]}}
+        bad = {**self.values, "gateway": {"supportedParameters": [{"name": "n", "when": 2}]}}
         result = render(values=bad, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unsupportedParameters", result.stderr)
+        self.assertIn("supportedParameters", result.stderr)
 
     def test_flashinfer_jit_is_off_only_when_the_values_say_so(self):
         values = {**self.values, "inference": {**self.values["inference"], "flashinferDisableJit": False}}

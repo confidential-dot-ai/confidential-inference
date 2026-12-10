@@ -137,9 +137,10 @@ pub struct GatewayConfig {
     pub maximum_body_bytes: usize,
     pub upstream_timeout: Duration,
     pub protection: ProtectionConfig,
-    /// The request parameters the served model does not support
-    /// (`GATEWAY_RUNTIME_CONFIG` `unsupportedParameters`).
-    pub unsupported_parameters: Vec<settings::UnsupportedParameter>,
+    /// The request parameter allowlist the served model supports
+    /// (`GATEWAY_RUNTIME_CONFIG` `supportedParameters`). Empty uses
+    /// `settings::DEFAULT_SUPPORTED_PARAMETER_NAMES`.
+    pub supported_parameters: Vec<settings::SupportedParameter>,
     /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
     /// `None`: the route answers 404.
     pub provider_feed: Option<Value>,
@@ -580,7 +581,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
     // checked, so a field the API translation drops is not refused.
     if let Some(name) =
-        inference_api::unsupported_parameter(&payload, &config.unsupported_parameters)
+        inference_api::unsupported_parameter(&payload, &config.supported_parameters)
     {
         state
             .metrics
@@ -1359,7 +1360,7 @@ mod tests {
                 maximum_body_bytes: 1_024,
                 upstream_timeout: Duration::from_secs(1),
                 protection: ProtectionConfig::default(),
-                unsupported_parameters: Vec::new(),
+                supported_parameters: Vec::new(),
                 provider_feed: None,
             },
             keys,
@@ -1389,7 +1390,7 @@ mod tests {
                     global_request_concurrency: 1,
                     ..ProtectionConfig::default()
                 },
-                unsupported_parameters: Vec::new(),
+                supported_parameters: Vec::new(),
                 provider_feed: None,
             },
             Arc::new(Keys),
@@ -1732,7 +1733,7 @@ mod tests {
                 maximum_body_bytes: protection.maximum_body_bytes,
                 upstream_timeout: Duration::from_secs(1),
                 protection,
-                unsupported_parameters: Vec::new(),
+                supported_parameters: Vec::new(),
                 provider_feed: None,
             },
             keys,

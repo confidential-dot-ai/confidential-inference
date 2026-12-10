@@ -103,7 +103,7 @@ async fn app_with_caps(
                 body_timeout: Duration::from_secs(30),
                 ..ProtectionConfig::default()
             },
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),
