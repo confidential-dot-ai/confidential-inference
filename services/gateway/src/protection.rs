@@ -374,14 +374,16 @@ fn admit(
 /// says the connection closes. The inference handler reuses this for the
 /// refusals it raises after the middleware admits a request but before it
 /// reads the body (a per-key limit, the key store not ready, or the body-
-/// memory budget).
+/// memory budget). A declared length over `maximum_body_bytes` is not drained
+/// here (its drain cap is `maximum_body_bytes`); the oversize-413 path is
+/// `refuse_oversize`, which drains up to `OVERSIZE_LINGER_FACTOR` times the cap.
 pub async fn refuse_unread(
     config: &ProtectionConfig,
     drain_timeout: Duration,
     request: Request,
     mut refusal: Response<Body>,
 ) -> Response<Body> {
-    if !drain_body(config, drain_timeout, request).await {
+    if !drain_body(drain_timeout, config.maximum_body_bytes, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -389,12 +391,64 @@ pub async fn refuse_unread(
     refusal
 }
 
-/// Reads and drops the request body, up to `maximum_body_bytes` arriving
-/// within `drain_timeout`, and reports whether it reached the end. The body is
+/// How far past `maximum_body_bytes` a 413 refusal reads and discards an
+/// oversize body before it answers. A declared length over the cap is
+/// otherwise left unread, and closing the connection while the client is still
+/// uploading resets it, so the front door never sees the 413 and serves a bare
+/// 502 instead (OR-TRAFFIC-TESTS T5). The front door caps the body above the
+/// gateway's own cap, so draining up to twice the cap covers every body it can
+/// relay, and the client receives the JSON 413 on the same connection. A body
+/// larger than this is draining the gateway on purpose, so it is left unread
+/// and the connection closes; either way the drain is bounded by
+/// `drain_timeout`.
+const OVERSIZE_LINGER_FACTOR: usize = 2;
+
+/// Answers a 413 for a body whose declared length is over `maximum_body_bytes`,
+/// draining a body that is only somewhat over the cap first (a bounded
+/// lingering close) so the client receives the JSON 413 rather than a reset
+/// (`refuse_unread` explains why the reset matters). A body more than
+/// `OVERSIZE_LINGER_FACTOR` times the cap, a chunked one, or one that stalls is
+/// left unread and the response closes the connection.
+///
+/// `maximum_body_bytes` is the same limit the caller used to decide the request
+/// was oversize, so the decision and the `OVERSIZE_LINGER_FACTOR x` drain bound
+/// share one value: a body up to the drain bound always drains rather than
+/// closing. The lingering close lasts at most `drain_timeout`, which this caps
+/// at `ADMIN_REFUSAL_DRAIN_TIMEOUT` for a request marked `AdminRoute` (as
+/// `enforce_public_limits` caps `refuse_unread`), so an admin connection is
+/// never held for the full body timeout. No admin route calls this today.
+///
+/// `refuse_unread` still drains its non-oversize pre-body refusals (a per-key
+/// limit, the key store not ready, the body-memory budget) up to
+/// `ProtectionConfig.maximum_body_bytes`; those are not gated on the oversize
+/// decision, so they need no coupling to the gateway cap this takes.
+pub async fn refuse_oversize(
+    drain_timeout: Duration,
+    maximum_body_bytes: usize,
+    request: Request,
+    mut refusal: Response<Body>,
+) -> Response<Body> {
+    let drain_timeout = if request.extensions().get::<AdminRoute>().is_some() {
+        drain_timeout.min(ADMIN_REFUSAL_DRAIN_TIMEOUT)
+    } else {
+        drain_timeout
+    };
+    let linger = maximum_body_bytes.saturating_mul(OVERSIZE_LINGER_FACTOR);
+    if !drain_body(drain_timeout, linger, request).await {
+        refusal
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    refusal
+}
+
+/// Reads and drops the request body, up to `drain_cap` bytes arriving within
+/// `drain_timeout`, and reports whether it reached the end. The body is
 /// streamed and dropped frame by frame, so a refusal holds no more memory than
 /// one frame and does not draw on the body-memory budget. A chunked body, one
-/// whose declared length is over the cap, or one that stalls is not drained.
-async fn drain_body(config: &ProtectionConfig, drain_timeout: Duration, request: Request) -> bool {
+/// whose declared length is over `drain_cap`, or one that stalls is not
+/// drained.
+async fn drain_body(drain_timeout: Duration, drain_cap: usize, request: Request) -> bool {
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
@@ -410,15 +464,11 @@ async fn drain_body(config: &ProtectionConfig, drain_timeout: Duration, request:
             None => return false,
         },
     };
-    if length > config.maximum_body_bytes {
+    if length > drain_cap {
         return false;
     }
     matches!(
-        tokio::time::timeout(
-            drain_timeout,
-            discard(request.into_body(), config.maximum_body_bytes)
-        )
-        .await,
+        tokio::time::timeout(drain_timeout, discard(request.into_body(), drain_cap)).await,
         Ok(true)
     )
 }
@@ -444,10 +494,7 @@ fn client_address(
     connection: Option<&ConnectInfo<SocketAddr>>,
     config: &ProtectionConfig,
 ) -> Result<IpAddr, ()> {
-    let forwarded = headers.get("x-forwarded-for");
-    if headers.contains_key("forwarded") {
-        return Err(());
-    }
+    let forwarded = headers.get_all("x-forwarded-for").iter().next_back();
     let peer = connection.map(|value| value.0.ip());
     let Some(value) = forwarded else {
         return Ok(peer.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
@@ -464,10 +511,11 @@ fn client_address(
         return Ok(peer);
     }
     let text = value.to_str().map_err(|_| ())?;
-    if text.contains(',') || text.trim() != text {
-        return Err(());
-    }
-    let address: IpAddr = text.parse().map_err(|_| ())?;
+    // The trusted front door appends `$remote_addr` to `X-Forwarded-For`, so
+    // the rightmost entry is the peer it observed; earlier entries are
+    // client-supplied and ignored.
+    let rightmost = text.rsplit(',').next().map(str::trim).ok_or(())?;
+    let address: IpAddr = rightmost.parse().map_err(|_| ())?;
     if let Some(real_ip) = headers.get("x-real-ip") {
         let real_ip = real_ip.to_str().map_err(|_| ())?;
         if real_ip.trim() != real_ip
@@ -650,6 +698,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trusts_rightmost_address_in_comma_separated_xff_from_configured_proxy() {
+        let config = ProtectionConfig {
+            trusted_proxy_cidrs: vec!["192.0.2.0/24".parse().unwrap_or_else(|_| unreachable!())],
+            requests_per_address_per_second: 1,
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, enforce_public_limits),
+        );
+        for (xff, expected) in [
+            ("1.2.3.4, 198.51.100.2", StatusCode::OK),
+            ("5.6.7.8, 198.51.100.2", StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let mut request = request("/", "192.0.2.1".parse().unwrap_or_else(|_| unreachable!()));
+            request.headers_mut().insert(
+                "x-forwarded-for",
+                HeaderValue::from_str(xff).unwrap_or_else(|_| unreachable!()),
+            );
+            request
+                .headers_mut()
+                .insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+            assert_eq!(
+                app.clone()
+                    .oneshot(request)
+                    .await
+                    .unwrap_or_else(|_| unreachable!())
+                    .status(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uses_last_xff_header_and_ignores_forwarded_header() {
+        let config = ProtectionConfig {
+            trusted_proxy_cidrs: vec!["192.0.2.0/24".parse().unwrap_or_else(|_| unreachable!())],
+            ..ProtectionConfig::default()
+        };
+        let state = Arc::new(ProtectionState::new(config));
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(
+            axum::middleware::from_fn_with_state(state, enforce_public_limits),
+        );
+        let mut request = request("/", "192.0.2.1".parse().unwrap_or_else(|_| unreachable!()));
+        request
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        request
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("198.51.100.2"));
+        request
+            .headers_mut()
+            .insert("x-real-ip", HeaderValue::from_static("198.51.100.2"));
+        request
+            .headers_mut()
+            .insert("forwarded", HeaderValue::from_static("for=1.2.3.4"));
+        assert_eq!(
+            app.oneshot(request)
+                .await
+                .unwrap_or_else(|_| unreachable!())
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
     async fn early_refusals_close_the_connection_only_when_the_body_is_left_unread() {
         let config = ProtectionConfig {
             requests_per_address_per_second: 1,
@@ -730,6 +844,92 @@ mod tests {
             refused.headers().get(header::CONNECTION),
             Some(&HeaderValue::from_static("close")),
             "a body that streams past the cap with no declared length still closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversize_refusal_drains_a_body_only_somewhat_over_the_cap() {
+        let config = ProtectionConfig {
+            maximum_body_bytes: 1_024,
+            body_timeout: Duration::from_secs(5),
+            ..ProtectionConfig::default()
+        };
+        let refusal = || error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None);
+        let oversize = |length: usize| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .body(Body::from(vec![b'x'; length]))
+                .unwrap_or_else(|_| unreachable!());
+            request.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&length.to_string()).unwrap_or_else(|_| unreachable!()),
+            );
+            request
+        };
+        // Over the cap but within the lingering bound: the body is drained and
+        // the connection stays open to carry the 413.
+        let within = refuse_oversize(
+            config.body_timeout,
+            config.maximum_body_bytes,
+            oversize(config.maximum_body_bytes * 2),
+            refusal(),
+        )
+        .await;
+        assert_eq!(within.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(within.headers().get(header::CONNECTION).is_none());
+        // Far over the cap: left unread, the connection closes.
+        let beyond = refuse_oversize(
+            config.body_timeout,
+            config.maximum_body_bytes,
+            oversize(config.maximum_body_bytes * 2 + 1),
+            refusal(),
+        )
+        .await;
+        assert_eq!(beyond.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            beyond.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_oversize_refusal_caps_the_drain_short() {
+        // An admin-route oversize refusal uses the short admin drain cap, not
+        // the full body timeout, even when the caller passes `body_timeout`.
+        let config = ProtectionConfig {
+            maximum_body_bytes: 1_024,
+            body_timeout: Duration::from_secs(30),
+            ..ProtectionConfig::default()
+        };
+        // A body over the cap whose bytes never finish arriving.
+        let hanging = Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_LENGTH, "1536")
+            .body(hanging)
+            .unwrap_or_else(|_| unreachable!());
+        request.extensions_mut().insert(AdminRoute);
+        let refusal = error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None);
+        let started = Instant::now();
+        let response = refuse_oversize(
+            config.body_timeout,
+            config.maximum_body_bytes,
+            request,
+            refusal,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the admin cap bounded the drain well below body_timeout"
+        );
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            response.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
         );
     }
 

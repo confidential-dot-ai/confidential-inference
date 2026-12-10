@@ -139,7 +139,10 @@ egress policy remain security-sensitive configuration.
 
 The release-signing identity, the mesh CA, and the Kubernetes client CA have
 different roles. New manifests do not require one fixed deployment mesh CA.
-A client can choose additional pins and must understand their scope.
+The mesh CA vouches for the policy stamp in a workload certificate, so
+TEErminator reports `Partial` for a pinned stamp until the client pins the
+deployment's mesh CA. A client can choose additional pins and must understand
+their scope.
 
 ## Operator authority and client policy
 
@@ -154,9 +157,10 @@ channel the client already trusts. A live endpoint's own digest is not an
 independent approval. A release signature does not approve a deployment's
 routes. The deployment owner must supply the reviewed route digest.
 
-This procedure does not check operator signatures on route manifests. It does
-not verify the complete policy history since boot. It checks the policy
-recorded in the serving workload certificate. Route changes require explicit
+This procedure does not check operator signatures on route manifests. It
+requires every policy that the front-door node measured since boot to be one
+that the client pinned. It checks the policy recorded in the serving workload
+certificate under the pinned mesh CA. Route changes require explicit
 approval of a new digest. This does not provide the revision tracking of the
 operator-signature verification mode.
 
@@ -211,12 +215,14 @@ are the measured worker's admission and runtime controls.
 
 ## Request media
 
-The worker accepts request images, audio and video only as inline data. It
-refuses media URLs, `file://` URLs and paths before any network or file
-access. Pillow decodes only JPEG, PNG, WEBP and GIF. FFmpeg receives only
-bytes that start with an allowlisted binary container and contain no
-playlist or manifest marker. FFmpeg and Pillow still parse request bytes in
-the worker process, so a decoder defect remains in scope for review.
+The gateway rejects non-text content parts (images, audio, video and files) and
+non-text output modalities with HTTP `400` (`unsupported_modality`) across
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses` before requests
+reach the inference router or workers. As defense-in-depth, the worker also
+accepts request images, audio and video only as inline data and refuses media
+URLs, `file://` URLs and paths before any network or file access; Pillow
+decodes only JPEG, PNG, WEBP and GIF, and FFmpeg receives only bytes that start
+with an allowlisted binary container and contain no playlist or manifest marker.
 
 ## Worker listeners
 

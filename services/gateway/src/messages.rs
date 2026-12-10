@@ -48,24 +48,7 @@ fn content_part(block: &Value) -> Result<Value, Invalid> {
         Some("text") => Ok(
             json!({"type":"text", "text":block["text"].as_str().ok_or("invalid_messages_content")?}),
         ),
-        Some("image") => {
-            let source = &block["source"];
-            let url = match source["type"].as_str() {
-                Some("url") => text(source, "url")?,
-                Some("base64") => {
-                    let media = text(source, "media_type")?;
-                    if !matches!(
-                        media.as_str(),
-                        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-                    ) {
-                        return Err("unsupported_messages_image");
-                    }
-                    format!("data:{media};base64,{}", text(source, "data")?)
-                }
-                _ => return Err("unsupported_messages_image"),
-            };
-            Ok(json!({"type":"image_url", "image_url":{"url":url}}))
-        }
+        Some("image") => Err("unsupported_modality"),
         _ => Err("unsupported_messages_content"),
     }
 }
@@ -486,7 +469,9 @@ impl Output for MessagesOutput {
     }
     fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            let status = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+            let status = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
                 StatusCode::BAD_REQUEST
             } else {
                 StatusCode::BAD_GATEWAY
@@ -855,5 +840,24 @@ mod tests {
             .find("\"index\":1,\"type\":\"content_block_start\"")
             .unwrap();
         assert!(stop0 < start1);
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_rate_limit_error_event() {
+        let mut response = decoder();
+        let text = String::from_utf8(
+            response
+                .failure(io::Error::other(
+                    crate::model_response::UpstreamErrorEvent {
+                        client_error: false,
+                        rate_limited: true,
+                    },
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("event: error"), "{text}");
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(!text.contains("api_error"), "{text}");
     }
 }

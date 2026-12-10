@@ -31,6 +31,12 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 // The gateway must never dial the router Service directly. The c8s
 // workload-proxy client owns this loopback port and provides the authenticated
 // hop to the named router workload.
+//
+// The gateway reaches the router over cleartext HTTP/2 (h2c; see
+// `confidential_gateway::inference_client`), so a cleartext `http://` upstream
+// hop — this loopback proxy or the direct meshed router — must be a transparent
+// L4 forwarder that carries HTTP/2 unchanged. An HTTP/1.1-only proxy on the hop
+// refuses the h2c connection. See `docs/request-body-limit.md`.
 const INFERENCE_UPSTREAM_URL: &str = "http://127.0.0.1:30001";
 // Inside the termination grace the chart leaves after the HTTP drain.
 const USAGE_FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -256,7 +262,7 @@ async fn main() -> Result<()> {
         metrics.clone(),
     ));
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
-    let http = confidential_gateway::inference_client(timeout)
+    let http = confidential_gateway::inference_client(timeout, &args.inference_url)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
     let usage = args.usage_enabled.then(|| {
@@ -548,11 +554,11 @@ fn validate_args(args: &Args) -> Result<()> {
         || !(1..=MAXIMUM_UPSTREAM_TIMEOUT_SECONDS).contains(&args.non_stream_timeout_seconds)
         || args.stream_header_wait_seconds > 60
         || !(1..=4_096).contains(&args.global_request_concurrency)
-        || !(1..=256).contains(&args.per_address_concurrency)
+        || !(1..=1_024).contains(&args.per_address_concurrency)
         || !(1..=1_024).contains(&args.inference_concurrency)
         || args.inference_queue > 4_096
         || !(1..=30).contains(&args.queue_timeout_seconds)
-        || !(1..=128).contains(&args.per_key_concurrency)
+        || !(1..=1_024).contains(&args.per_key_concurrency)
         || !(1..=10_000).contains(&args.requests_per_address_per_second)
     {
         bail!("the public protection limits are outside the safe range");
@@ -923,6 +929,21 @@ mod tests {
         value.body_memory_bytes = confidential_gateway::request_body::MAXIMUM_BODY_MEMORY_BYTES;
         assert!(validate_args(&value).is_ok());
         value.body_memory_bytes += 1;
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn per_key_and_per_address_concurrency_accept_up_to_1024() {
+        let mut value = args();
+        value.per_key_concurrency = 1_024;
+        value.per_address_concurrency = 1_024;
+        assert!(validate_args(&value).is_ok());
+        value.per_key_concurrency = 1_025;
+        assert!(validate_args(&value).is_err());
+        value.per_key_concurrency = 1_024;
+        value.per_address_concurrency = 1_025;
+        assert!(validate_args(&value).is_err());
+        value.per_address_concurrency = 0;
         assert!(validate_args(&value).is_err());
     }
 

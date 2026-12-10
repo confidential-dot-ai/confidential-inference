@@ -298,8 +298,7 @@ async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
         &json!({
             "model": PUBLIC_MODEL,
             "input": [{"role": "user", "content": [
-                {"type": "input_text", "text": "private-prompt"},
-                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+                {"type": "input_text", "text": "private-prompt"}
             ]}],
             "stream": true
         }),
@@ -333,8 +332,8 @@ async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
         .unwrap_or_else(|_| unreachable!())
         .clone();
     assert_eq!(
-        received[0]["messages"][0]["content"][1]["image_url"]["url"],
-        "data:image/png;base64,aGVsbG8="
+        received[0]["messages"][0]["content"][0]["text"],
+        "private-prompt"
     );
     assert_eq!(received[0]["stream_options"]["include_usage"], true);
 
