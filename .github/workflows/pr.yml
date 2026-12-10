@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pr:
+  components:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -177,7 +177,7 @@ jobs:
         run: |
           failed=0
           run() { echo "::group::$*"; "$@" || { echo "::error::failed: $*"; failed=1; }; echo "::endgroup::"; }
-          for suite in api image-workflow images/engine-contract images/gateway images/sglang-confidential images/sglang-router network-v0 release-v1; do
+          for suite in api image-workflow images/engine-contract images/gateway images/sglang-confidential images/sglang-router images/kube-state-metrics network-v0 release-v1; do
             run python3 -m unittest discover -s "tests/$suite" -p 'test_*.py'
           done
           exit "$failed"
@@ -218,3 +218,134 @@ jobs:
       - name: patched router tests
         if: steps.changes.outputs.router == 'true'
         run: tests/images/sglang-router/run_router_tests.sh "$RUNNER_TEMP/sglang-router"
+
+  # Rebuilds each standard image whose recipe changed with
+  # scripts/reproduce-image.sh on two runner images, and requires equal
+  # digests, so that a customer's machine can reproduce a release.
+  image-reproducibility-select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      images: ${{ steps.select.outputs.images }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: select images
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Capture first: a failure inside a pipe in $(...) would select nothing and pass.
+          selection="$(python3 scripts/affected-release-images.py --base-ref "$BASE_SHA" --head "$GITHUB_SHA")"
+          standard="$(sed -n 's/^standard_names=//p' <<< "$selection")"
+          changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")"
+          # A change to the rebuild itself is checked on kube-state-metrics: a
+          # quick build whose COPY and RUN steps depend on file modes and times.
+          if [[ -z "$standard" ]] && grep -xE 'scripts/(reproduce-image\.sh|affected-release-images\.py)|\.github/workflows/(pr|release-images)\.yml' \
+            <<< "$changed" >/dev/null; then
+            standard=kube-state-metrics
+          fi
+          python3 - "$standard" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, sys
+          images = [name for name in sys.argv[1].split(",") if name]
+          runners = ["ubuntu-24.04", "ubuntu-22.04"]
+          include = [{"image": image, "runner": runner} for image in images for runner in runners]
+          print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
+          print("images=" + ",".join(images))
+          PY
+
+  image-reproducibility:
+    name: 'reproduce ${{ matrix.image }} on ${{ matrix.runner }}'
+    if: needs.image-reproducibility-select.outputs.images != ''
+    needs: image-reproducibility-select
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.image-reproducibility-select.outputs.matrix) }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: rebuild image
+        env:
+          IMAGE: ${{ matrix.image }}
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          docker version --format 'docker {{.Server.Version}}'
+          docker buildx version
+          mkdir -p "$RUNNER_TEMP/digest"
+          scripts/reproduce-image.sh build "$IMAGE" --revision "$GITHUB_SHA" --output "$RUNNER_TEMP/image.tar" \
+            > "$RUNNER_TEMP/digest/$IMAGE@$RUNNER_LABEL"
+          cat "$RUNNER_TEMP/digest/$IMAGE@$RUNNER_LABEL"
+
+      - name: upload digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reproduce-${{ matrix.image }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/digest/${{ matrix.image }}@${{ matrix.runner }}
+          if-no-files-found: error
+          retention-days: 1
+
+  image-reproducibility-compare:
+    if: needs.image-reproducibility-select.outputs.images != ''
+    needs: [image-reproducibility-select, image-reproducibility]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: download digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: reproduce-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - name: compare digests
+        env:
+          IMAGES: ${{ needs.image-reproducibility-select.outputs.images }}
+          DIGESTS: ${{ runner.temp }}/digests
+        run: |
+          failed=0
+          IFS=, read -ra images <<< "$IMAGES"
+          for image in "${images[@]}"; do
+            records=("$DIGESTS/$image@"*)
+            grep -H . "${records[@]}"
+            if [[ "${#records[@]}" != 2 || "$(sort -u "${records[@]}" | wc -l)" != 1 ]]; then
+              echo "::error::$image builds differ between runner images"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  # The required status check. Branch rules require the context "pr", so this
+  # job fails when a component check or the image reproducibility check fails,
+  # and passes when the reproducibility jobs are skipped.
+  pr:
+    if: always()
+    needs: [components, image-reproducibility-select, image-reproducibility, image-reproducibility-compare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: require success
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) exit 1 ;;
+            esac
+          done
