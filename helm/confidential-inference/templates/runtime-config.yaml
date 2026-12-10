@@ -24,8 +24,8 @@
 {{- with .Values.gateway.protection.streamKeepAliveSeconds }}
 {{- $_ := set $settings "streamKeepAliveSeconds" . }}
 {{- end }}
-{{- with .Values.gateway.unsupportedParameters }}
-{{- $_ := set $settings "unsupportedParameters" . }}
+{{- with .Values.gateway.supportedParameters }}
+{{- $_ := set $settings "supportedParameters" . }}
 {{- end }}
 {{- with .Values.gateway.providerFeed }}
 {{- if .models }}

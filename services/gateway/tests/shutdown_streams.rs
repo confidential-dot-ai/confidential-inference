@@ -127,7 +127,7 @@ async fn open_api(upstream: String, path: &str, body: String) -> Response<Body> 
                 stream_header_wait: Duration::from_millis(200),
                 ..ProtectionConfig::default()
             },
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),

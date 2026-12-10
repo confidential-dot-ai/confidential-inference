@@ -152,11 +152,13 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
-  # The request parameters the served model does not support: a recipe sets
-  # them (behavior.unsupportedParameters, scripts/recipe-values.py). Each is
-  # {name, allowed: [values]}; the gateway answers a request that sets one to
-  # any value but null or an allowed one with 400 unsupported_parameter.
-  unsupportedParameters: []
+  # The request parameter allowlist the served model supports: a recipe sets
+  # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
+  # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
+  # top-level upstream parameter not listed here (or with a value not in
+  # allowed) gets 400 unsupported_parameter. An empty list uses the gateway's
+  # built-in safe OpenAI default allowlist (never includes chat_template).
+  supportedParameters: []
   # The provider models feed, GET /v1/provider/models: strict V2 model
   # documents for a model router that resells this endpoint
   # (services/gateway/src/provider_feed.rs). The route is public, with no
@@ -191,8 +193,8 @@ gateway:
   # gateway.protection.maximumBodyBytes carry 4 bytes a token of every
   # maxContextTokens (docs/request-body-limit.md).
   # supportedParameters holds V2 capability descriptors for every model. The
-  # gateway leaves out the ones unsupportedParameters names and writes
-  # max_tokens from maxOutputTokens.
+  # gateway keeps only the ones enabled unconstrained by gateway.supportedParameters
+  # and writes max_tokens from maxOutputTokens.
   providerFeed:
     models: []
     # frontDoorMaxRequestBodyBytes: 1048576

@@ -95,7 +95,7 @@ fn app_with_metrics(
                 requests_per_address_per_second: 10_000,
                 ..protection
             },
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),
@@ -579,7 +579,7 @@ async fn a_slow_refusal_after_the_early_200_is_not_billed() {
                 stream_header_wait: Duration::from_millis(200),
                 ..ProtectionConfig::default()
             },
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),

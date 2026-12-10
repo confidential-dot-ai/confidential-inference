@@ -137,7 +137,7 @@ async fn harness() -> Harness {
             maximum_body_bytes: 1 << 20,
             upstream_timeout: Duration::from_secs(5),
             protection: ProtectionConfig::default(),
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),

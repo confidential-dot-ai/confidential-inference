@@ -268,18 +268,19 @@ class RecipeTests(unittest.TestCase):
             (set_path("extra", value=1), "unknown fields"),
             (set_path("behavior", "apis", "embeddings", value={}), "behavior.apis keys"),
             (set_path("behavior", "warmup", value=[]), "unknown fields"),
-            (set_path("behavior", "unsupportedParameters", value=[]), "list of 1 to 64"),
-            (set_path("behavior", "unsupportedParameters", value={"n": [1]}), "list of 1 to 64"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "N"}]), r"\[0\]\.name is invalid"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": True}]), r"\[0\]\.name is invalid"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "when": 1}]), "unknown fields"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "allowed": [None]}]),
+            (set_path("behavior", "supportedParameters", value=[]), "list of 1 to 128"),
+            (set_path("behavior", "supportedParameters", value={"n": [1]}), "list of 1 to 128"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "N"}]), r"\[0\]\.name is invalid"),
+            (set_path("behavior", "supportedParameters", value=[{"name": True}]), r"\[0\]\.name is invalid"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "chat_template"}]), "must not allow chat_template"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "when": 1}]), "unknown fields"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "allowed": [None]}]),
              "booleans, numbers or strings"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "allowed": [[1]]}]),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "allowed": [[1]]}]),
              "booleans, numbers or strings"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "allowed": []}]),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "allowed": []}]),
              "booleans, numbers or strings"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n"}, {"name": "n"}]),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n"}, {"name": "n"}]),
              "names a parameter twice"),
             (set_path("worker", "extraArgs", value=["--warmups=other"]), "which the chart sets"),
             (set_path("worker", "extraArgs", value=["--warmup=other"]), "sets --warmups, which the chart sets"),
@@ -340,16 +341,19 @@ class PairRecipeTests(unittest.TestCase):
         self.assertIs(recipe["engine"]["flashinferDisableJit"], True)
         self.assertIs(self.values()["inference"]["flashinferDisableJit"], True)
 
-    def test_the_gateway_refuses_the_parameters_the_pair_does_not_support(self):
+    def test_the_gateway_enforces_the_supported_parameters_allowlist(self):
         # n > 1 holds a decode slot until it times out; the others the pair refuses
-        # only after it tokenizes the prompt.
-        self.assertEqual(self.values()["gateway"], {"unsupportedParameters": [
-            {"name": "n", "allowed": [1]},
-            {"name": "best_of", "allowed": [1]},
-            {"name": "min_p", "allowed": [0]},
-            {"name": "logprobs", "allowed": [False]},
-            {"name": "top_logprobs", "allowed": [0]},
-        ]})
+        # only after it tokenizes the prompt; unlisted parameters fail closed.
+        params = self.values()["gateway"]["supportedParameters"]
+        by_name = {item["name"]: item for item in params}
+        self.assertIn("model", by_name)
+        self.assertIn("messages", by_name)
+        self.assertNotIn("chat_template", by_name)
+        self.assertEqual(by_name["n"], {"name": "n", "allowed": [1]})
+        self.assertEqual(by_name["best_of"], {"name": "best_of", "allowed": [1]})
+        self.assertEqual(by_name["min_p"], {"name": "min_p", "allowed": [0]})
+        self.assertEqual(by_name["logprobs"], {"name": "logprobs", "allowed": [False]})
+        self.assertEqual(by_name["top_logprobs"], {"name": "top_logprobs", "allowed": [0]})
         # Helm reads YAML 1.1: the values file must keep n a string.
         self.assertIn('- name: "n"', RV.dump(self.values()))
 
