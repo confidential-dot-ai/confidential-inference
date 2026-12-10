@@ -740,3 +740,33 @@ fn tokio_stream(
         }
     }
 }
+
+#[tokio::test]
+async fn a_late_upstream_429_streams_a_retryable_rate_limit_error_and_counts_it() {
+    let metrics = Arc::new(GatewayMetrics::new("test"));
+    let refusal = app_with_metrics(
+        start_slow_upstream(Duration::from_millis(600), StatusCode::TOO_MANY_REQUESTS).await,
+        ProtectionConfig {
+            stream_header_wait: Duration::from_millis(200),
+            ..ProtectionConfig::default()
+        },
+        1_024,
+        metrics.clone(),
+    );
+    let (status, body) = finish(refusal, request("a", CHAT, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = match body {
+        Ok(text) => text,
+        Err(error) => panic!("stream body was not readable: {error}"),
+    };
+    assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+    assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+    assert!(!text.contains("[DONE]"), "{text}");
+    let rendered = metrics.render_prometheus();
+    assert!(
+        rendered.contains(
+            "gateway_stream_errors{api=\"chat_completions\",reason=\"upstream_refused\",env=\"test\"} 1\n"
+        ),
+        "{rendered}"
+    );
+}

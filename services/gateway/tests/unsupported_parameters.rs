@@ -56,8 +56,8 @@ fn parameters() -> Vec<SupportedParameter> {
         .into_iter()
         .map(|mut param| {
             if let Some((_, allowed)) = constraints.iter().find(|(name, _)| *name == param.name) {
-                param.allowed = serde_json::from_value(allowed.clone())
-                    .unwrap_or_else(|_| unreachable!());
+                param.allowed =
+                    serde_json::from_value(allowed.clone()).unwrap_or_else(|_| unreachable!());
             }
             param
         })

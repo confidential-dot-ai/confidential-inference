@@ -163,9 +163,11 @@ struct AppState {
 ///
 /// A 1M-token (1,048,576-token) text request needs about 12 MiB of JSON in a
 /// realistic worst case, and the recommended limit for a 1M-token context is
-/// 32 MiB. The ceiling leaves room for image input. A request can use about
-/// four times its body size in gateway memory, so size the memory before you
-/// raise the limit. See `docs/request-body-limit.md`.
+/// 32 MiB. The 64 MiB ceiling leaves headroom for larger multi-part text
+/// payloads (non-text modalities are rejected at the gateway with 400
+/// `unsupported_modality`). A request can use about four times its body size in
+/// gateway memory, so size the memory before you raise the limit. See
+/// `docs/request-body-limit.md`.
 pub const MAXIMUM_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
 
 /// The client for `GATEWAY_INFERENCE_URL`, which may be an `https` URL in
@@ -578,8 +580,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     // The worker would refuse these only after it tokenizes the whole
     // prompt, or (`n` > 1 on a pair) never answer. The upstream body is
     // checked, so a field the API translation drops is not refused.
-    if let Some(name) =
-        inference_api::unsupported_parameter(&payload, &config.supported_parameters)
+    if let Some(name) = inference_api::unsupported_parameter(&payload, &config.supported_parameters)
     {
         state
             .metrics
@@ -1062,10 +1063,16 @@ where
                 if status == StatusCode::SERVICE_UNAVAILABLE {
                     relay.metrics.set_upstream_reachable(false);
                 }
-                // A 4xx refusal is the request's fault; a 429 or 5xx is not.
-                let client_error = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
+                // A 4xx refusal is the request's fault; a 5xx is not. A late
+                // 429 is a retryable rate-limit refusal, so it becomes an
+                // in-stream rate-limit error rather than a server error.
+                let rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
+                let client_error = status.is_client_error() && !rate_limited;
                 (
-                    std::io::Error::other(model_response::UpstreamErrorEvent { client_error }),
+                    std::io::Error::other(model_response::UpstreamErrorEvent {
+                        client_error,
+                        rate_limited,
+                    }),
                     "upstream_refused",
                 )
             }

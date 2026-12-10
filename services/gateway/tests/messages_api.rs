@@ -390,19 +390,16 @@ async fn thinking_and_effort_forward_to_chat_completions() {
     assert_eq!(forwarded["reasoning_effort"], json!("low"));
 }
 #[tokio::test]
-async fn tool_result_round_trip_and_images_use_chat_fields() {
+async fn tool_result_round_trip_uses_chat_fields() {
     let g = gateway().await;
-    let body = json!({"model":"public","max_tokens":64,"tools":[{"name":"weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"rain"},{"type":"text","text":"explain"}]}]});
+    let body = json!({"model":"public","max_tokens":64,"tools":[{"name":"weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"messages":[{"role":"user","content":[{"type":"text","text":"check weather"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"rain"},{"type":"text","text":"explain"}]}]});
     assert_eq!(
         send(&g, &body, &[("x-api-key", "accepted")]).await.0,
         StatusCode::OK
     );
     let received = g.received.lock().unwrap();
     let value = &received[0].1;
-    assert_eq!(
-        value["messages"][0]["content"][0]["image_url"]["url"],
-        "data:image/png;base64,aGVsbG8="
-    );
+    assert_eq!(value["messages"][0]["content"][0]["text"], "check weather");
     assert_eq!(
         value["messages"][1]["tool_calls"][0]["function"]["arguments"],
         "{\"city\":\"London\"}"

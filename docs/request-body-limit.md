@@ -75,10 +75,9 @@ Assumptions and limits of this number:
 - A body that is not realistic text can have more bytes for each token (for
   example, long runs of characters that JSON must escape). The gateway
   rejects such a body with 413. This is the correct result.
-- Images are not in the calculation. A base64 image uses 4 bytes for each 3
-  bytes of image data, and it has few tokens for its size. A deployment that
-  accepts images must calculate its own limit. The 64 MiB ceiling leaves
-  room for this.
+- Non-text media (images, audio, video and files) is rejected by the gateway
+  with HTTP `400` (`unsupported_modality`). The 64 MiB ceiling leaves headroom
+  for larger multi-part text payloads.
 - SGLang counts the context in tokens after the body arrives. The body limit
   does not make the context limit larger.
 
