@@ -184,7 +184,7 @@ fn gateway(address: SocketAddr) -> Router {
                 trusted_proxy_cidrs: vec!["10.0.0.0/8".parse().unwrap_or_else(|_| unreachable!())],
                 ..confidential_gateway::protection::ProtectionConfig::default()
             },
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),

@@ -24,8 +24,8 @@ pub const SCHEMA_VERSION: &str = "2.4";
 pub struct ProviderFeed {
     pub models: Vec<FeedModel>,
     /// The generation parameters of every model, as V2 capability
-    /// descriptors. The gateway leaves out the ones the deployment refuses
-    /// (`unsupportedParameters`), and writes `max_tokens` itself.
+    /// descriptors. The gateway keeps only the ones enabled by the deployment's
+    /// `supportedParameters`, and writes `max_tokens` itself.
     #[serde(default)]
     pub supported_parameters: BTreeMap<String, ParameterDescriptor>,
 }
@@ -299,18 +299,19 @@ impl ProviderFeed {
         Ok(())
     }
 
-    /// The feed body. `refused` names the parameters the deployment refuses.
+    /// The feed body. `enabled` names the parameters the deployment supports
+    /// unconstrained.
     #[must_use]
-    pub fn document(&self, refused: &BTreeSet<&str>) -> Value {
+    pub fn document(&self, enabled: &BTreeSet<&str>) -> Value {
         let data: Vec<Value> = self
             .models
             .iter()
-            .map(|model| self.model_document(model, refused))
+            .map(|model| self.model_document(model, enabled))
             .collect();
         json!({ "data": data })
     }
 
-    fn model_document(&self, model: &FeedModel, refused: &BTreeSet<&str>) -> Value {
+    fn model_document(&self, model: &FeedModel, enabled: &BTreeSet<&str>) -> Value {
         let pricing = &model.pricing_usd_per_million_tokens;
         let price = |kind: &str, value: &String| json!({"type": kind, "unit": "token", "cost_usd": per_token(value).unwrap_or_default()});
         let mut input_pricing = vec![price("prompt", &pricing.prompt)];
@@ -324,7 +325,7 @@ impl ProviderFeed {
         let mut parameters: Map<String, Value> = self
             .supported_parameters
             .iter()
-            .filter(|(name, _)| !refused.contains(name.as_str()))
+            .filter(|(name, _)| enabled.contains(name.as_str()))
             .map(|(name, descriptor)| (name.clone(), descriptor.document()))
             .collect();
         parameters.insert(

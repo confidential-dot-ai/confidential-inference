@@ -772,7 +772,7 @@ def main() -> None:
     production_settings = json.loads(gateway_environment['GATEWAY_RUNTIME_CONFIG'])
     assert production_settings['maximumBodyBytes'] == 2097152
     # No unsupported parameter by default: the settings keep their earlier keys.
-    assert 'unsupportedParameters' not in production_settings
+    assert 'supportedParameters' not in production_settings
     # No provider feed by default either.
     assert 'providerFeed' not in production_settings
     # Refuse a chart value that the published gateway cannot start with: the

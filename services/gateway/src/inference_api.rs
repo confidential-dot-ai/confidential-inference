@@ -3,7 +3,7 @@ use crate::{
     messages,
     model_response::{OpenAiOutput, Output},
     responses::{self, ResponsesError},
-    settings::UnsupportedParameter,
+    settings::{DEFAULT_SUPPORTED_PARAMETER_NAMES, SupportedParameter},
 };
 use axum::{
     Json,
@@ -449,39 +449,87 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
     Ok(PreparedRequest { exclude_reasoning })
 }
 
-/// The first configured parameter that the upstream body sets to a refused
-/// value: anything but absent, `null`, or one of its `allowed` values. A body
-/// that is not a JSON object passes; the upstream rejects it.
-pub(crate) fn unsupported_parameter<'a>(
-    payload: &Value,
-    parameters: &'a [UnsupportedParameter],
-) -> Option<&'a str> {
-    let object = payload.as_object()?;
-    parameters.iter().find_map(|parameter| {
-        let value = match object.get(&parameter.name) {
-            None | Some(Value::Null) => return None,
-            Some(value) => value,
-        };
-        let allowed = parameter
-            .allowed
-            .iter()
-            .any(|candidate| match (candidate, value) {
-                (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-                _ => candidate == value,
-            });
-        (!allowed).then_some(parameter.name.as_str())
+/// Keys permitted inside `chat_template_kwargs`. Anything else is refused so
+/// callers cannot smuggle arbitrary template-engine arguments to the worker.
+const ALLOWED_CHAT_TEMPLATE_KWARGS: &[&str] = &["thinking", "enable_thinking", "reasoning_effort"];
+
+fn valid_chat_template_kwargs(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.iter().all(|(key, entry)| {
+        ALLOWED_CHAT_TEMPLATE_KWARGS.contains(&key.as_str())
+            && matches!(
+                entry,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+            )
     })
 }
 
-/// 400 `unsupported_parameter`. It names the parameter from the gateway
-/// settings and never quotes the request's value.
+/// The first non-null top-level upstream parameter that is not in the
+/// `supportedParameters` allowlist, or whose value is not in that parameter's
+/// `allowed` values, or `chat_template_kwargs` with disallowed keys. When
+/// `parameters` is empty, `DEFAULT_SUPPORTED_PARAMETER_NAMES` is enforced
+/// (fail-closed). A body that is not a JSON object passes; the upstream
+/// rejects it.
+pub(crate) fn unsupported_parameter<'a>(
+    payload: &'a Value,
+    parameters: &[SupportedParameter],
+) -> Option<&'a str> {
+    let object = payload.as_object()?;
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        if parameters.is_empty() {
+            if !DEFAULT_SUPPORTED_PARAMETER_NAMES.contains(&key.as_str()) {
+                return Some(key.as_str());
+            }
+        } else {
+            let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
+                return Some(key.as_str());
+            };
+            if !entry.allowed.is_empty() {
+                let allowed = entry
+                    .allowed
+                    .iter()
+                    .any(|candidate| match (candidate, value) {
+                        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+                        _ => candidate == value,
+                    });
+                if !allowed {
+                    return Some(key.as_str());
+                }
+            }
+        }
+        if key == "chat_template_kwargs" && !valid_chat_template_kwargs(value) {
+            return Some(key.as_str());
+        }
+    }
+    None
+}
+
+/// 400 `unsupported_parameter`. Names the parameter only when it is a safe
+/// lowercase identifier so arbitrary untrusted request keys are never echoed.
 pub(crate) fn unsupported_parameter_response(name: &str) -> Response<Body> {
+    let safe_name = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    let message = if safe_name {
+        format!(
+            "The model does not support the request parameter `{name}` with this value. Remove it."
+        )
+    } else {
+        "The model does not support an unknown request parameter. Remove it.".to_owned()
+    };
     tag_error(
         (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":{
                 "code":"unsupported_parameter",
-                "message":format!("The model does not support the request parameter `{name}` with this value. Remove it."),
+                "message":message,
             }})),
         )
             .into_response(),

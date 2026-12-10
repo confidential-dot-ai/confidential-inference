@@ -1,6 +1,7 @@
-//! `unsupportedParameters` of the gateway settings: a request that sets a
-//! listed parameter to a refused value gets 400 `unsupported_parameter`
-//! before it reaches the router, on every inference API.
+//! `supportedParameters` of the gateway settings: a request that sets an
+//! unlisted parameter, a disallowed value, or a disallowed `chat_template_kwargs`
+//! key gets 400 `unsupported_parameter` before it reaches the router, on every
+//! inference API.
 
 use std::{
     net::SocketAddr,
@@ -21,7 +22,7 @@ use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
     metrics::{GatewayMetrics, MetricsSource},
     router,
-    settings::UnsupportedParameter,
+    settings::{SupportedParameter, default_supported_parameters},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -40,16 +41,27 @@ impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
 }
 
-/// The parameters of recipe deepseek-v41-flash-262k-4xb200.
-fn parameters() -> Vec<UnsupportedParameter> {
-    serde_json::from_value(json!([
-        {"name":"n","allowed":[1]},
-        {"name":"best_of","allowed":[1]},
-        {"name":"min_p","allowed":[0]},
-        {"name":"logprobs","allowed":[false]},
-        {"name":"top_logprobs","allowed":[0]},
-    ]))
-    .unwrap_or_else(|_| unreachable!())
+/// The parameters of recipe deepseek-v41-flash-262k-4xb200: the standard
+/// `OpenAI` allowlist with constrained values for `n`, `best_of`, `min_p`,
+/// `logprobs`, and `top_logprobs`.
+fn parameters() -> Vec<SupportedParameter> {
+    let constraints: &[(&str, Value)] = &[
+        ("n", json!([1])),
+        ("best_of", json!([1])),
+        ("min_p", json!([0])),
+        ("logprobs", json!([false])),
+        ("top_logprobs", json!([0])),
+    ];
+    default_supported_parameters()
+        .into_iter()
+        .map(|mut param| {
+            if let Some((_, allowed)) = constraints.iter().find(|(name, _)| *name == param.name) {
+                param.allowed =
+                    serde_json::from_value(allowed.clone()).unwrap_or_else(|_| unreachable!());
+            }
+            param
+        })
+        .collect()
 }
 
 async fn spawn_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
@@ -98,7 +110,7 @@ async fn gateway() -> Gateway {
             maximum_body_bytes: 1_024 * 1_024,
             upstream_timeout: Duration::from_secs(5),
             protection: confidential_gateway::protection::ProtectionConfig::default(),
-            unsupported_parameters: parameters(),
+            supported_parameters: parameters(),
             provider_feed: None,
         },
         Arc::new(Keys),
@@ -154,6 +166,7 @@ fn responses() -> Value {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn refused_values_get_400_before_the_router() {
     let gateway = gateway().await;
     let cases = [
@@ -208,6 +221,37 @@ async fn refused_values_get_400_before_the_router() {
             responses(),
             json!({"include":["message.output_text.logprobs"]}),
             "logprobs",
+        ),
+        // Template-engine and arbitrary unlisted parameters are refused fail-closed.
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"chat_template":"{{ 7 * 7 }}"}),
+            "chat_template",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"chat_template_kwargs":{"evil":"{{ 7 * 7 }}"}}),
+            "chat_template_kwargs",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"chat_template_kwargs":"not-an-object"}),
+            "chat_template_kwargs",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"lora_path":"/etc/passwd"}),
+            "lora_path",
+        ),
+        (
+            "/v1/completions",
+            completions(),
+            json!({"chat_template":"{{ 7 * 7 }}"}),
+            "chat_template",
         ),
     ];
     for (route, base, extra, name) in &cases {
@@ -279,4 +323,35 @@ async fn messages_never_forward_a_listed_parameter() {
     assert_ne!(body.to_string(), "null");
     let (status, _) = send(&gateway, "/v1/messages", &base).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn non_identifier_unknown_parameter_is_refused_without_echo() {
+    let gateway = gateway().await;
+    let (status, body) = send(
+        &gateway,
+        "/v1/chat/completions",
+        &with(&chat(), &json!({"SECRET_KEY_NAME": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "unsupported_parameter");
+    assert!(!body.to_string().contains("SECRET_KEY_NAME"));
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn allowed_chat_template_kwargs_pass() {
+    let gateway = gateway().await;
+    let (status, body) = send(
+        &gateway,
+        "/v1/chat/completions",
+        &with(
+            &chat(),
+            &json!({"chat_template_kwargs":{"thinking":true,"enable_thinking":true,"reasoning_effort":"high"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 1);
 }

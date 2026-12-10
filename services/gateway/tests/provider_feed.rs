@@ -37,6 +37,17 @@ fn fixture(name: &str) -> Result<Value, Box<dyn std::error::Error>> {
 }
 
 fn settings(feed: &Value) -> Result<GatewaySettings, serde_json::Error> {
+    let supported: Vec<Value> = confidential_gateway::settings::DEFAULT_SUPPORTED_PARAMETER_NAMES
+        .iter()
+        .map(|name| match *name {
+            "min_p" => json!({"name": "min_p", "allowed": [0]}),
+            "logprobs" => json!({"name": "logprobs", "allowed": [false]}),
+            "top_logprobs" => json!({"name": "top_logprobs", "allowed": [0]}),
+            "n" => json!({"name": "n", "allowed": [1]}),
+            "best_of" => json!({"name": "best_of", "allowed": [1]}),
+            other => json!({"name": other}),
+        })
+        .collect();
     serde_json::from_value(json!({
         "schemaVersion": 1,
         "catalogModelIds": ["example/model"],
@@ -46,11 +57,7 @@ fn settings(feed: &Value) -> Result<GatewaySettings, serde_json::Error> {
         "globalRequestConcurrency": 512, "perAddressConcurrency": 256, "inferenceConcurrency": 32,
         "inferenceQueue": 0, "queueTimeoutSeconds": 30, "perKeyConcurrency": 128,
         "attestationConcurrency": 4, "requestsPerAddressPerSecond": 256,
-        "unsupportedParameters": [
-            {"name": "min_p", "allowed": [0]},
-            {"name": "logprobs", "allowed": [false]},
-            {"name": "top_logprobs", "allowed": [0]},
-        ],
+        "supportedParameters": supported,
         "providerFeed": feed,
     }))
 }
@@ -124,7 +131,7 @@ fn app(provider_feed: Option<Value>) -> axum::Router {
             maximum_body_bytes: 1_024,
             upstream_timeout: Duration::from_secs(2),
             protection: ProtectionConfig::default(),
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed,
         },
         Arc::new(Keys),

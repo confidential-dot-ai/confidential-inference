@@ -180,7 +180,7 @@ fn app_with_audit(
             maximum_body_bytes: 1_024 * 1_024,
             upstream_timeout: Duration::from_secs(5),
             protection: confidential_gateway::protection::ProtectionConfig::default(),
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
             provider_feed: None,
         },
         Arc::new(Keys),

@@ -219,7 +219,7 @@ async fn main() -> Result<()> {
     let limits = HttpLimits::from_args(&args)?;
     let mut catalog_model_ids = vec![args.model.clone()];
     let mut inference_model_ids = vec![args.model.clone()];
-    let mut unsupported_parameters = Vec::new();
+    let mut supported_parameters = Vec::new();
     let mut provider_feed = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
@@ -228,7 +228,7 @@ async fn main() -> Result<()> {
         provider_feed = settings.provider_feed_document();
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
-        unsupported_parameters = settings.unsupported_parameters;
+        supported_parameters = settings.supported_parameters;
     }
     validate_args(&args)?;
     tracing::info!("gateway configuration validated");
@@ -305,7 +305,7 @@ async fn main() -> Result<()> {
             maximum_body_bytes: args.maximum_body_bytes,
             upstream_timeout: timeout,
             protection,
-            unsupported_parameters,
+            supported_parameters,
             provider_feed,
         },
         keys,
@@ -754,28 +754,29 @@ mod tests {
     }
 
     #[test]
-    fn settings_check_the_unsupported_parameters() {
+    fn settings_check_the_supported_parameters() {
         let with = |parameters: serde_json::Value| {
             let mut value = serde_json::to_value(settings_json()).unwrap_or_default();
-            value["unsupportedParameters"] = parameters;
+            value["supportedParameters"] = parameters;
             serde_json::from_value::<GatewaySettings>(value)
                 .map_err(|error| error.to_string())
                 .and_then(|settings| settings.validate())
         };
         assert!(with(serde_json::json!([])).is_ok());
         assert!(
-            with(serde_json::json!([{"name":"n","allowed":[1]},{"name":"min_p","allowed":[0]},{"name":"logprobs"}]))
+            with(serde_json::json!([{"name":"model"},{"name":"n","allowed":[1]},{"name":"min_p","allowed":[0]}]))
                 .is_ok()
         );
-        // A repeated or malformed name, an unknown field, or a structured allowed value.
+        // A repeated or malformed name, banned chat_template, an unknown field, or a structured allowed value.
         assert!(with(serde_json::json!([{"name":"n"},{"name":"n"}])).is_err());
         assert!(with(serde_json::json!([{"name":"N"}])).is_err());
         assert!(with(serde_json::json!([{"name":""}])).is_err());
+        assert!(with(serde_json::json!([{"name":"chat_template"}])).is_err());
         assert!(with(serde_json::json!([{"name":"n","when":1}])).is_err());
         assert!(with(serde_json::json!([{"name":"n","allowed":[[1]]}])).is_err());
         assert!(with(serde_json::json!([{"name":"n","allowed":[null]}])).is_err());
-        // A settings file without the field has none.
-        assert!(settings(None).unsupported_parameters.is_empty());
+        // A settings file without the field has none (gateway falls back to default allowlist).
+        assert!(settings(None).supported_parameters.is_empty());
     }
 
     #[tokio::test]
