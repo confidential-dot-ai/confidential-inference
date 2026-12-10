@@ -669,7 +669,9 @@ impl Output for ResponsesOutput {
 
     fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            let code = if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+            let code = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+                "rate_limited"
+            } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
                 "invalid_request"
             } else {
                 "server_error"
@@ -1163,8 +1165,12 @@ impl ResponsesStream {
             &[],
             &Value::Null,
         );
-        failed["error"] =
-            json!({"code": code, "message": "The response failed before it was complete."});
+        let message = if code == "rate_limited" {
+            "The service is busy. Wait, then retry the request."
+        } else {
+            "The response failed before it was complete."
+        };
+        failed["error"] = json!({"code": code, "message": message});
         self.emit("response.failed", json!({"response": failed}))
     }
 }
@@ -1327,5 +1333,25 @@ mod tests {
         assert!(text.contains("event: response.function_call_arguments.delta"));
         assert!(text.contains("event: response.function_call_arguments.done"));
         assert!(text.contains("event: response.completed"));
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_response_failed_event() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(ResponsesOutput::new(true));
+        let text = String::from_utf8(
+            response
+                .failure(io::Error::other(
+                    crate::model_response::UpstreamErrorEvent {
+                        client_error: false,
+                        rate_limited: true,
+                    },
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("event: response.failed"), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+        assert!(!text.contains("server_error"), "{text}");
     }
 }
