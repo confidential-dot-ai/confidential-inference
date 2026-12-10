@@ -70,7 +70,7 @@
       "DYNPKG_RELEASE=1"
     ]
   },
-  "quay.io/prometheus/node-exporter@sha256:d00a542e409ee618a4edc67da14dd48c5da66726bbd5537ab2af9c1dfc442c8a": {
+  "quay.io/prometheus/node-exporter@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7": {
     "cmd": [],
     "entrypoint": [
       "/bin/node_exporter"
