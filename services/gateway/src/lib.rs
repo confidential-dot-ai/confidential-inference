@@ -1063,10 +1063,16 @@ where
                 if status == StatusCode::SERVICE_UNAVAILABLE {
                     relay.metrics.set_upstream_reachable(false);
                 }
-                // A 4xx refusal is the request's fault; a 429 or 5xx is not.
-                let client_error = status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS;
+                // A 4xx refusal is the request's fault; a 5xx is not. A late
+                // 429 is a retryable rate-limit refusal, so it becomes an
+                // in-stream rate-limit error rather than a server error.
+                let rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
+                let client_error = status.is_client_error() && !rate_limited;
                 (
-                    std::io::Error::other(model_response::UpstreamErrorEvent { client_error }),
+                    std::io::Error::other(model_response::UpstreamErrorEvent {
+                        client_error,
+                        rate_limited,
+                    }),
                     "upstream_refused",
                 )
             }
