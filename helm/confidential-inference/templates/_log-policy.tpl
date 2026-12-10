@@ -230,6 +230,15 @@ textSources: [c8s, telemetry-collector, node-log-agent]
 c8sContainers: [c8s-cert, c8s-cert-wait, c8s-secret, c8s-volume, c8s-mesh, ta-attest]
 # The keys that every kept record carries, set by the agent and the collector.
 identity: [service, namespace, pod, container, node, environment, deployment, framework_release]
+# The sender of a record names its level and where it was read. The collector
+# takes neither on trust: a level is one of these codes, and a namespace, pod,
+# container or node is a Kubernetes name.
+level: '^(trace|debug|info|warn|warning|error|dpanic|panic|fatal)$'
+names:
+  namespace: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+  pod: '^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$'
+  container: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
+  node: '^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$'
 {{- end -}}
 
 {{- /* The keys a kept record of one source may carry: the policy and identity keys. */ -}}

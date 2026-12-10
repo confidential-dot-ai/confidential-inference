@@ -484,7 +484,16 @@ def check_log_privacy(config: dict) -> None:
         "keep_keys(instrumentation_scope.attributes, [])",
         'set(log.cache["b"], ParseJSON(log.body)) where IsString(log.body) and IsMatch(log.body, "^[{]")',
     ]
-    assert statements[:4] == expected, statements
+    assert statements[0] == expected[0] and all(item in statements for item in expected), statements
+    # A sender names its source and its pod: neither is taken on trust.
+    assert statements[1].startswith('set(resource.attributes["service.name"], "unlisted") where not ('), statements[1]
+    namespaces = [item for item in statements if item.startswith('delete_key(resource.attributes, "k8s.namespace.name")')]
+    assert any(item.endswith('"^(default|c8s-system|c8s-router)$")') for item in namespaces), namespaces
+    # A record keeps its time and its body: every other field is cleared.
+    for path in ("log.severity_text", "log.severity_number", "log.trace_id", "log.span_id", "log.flags",
+                 "log.event_name", "instrumentation_scope.name", "instrumentation_scope.version",
+                 "instrumentation_scope.schema_url", "resource.schema_url"):
+        assert any(item.startswith(f"set({path}, ") and " where " not in item for item in statements), path
     assert config["processors"]["transform/logs"]["error_mode"] == "silent"
     # A body leaves only when a source's keep rule marks it; every other body is replaced.
     keeps = [item for item in statements if item.startswith('set(log.cache["keep"], true) where ')]
@@ -509,15 +518,23 @@ def check_log_privacy(config: dict) -> None:
     assert statements[-2:] == ['set(log.time, TruncateTime(log.time, Duration("1s")))',
                                'set(log.observed_time, TruncateTime(log.observed_time, Duration("1s")))']
     logs = config["service"]["pipelines"]["logs"]
-    assert logs["receivers"] == ["otlp"] and logs["exporters"] == ["otlphttp/loki"]
+    assert logs["receivers"] == ["otlp/agents"] and logs["exporters"] == ["otlphttp/loki"]
     assert logs["processors"].index("transform/logs") < logs["processors"].index("batch")
     assert "resource/logs" in logs["processors"]
     agents = config["service"]["pipelines"]["metrics/agents"]
-    assert agents["receivers"] == ["otlp"]
+    assert agents["receivers"] == ["otlp/agents"]
+    # The agents' port takes OTLP/HTTP only; the workers' gRPC port feeds the traces pipeline only.
+    assert set(config["receivers"]["otlp/agents"]["protocols"]) == {"http"}
+    traces = config["service"]["pipelines"].get("traces")
+    assert ("otlp/traces" in config["receivers"]) == (traces is not None)
+    if traces:
+        assert traces["receivers"] == ["otlp/traces"]
+        assert set(config["receivers"]["otlp/traces"]["protocols"]) == {"grpc"}
+    assert "otlp" not in config["receivers"]
     assert agents["processors"][1:3] == ["filter/agent-metrics", "transform/agent-metrics"]
     # No processor adds Kubernetes or peer attributes, and the receiver keeps no client metadata.
     assert not any(name.startswith(("k8sattributes", "resourcedetection")) for name in config["processors"])
-    assert "include_metadata" not in json.dumps(config["receivers"]["otlp"])
+    assert "include_metadata" not in json.dumps(config["receivers"])
     assert config["connectors"]["spanmetrics"]["dimensions"] == []
     # No metric label that names an address or a client leaves.
     labels = config["processors"]["transform/metrics"]["metric_statements"][0]
