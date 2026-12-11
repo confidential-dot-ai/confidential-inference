@@ -1,10 +1,10 @@
 {
-  "sourceCommit": "c084a82e79f7abb8520f000d563fb7720c3a203a",
+  "sourceCommit": "360bf3f130f9f55ef7260e7c9e488f7e9dba8ad2",
   "coreImages": [
-    "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-    "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
-    "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:a87f77fbadd478c56dc4ae5fef6e4e2319e155b12f04208f809e46792b979e27",
-    "ghcr.io/confidential-dot-ai/volumed@sha256:44163f95e565ba2eea779ce35ed44e005fa1b153567182e56f6286d24de41940",
+    "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+    "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+    "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:b0a34f8f76548e9b2dd094df5e97ee5b7c911b263b26e3512a5e9f39770e386c",
+    "ghcr.io/confidential-dot-ai/volumed@sha256:1917595c260835d45a2b78a4f1f93ca313f2dd664017dd634aa930644e702006",
     "nginx/nginx-unprivileged@sha256:b0e2380aaf8e6e64528e8e3bd2ca580c358b510388395d65aead739a0eb56b7b"
   ],
   "hardwarePlatform": "tdx",
@@ -13,13 +13,13 @@
   "allowlist": {
     "schema": "c8s.allowlist/v1",
     "workloads": {
-      "armtls-mesh-7e345d87179e-5a174445": {
-        "label": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
+      "armtls-mesh-c2f43fb87ec3-53ed801b": {
+        "label": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
         "initContainers": [],
         "containers": [
           {
-            "digest": "sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
-            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
+            "digest": "sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
             "command": {
               "policy": "exact",
               "argv": [
@@ -84,8 +84,8 @@
             }
           },
           {
-            "digest": "sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
-            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
+            "digest": "sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
             "command": {
               "policy": "exact",
               "argv": [
@@ -147,8 +147,8 @@
             }
           },
           {
-            "digest": "sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
-            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:7e345d87179ea70b3e30c714a6585adf730cfa5a27446e2775b87a5c5159de93",
+            "digest": "sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
+            "image": "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:c2f43fb87ec3240882a3d35126ff08d9c952d17610ac51bad191bd54f6ab3f06",
             "command": {
               "policy": "exact",
               "argv": [
@@ -211,13 +211,13 @@
           }
         ]
       },
-      "c8s-operator-cb1d355d93a7-ed687ca5": {
-        "label": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+      "c8s-operator-c67708a534a5-7166cd5e": {
+        "label": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
         "initContainers": [],
         "containers": [
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -293,8 +293,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -366,8 +366,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -447,8 +447,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -524,8 +524,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -601,8 +601,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -674,8 +674,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -744,8 +744,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -810,8 +810,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -895,8 +895,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -963,8 +963,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -989,7 +989,7 @@
                 "--discovery-public-tls-hostnames-file=/run/c8s-node/router/hostnames",
                 "--discovery-mesh-ca-url=/.well-known/mesh-ca.pem",
                 "--ca-watch-interval=10s",
-                "--expected-workload=c8s-router-60c2619efe96"
+                "--expected-workload=c8s-router-db52780d94b5"
               ]
             },
             "mounts": {
@@ -1057,8 +1057,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1123,8 +1123,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1221,11 +1221,11 @@
           }
         ]
       },
-      "c8s-router-60c2619efe96": {
+      "c8s-router-db52780d94b5": {
         "initContainers": [
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1414,8 +1414,8 @@
             }
           },
           {
-            "digest": "sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
-            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:cb1d355d93a70deed6a65c8047316f389ba61019c335fd209883265bff16925e",
+            "digest": "sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
+            "image": "ghcr.io/confidential-dot-ai/c8s-operator@sha256:c67708a534a56f40cdbe66f9039a7542a7d4f8d89b73fac2d9760f191d98d83d",
             "command": {
               "policy": "exact",
               "argv": [
@@ -1534,12 +1534,12 @@
           }
         ]
       },
-      "c8s-volumed-c17b77321f36": {
+      "c8s-volumed-b110e6610de4": {
         "initContainers": null,
         "containers": [
           {
-            "digest": "sha256:44163f95e565ba2eea779ce35ed44e005fa1b153567182e56f6286d24de41940",
-            "image": "ghcr.io/confidential-dot-ai/volumed@sha256:44163f95e565ba2eea779ce35ed44e005fa1b153567182e56f6286d24de41940",
+            "digest": "sha256:1917595c260835d45a2b78a4f1f93ca313f2dd664017dd634aa930644e702006",
+            "image": "ghcr.io/confidential-dot-ai/volumed@sha256:1917595c260835d45a2b78a4f1f93ca313f2dd664017dd634aa930644e702006",
             "command": {
               "policy": "exact",
               "argv": [
