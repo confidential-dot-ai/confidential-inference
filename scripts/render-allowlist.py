@@ -132,7 +132,11 @@ def require_checkout(manifest: dict[str, Any], chart: Path = CHART, repo: Path =
     spec = MAN["read_spec"]()
     require({key: spec["c8s"][key] for key in ("release", "sourceCommit")}
             == {key: manifest["c8s"][key] for key in ("release", "sourceCommit")}
-            and sorted(spec["c8s"]["coreImages"]) == manifest["c8s"]["coreImages"],
+            and sorted(spec["c8s"]["coreImages"]) == manifest["c8s"]["coreImages"]
+            and ("kubeVersion" not in manifest["c8s"]
+                 or spec["c8s"].get("kubeVersion") == manifest["c8s"]["kubeVersion"])
+            and ("controlPlane" not in manifest["c8s"]
+                 or spec["c8s"].get("controlPlane") == manifest["c8s"]["controlPlane"]),
             "release/spec.yaml pins another c8s than the framework release")
     return spec
 

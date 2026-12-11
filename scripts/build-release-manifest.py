@@ -116,6 +116,8 @@ C8S_VERSION = re.compile(rf"^{release_spec.VERSION}(?:-beta\.[1-9][0-9]*)?$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 OCI = re.compile(r"^([^@\s]+)@(sha256:[0-9a-f]{64})$")
+TAGGED_OCI = re.compile(r"^[a-z0-9./_-]+:([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$")
+KUBE_VERSION = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 MEASUREMENT = re.compile(r"^[0-9a-f]{96}$")
 IMAGE_KEY = re.compile(r"^[a-z][A-Za-z0-9]*$")
 CHART_REPOSITORY = "ghcr.io/confidential-dot-ai/confidential-inference/charts"
@@ -193,6 +195,18 @@ def validate_spec(spec: Any) -> dict[str, Any]:
             and len(set(core_images)) == len(core_images)
             and all(isinstance(image, str) and OCI.fullmatch(image) is not None for image in core_images),
             "c8s.coreImages must be unique digest-pinned images")
+    kube_version = c8s.get("kubeVersion")
+    require(isinstance(kube_version, str) and KUBE_VERSION.fullmatch(kube_version) is not None,
+            "c8s.kubeVersion must be vX.Y.Z")
+    control_plane = c8s.get("controlPlane")
+    require(isinstance(control_plane, dict) and set(control_plane) == {"k3sImage", "ciliumOperatorImage"},
+            "c8s.controlPlane must hold exactly k3sImage and ciliumOperatorImage")
+    for name in ("k3sImage", "ciliumOperatorImage"):
+        require(isinstance(control_plane[name], str) and TAGGED_OCI.fullmatch(control_plane[name]) is not None,
+                f"c8s.controlPlane.{name} must be <repository>:<tag>@sha256:<64 hex>")
+    k3s_tag = TAGGED_OCI.fullmatch(control_plane["k3sImage"]).group(1)
+    require(k3s_tag.startswith(f"{kube_version}+k3s") or k3s_tag.startswith(f"{kube_version}-k3s"),
+            f"c8s.controlPlane.k3sImage is {k3s_tag}; the C8s worker image runs Kubernetes {kube_version}")
     images = spec["images"]
     require(isinstance(images, dict) and images, "images must be a mapping")
     for key, image in images.items():
@@ -633,6 +647,11 @@ def build(
             # needs these digests too.
             "seedImages": seed_images(spec["c8s"]),
             "componentSet": component_set_pin(spec["c8s"]),
+            "kubeVersion": spec["c8s"]["kubeVersion"],
+            "controlPlane": {
+                "k3sImage": spec["c8s"]["controlPlane"]["k3sImage"],
+                "ciliumOperatorImage": spec["c8s"]["controlPlane"]["ciliumOperatorImage"],
+            },
         },
         # The SHA-256 of release/node-manifest.json, the c8s manifest.json that
         # records the measurements. Its bytes equal the manifest.json layer of

@@ -36,6 +36,10 @@
     "imageReference": {
       "type": "string",
       "pattern": "^[a-z0-9./_-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
+    },
+    "taggedImageReference": {
+      "type": "string",
+      "pattern": "^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$"
     }
   },
   "properties": {
@@ -229,6 +233,28 @@
             },
             "sha256": {
               "$ref": "#/$defs/sha256Digest"
+            }
+          }
+        },
+        "kubeVersion": {
+          "description": "The Kubernetes version baked into the C8s worker image (KUBERNETES_VERSION in images/node-guest/worker/mkosi.sync).",
+          "type": "string",
+          "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "controlPlane": {
+          "description": "The external Kubernetes control-plane images matching the C8s worker image: the k3s server (matching kubeVersion) and the Cilium operator.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "k3sImage",
+            "ciliumOperatorImage"
+          ],
+          "properties": {
+            "k3sImage": {
+              "$ref": "#/$defs/taggedImageReference"
+            },
+            "ciliumOperatorImage": {
+              "$ref": "#/$defs/taggedImageReference"
             }
           }
         }

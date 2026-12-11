@@ -134,6 +134,43 @@ class BumpTests(unittest.TestCase):
             with self.assertRaisesRegex(BUMP.BumpError, "do not follow"):
                 BUMP.new_c8s("v0.99.30", "c" * 40, {**new, "nodeImage": {**new["nodeImage"], "tag": "custom"}}, Path("c8s"))
 
+    def test_new_pins_update_kube_version_and_k3s_image_only_when_kubernetes_changes(self):
+        k3s_old = "rancher/k3s:v1.36.6-k3s1@sha256:" + "a" * 64
+        cilium = "quay.io/cilium/operator-generic:v1.19.6@sha256:" + "b" * 64
+        old = {"release": "v0.137.4", "sourceCommit": "a" * 40, "coreImages": [],
+               "nodeImage": {"reference": BUMP.REGISTRY + "guests/worker", "tag": "v0.137.4-tdx-kubevirt",
+                             "digest": "sha256:" + "1" * 64},
+               "nodeManifestArtifact": {"tag": "v0.137.4-tdx", "digest": "sha256:" + "2" * 64,
+                                        "manifestJson": "sha256:" + "3" * 64},
+               "kubeVersion": "v1.36.6",
+               "controlPlane": {"k3sImage": k3s_old, "ciliumOperatorImage": cilium}}
+        digests = {
+            f"{BUMP.REGISTRY}guests/worker:v0.138.0-tdx-kubevirt": "4",
+            f"{BUMP.REGISTRY}guests/worker:v0.138.0-tdx": "5",
+            f"{BUMP.REGISTRY}guests/trust-authority:v0.138.0-kubevirt": "6",
+            f"{BUMP.REGISTRY}guests/trust-authority:v0.138.0": "7",
+            "rancher/k3s:v1.36.7-k3s1": "c",
+        }
+        with mock.patch.object(BUMP, "digest", side_effect=lambda ref: "sha256:" + digests[ref] * 64) as digest_mock, \
+             mock.patch.object(BUMP, "core_images", return_value=["core"]), \
+             mock.patch.object(BUMP, "git_show", return_value=b'KUBERNETES_VERSION="v1.36.6"\n'), \
+             mock.patch.dict(BUMP.NODE, {"manifest_json_digest": lambda ref, art: ref + art[7]}):
+            same = BUMP.new_c8s("v0.138.0", "b" * 40, old, Path("c8s"))
+        self.assertEqual(same["kubeVersion"], "v1.36.6")
+        self.assertEqual(same["controlPlane"], {"k3sImage": k3s_old, "ciliumOperatorImage": cilium})
+        self.assertNotIn(mock.call("rancher/k3s:v1.36.6-k3s1"), digest_mock.call_args_list)
+
+        with mock.patch.object(BUMP, "digest", side_effect=lambda ref: "sha256:" + digests[ref] * 64), \
+             mock.patch.object(BUMP, "core_images", return_value=["core"]), \
+             mock.patch.object(BUMP, "git_show", return_value=b'KUBERNETES_VERSION="v1.36.7"\n'), \
+             mock.patch.dict(BUMP.NODE, {"manifest_json_digest": lambda ref, art: ref + art[7]}):
+            bumped = BUMP.new_c8s("v0.138.0", "b" * 40, old, Path("c8s"))
+        self.assertEqual(bumped["kubeVersion"], "v1.36.7")
+        self.assertEqual(bumped["controlPlane"], {
+            "k3sImage": "rancher/k3s:v1.36.7-k3s1@sha256:" + "c" * 64,
+            "ciliumOperatorImage": cilium,
+        })
+
     def test_new_c8s_keys_are_appended_to_the_mapping(self):
         path = self.write(SPEC_TEXT)
         value = self.new_c8s()
