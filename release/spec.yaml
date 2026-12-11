@@ -27,6 +27,10 @@ c8s:
     tag: v0.137.4
     digest: sha256:587d8e540c4903b7d61d9a2d1f6867ae83cbdf2edaedd48aa84ef722d5c3296d
     manifestJson: sha256:5922c3eb8a45c322f3b8962116d5be38d3c3defa76d0996ee39f9aec436a226f
+  kubeVersion: v1.36.7
+  controlPlane:
+    k3sImage: rancher/k3s:v1.36.7-k3s1@sha256:554a006738a9a290295ac4bcd3c14ec850e75da3bec7b112da4131d5f9ab202f
+    ciliumOperatorImage: quay.io/cilium/operator-generic:v1.19.6@sha256:0db4ca4e06969d8904ee036617795d0e9c3228cf7b8d902ba74fc2bb98d2d665
 images:
   rolloutClient: ghcr.io/confidential-dot-ai/confidential-inference/rollout-client
   gateway: ghcr.io/confidential-dot-ai/confidential-inference/gateway

@@ -962,7 +962,9 @@ class FrameworkReleaseTests(unittest.TestCase):
         self.assertEqual(manifest["c8s"], {"release": spec["c8s"]["release"], "sourceCommit": spec["c8s"]["sourceCommit"],
                                            "coreImages": sorted(spec["c8s"]["coreImages"]),
                                            "seedImages": MAN.seed_images(spec["c8s"]),
-                                           "componentSet": MAN.component_set_pin(spec["c8s"])})
+                                           "componentSet": MAN.component_set_pin(spec["c8s"]),
+                                           "kubeVersion": spec["c8s"]["kubeVersion"],
+                                           "controlPlane": spec["c8s"]["controlPlane"]})
         # The pinned C8s seed names the operator, mesh, router and volumed images, all C8s core images.
         self.assertTrue(manifest["c8s"]["seedImages"])
         self.assertLessEqual(set(manifest["c8s"]["seedImages"]), set(spec["c8s"]["coreImages"]))
@@ -978,6 +980,33 @@ class FrameworkReleaseTests(unittest.TestCase):
         for key in ("allowlist", "releaseValues", "profileValues", "model", "publicHostnames", "transition"):
             self.assertNotIn(key, manifest)
         self.assertNotIn("environment", manifest["release"])
+
+    def test_control_plane_images_require_tagged_digests_and_matching_kube_version(self):
+        spec = copy.deepcopy(MAN.read_spec())
+        bad_missing_kube = copy.deepcopy(spec)
+        del bad_missing_kube["c8s"]["kubeVersion"]
+        with self.assertRaisesRegex(MAN.ManifestError, "c8s.kubeVersion"):
+            MAN.validate_spec(bad_missing_kube)
+
+        bad_missing = copy.deepcopy(spec)
+        del bad_missing["c8s"]["controlPlane"]
+        with self.assertRaisesRegex(MAN.ManifestError, "c8s.controlPlane"):
+            MAN.validate_spec(bad_missing)
+
+        bad_untagged = copy.deepcopy(spec)
+        bad_untagged["c8s"]["controlPlane"]["k3sImage"] = "rancher/k3s@sha256:" + "1" * 64
+        with self.assertRaisesRegex(MAN.ManifestError, "c8s.controlPlane.k3sImage"):
+            MAN.validate_spec(bad_untagged)
+
+        bad_version = copy.deepcopy(spec)
+        bad_version["c8s"]["controlPlane"]["k3sImage"] = "rancher/k3s:v1.36.6-k3s1@sha256:" + "1" * 64
+        with self.assertRaisesRegex(MAN.ManifestError, "v1.36.6-k3s1.*v1.36.7"):
+            MAN.validate_spec(bad_version)
+
+        k3s2 = copy.deepcopy(spec)
+        k3s2["c8s"]["controlPlane"]["k3sImage"] = "rancher/k3s:v1.36.7-k3s2@sha256:" + "2" * 64
+        self.assertEqual(MAN.validate_spec(k3s2)["c8s"]["controlPlane"]["k3sImage"],
+                         k3s2["c8s"]["controlPlane"]["k3sImage"])
 
     def test_every_digest_of_a_rendered_allowlist_is_named_by_the_framework_release(self):
         manifest = framework_manifest()

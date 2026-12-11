@@ -251,6 +251,24 @@ def node_pins(tag: str) -> tuple[str, str, str]:
     return REGISTRY + "guests/worker", f"{image_tag(tag)}-tdx-kubevirt", f"{image_tag(tag)}-tdx"
 
 
+K3S_REPOSITORY = "rancher/k3s"
+
+
+def k3s_image_for(kube_version: str, current: str | None) -> str:
+    """Return a digest-pinned rancher/k3s image matching kube_version (vX.Y.Z).
+
+    Keeps `current` when its tag already matches kube_version so a C8s bump that
+    does not change Kubernetes leaves the control-plane pin untouched.
+    """
+    if isinstance(current, str):
+        match = re.fullmatch(r"^[a-z0-9./_-]+:([A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$", current)
+        if match and (match.group(1).startswith(f"{kube_version}+k3s")
+                      or match.group(1).startswith(f"{kube_version}-k3s")):
+            return current
+    k3s_tag = f"{kube_version}-k3s1"
+    return f"{K3S_REPOSITORY}:{k3s_tag}@{digest(f'{K3S_REPOSITORY}:{k3s_tag}')}"
+
+
 def new_c8s(tag: str, commit: str, old: dict[str, Any], c8s_repo: Path) -> dict[str, Any]:
     """Return the c8s mapping of the tag: the old one with every pin moved, plus the Trust Authority guest image."""
     old_node = (old["nodeImage"]["reference"], old["nodeImage"]["tag"], old["nodeManifestArtifact"]["tag"])
@@ -283,6 +301,12 @@ def new_c8s(tag: str, commit: str, old: dict[str, Any], c8s_repo: Path) -> dict[
         "digest": ta_artifact,
         "manifestJson": NODE["manifest_json_digest"](TA_IMAGE, ta_artifact),
     }
+    if "kubeVersion" in value or isinstance(value.get("controlPlane"), dict):
+        kube_version = sync_setting(git_show(c8s_repo, commit, WORKER_SYNC).decode(), "KUBERNETES_VERSION")
+        if "kubeVersion" in value:
+            value["kubeVersion"] = kube_version
+        if isinstance(value.get("controlPlane"), dict):
+            value["controlPlane"]["k3sImage"] = k3s_image_for(kube_version, value["controlPlane"].get("k3sImage"))
     return value
 
 
