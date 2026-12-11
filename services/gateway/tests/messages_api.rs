@@ -348,13 +348,23 @@ async fn authentication_model_and_body_limits_apply() {
 #[tokio::test]
 async fn unsupported_features_and_worker_errors_are_safe() {
     let g = gateway().await;
+    // Unrecognized client/harness fields (such as Claude Code's service_tier
+    // and context_management) and built-in server tools are stripped rather
+    // than rejected, and never reach the worker.
     let mut body = payload();
     body["service_tier"] = json!("auto");
-    let (status, _, bytes) = send(&g, &body, &[("x-api-key", "accepted")]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let response: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(response["error"]["message"], "unsupported_messages_field");
-    assert!(g.received.lock().unwrap().is_empty());
+    body["context_management"] = json!({"edits": []});
+    body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+    let (status, _, _) = send(&g, &body, &[("x-api-key", "accepted")]).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let received = g.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].1.get("service_tier").is_none());
+        assert!(received[0].1.get("context_management").is_none());
+        assert!(received[0].1.get("tools").is_none());
+    }
+    g.received.lock().unwrap().clear();
     body = payload();
     body["thinking"] = json!({"type":"enabled","budget_tokens":32});
     let (status, _, bytes) = send(&g, &body, &[("x-api-key", "accepted")]).await;

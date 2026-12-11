@@ -293,7 +293,7 @@ fn convert_tools(value: &Value) -> Result<Vec<Value>, ResponsesError> {
     let mut converted = Vec::with_capacity(tools.len());
     for tool in tools {
         if tool.get("type").and_then(Value::as_str) != Some("function") {
-            return Err(ResponsesError::Invalid("unsupported_responses_tool"));
+            continue;
         }
         let name = non_empty_str(tool, "name")?;
         let mut function = json!({"name": name});

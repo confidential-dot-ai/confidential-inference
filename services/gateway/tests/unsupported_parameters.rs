@@ -339,16 +339,48 @@ async fn absent_null_and_allowed_values_pass() {
 
 #[tokio::test]
 async fn messages_never_forward_a_listed_parameter() {
-    // The Messages API refuses fields it cannot translate first, and its
-    // translation sets none of the listed parameters.
+    // The Messages API builds a fresh upstream payload from known fields only,
+    // so unrecognized fields (including Chat parameters like `n`) are stripped
+    // and never reach the upstream worker.
     let gateway = gateway().await;
     let base =
         json!({"model":"deepseek","max_tokens":16,"messages":[{"role":"user","content":"hi"}]});
-    let (status, body) = send(&gateway, "/v1/messages", &with(&base, &json!({"n":2}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_ne!(body.to_string(), "null");
+    let (status, _) = send(&gateway, "/v1/messages", &with(&base, &json!({"n":2}))).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let forwarded = gateway.forwarded.lock().unwrap_or_else(|_| unreachable!());
+        assert_eq!(forwarded.len(), 1);
+        assert!(forwarded[0].get("n").is_none());
+    }
     let (status, _) = send(&gateway, "/v1/messages", &base).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn responses_strips_builtin_tools_for_codex_compat() {
+    let gateway = gateway().await;
+    let (status, body) = send(
+        &gateway,
+        "/v1/responses",
+        &with(
+            &responses(),
+            &json!({
+                "tools": [
+                    {"type": "web_search"},
+                    {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let forwarded = gateway.forwarded.lock().unwrap_or_else(|_| unreachable!());
+    assert_eq!(forwarded.len(), 1);
+    let tools = forwarded[0]["tools"]
+        .as_array()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "shell");
 }
 
 #[tokio::test]
