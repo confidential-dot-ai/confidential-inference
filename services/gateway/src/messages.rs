@@ -77,11 +77,6 @@ fn parse_thinking(value: &Value) -> Result<Option<bool>, Invalid> {
         return Ok(None);
     }
     let object = value.as_object().ok_or("invalid_messages_thinking")?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "type" | "budget_tokens" | "display") {
-            return Err("invalid_messages_thinking");
-        }
-    }
     let budget = object.get("budget_tokens").filter(|v| !v.is_null());
     let display = object.get("display").filter(|v| !v.is_null());
     if let Some(d) = display
@@ -144,10 +139,12 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         .filter(|v| !v.is_empty())
         .ok_or("messages_required")?;
     for turn in turns {
-        let role = text(turn, "role")?;
-        if !matches!(role.as_str(), "user" | "assistant") {
-            return Err("invalid_messages_role");
-        }
+        let raw_role = text(turn, "role")?;
+        let role = match raw_role.as_str() {
+            "user" | "assistant" | "system" => raw_role,
+            "developer" => "system".to_owned(),
+            _ => return Err("invalid_messages_role"),
+        };
         let content = &turn["content"];
         if content.is_string() {
             messages.push(json!({"role":role,"content":content}));
@@ -245,7 +242,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
             result["tools"] = json!(converted);
         }
     }
-    if let Some(choice) = payload.get("tool_choice") {
+    if result.get("tools").is_some()
+        && let Some(choice) = payload.get("tool_choice")
+    {
         result["tool_choice"] = match choice["type"].as_str() {
             Some("auto") => json!("auto"),
             Some("any") => json!("required"),

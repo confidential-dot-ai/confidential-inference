@@ -225,13 +225,15 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
             }
             None | Some("message") => {
                 let role = non_empty_str(item, "role")?;
-                if !matches!(role, "user" | "assistant" | "system" | "developer") {
-                    return Err(ResponsesError::Invalid("invalid_responses_role"));
-                }
+                let mapped_role = match role {
+                    "user" | "assistant" | "system" => role,
+                    "developer" => "system",
+                    _ => return Err(ResponsesError::Invalid("invalid_responses_role")),
+                };
                 let content = item
                     .get("content")
                     .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
-                let mut msg = json!({"role": role, "content": convert_content(content)?});
+                let mut msg = json!({"role": mapped_role, "content": convert_content(content)?});
                 if role == "assistant" && !pending_reasoning.is_empty() {
                     msg["reasoning_content"] =
                         json!(std::mem::take(&mut pending_reasoning).join("\n"));
@@ -258,11 +260,6 @@ fn parse_reasoning(value: &Value) -> Result<Option<(&'static str, bool)>, Respon
     let object = value
         .as_object()
         .ok_or(ResponsesError::Invalid("invalid_responses_reasoning"))?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "effort" | "summary") {
-            return Err(ResponsesError::Invalid("invalid_responses_reasoning"));
-        }
-    }
     if let Some(summary) = object.get("summary").filter(|v| !v.is_null())
         && !matches!(summary.as_str(), Some("auto" | "concise" | "detailed"))
     {
@@ -460,7 +457,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             result["tools"] = Value::Array(converted);
         }
     }
-    if let Some(choice) = object.get("tool_choice").filter(|v| !v.is_null()) {
+    if result.get("tools").is_some()
+        && let Some(choice) = object.get("tool_choice").filter(|v| !v.is_null())
+    {
         result["tool_choice"] = convert_tool_choice(choice)?;
     }
     if let Some(text) = object.get("text")
