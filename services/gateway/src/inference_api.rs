@@ -488,10 +488,11 @@ const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
 ///   `lora_path`, etc.) with `Some(name)`.
 /// - Rejects allowlisted parameters whose value is not in `allowed`, or
 ///   `chat_template_kwargs` with disallowed keys, with `Some(name)`.
-/// - Strips any other unlisted top-level parameter (such as OpenAI SDK /
+/// - Strips any other unlisted top-level parameter (such as `OpenAI` SDK /
 ///   harness fields like `store`, `metadata`, `prompt_cache_key`) before the
 ///   body is forwarded upstream, so the inference engine only ever receives
 ///   allowlisted parameters while clients are not broken by benign SDK fields.
+///
 /// A body that is not a JSON object passes; the upstream rejects it.
 pub(crate) fn sanitize_parameters(
     payload: &mut Value,
