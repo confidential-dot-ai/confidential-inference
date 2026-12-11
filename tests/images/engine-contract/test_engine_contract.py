@@ -57,8 +57,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 IMAGE = os.environ.get("ENGINE_IMAGE", "")
+VARIANT = os.environ.get("ENGINE_VARIANT", "gpu")
 PINNED = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
-HELPERS = ("/usr/local/bin/wait-for-model", "/usr/local/bin/fetch-model", "/usr/local/bin/dcgm-exporter")
+GPU_HELPERS = ("/usr/local/bin/wait-for-model", "/usr/local/bin/fetch-model", "/usr/local/bin/dcgm-exporter")
+CPU_HELPERS = ("/usr/local/bin/wait-for-model", "/usr/local/bin/fetch-model")
+HELPERS = CPU_HELPERS if VARIANT == "cpu" else GPU_HELPERS
 ARCHITECTURES = ("sm100a", "sm103a")
 # The routes the gateway and the probes call. Each one must be present.
 REQUIRED_ROUTES = {"/health", "/health_generate", "/v1/chat/completions", "/v1/completions", "/v1/models",
@@ -131,6 +134,11 @@ if spec is not None and spec.origin:
         providers[architecture] = library.is_file() and library.stat().st_size > 0
 result["flashinfer_jit_cache"] = spec is not None
 result["providers"] = providers
+try:
+    import sgl_kernel
+    result["sgl_kernel_cpu"] = hasattr(sgl_kernel, "cpu") or importlib.util.find_spec("sgl_kernel") is not None
+except Exception:
+    result["sgl_kernel_cpu"] = False
 print("ENGINE-CONTRACT-RESULT " + json.dumps(result), flush=True)
 '''
 
@@ -309,11 +317,17 @@ class EngineContractTests(unittest.TestCase):
         self.assertEqual({name: value for name, value in outcome.items() if value != "refused"}, {},
                          "launch_server accepts a setting that logs or dumps request data")
 
+    @unittest.skipIf(VARIANT == "cpu", "CPU engine does not include CUDA FlashInfer kernels")
     def test_flashinfer_sampling_kernels_are_prebuilt(self) -> None:
         result = probe()
         self.assertTrue(result["flashinfer_jit_cache"], "flashinfer_jit_cache is not installed")
         self.assertEqual({arch: ok for arch, ok in result["providers"].items() if not ok}, {},
                          "a provider has no jit_cache/sampling/sampling.so")
+
+    @unittest.skipUnless(VARIANT == "cpu", "CPU kernel check applies to ENGINE_VARIANT=cpu")
+    def test_cpu_kernels_are_installed(self) -> None:
+        result = probe()
+        self.assertTrue(result.get("sgl_kernel_cpu"), "sgl_kernel CPU package is not installed")
 
     def test_supervisor_writes_only_policy_events(self) -> None:
         revision = "0" * 39 + "1"

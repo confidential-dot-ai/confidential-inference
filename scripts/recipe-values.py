@@ -66,7 +66,7 @@ FLAG = re.compile(r"--[a-z0-9][a-z0-9-]*(=.*)?")
 # The files of a recipe directory.
 FILES = {"recipe.yaml", "model-manifest.json"}
 # The chart image keys of the confidential-sglang images (release/spec.yaml confidentialSglang).
-ENGINE_IMAGES = ("confidentialSglangEngine",)
+ENGINE_IMAGES = ("confidentialSglangEngine", "confidentialSglangEngineCpu")
 ROUTER_IMAGES = ("confidentialSglangRouter",)
 GPU_ARCHITECTURES = ("HOPPER", "BLACKWELL")
 APIS = ("chat", "completions", "responses", "messages")
@@ -163,19 +163,30 @@ def check(recipe: Any, directory_name: str) -> None:
             "count (inference.replicas), not the recipe")
     require(replica.get("layout") in LAYOUTS, f"replica.layout must be one of {list(LAYOUTS)}")
     pair = replica["layout"] == "pair"
+    cpu_engine = engine["image"] == "confidentialSglangEngineCpu"
     fields(replica, "replica", {"layout", "gpus", "gpuArchitectures"} | ({"plan"} if pair else set()),
            {"attestedGpuCount"})
-    gpus = integer(replica["gpus"], "replica.gpus", 2 if pair else 1, 8)
-    if pair:
-        text(replica["plan"], "replica.plan", NAME)
-        require(engine["image"] == "confidentialSglangEngine",
-                "a pair replica needs engine.image confidentialSglangEngine, the image that bakes its plan")
-    architectures = replica["gpuArchitectures"]
-    require(isinstance(architectures, list) and architectures and len(set(architectures)) == len(architectures)
-            and all(item in GPU_ARCHITECTURES for item in architectures),
-            f"replica.gpuArchitectures must be distinct values of {list(GPU_ARCHITECTURES)}")
-    if "attestedGpuCount" in replica:
-        integer(replica["attestedGpuCount"], "replica.attestedGpuCount", gpus, 8)
+    if cpu_engine:
+        require(not pair, "a pair replica needs engine.image confidentialSglangEngine, not confidentialSglangEngineCpu")
+        require(not engine["flashinferDisableJit"], "engine.flashinferDisableJit must be false with confidentialSglangEngineCpu")
+        gpus = integer(replica["gpus"], "replica.gpus", 0, 0)
+        architectures = replica["gpuArchitectures"]
+        require(isinstance(architectures, list) and architectures == [],
+                "replica.gpuArchitectures must be empty with confidentialSglangEngineCpu")
+        if "attestedGpuCount" in replica:
+            integer(replica["attestedGpuCount"], "replica.attestedGpuCount", 0, 0)
+    else:
+        gpus = integer(replica["gpus"], "replica.gpus", 2 if pair else 1, 8)
+        if pair:
+            text(replica["plan"], "replica.plan", NAME)
+            require(engine["image"] == "confidentialSglangEngine",
+                    "a pair replica needs engine.image confidentialSglangEngine, the image that bakes its plan")
+        architectures = replica["gpuArchitectures"]
+        require(isinstance(architectures, list) and architectures and len(set(architectures)) == len(architectures)
+                and all(item in GPU_ARCHITECTURES for item in architectures),
+                f"replica.gpuArchitectures must be distinct values of {list(GPU_ARCHITECTURES)}")
+        if "attestedGpuCount" in replica:
+            integer(replica["attestedGpuCount"], "replica.attestedGpuCount", gpus, 8)
 
     model = fields(recipe["model"], "model", {"repository", "revision", "manifest", "manifestSha256", "checkFiles",
                                               "contextLength"})
@@ -483,6 +494,8 @@ def values(recipe: dict[str, Any], images: dict[str, Any], layout: dict[str, Any
         "reasoningParser": worker["reasoningParser"],
         "speculativeAlgorithm": worker["speculativeAlgorithm"],
     }
+    if replica["gpus"] == 0:
+        inference["gpuMetricsEnabled"] = False
     if pair:
         require(layout is not None and layout.get("layout") == replica["plan"],
                 f"the pair recipe needs the layout {replica['plan']}")
