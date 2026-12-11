@@ -105,11 +105,6 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
         return Ok(None);
     }
     let object = value.as_object().ok_or("invalid_messages_output_config")?;
-    for key in object.keys() {
-        if key != "effort" {
-            return Err("unsupported_messages_field");
-        }
-    }
     let Some(effort) = object.get("effort").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -126,30 +121,12 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
-    let object = payload.as_object().ok_or("invalid_messages_request")?;
-    // Refuse features that cannot be represented by this backend. Do not
-    // silently discard a caller's control fields or retain their values.
-    for key in object.keys() {
-        if !matches!(
-            key.as_str(),
-            "model"
-                | "messages"
-                | "max_tokens"
-                | "system"
-                | "stream"
-                | "temperature"
-                | "top_p"
-                | "top_k"
-                | "stop_sequences"
-                | "tools"
-                | "tool_choice"
-                | "thinking"
-                | "output_config"
-                | "metadata"
-        ) {
-            return Err("unsupported_messages_field");
-        }
-    }
+    let _object = payload.as_object().ok_or("invalid_messages_request")?;
+    // Translate only known Messages fields into a fresh upstream Chat payload.
+    // Unrecognized top-level client/harness fields (such as service_tier,
+    // context_management, betas, or container) are ignored rather than
+    // rejected so Anthropic SDK / Claude Code updates do not break callers,
+    // and never reach the inference engine.
     let maximum = payload["max_tokens"]
         .as_u64()
         .filter(|n| *n > 0)
@@ -253,7 +230,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         let mut converted = Vec::new();
         for tool in tools {
             if tool.get("type").is_some_and(|v| v != "custom") {
-                return Err("unsupported_messages_tool");
+                continue;
             }
             if !tool["input_schema"].is_object() {
                 return Err("invalid_tool_schema");
@@ -264,7 +241,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
             }
             converted.push(json!({"type":"function","function":function}));
         }
-        result["tools"] = json!(converted);
+        if !converted.is_empty() {
+            result["tools"] = json!(converted);
+        }
     }
     if let Some(choice) = payload.get("tool_choice") {
         result["tool_choice"] = match choice["type"].as_str() {
@@ -766,9 +745,12 @@ mod tests {
         req["output_config"] = json!({"effort":"extreme"});
         assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_config");
 
+        // Unrecognized output_config keys (such as format) are ignored safely.
         let mut req = base.clone();
         req["output_config"] = json!({"format":{"type":"json_schema"}});
-        assert_eq!(request(&req).unwrap_err(), "unsupported_messages_field");
+        let translated = request(&req).unwrap();
+        assert!(translated.get("output_config").is_none());
+        assert!(translated.get("reasoning_effort").is_none());
     }
 
     #[test]
