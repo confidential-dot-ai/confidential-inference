@@ -1595,5 +1595,56 @@ def check_worker_probes(production: list[dict]) -> None:
             '--health-check-endpoint=/health_generate'], args
 
 
+def check_cpu_worker_mode() -> None:
+    """A 0-GPU model worker renders CPU flags and omits NVIDIA GPU requests, DCGM, and 32K GPU warmup."""
+    values = {
+        "images": {
+            "confidentialSglangEngineCpu": "ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu@sha256:" + "c" * 64,
+        },
+        "inference": {
+            "mode": "model",
+            "layout": "worker",
+            "engineImage": "confidentialSglangEngineCpu",
+            "flashinferDisableJit": False,
+            "gpusPerReplica": 0,
+            "gpuArchitectures": [],
+            "attestedGpuCount": 0,
+            "gpuMetricsEnabled": False,
+            "contextLength": 8192,
+            "maxRunningRequests": 4,
+            "toolCallParser": "qwen3_coder",
+            "reasoningParser": "qwen3",
+            "speculativeAlgorithm": "",
+            "workerExtraArgs": ["--max-total-tokens=16384"],
+        },
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
+        yaml.safe_dump(values, handle)
+        values_path = handle.name
+    try:
+        documents = [item for item in yaml.safe_load_all(helm("template", "example", str(CHART), "-f", values_path)) if item]
+    finally:
+        Path(values_path).unlink(missing_ok=True)
+    worker = next(item for item in documents if item["kind"] == "StatefulSet"
+                  and item["metadata"]["name"] == "inference-worker")
+    annotations = worker["spec"]["template"]["metadata"]["annotations"]
+    assert "confidential.ai/gpu-architectures" not in annotations
+    assert "confidential.ai/attested-gpu-count" not in annotations
+    container = worker["spec"]["template"]["spec"]["containers"][0]
+    assert container["image"] == values["images"]["confidentialSglangEngineCpu"]
+    args = container["args"]
+    assert "--device=cpu" in args and "--tp=1" in args and "--disable-overlap-schedule" in args
+    assert "--context-length=8192" in args and "--max-total-tokens=16384" in args
+    assert "--warmups=confidential_cold_path" not in args
+    assert not any(a.startswith("--gpu-metrics-port") for a in args)
+    assert not any(a.startswith("--mem-fraction-static") for a in args)
+    env = {item["name"]: item.get("value") for item in container["env"]}
+    assert env.get("SGLANG_USE_CPU_ENGINE") == "1"
+    assert "FLASHINFER_DISABLE_JIT" not in env
+    assert "nvidia.com/gpu" not in container["resources"].get("requests", {})
+    assert "nvidia.com/gpu" not in container["resources"].get("limits", {})
+
+
 if __name__ == "__main__":
     main()
+    check_cpu_worker_mode()

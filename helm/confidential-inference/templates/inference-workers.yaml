@@ -7,7 +7,9 @@
 {{- if and (gt (int .Values.inference.gpusPerReplica) 0) (eq (len .Values.inference.gpuArchitectures) 0) }}
 {{- fail "inference.gpuArchitectures is required when inference.gpusPerReplica is greater than zero" }}
 {{- end }}
-{{- range $flag, $value := dict "--context-length" .Values.inference.contextLength "--max-running-requests" .Values.inference.maxRunningRequests "--warmups" (ternary "" "confidential_cold_path" (eq .Values.inference.mode "simulator")) }}
+{{- $simulatorMode := eq .Values.inference.mode "simulator" }}
+{{- $cpuMode := and (not $simulatorMode) (eq (int .Values.inference.gpusPerReplica) 0) }}
+{{- range $flag, $value := dict "--context-length" .Values.inference.contextLength "--max-running-requests" .Values.inference.maxRunningRequests "--warmups" (ternary "" "confidential_cold_path" (or $simulatorMode $cpuMode)) }}
 {{- if $value }}
 {{- range $.Values.inference.workerExtraArgs }}
 {{- $given := index (splitList "=" .) 0 }}
@@ -24,8 +26,11 @@ the context length, and the server would fail at startup. Until the warmup caps 
 lengths at the context length, a shorter context length is refused here. */}}
 {{- /* So the context length is required here (it may not come from workerExtraArgs, which
 the flag check above then refuses, or from the model's unknown default). */}}
-{{- if and (ne .Values.inference.mode "simulator") (lt (int (.Values.inference.contextLength | default 0)) 32770) }}
+{{- if and (not $simulatorMode) (not $cpuMode) (lt (int (.Values.inference.contextLength | default 0)) 32770) }}
 {{- fail (printf "inference.contextLength is required with the confidential-sglang engine and must be at least 32,770, the longest cold-path warmup prompt plus one token (it is %d)" (int (.Values.inference.contextLength | default 0))) }}
+{{- end }}
+{{- if and $cpuMode (lt (int (.Values.inference.contextLength | default 0)) 1) }}
+{{- fail "inference.contextLength is required with the CPU engine and must be at least 1" }}
 {{- end }}
 apiVersion: v1
 kind: Service
@@ -47,7 +52,6 @@ spec:
 {{- fail "inference.model.cache is unsupported from C8s v0.99.29: the worker mounts /var/lib/models read-only; use inference.model.download or the c8s model volume" }}
 {{- end }}
 {{- $download := .Values.inference.model.download.enabled }}
-{{- $simulatorMode := eq .Values.inference.mode "simulator" }}
 {{- $modelMount := or (not $simulatorMode) .Values.inference.simulator.validateModelMount }}
 {{- $volumeName := "" }}
 {{- $modelPath := "" }}
@@ -232,17 +236,25 @@ spec:
             {{- if $.Values.inference.reasoningParser }}
             - --reasoning-parser={{ $.Values.inference.reasoningParser }}
             {{- end }}
+            {{- if $cpuMode }}
+            - --device=cpu
+            - --tp=1
+            - --disable-overlap-schedule
+            {{- else }}
             - --tp={{ $.Values.inference.gpusPerReplica }}
             - --moe-runner-backend={{ $.Values.inference.moeRunnerBackend }}
+            {{- end }}
             {{- if $.Values.inference.speculativeAlgorithm }}
             - --speculative-algorithm={{ $.Values.inference.speculativeAlgorithm }}
             {{- end }}
+            {{- if not $cpuMode }}
             # confidential-sglang's cold-path warmup (python/sglang/srt/entrypoints/warmup.py):
             # prefill lengths, every sampling path and decode batch sizes, run in the
             # server lifespan before it listens. The probes and the router see the
             # worker only when it is warm (staging-39086210fdc6 compiled 20 kernels
             # after ready without it).
             - --warmups=confidential_cold_path
+            {{- end }}
             {{- range $.Values.inference.workerExtraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -252,9 +264,11 @@ spec:
             {{- if $.Values.inference.maxRunningRequests }}
             - --max-running-requests={{ int $.Values.inference.maxRunningRequests }}
             {{- end }}
+            {{- if not $cpuMode }}
             - --mem-fraction-static=0.90
             - --chunked-prefill-size=4096
             - --swa-full-tokens-ratio=0.1
+            {{- end }}
             - --enable-metrics
             # Report prompt_tokens_details.cached_tokens. The gateway passes it
             # to the caller: the key's cache salt keeps each key's cache apart.
@@ -290,6 +304,9 @@ spec:
               value: {{ $.Values.inference.simulator.outputMode | quote }}
             - name: PYTHONPATH
               value: /opt/confidential-inference/sglang-simulator/src
+            {{- else if $cpuMode }}
+            - name: SGLANG_USE_CPU_ENGINE
+              value: "1"
             {{- else if $.Values.inference.flashinferDisableJit }}
             # FlashInfer fails a kernel that the image does not carry instead
             # of compiling it at run time (values.yaml explains why).
@@ -312,10 +329,10 @@ spec:
             requests:
               cpu: {{ $.Values.inference.resources.cpu | quote }}
               memory: {{ $.Values.inference.resources.memory }}
-              {{- if not $simulatorMode }}
+              {{- if and (not $simulatorMode) (not $cpuMode) }}
               nvidia.com/gpu: {{ $.Values.inference.gpusPerReplica }}
               {{- end }}
-            {{- if not $simulatorMode }}
+            {{- if and (not $simulatorMode) (not $cpuMode) }}
             limits:
               nvidia.com/gpu: {{ $.Values.inference.gpusPerReplica }}
             {{- end }}

@@ -64,7 +64,13 @@ RECORD = re.compile(r"images-[0-9a-f]{12}")
 PLACEHOLDER = "images-000000000000"
 IMAGE_PREFIX = "ghcr.io/confidential-dot-ai/confidential-sglang/"
 # Each record component and its chart image key (values.yaml `images`).
-CHART_KEYS = {"engine": "confidentialSglangEngine", "router": "confidentialSglangRouter"}
+# engine-cpu is optional for backward compatibility with older records that carry engine and router only.
+CHART_KEYS = {
+    "engine": "confidentialSglangEngine",
+    "engine-cpu": "confidentialSglangEngineCpu",
+    "router": "confidentialSglangRouter",
+}
+REQUIRED_COMPONENTS = ("engine", "router")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 MAX_RECORD_BYTES = 65536
@@ -134,9 +140,12 @@ def validate_record(record: Any, name: str) -> dict[str, Any]:
     require(run["workflow"] == f"{repository}/.github/workflows/images.yml@refs/heads/main",
             "record run.workflow is not its repository's images workflow on main")
     images = record["images"]
+    names = [entry.get("name") for entry in images] if isinstance(images, list) and all(isinstance(entry, dict) for entry in images) else []
     require(isinstance(images, list) and all(isinstance(entry, dict) for entry in images)
-            and [entry.get("name") for entry in images] == sorted(CHART_KEYS),
-            f"record images are exactly {sorted(CHART_KEYS)}, once each")
+            and all(isinstance(n, str) for n in names)
+            and names == sorted(names) and len(set(names)) == len(names)
+            and set(REQUIRED_COMPONENTS) <= set(names) <= set(CHART_KEYS),
+            f"record images must include {list(REQUIRED_COMPONENTS)} and only components from {sorted(CHART_KEYS)}, sorted")
     normalized: dict[str, dict[str, Any]] = {}
     for entry in images:
         require(set(entry) == {"name", "image", "digest", "builds", "reference", "tag"},
