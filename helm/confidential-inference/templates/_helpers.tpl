@@ -143,6 +143,9 @@ Trust Authority address; the schema refuses an empty list, which would open the 
 every address. */}}
 {{- define "confidential-inference.taEgress" -}}
 {{- $ta := .Values.c8s.ta -}}
+{{- if and .Release.IsUpgrade (has "192.0.2.1/32" $ta.cidrs) }}
+{{- fail "c8s.ta.cidrs still contains the documentation placeholder 192.0.2.1/32; pass the live cluster's Trust Authority CIDR on helm upgrade" }}
+{{- end }}
 - ports:
     - {protocol: TCP, port: {{ $ta.port }}}
   to:

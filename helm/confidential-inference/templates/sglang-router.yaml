@@ -54,6 +54,9 @@ spec:
        yet: the release render of the allowlist runs before the control
        plane exists. A known address must be in router.discovery.apiServer.cidrs
        when that list is set, or C8s drops the router's connection. */}}
+{{- if and .Release.IsUpgrade (eq (include "confidential-inference.ipv4InRange" (dict "address" $api.address "cidr" "192.0.2.0/24")) "true") }}
+{{- fail (printf "router.discovery.apiServer.address %s is a documentation placeholder (192.0.2.0/24); pass the live cluster's k3s API server address on helm upgrade" $api.address) }}
+{{- end }}
 {{- if and $api.cidrs (not (eq (include "confidential-inference.ipv4InRange" (dict "address" $api.address "cidr" "192.0.2.0/24")) "true")) }}
 {{- $inRange := false }}
 {{- range $api.cidrs }}
