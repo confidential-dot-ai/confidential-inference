@@ -466,29 +466,75 @@ fn valid_chat_template_kwargs(value: &Value) -> bool {
     })
 }
 
-/// The first non-null top-level upstream parameter that is not in the
-/// `supportedParameters` allowlist, or whose value is not in that parameter's
-/// `allowed` values, or `chat_template_kwargs` with disallowed keys. When
-/// `parameters` is empty, `DEFAULT_SUPPORTED_PARAMETER_NAMES` is enforced
-/// (fail-closed). A body that is not a JSON object passes; the upstream
-/// rejects it.
-pub(crate) fn unsupported_parameter<'a>(
-    payload: &'a Value,
+/// Engine-internal or template-injection parameters that are always rejected
+/// with 400 `unsupported_parameter` rather than silently stripped.
+const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
+    "bootstrap_host",
+    "bootstrap_pair_key",
+    "bootstrap_port",
+    "bootstrap_room",
+    "cache_salt",
+    "chat_template",
+    "custom_logit_processor",
+    "custom_params",
+    "data_parallel_rank",
+    "extra_key",
+    "lora_id",
+    "lora_path",
+    "priority",
+    "return_hidden_states",
+    "return_logprob",
+    "return_routed_experts",
+    "rid",
+    "routed_dp_rank",
+    "sampling_params",
+    "session_params",
+];
+
+/// Validate and sanitize top-level upstream request parameters against the
+/// `supportedParameters` allowlist:
+/// - Rejects explicitly dangerous engine-internal parameters (`chat_template`,
+///   `lora_path`, `custom_logit_processor`, etc.) when non-null with
+///   `Some(name)`.
+/// - Rejects allowlisted parameters whose non-null value is not in `allowed`,
+///   or `chat_template_kwargs` with disallowed keys, with `Some(name)`.
+/// - Strips any other unlisted top-level parameter (including `null`-valued
+///   unlisted keys and `OpenAI` SDK / harness fields like `store`, `metadata`,
+///   `prompt_cache_key`) before the body is forwarded upstream, so the
+///   inference engine only ever receives allowlisted parameters while clients
+///   are not broken by benign SDK fields.
+///
+/// A body that is not a JSON object passes; the upstream rejects it.
+pub(crate) fn sanitize_parameters(
+    payload: &mut Value,
     parameters: &[SupportedParameter],
-) -> Option<&'a str> {
-    let object = payload.as_object()?;
-    for (key, value) in object {
-        if value.is_null() {
-            continue;
+) -> Option<String> {
+    let object = payload.as_object_mut()?;
+    let mut strip_keys = Vec::new();
+    for (key, value) in object.iter() {
+        if REJECTED_ENGINE_PARAMETERS.contains(&key.as_str()) {
+            if value.is_null() {
+                strip_keys.push(key.clone());
+                continue;
+            }
+            return Some(key.clone());
         }
         if parameters.is_empty() {
             if !DEFAULT_SUPPORTED_PARAMETER_NAMES.contains(&key.as_str()) {
-                return Some(key.as_str());
+                strip_keys.push(key.clone());
+                continue;
+            }
+            if value.is_null() {
+                continue;
             }
         } else {
             let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
-                return Some(key.as_str());
+                strip_keys.push(key.clone());
+                continue;
             };
+            if value.is_null() {
+                continue;
+            }
             if !entry.allowed.is_empty() {
                 let allowed = entry
                     .allowed
@@ -498,13 +544,16 @@ pub(crate) fn unsupported_parameter<'a>(
                         _ => candidate == value,
                     });
                 if !allowed {
-                    return Some(key.as_str());
+                    return Some(key.clone());
                 }
             }
         }
         if key == "chat_template_kwargs" && !valid_chat_template_kwargs(value) {
-            return Some(key.as_str());
+            return Some(key.clone());
         }
+    }
+    for key in strip_keys {
+        object.remove(&key);
     }
     None
 }

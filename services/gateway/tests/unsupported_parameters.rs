@@ -64,15 +64,22 @@ fn parameters() -> Vec<SupportedParameter> {
         .collect()
 }
 
-async fn spawn_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
+async fn spawn_upstream(
+    hits: Arc<AtomicUsize>,
+    forwarded: Arc<std::sync::Mutex<Vec<Value>>>,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     let answer = move |Json(value): Json<Value>| {
         let hits = Arc::clone(&hits);
+        let forwarded = Arc::clone(&forwarded);
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = forwarded.lock() {
+                guard.push(value.clone());
+            }
             Json(json!({
                 "id":"response-1","object":"chat.completion","model":value["model"],
                 "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"text":"ok","finish_reason":"stop"}],
@@ -95,12 +102,14 @@ async fn spawn_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
 struct Gateway {
     app: Router,
     hits: Arc<AtomicUsize>,
+    forwarded: Arc<std::sync::Mutex<Vec<Value>>>,
     metrics: Arc<GatewayMetrics>,
 }
 
 async fn gateway() -> Gateway {
     let hits = Arc::new(AtomicUsize::new(0));
-    let address = spawn_upstream(hits.clone()).await;
+    let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let address = spawn_upstream(hits.clone(), forwarded.clone()).await;
     let metrics = Arc::new(GatewayMetrics::new("test"));
     let app = router(
         GatewayConfig {
@@ -118,7 +127,12 @@ async fn gateway() -> Gateway {
         metrics.clone(),
         reqwest::Client::new(),
     );
-    Gateway { app, hits, metrics }
+    Gateway {
+        app,
+        hits,
+        forwarded,
+        metrics,
+    }
 }
 
 async fn send(gateway: &Gateway, route: &str, body: &Value) -> (StatusCode, Value) {
@@ -248,6 +262,18 @@ async fn refused_values_get_400_before_the_router() {
             "lora_path",
         ),
         (
+            "/v1/chat/completions",
+            chat(),
+            json!({"custom_logit_processor":"evil"}),
+            "custom_logit_processor",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"sampling_params":{"temperature":0.1}}),
+            "sampling_params",
+        ),
+        (
             "/v1/completions",
             completions(),
             json!({"chat_template":"{{ 7 * 7 }}"}),
@@ -326,18 +352,63 @@ async fn messages_never_forward_a_listed_parameter() {
 }
 
 #[tokio::test]
-async fn non_identifier_unknown_parameter_is_refused_without_echo() {
+async fn benign_unlisted_openai_sdk_parameters_are_stripped_and_pass() {
     let gateway = gateway().await;
     let (status, body) = send(
         &gateway,
         "/v1/chat/completions",
-        &with(&chat(), &json!({"SECRET_KEY_NAME": 1})),
+        &with(
+            &chat(),
+            &json!({
+                "store": false,
+                "metadata": {"source": "pi"},
+                "prompt_cache_key": "abc",
+                "safety_identifier": "user-1",
+                "SECRET_KEY_NAME": 1,
+                "unknown_null": null,
+                "lora_path": null
+            }),
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "unsupported_parameter");
-    assert!(!body.to_string().contains("SECRET_KEY_NAME"));
-    assert_eq!(gateway.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(
+        &gateway,
+        "/v1/completions",
+        &with(
+            &completions(),
+            &json!({"store": false, "unknown_null": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 2);
+
+    let forwarded = gateway.forwarded.lock().unwrap_or_else(|_| unreachable!());
+    assert_eq!(forwarded.len(), 2);
+    for key in [
+        "store",
+        "metadata",
+        "prompt_cache_key",
+        "safety_identifier",
+        "SECRET_KEY_NAME",
+        "unknown_null",
+        "lora_path",
+    ] {
+        assert!(
+            forwarded[0].get(key).is_none(),
+            "chat upstream must not receive stripped key `{key}`: {}",
+            forwarded[0]
+        );
+    }
+    for key in ["store", "unknown_null"] {
+        assert!(
+            forwarded[1].get(key).is_none(),
+            "completions upstream must not receive stripped key `{key}`: {}",
+            forwarded[1]
+        );
+    }
 }
 
 #[tokio::test]
