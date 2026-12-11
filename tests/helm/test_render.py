@@ -1254,7 +1254,8 @@ def check_long_request_limits(production: list[dict]) -> None:
     rejected = attempt('--set', 'gateway.protection.nonStreamTimeoutSeconds=1000')
     assert rejected.returncode != 0 and 'at least gateway.protection.firstTokenTimeoutSeconds' in rejected.stderr
     # The chart's worker values, and their conflict with workerExtraArgs.
-    rejected = attempt('--set', 'inference.contextLength=1048576')
+    rejected = attempt('--set', 'inference.contextLength=1048576',
+                       '--set-json', 'inference.workerExtraArgs=["--context-length=131072"]')
     assert rejected.returncode != 0 and '--context-length' in rejected.stderr
     accepted = attempt('--set', 'inference.contextLength=1048576', '--set', 'inference.maxRunningRequests=8',
                        '--set-json', 'inference.workerExtraArgs=["--sampling-backend=pytorch"]')
@@ -1290,7 +1291,8 @@ def check_provider_feed() -> None:
     values["gateway"]["providerFeed"] = {**feed, "models": [explicit]}
     assert Gateway(render_values(values)).settings["providerFeed"]["models"] == [explicit]
     # No context to take.
-    assert "set maxContextTokens" in render_values({"gateway": {"providerFeed": feed}}, success=False)
+    assert "set maxContextTokens" in render_values(
+        {"inference": {"mode": "simulator", "contextLength": 0}, "gateway": {"providerFeed": feed}}, success=False)
     # The front door's limit must be stated.
     values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": {"models": [model]}}}
     assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
@@ -1328,8 +1330,7 @@ def check_gateway_concurrency_caps() -> None:
 def check_cold_path_warmup(production: list[dict]) -> None:
     """Every confidential-sglang engine worker runs --warmups=confidential_cold_path,
     before the server listens (staging-39086210fdc6 compiled 20 kernels after
-    ready without it). This repository's own image has no such warmup, so its
-    worker gets none, and only the chart may set --warmups."""
+    ready without it). Only the chart may set --warmups."""
     def worker_args(documents):
         workers = [item for item in documents if item['kind'] == 'StatefulSet'
                    and item['metadata']['name'] == 'inference-worker']
@@ -1337,7 +1338,8 @@ def check_cold_path_warmup(production: list[dict]) -> None:
         return [worker['spec']['template']['spec']['containers'][0]['args'] for worker in workers]
     production_files = ('-f', str(ROOT / 'tests/fixtures/deployments/production-values.yaml'),
                         '-f', str(ROOT / 'tests/release-v1/fixtures/release-values.yaml'))
-    assert all(not any(a.startswith('--warmups') for a in args) for args in worker_args(production))
+    for args in worker_args(production):
+        assert [a for a in args if a.startswith('--warmups')] == ['--warmups=confidential_cold_path'], args
     engine_set = ('--set', 'inference.engineImage=confidentialSglangEngine',
                   '--set', 'images.confidentialSglangEngine=ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:' + '0' * 64)
     sized = (*engine_set, '--set-json', 'inference.workerExtraArgs=[]', '--set', 'inference.contextLength=65536')
@@ -1402,10 +1404,9 @@ def check_router_discovery(documents: list[dict]) -> None:
 
     One StatefulSet runs every worker under one C8s entry. The router watches
     its pods through the API server's own address (its allowlist exit), with
-    a projected token and a Role that reads pods only. The images/sglang-router
-    and confidential-sglang routers take their client settings from
-    CI_ROUTER_KUBE_*; the engine image's router reads the kubeconfig that the
-    setup script writes.
+    a projected token and a Role that reads pods only. The confidential-sglang
+    router takes its client settings from CI_ROUTER_KUBE_*; the engine image's
+    router reads the kubeconfig that the setup script writes.
     """
     def one(kind, name):
         (item,) = [item for item in documents if item["kind"] == kind and item["metadata"]["name"] == name]

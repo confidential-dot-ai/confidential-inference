@@ -75,12 +75,6 @@ class PublicImagesTests(unittest.TestCase):
         document = {"images": {"gateway": PUBLIC, "router": PRIVATE}, "c8s": {"coreImages": [HUB]}}
         self.assertEqual(CHECK["private"](document, registry), [f"{PRIVATE}: HTTP 401"])
 
-    def test_legacy_sglang_router_is_skipped(self):
-        legacy = f"ghcr.io/confidential-dot-ai/confidential-inference/sglang-router@{DIGEST}"
-        document = {"images": {"gateway": PUBLIC, "sglangRouter": legacy}}
-        self.assertEqual(CHECK["references"](document), [PUBLIC])
-        self.assertEqual(CHECK["private"](document, registry), [])
-
     def test_private_reports_a_registry_that_does_not_answer(self):
         for error, reason in ((urllib.error.URLError("no route"), "no route"),
                               (ConnectionResetError("reset by peer"), "reset by peer")):

@@ -37,7 +37,12 @@ scheduling:
 
 images:
   gateway: ghcr.io/confidential-dot-ai/confidential-inference/gateway@sha256:13334810afe09f9ec722eed6fc19c4a64e87b406e926ce383a54dd2ede01fea1
-  sglangConfidential: ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential@sha256:89ae64d326ca7f81232ea05e878375f8dca6ac4f24e134c51bf43efd1b727114
+  # The engine and router images of confidential-dot-ai/confidential-sglang
+  # (record images-c780b3ba387b). The engine runs every worker, the CPU
+  # simulator included (inference.mode: simulator). A release sets both from
+  # release/spec.yaml confidentialSglang (docs/confidential-sglang-images.md).
+  confidentialSglangEngine: ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:70f0ee1f110343f7d24b665ceeda1c44f1f9493e70a2de0df015fd44676ea444
+  confidentialSglangRouter: ghcr.io/confidential-dot-ai/confidential-sglang/router@sha256:51f7c250022839b4cbe2f22355a194542d7432614c28decf4788bdf8131dbc70
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f  # 0.166.0
   nodeExporter: quay.io/prometheus/node-exporter@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7  # v1.13.1
   kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b  # v2.20.0
@@ -415,7 +420,7 @@ inference:
   flashinferDisableJit: false
   workerExtraArgs: []
   # Unused: wait-for-model always keeps SGLang's output in memory and writes
-  # only the fixed worker events (images/sglang-confidential/README.md). The
+  # only the fixed worker events (templates/_log-policy.tpl). The
   # key stays so that existing environment values still render.
   privateServerOutput: false
   gpuMetricsEnabled: true
@@ -427,10 +432,10 @@ inference:
   resources:
     cpu: "2"
     memory: 8Gi
-  # The model worker's --context-length, in tokens. 0 renders no flag: the
-  # worker uses the context length of the model's configuration. Do not also
-  # put --context-length in workerExtraArgs.
-  contextLength: 0
+  # The model worker's --context-length, in tokens. Must be at least 32,770
+  # in model mode (the longest cold-path warmup prompt plus one token). Do not
+  # also put --context-length in workerExtraArgs.
+  contextLength: 65536
   # The model worker's --max-running-requests: the requests one worker
   # decodes at the same time. 0 renders no flag: SGLang sizes it from the
   # KV cache. Size gateway.protection.inferenceConcurrency from replicas x
@@ -585,7 +590,7 @@ router:
   # gateway < cluster router = PD router holds. endpointDrainSeconds and
   # shutdownGraceSeconds below apply to the PD routers too.
   requestTimeoutSeconds: 14460
-  # Router admission (images/sglang-router, admission-caps.patch). 0 renders
+  # Router admission (--max-concurrent-requests). 0 renders
   # no flag: the router admits every request and the workers queue them.
   # A value above 0 is a concurrency ceiling (429 above it, after a wait in a
   # queue of queueSize for up to queueTimeoutSeconds); the chart refuses a
