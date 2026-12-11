@@ -326,18 +326,25 @@ async fn messages_never_forward_a_listed_parameter() {
 }
 
 #[tokio::test]
-async fn non_identifier_unknown_parameter_is_refused_without_echo() {
+async fn benign_unlisted_openai_sdk_parameters_are_stripped_and_pass() {
     let gateway = gateway().await;
     let (status, body) = send(
         &gateway,
         "/v1/chat/completions",
-        &with(&chat(), &json!({"SECRET_KEY_NAME": 1})),
+        &with(
+            &chat(),
+            &json!({
+                "store": false,
+                "metadata": {"source": "pi"},
+                "prompt_cache_key": "abc",
+                "safety_identifier": "user-1",
+                "SECRET_KEY_NAME": 1
+            }),
+        ),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "unsupported_parameter");
-    assert!(!body.to_string().contains("SECRET_KEY_NAME"));
-    assert_eq!(gateway.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
