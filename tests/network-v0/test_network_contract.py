@@ -59,8 +59,8 @@ class NetworkContractTests(unittest.TestCase):
             if item["kind"] in {"Deployment", "StatefulSet", "DaemonSet"}
             and "confidential.ai/cw" in item["spec"]["template"]["metadata"].get("annotations", {})
         ]
-        # gateway, router, one worker StatefulSet, kube-state-metrics.
-        self.assertGreaterEqual(len(found), 4)
+        # gateway, router, one worker StatefulSet.
+        self.assertGreaterEqual(len(found), 3)
         return found
 
     def test_public_and_c8s_ports_are_explicit(self) -> None:

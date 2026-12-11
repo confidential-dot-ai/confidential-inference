@@ -68,7 +68,7 @@ spec:
     matchExpressions:
       - key: app.kubernetes.io/component
         operator: In
-        values: [gateway, sglang-router, inference-worker, inference-pair, pd-router, telemetry-collector, kube-state-metrics, node-log-agent]
+        values: [gateway, sglang-router, inference-worker, inference-pair, pd-router, telemetry-collector, node-log-agent]
   policyTypes: [Egress]
   egress:
     # The mesh listens on the node address, which Cilium classifies as a host
@@ -381,22 +381,8 @@ spec:
               app.kubernetes.io/component: telemetry-collector
       ports:
         - {protocol: TCP, port: {{ .Values.telemetry.otlpGrpcPort }}}
----
 {{- end }}
 {{- end }}
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: kube-state-metrics-egress
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/component: kube-state-metrics
-  policyTypes: [Egress]
-  egress:
-    - ports:
-        - {protocol: TCP, port: 443}
-        - {protocol: TCP, port: {{ .Values.kubeStateMetrics.kubeApiPort }}}
 {{- if and .Values.inference.enabled .Values.inference.model.download.enabled }}
 ---
 # fetch-model downloads the model from the pinned addresses of

@@ -44,8 +44,6 @@ images:
   confidentialSglangEngine: ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:70f0ee1f110343f7d24b665ceeda1c44f1f9493e70a2de0df015fd44676ea444
   confidentialSglangRouter: ghcr.io/confidential-dot-ai/confidential-sglang/router@sha256:51f7c250022839b4cbe2f22355a194542d7432614c28decf4788bdf8131dbc70
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f  # 0.166.0
-  nodeExporter: quay.io/prometheus/node-exporter@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7  # v1.13.1
-  kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b  # v2.20.0
   c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:1468ac37566b0f198c41c56c098c32133c09279c08d549f7a57263d8b09d2b89
 
 c8s:
@@ -720,22 +718,6 @@ telemetry:
     - gen_ai.latency.time_in_model_prefill
     - gen_ai.latency.time_in_model_decode
     - gen_ai.latency.time_in_model_inference
-
-nodeExporter:
-  enabled: false
-  port: 9100
-  resources:
-    cpu: 100m
-    memory: 128Mi
-
-kubeStateMetrics:
-  enabled: true
-  attestedWorkload: kube-state-metrics
-  port: 8080
-  kubeApiPort: 6443
-  resources:
-    cpu: 100m
-    memory: 128Mi
 
 network:
   clusterCidrs:

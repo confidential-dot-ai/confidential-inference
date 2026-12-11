@@ -23,8 +23,6 @@ gateway:
 attestationReceipts:
   evidenceBaseUrl: https://api.example.invalid
   evidenceConnectHost: c8s-router.c8s-system.svc.cluster.local
-kubeStateMetrics:
-  enabled: false
 inference:
   mode: model
   gpusPerReplica: 4
