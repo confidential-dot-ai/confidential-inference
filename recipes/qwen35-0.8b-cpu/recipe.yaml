@@ -1,0 +1,37 @@
+# Qwen3.5-0.8B on CPU-only Intel TDX VM (confidential-sglang engine-cpu).
+schema: confidential.ai/recipe/v2
+name: qwen35-0.8b-cpu
+description: Qwen3.5-0.8B on the confidential-sglang CPU engine; each replica is one CPU worker (0 GPUs, Intel TDX); cache-aware routing between replicas.
+engine:
+  image: confidentialSglangEngineCpu
+  flashinferDisableJit: false
+replica:
+  layout: worker
+  gpus: 0
+  gpuArchitectures: []
+  attestedGpuCount: 0
+model:
+  repository: Qwen/Qwen3.5-0.8B
+  revision: 2fc06364715b967f1860aea9cf38778875588b17
+  manifest: model-manifest.json
+  manifestSha256: 625963f6a7f159fd2a3e8ad97642a11ac275d1735adaadca8df39452b9fbd8fa
+  checkFiles: [config.json, tokenizer_config.json]
+  contextLength: 8192
+worker:
+  toolCallParser: qwen3_coder
+  reasoningParser: qwen3
+  moeRunnerBackend: auto
+  speculativeAlgorithm: ""
+  maxRunningRequests: 4
+  extraArgs:
+    - --max-total-tokens=16384
+routing:
+  kind: sglang-router
+  policy: cache_aware
+  image: confidentialSglangRouter
+behavior:
+  apis:
+    chat: {}
+    completions: {}
+    responses: {minOutputTokens: 16}
+    messages: {}
