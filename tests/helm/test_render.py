@@ -98,8 +98,11 @@ def check_gateway_slot() -> None:
     kept = ("--set", "gateway.slot=b", "--set", "gateway.previousDeployment=gateway")
     assert [item["metadata"]["name"] for item in render(*kept) if item["kind"] == "Deployment" and
             item["metadata"]["name"].startswith("gateway")] == ["gateway-b"]
-    for arguments, error in ((("--is-upgrade",), "does not run"),
-                             (("--set", "gateway.previousDeployment=gateway-b"), "names the Deployment of gateway.slot")):
+    live_ips = ("--set", "c8s.ta.cidrs={10.48.80.134/32}", "--set", "router.discovery.apiServer.address=10.48.80.136")
+    for arguments, error in ((("--is-upgrade", *live_ips), "does not run"),
+                             (("--set", "gateway.previousDeployment=gateway-b"), "names the Deployment of gateway.slot"),
+                             (("--is-upgrade",), "router.discovery.apiServer.address"),
+                             (("--is-upgrade", "--set", "router.discovery.apiServer.address=10.48.80.136"), "c8s.ta.cidrs still contains")):
         result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
                                 cwd=ROOT, text=True, capture_output=True, check=False)
         assert result.returncode and error in result.stderr, result.stderr
