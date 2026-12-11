@@ -440,6 +440,11 @@ class PinnedEngineTests(unittest.TestCase):
                                      str(inputs)], text=True, capture_output=True, check=True)
             self.assertEqual(result.stdout.strip(),
                              "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "e" * 64)
+            result_cpu = subprocess.run(["python3", str(Path(__file__).with_name("pinned_engine.py")),
+                                         "--component", "engine-cpu", str(spec), str(inputs)],
+                                        text=True, capture_output=True, check=True)
+            self.assertEqual(result_cpu.stdout.strip(),
+                             "ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu@sha256:" + "d" * 64)
 
 
 if __name__ == "__main__":

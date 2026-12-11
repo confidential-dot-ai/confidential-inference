@@ -53,8 +53,8 @@ def find(node: Any) -> str | None:
 PLACEHOLDER_RECORD = "images-000000000000"
 
 
-def from_record(spec: dict, inputs: Path) -> str | None:
-    """The engine of the pinned confidential-sglang record, or None."""
+def from_record(spec: dict, inputs: Path, component: str = "engine") -> str | None:
+    """The engine image (`engine` or `engine-cpu`) of the pinned confidential-sglang record, or None."""
     section = spec.get("confidentialSglang") if isinstance(spec, dict) else None
     name = section.get("record") if isinstance(section, dict) else None
     if not isinstance(name, str) or name == PLACEHOLDER_RECORD:
@@ -65,14 +65,22 @@ def from_record(spec: dict, inputs: Path) -> str | None:
     import confidential_sglang_release
 
     _data, record = confidential_sglang_release.read_record(name, inputs)
-    return reference(record["images"]["engine"])
+    return reference(record["images"].get(component))
 
 
 def main() -> int:
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[3] / "release/spec.yaml"
-    inputs = Path(sys.argv[2]) if len(sys.argv) > 2 else path.parent / "inputs/confidential-sglang"
+    args = list(sys.argv[1:])
+    component = "engine"
+    if len(args) >= 2 and args[0] == "--component":
+        component = args[1]
+        args = args[2:]
+    path = Path(args[0]) if len(args) > 0 else Path(__file__).resolve().parents[3] / "release/spec.yaml"
+    inputs = Path(args[1]) if len(args) > 1 else path.parent / "inputs/confidential-sglang"
     spec = yaml.safe_load(path.read_text())
-    found = from_record(spec, inputs) if isinstance(spec, dict) and "confidentialSglang" in spec else find(spec)
+    if isinstance(spec, dict) and "confidentialSglang" in spec:
+        found = from_record(spec, inputs, component=component)
+    else:
+        found = find(spec) if component == "engine" else None
     if found and not found.endswith(PLACEHOLDER):
         print(found)
     return 0
