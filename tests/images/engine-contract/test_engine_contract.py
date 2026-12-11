@@ -373,6 +373,7 @@ class EngineContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
 
 
+    @unittest.skipIf(VARIANT == "cpu", "inference.mode=simulator uses the GPU engine image")
     def test_simulator_mode_serves_a_chat_request(self) -> None:
         worker = simulator_worker()
         self.assertEqual(worker["image"], IMAGE)
