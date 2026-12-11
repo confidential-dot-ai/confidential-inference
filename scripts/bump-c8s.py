@@ -27,25 +27,26 @@ Usage:
    inputs did not change. The inputs are bin/confos-fetch-gpu at the
    confidential-os-builder ref that c8s pins in .github/build-pins.json. When
    the ref changed, --confos-repo must be a confidential-os-builder checkout;
-5. renders the seed and the component set with the c8s CLI (`c8s node-image
-   render`, with the kubelet and Helm versions of the worker image build),
-   requires the component set file to have the SHA-256 the signed release
-   statement names, records the seed in release/inputs/c8s-seeds/<source
-   commit>.json and the component set file in
-   release/inputs/c8s-component-sets/<source commit>.json, and deletes the
-   records of the old pin. Helm must be the version the worker image pins;
+5. renders the component set with the c8s CLI (`c8s node-image render`,
+   with the kubelet and Helm versions of the worker image build), requires
+   the component set file to have the SHA-256 the signed release statement
+   names, records it in release/inputs/c8s-component-sets/<source
+   commit>.json, and deletes the record of the old pin. Helm must be the
+   version the worker image pins. The bump records no allowlist seed: the
+   release tools take the signed allowlist-seed-tdx.json asset of the pinned
+   C8s release;
 6. fetches the node and Trust Authority manifests and refreshes the image config;
 7. regenerates the allowlist test fixture
    (tests/release-v1/fixtures/staging-allowlist.json) with the c8s CLI
-   (--c8s, else the binary of the signed release statement, else a build
-   of --c8s-repo; --c8s-source-build forces the build);
+   (--c8s, else the binary of the signed release statement; the bump stops
+   when the release has none);
 8. runs the release checks.
 
 A deployment renders its allowlist with a c8s CLI built from the pinned
 commit, so the bump does not write one. The test fixture names the c8s core
 image digests, so it moves with the pins.
 
-It checks the CLI and renders the seed before it writes a file. It stops when
+It checks the CLI and renders the component set before it writes a file. It stops when
 a step needs a person: protocol source files that moved, or changed in more
 than comments (without --protocol-review), changed NVIDIA driver inputs, a pin it cannot
 edit in place, a deleted pinned source file, or a failed check. A step that
@@ -105,9 +106,8 @@ CHART_VALUES = "charts/cloud/values.yaml"
 # when crane finds no digest.
 GUEST_IMAGES_SINCE = (0, 99, 0)
 TA_IMAGE = REGISTRY + "guests/trust-authority"
-# The worker image build: its pinned kubelet and Helm versions render the seed.
+# The worker image build: its pinned kubelet and Helm versions render the component set.
 WORKER_SYNC = "images/node-guest/worker/mkosi.sync"
-SEED_PLATFORM = "tdx"
 # The file that carries the logic of a deleted pinned source file. A deleted
 # pinned file without an entry stops the bump.
 SOURCE_SUCCESSORS = {
@@ -605,20 +605,19 @@ def sync_setting(sync: str, name: str) -> str:
     return match.group(1)
 
 
-def render_node_image(binary: Path, c8s_repo: Path, new: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], bytes]:
-    """Render the seed and the component set the release serves, before the bump writes anything.
+def render_component_set(binary: Path, c8s_repo: Path, new: dict[str, Any]) -> bytes:
+    """Render the component set the release serves, before the bump writes anything.
 
-    Both are the render of the pinned CLI with the inputs of the worker image
+    It is the render of the pinned CLI with the inputs of the worker image
     build: its kubelet version, its Helm version, the operator, mesh and
-    volumed images. Return the record inputs, the rendered seed and the
-    bytes of the component set file.
+    volumed images. Return the bytes of the component set file.
     """
     sync = git_show(c8s_repo, new["sourceCommit"], WORKER_SYNC).decode()
-    inputs = {"sourceCommit": new["sourceCommit"], "coreImages": new["coreImages"], "hardwarePlatform": SEED_PLATFORM,
+    inputs = {"coreImages": new["coreImages"], "hardwarePlatform": c8s_release.PLATFORM,
               "kubeVersion": sync_setting(sync, "KUBERNETES_VERSION"), "helmVersion": sync_setting(sync, "HELM_VERSION")}
     generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
     try:
-        return (inputs, *generator["render_node_image"](binary, inputs))
+        return generator["render_component_set"](binary, inputs)
     except generator["GenerationError"] as error:
         raise BumpError(str(error)) from error
 
@@ -629,7 +628,7 @@ def require_signed_component_set(tag: str, commit: str, component_set_file: byte
         try:
             signed = c8s_release.signed_statement(tag, Path(directory), subprocess.run,
                                                   cosign=shutil.which("cosign"), allow_beta="-beta." in tag)
-            expected = c8s_release.signed_component_set_sha256(signed, SEED_PLATFORM)
+            expected = c8s_release.signed_component_set_sha256(signed, c8s_release.PLATFORM)
         except c8s_release.ReleaseError as error:
             raise BumpError(str(error)) from error
     if signed["commit"] != commit:
@@ -638,22 +637,17 @@ def require_signed_component_set(tag: str, commit: str, component_set_file: byte
         raise BumpError(f"the rendered component set is not the file the signed c8s {tag} statement names")
 
 
-def record_node_image_render(inputs: dict[str, Any], seed: dict[str, Any], component_set_file: bytes,
-                     old: dict[str, Any]) -> None:
-    """Record the seed in release/inputs/c8s-seeds/<source commit>.json and the component set file in
-    release/inputs/c8s-component-sets/<source commit>.json, and delete the records of the old pin."""
-    seeds, component_sets = ROOT / "release/inputs/c8s-seeds", ROOT / "release/inputs/c8s-component-sets"
-    generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
-    write_json(seeds / (inputs["sourceCommit"] + ".json"),
-               {**inputs, "allowlist": json.loads(generator["canonicalize"](seed, None))})
+def record_component_set(commit: str, component_set_file: bytes, old: dict[str, Any]) -> None:
+    """Record the component set file in release/inputs/c8s-component-sets/<source commit>.json, and
+    delete the record of the old pin."""
+    component_sets = ROOT / "release/inputs/c8s-component-sets"
     component_sets.mkdir(parents=True, exist_ok=True)
-    (component_sets / (inputs["sourceCommit"] + ".json")).write_bytes(component_set_file)
-    if old["sourceCommit"] == inputs["sourceCommit"]:
+    (component_sets / (commit + ".json")).write_bytes(component_set_file)
+    if old["sourceCommit"] == commit:
         return
-    for records in (seeds, component_sets):
-        stale = records / (old["sourceCommit"] + ".json")
-        if stale.exists():
-            run(["git", "-C", str(ROOT), "rm", "-q", str(stale)])
+    stale = component_sets / (old["sourceCommit"] + ".json")
+    if stale.exists():
+        run(["git", "-C", str(ROOT), "rm", "-q", str(stale)])
 
 
 def regenerate() -> None:
@@ -661,20 +655,15 @@ def regenerate() -> None:
     run([sys.executable, "scripts/generate-release-allowlist.py", "--refresh-image-config"], cwd=ROOT)
 
 
-def c8s_cli(binary: Path | None, c8s_repo: Path, commit: str, tag: str, directory: Path,
-            source_build: bool = False) -> Path:
-    """The c8s CLI of the commit: --c8s; else the binary of the signed release
-    statement when the release has one; else (or with --c8s-source-build) a
-    build of the checkout into directory."""
-    if binary is None and not source_build:
+def c8s_cli(binary: Path | None, commit: str, tag: str, directory: Path) -> Path:
+    """The c8s CLI of the commit: --c8s, else the binary that the signed
+    release statement names for this host. A release without a signed CLI
+    for this host stops the bump."""
+    if binary is None:
         try:
             _entry, binary = c8s_release.signed_cli(tag, commit, directory, allow_beta="-beta." in tag, download=True)
         except c8s_release.ReleaseError as error:
-            print(f"bump-c8s: no signed c8s CLI ({error}); building it from the checkout", file=sys.stderr)
-            binary = None
-    if binary is None:
-        binary = directory / "c8s"
-        run(["go", "build", "-o", str(binary), "./cmd/c8s"], cwd=c8s_repo, env=go_env())
+            raise BumpError(f"no signed c8s CLI ({error}); pass --c8s") from error
     generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
     try:
         generator["verify_c8s_binary"](binary, commit, tag)
@@ -707,11 +696,10 @@ def restore_tree() -> None:
 
 def write_bump(args: argparse.Namespace, c8s_repo: Path, commit: str,
                old: dict[str, Any], new: dict[str, Any]) -> None:
-    """Check the CLI and render the seed, then write every tracked input, or none."""
+    """Check the CLI and render the component set, then write every tracked input, or none."""
     with tempfile.TemporaryDirectory(prefix="bump-c8s-") as directory:
-        binary = c8s_cli(args.c8s.resolve() if args.c8s else None, c8s_repo, commit, args.tag, Path(directory),
-                        getattr(args, "c8s_source_build", False))
-        seed_inputs, seed, component_set_file = render_node_image(binary, c8s_repo, new)
+        binary = c8s_cli(args.c8s.resolve() if args.c8s else None, commit, args.tag, Path(directory))
+        component_set_file = render_component_set(binary, c8s_repo, new)
         require_signed_component_set(args.tag, commit, component_set_file)
         try:
             pin_spec(new)
@@ -720,7 +708,7 @@ def write_bump(args: argparse.Namespace, c8s_repo: Path, commit: str,
             share_protocol_manifest(c8s_repo, old["sourceCommit"], commit, args.tag,
                                     args.protocol_diff_out.resolve() if args.protocol_review else None)
             extend_cdi_record(c8s_repo, args.confos_repo.resolve() if args.confos_repo else None, old, new)
-            record_node_image_render(seed_inputs, seed, component_set_file, old)
+            record_component_set(new["sourceCommit"], component_set_file, old)
             regenerate()
             regenerate_fixture(binary)
         except BaseException:
@@ -734,10 +722,7 @@ def main() -> int:
     parser.add_argument("--tag", required=True, help="the c8s release tag, for example v0.33.8")
     parser.add_argument("--c8s-repo", required=True, type=Path, help="a clean c8s checkout at the tag")
     parser.add_argument("--c8s", type=Path,
-                        help="the c8s CLI of the tag (default: the binary of the signed release statement, "
-                             "else go build ./cmd/c8s in --c8s-repo)")
-    parser.add_argument("--c8s-source-build", action="store_true",
-                        help="build the c8s CLI from --c8s-repo instead of downloading the signed release binary")
+                        help="the c8s CLI of the tag (default: the binary of the signed release statement)")
     parser.add_argument("--confos-repo", type=Path, help="a confidential-os-builder checkout")
     parser.add_argument("--protocol-review", action="store_true",
                         help="share the protocol manifest also when its source files changed, for review")

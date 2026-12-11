@@ -74,7 +74,8 @@ executable.
 
 Releases after `v0.16.9` are framework releases: their `release-bundle.json`
 has the schema `confidential.ai/release-manifest/v2`. It names every image
-digest, the C8s core images, and the C8s node seed images, but no
+digest, the C8s core images, and the C8s node seed images (the images of
+the signed `allowlist-seed-tdx.json` asset of the pinned C8s release), but no
 allowlist: each deployment renders its own allowlist from the framework
 release and its environment. The release has no `allowlist.json` asset.
 
@@ -94,7 +95,10 @@ Require `Verified OK` from Cosign. `jq` must print
 `confidential.ai/release-manifest/v2`, the release name that you set, and
 the C8s release that the framework release pins. Keep the `sha256sum` value
 for step 5. Review the source commits and image digests that the bundle
-names; start with [release/README.md](../release/README.md).
+names; start with [release/README.md](../release/README.md). If you also
+re-render a deployment allowlist with `scripts/render-allowlist.py`, you need
+`gh` signed in to GitHub (it downloads the pinned C8s release statement and its
+allowlist seed) in addition to `cosign`; the render stops without both.
 
 ## 3. Pin the worker's launch file
 

@@ -69,9 +69,9 @@ class BumpTests(unittest.TestCase):
         value["coreImages"][0] = "ghcr.io/confidential-dot-ai/cds@sha256:" + "3" * 64
         return value
 
-    def test_new_seed_record_is_written_and_existing_format_is_still_checked(self):
+    def test_new_record_is_written_and_existing_format_is_still_checked(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "new-seed.json"
+            path = Path(directory) / "new-record.json"
             with mock.patch.object(BUMP, "ROOT", path.parent):
                 BUMP.write_json(path, {"allowlist": {"workloads": {}}})
                 self.assertEqual(path.read_text(), '{\n  "allowlist": {\n    "workloads": {}\n  }\n}\n')
@@ -147,36 +147,37 @@ class BumpTests(unittest.TestCase):
             with self.assertRaisesRegex(BUMP.BumpError, "drop sourceCommit"):
                 BUMP.pin_c8s_mapping(path, value)
 
-    def test_the_seed_record_is_the_render_of_the_pinned_cli_with_the_worker_build_inputs(self):
+    def test_the_component_set_record_is_the_render_of_the_pinned_cli_with_the_worker_build_inputs(self):
         sync = 'HELM_VERSION="v3.14.4"\nKUBERNETES_VERSION="v1.36.4"\n'
         operator = BUMP.REGISTRY + "c8s-operator@sha256:" + "1" * 64
         mesh = BUMP.REGISTRY + "armtls-mesh@sha256:" + "2" * 64
         new = {"sourceCommit": "b" * 40, "coreImages": [operator, mesh]}
-        seed = {"schema": "c8s.allowlist/v1", "workloads": {"c8s-router-" + "0" * 12: {}}}
         component_set = {"schema": "c8s.allowlist/v1", "workloads": {}, "components": {"0.99.30": {"entries": {}}}}
         component_set_file = json.dumps(component_set).encode() + b"\n"
         rendered = []
 
-        def render_node_image(binary, inputs):
+        def render_component_set(binary, inputs):
             rendered.append((binary, inputs))
-            return seed, component_set_file
+            return component_set_file
 
-        generator = {"render_node_image": render_node_image, "GenerationError": ValueError,
-                     "canonicalize": lambda document, _tool: json.dumps(document).encode()}
+        generator = {"render_component_set": render_component_set, "GenerationError": ValueError}
         with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(BUMP, "ROOT", Path(directory)), mock.patch.object(BUMP, "run"), \
+                mock.patch.object(BUMP, "ROOT", Path(directory)), mock.patch.object(BUMP, "run") as run, \
                 mock.patch.object(BUMP, "git_show", return_value=sync.encode()), \
                 mock.patch.object(BUMP.runpy, "run_path", return_value=generator):
-            (Path(directory) / "release/inputs/c8s-seeds").mkdir(parents=True)
-            inputs, value, set_file = BUMP.render_node_image(Path("c8s"), Path("repo"), new)
-            BUMP.record_node_image_render(inputs, value, set_file, {"sourceCommit": "a" * 40})
-            record = json.loads((Path(directory) / "release/inputs/c8s-seeds" / (new["sourceCommit"] + ".json")).read_text())
-            recorded_set = (Path(directory) / "release/inputs/c8s-component-sets" / (new["sourceCommit"] + ".json")).read_bytes()
-        expected = {"sourceCommit": "b" * 40, "coreImages": [operator, mesh], "hardwarePlatform": "tdx",
-                    "kubeVersion": "v1.36.4", "helmVersion": "v3.14.4"}
-        self.assertEqual(record, {**expected, "allowlist": seed})
+            records = Path(directory) / "release/inputs/c8s-component-sets"
+            records.mkdir(parents=True)
+            (records / ("a" * 40 + ".json")).write_text("{}")
+            set_file = BUMP.render_component_set(Path("c8s"), Path("repo"), new)
+            BUMP.record_component_set(new["sourceCommit"], set_file, {"sourceCommit": "a" * 40})
+            recorded_set = (records / (new["sourceCommit"] + ".json")).read_bytes()
+            # The bump records no allowlist seed: the release tools take the signed seed of the C8s release.
+            self.assertEqual(sorted(path.name for path in (Path(directory) / "release/inputs").iterdir()),
+                             ["c8s-component-sets"])
         self.assertEqual(recorded_set, component_set_file)
-        self.assertEqual(rendered, [(Path("c8s"), expected)])
+        self.assertEqual(rendered, [(Path("c8s"), {"coreImages": [operator, mesh], "hardwarePlatform": "tdx",
+                                                   "kubeVersion": "v1.36.4", "helmVersion": "v3.14.4"})])
+        self.assertEqual(run.call_args.args[0], ["git", "-C", directory, "rm", "-q", str(records / ("a" * 40 + ".json"))])
 
     def test_the_bump_takes_only_the_component_set_file_that_the_signed_statement_names(self):
         published = b'{"components": {}}\n'
@@ -200,23 +201,23 @@ class BumpTests(unittest.TestCase):
     def test_a_failed_prerequisite_writes_nothing_and_a_failed_step_restores_the_tree(self):
         args = BUMP.argparse.Namespace(c8s=None, tag="v0.99.30", protocol_review=False, confos_repo=None)
         steps = ("pin_spec", "bump_module", "add_source_lock", "share_protocol_manifest", "extend_cdi_record",
-                 "record_node_image_render", "regenerate", "regenerate_fixture", "restore_tree")
+                 "record_component_set", "regenerate", "regenerate_fixture", "restore_tree")
         with contextlib.ExitStack() as stack:
             called = {name: stack.enter_context(mock.patch.object(BUMP, name)) for name in steps}
             stack.enter_context(mock.patch.object(BUMP, "c8s_cli", return_value=Path("c8s")))
             stack.enter_context(mock.patch.object(BUMP, "require_signed_component_set"))
             render = stack.enter_context(mock.patch.object(
-                BUMP, "render_node_image", side_effect=BUMP.BumpError("the C8s seed renders with Helm v3.14.4")))
+                BUMP, "render_component_set", side_effect=BUMP.BumpError("the C8s component set renders with Helm v3.14.4")))
             with self.assertRaisesRegex(BUMP.BumpError, "Helm v3.14.4"):
                 BUMP.write_bump(args, Path("c8s"), "b" * 40, {}, {})
             self.assertEqual([name for name, step in called.items() if step.called], [])
             render.side_effect = None
-            render.return_value = ({}, {}, b"")
+            render.return_value = b""
             called["share_protocol_manifest"].side_effect = BUMP.BumpError("protocol source files changed")
             with self.assertRaisesRegex(BUMP.BumpError, "protocol"):
                 BUMP.write_bump(args, Path("c8s"), "b" * 40, {"release": "v0.99.29", "sourceCommit": "a" * 40}, {})
             called["restore_tree"].assert_called_once_with()
-            self.assertFalse(called["record_node_image_render"].called)
+            self.assertFalse(called["record_component_set"].called)
 
     def test_core_inventory_growth_preserves_comments_and_other_pins(self):
         path = self.write(SPEC_TEXT)
@@ -500,23 +501,19 @@ class BumpTests(unittest.TestCase):
             self.assertEqual(fixture.read_bytes(), b'{"schema": "c8s.allowlist/v1"}\n')
         self.assertEqual(binaries, [Path("c8s")])
 
-    def test_without_a_cli_the_bump_builds_one_from_the_checkout_and_checks_its_commit(self):
+    def test_without_a_signed_cli_the_bump_stops_and_builds_nothing(self):
         checked = []
         generator = {"verify_c8s_binary": lambda binary, commit, tag: checked.append((binary, commit, tag)),
                      "GenerationError": ValueError}
         no_signed = mock.patch.object(BUMP.c8s_release, "signed_cli",
                                       side_effect=BUMP.c8s_release.ReleaseError("no statement"))
         with mock.patch.object(BUMP, "run") as run, mock.patch.object(BUMP.runpy, "run_path", return_value=generator), \
-                no_signed, contextlib.redirect_stderr(io.StringIO()):
-            binary = BUMP.c8s_cli(None, Path("c8s"), "a" * 40, "v0.99.29", Path("build"))
-            self.assertEqual(binary, Path("build/c8s"))
-            self.assertEqual(run.call_args.args[0], ["go", "build", "-o", "build/c8s", "./cmd/c8s"])
-            self.assertEqual(run.call_args.kwargs["cwd"], Path("c8s"))
-            run.reset_mock()
-            self.assertEqual(BUMP.c8s_cli(Path("given"), Path("c8s"), "a" * 40, "v0.99.29", Path("build")), Path("given"))
+                no_signed:
+            with self.assertRaisesRegex(BUMP.BumpError, "no signed c8s CLI \\(no statement\\); pass --c8s"):
+                BUMP.c8s_cli(None, "a" * 40, "v0.99.29", Path("build"))
+            self.assertEqual(BUMP.c8s_cli(Path("given"), "a" * 40, "v0.99.29", Path("build")), Path("given"))
             run.assert_not_called()
-        self.assertEqual(checked, [(Path("build/c8s"), "a" * 40, "v0.99.29"), (Path("given"), "a" * 40, "v0.99.29")])
-
+        self.assertEqual(checked, [(Path("given"), "a" * 40, "v0.99.29")])
 
     def test_the_bump_uses_the_signed_release_cli_by_default(self):
         checked = []
@@ -526,17 +523,15 @@ class BumpTests(unittest.TestCase):
                                    return_value=({"asset": "c8s-linux-amd64"}, Path("build/c8s-linux-amd64")))
         with mock.patch.object(BUMP, "run") as run, mock.patch.object(BUMP.runpy, "run_path", return_value=generator), \
                 signed as signed_cli:
-            self.assertEqual(BUMP.c8s_cli(None, Path("c8s"), "a" * 40, "v0.101.5", Path("build")),
-                             Path("build/c8s-linux-amd64"))
+            self.assertEqual(BUMP.c8s_cli(None, "a" * 40, "v0.101.5", Path("build")), Path("build/c8s-linux-amd64"))
             run.assert_not_called()
             self.assertTrue(signed_cli.call_args.kwargs["download"])
-            signed_cli.reset_mock()
-            self.assertEqual(BUMP.c8s_cli(None, Path("c8s"), "a" * 40, "v0.101.5", Path("build"), source_build=True),
-                             Path("build/c8s"))
-            signed_cli.assert_not_called()
-            self.assertEqual(run.call_args.args[0], ["go", "build", "-o", "build/c8s", "./cmd/c8s"])
-        self.assertEqual(checked, [(Path("build/c8s-linux-amd64"), "a" * 40, "v0.101.5"),
-                                   (Path("build/c8s"), "a" * 40, "v0.101.5")])
+        self.assertEqual(checked, [(Path("build/c8s-linux-amd64"), "a" * 40, "v0.101.5")])
+
+    def test_the_bump_has_no_source_build_option(self):
+        with mock.patch("sys.argv", ["bump-c8s", "--tag", "v0.120.5", "--c8s-repo", "/unused", "--c8s-source-build"]), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            BUMP.main()
 
 
 if __name__ == "__main__":
