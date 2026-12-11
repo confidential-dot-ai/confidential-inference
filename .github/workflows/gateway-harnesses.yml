@@ -1,0 +1,213 @@
+name: Gateway harness CI tests
+
+# Runs the real top-10 AI coding/agent harness CLIs against a locally built
+# confidential-gateway backed by the lightweight mock_sglang server so gateway
+# protocol/parameter regressions are caught in PR CI before merge.
+
+on:
+  pull_request:
+    paths:
+      - "services/gateway/**"
+      - "helm/confidential-inference/values.yaml"
+      - "scripts/gateway-harness-ci.py"
+      - "tests/gateway-harnesses/**"
+      - ".github/workflows/gateway-harnesses.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+    inputs:
+      harnesses:
+        description: "Comma-separated harness names or 'all' (default: all 10)"
+        required: false
+        type: string
+        default: "all"
+      timeout-seconds:
+        description: "Per-harness execution timeout in seconds (default: 180)"
+        required: false
+        type: string
+        default: "180"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: gateway-harnesses-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build gateway & mock sglang
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: validate inputs
+        env:
+          INPUT_TIMEOUT: ${{ inputs.timeout-seconds || '180' }}
+        run: |
+          [[ "$INPUT_TIMEOUT" =~ ^[1-9][0-9]{1,3}$ ]] \
+            || { echo "::error::timeout-seconds $INPUT_TIMEOUT must be an integer between 10 and 9999"; exit 1; }
+
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: install python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: install rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-04
+        with:
+          toolchain: stable
+
+      - name: compute harness matrix
+        id: matrix
+        env:
+          INPUT_HARNESSES: ${{ inputs.harnesses || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import sys
+          spec = importlib.util.spec_from_file_location("gateway_harness_ci", "scripts/gateway-harness-ci.py")
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules["gateway_harness_ci"] = mod
+          spec.loader.exec_module(mod)
+          selected = mod.select_harnesses([os.environ["INPUT_HARNESSES"]])
+          names = [item.name for item in selected]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={json.dumps(names)}\n")
+          PY
+
+      - name: test runner and mock sglang
+        run: |
+          python3 -m unittest discover -s tests/gateway-harnesses -p 'test_*.py' -v
+          cargo test --locked --package confidential-gateway --example mock_sglang
+
+      - name: build gateway and mock_sglang
+        run: |
+          cargo build --locked --package confidential-gateway \
+            --bin confidential-gateway --example mock_sglang
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/debug/confidential-gateway "$RUNNER_TEMP/bin/confidential-gateway"
+          cp target/debug/examples/mock_sglang "$RUNNER_TEMP/bin/mock_sglang"
+
+      - name: upload gateway binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gateway-binaries
+          path: ${{ runner.temp }}/bin
+          retention-days: 1
+
+  harness:
+    name: harness ${{ matrix.harness }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: install python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: install node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: download gateway binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: gateway-binaries
+          path: ${{ runner.temp }}/bin
+
+      - name: run harness
+        env:
+          HARNESS: ${{ matrix.harness }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout-seconds || '180' }}
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/confidential-gateway" "$RUNNER_TEMP/bin/mock_sglang"
+          mkdir -p "$RUNNER_TEMP/records" "$RUNNER_TEMP/tools"
+          python3 scripts/gateway-harness-ci.py run \
+            --harness "$HARNESS" \
+            --install \
+            --tools-dir "$RUNNER_TEMP/tools" \
+            --gateway-bin "$RUNNER_TEMP/bin/confidential-gateway" \
+            --mock-sglang-bin "$RUNNER_TEMP/bin/mock_sglang" \
+            --values-file helm/confidential-inference/values.yaml \
+            --timeout "$TIMEOUT_SECONDS" \
+            --out "$RUNNER_TEMP/records/harness-$HARNESS.json"
+
+      - name: upload harness record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: harness-${{ matrix.harness }}
+          path: ${{ runner.temp }}/records/harness-${{ matrix.harness }}.json
+          retention-days: 7
+          if-no-files-found: warn
+
+  summary:
+    name: harness summary
+    needs: [build, harness]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: install python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: download harness records
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: harness-*
+          path: ${{ runner.temp }}/harnesses
+          merge-multiple: true
+
+      - name: merge and summarize
+        run: |
+          mkdir -p "$RUNNER_TEMP/records"
+          python3 scripts/gateway-harness-ci.py merge \
+            --in-dir "$RUNNER_TEMP/harnesses" \
+            --out "$RUNNER_TEMP/records/harnesses.json"
+
+      - name: upload combined report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gateway-harnesses-summary
+          path: ${{ runner.temp }}/records/harnesses.json
+          retention-days: 7
+          if-no-files-found: warn
