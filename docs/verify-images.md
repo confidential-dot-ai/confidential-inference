@@ -189,7 +189,9 @@ trusts the lock, not the image: it reads no build input from the image.
 | --- | --- |
 | `docker.io/otel/opentelemetry-collector-contrib` 0.166.0 | [`upstream/opentelemetry-collector-contrib`](../upstream/opentelemetry-collector-contrib) |
 
-`release/spec.yaml` pins further upstream images without a lock. The test
+The check covers the upstream images that a deployment runs. `release/spec.yaml`
+also pins upstream images without a lock: `verify-upstream` does not verify
+them, and no deployment runs them today. The test
 `tests/image-workflow/test_verify_upstream.py` lists them with a reason, and
 fails when a pinned image and its lock disagree, so a version bump needs a
 lock update.
@@ -321,9 +323,9 @@ A lock is a JSON object with `schema` set to
 | `source` | The upstream `repository`, the `commit`, and the `directory` where the recipe builds. Paths in a binary built without `-trimpath` depend on it. |
 | `env` | Every variable that the recipe runs with: Go settings, linker flags, and each value that upstream stamps at build time or that the recipe checks, such as tarball and `go.sum` hashes. |
 | `binary` | The binary's path in the image and its SHA-256. |
-| `config` | The image configuration values that must match. |
+| `config` | The image configuration values that must match: `Entrypoint`, `Cmd`, `Env`, `User` and `WorkingDir`. All five are required; use `null` for a value the image does not set. `Entrypoint` must start with the binary path. |
 | `labels` | The image labels that must match. |
-| `dataLayers` | For each data layer: its diff ID, what it `holds`, its `paths`, and the paths that may be `executable`. |
+| `dataLayers` | For each data layer: its diff ID, what it `holds`, its `paths`, and the paths that may be `executable`, a subset of `paths`. |
 
 To write a lock for a new upstream version, read its values from the upstream
 release process and the published binary (`go version -m BINARY` shows the
