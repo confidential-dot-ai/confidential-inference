@@ -261,6 +261,10 @@ impl<W: Output> ModelResponse<W> {
     pub(crate) fn stream_done(&self) -> bool {
         self.stream_done
     }
+    /// The response cannot supply usage: its model did not match.
+    pub(crate) fn usage_blocked(&self) -> bool {
+        self.model_mismatch
+    }
 
     fn observe(&mut self, value: &Value, final_usage: bool) {
         if self.expected_model.as_ref().is_some_and(|expected| {

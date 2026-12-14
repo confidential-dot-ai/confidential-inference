@@ -53,6 +53,8 @@ no limits.
   gets `429 insufficient_quota` and `Retry-After` until the window ends.
   We use 429, not 402, because the OpenAI API uses 429 with this code, and
   OpenAI clients know it.
+  A request counts with the tokens of its usage event, also when the
+  client closes a stream early (`product-usage.md`, "Cancelled streams").
 - `concurrency` (1 to 65536): the requests of the key in flight on each
   gateway replica. It replaces the chart's `perKeyConcurrency` for this key,
   so one high-volume key can run more requests at once than the others,
@@ -73,7 +75,7 @@ restart. The gateway pulls a snapshot every 30 s and applies a newer
 `asOf` also when the revision does not change. Between two pulls, each
 replica adds the tokens of the requests it finished itself. A stream that
 the client closes early adds the tokens the upstream reported up to that
-point. The budget is
+point, or, when it reported none yet, in its next usage report. The budget is
 therefore a soft limit: the spend can go over the budget by the requests in
 flight and by the tokens other replicas used since the last pull. The
 spend needs usage events; without them the gateway does not enforce the
