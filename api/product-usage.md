@@ -50,6 +50,6 @@ The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_droppe
 
 ## Accounting limits
 
-Streaming usage is requested internally even when callers omit it. Injected final usage frames are removed when the caller did not request them. Collection handles split bytes and records final cumulative totals once. Disconnects, missing final usage, and router retries limit gateway-observed accounting. This interface does not claim complete accounting of all GPU work.
+Streaming usage is requested internally even when callers omit it, both as the final usage frame and as cumulative usage in each chunk (`stream_options.continuous_usage_stats`). Injected usage frames and per-chunk usage objects are removed when the caller did not request them. Collection handles split bytes and records final cumulative totals once. When a stream ends before its final usage frame, for example because the client closed it, the event carries the last per-chunk counts with `final_usage: false`. With several choices, these counts add the completion tokens of every choice and count each prompt once. Disconnects, missing final usage, and router retries limit gateway-observed accounting. This interface does not claim complete accounting of all GPU work.
 
 Prompts, response content, plaintext keys, arbitrary headers, caller metadata, and exception text are not permitted fields. Reports expose only approved usage fields and completeness, never registry verifier material.
