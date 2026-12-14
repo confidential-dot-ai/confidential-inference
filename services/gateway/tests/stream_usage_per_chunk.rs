@@ -39,6 +39,9 @@ const WORDS: [&str; 3] = ["Hel", "lo", " world"];
 /// after the second content chunk of each choice.
 const FINISHED: &str = ": finished";
 const MID_STREAM: &str = ": mid-stream";
+/// The keep-alive the gateway writes on a held stream finds the closed
+/// client connection.
+const SHORT_KEEP_ALIVE: Duration = Duration::from_millis(50);
 
 struct Audit;
 impl AuditSink for Audit {
@@ -216,7 +219,8 @@ struct Gateway {
     recorder: Arc<Recorder>,
 }
 
-async fn start_gateway(upstream: SocketAddr, keys: Arc<KeyStore>) -> Gateway {
+/// `keep_alive`: the gateway's SSE comment interval on a silent stream.
+async fn start_gateway(upstream: SocketAddr, keys: Arc<KeyStore>, keep_alive: Duration) -> Gateway {
     let metrics = Arc::new(GatewayMetrics::new("staging"));
     let models = BTreeMap::from([(
         "model-a".to_owned(),
@@ -234,9 +238,7 @@ async fn start_gateway(upstream: SocketAddr, keys: Arc<KeyStore>) -> Gateway {
             maximum_body_bytes: 4096,
             upstream_timeout: Duration::from_secs(30),
             protection: ProtectionConfig {
-                // The keep-alive the gateway writes on a held stream finds
-                // the closed client connection.
-                stream_keep_alive: Duration::from_millis(50),
+                stream_keep_alive: keep_alive,
                 ..ProtectionConfig::default()
             },
             supported_parameters: Vec::new(),
@@ -325,7 +327,7 @@ async fn a_stream_closed_after_its_finish_reason_is_charged_its_per_chunk_usage(
     for route in ROUTES {
         let (upstream, received) = start_upstream(Mode::HoldFinal, true).await;
         let keys = keys(Some(PROMPT_TOKENS + 3));
-        let gateway = start_gateway(upstream, keys.clone()).await;
+        let gateway = start_gateway(upstream, keys.clone(), SHORT_KEEP_ALIVE).await;
         assert_eq!(keys.spent_tokens(KEY_ID), Some(0));
 
         stream(&gateway, route, &request(route, &json!({})), Some(FINISHED)).await;
@@ -369,7 +371,7 @@ async fn a_stream_closed_mid_stream_is_charged_the_usage_of_its_last_chunk() {
     let route = "/v1/chat/completions";
     let (upstream, _) = start_upstream(Mode::HoldMidStream, true).await;
     let keys = keys(Some(1_000));
-    let gateway = start_gateway(upstream, keys.clone()).await;
+    let gateway = start_gateway(upstream, keys.clone(), SHORT_KEEP_ALIVE).await;
     stream(
         &gateway,
         route,
@@ -389,7 +391,7 @@ async fn a_stream_closed_mid_stream_is_charged_the_usage_of_its_last_chunk() {
 async fn per_chunk_usage_of_two_choices_adds_their_completions_and_counts_the_prompt_once() {
     let route = "/v1/chat/completions";
     let (upstream, _) = start_upstream(Mode::HoldFinal, true).await;
-    let gateway = start_gateway(upstream, keys(None)).await;
+    let gateway = start_gateway(upstream, keys(None), SHORT_KEEP_ALIVE).await;
     stream(
         &gateway,
         route,
@@ -418,8 +420,10 @@ fn normalize(text: &str) -> String {
 async fn a_client_that_did_not_ask_for_per_chunk_usage_gets_the_same_stream() {
     let (honoring, received) = start_upstream(Mode::Complete, true).await;
     let (ignoring, _) = start_upstream(Mode::Complete, false).await;
-    let honoring = start_gateway(honoring, keys(None)).await;
-    let ignoring = start_gateway(ignoring, keys(None)).await;
+    // The default keep-alive: a comment in one stream only would differ.
+    let default = ProtectionConfig::default().stream_keep_alive;
+    let honoring = start_gateway(honoring, keys(None), default).await;
+    let ignoring = start_gateway(ignoring, keys(None), default).await;
     for route in ROUTES {
         for extra in [
             json!({}),
