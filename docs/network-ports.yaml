@@ -135,7 +135,7 @@ publicProtection:
     maximumUriBytes: 2048
     maximumBodyBytes: 2097152
     queueCapacity: 128
-    forwardingHeaderMode: overwrite-single-x-forwarded-for
+    forwardingHeaderMode: append-x-forwarded-for-overwrite-x-real-ip
   providerDdosProtection: unconfirmed
 
 rules:
@@ -156,9 +156,9 @@ rules:
   - Trust Authority replicas reach each other on TCP port 8444 only in a highly available Trust Authority.
   - From C8s v0.99.38 each GPU worker runs dcgm-exporter as a static pod behind the C8s `kube-system/dcgm-exporter` Service on TCP port 9400. The chart runs no dcgm-exporter of its own. The telemetry collector does not scrape that Service: the mesh captures a member pod's TCP, the static pod is not a mesh member, and an allowlist egress cannot name a cluster range. The collector scrapes GPU series from the exporter in each SGLang worker.
   - With inference.model.download, each inference worker downloads its model at each start through HTTPS from the addresses of inference.model.download.hosts, which are its allowlist exits on TCP port 443. From C8s v0.99.29 the worker drops every other outbound connection of the pod.
-  - The outer forwarder must overwrite X-Forwarded-For with one client address.
-  - The gateway must trust X-Forwarded-For only from a configured outer proxy CIDR.
-  - The gateway must reject Forwarded, X-Real-IP, and untrusted X-Forwarded-For headers.
+  - The outer forwarder (c8s router nginx) appends the observed client address to X-Forwarded-For ($proxy_add_x_forwarded_for) and overwrites X-Real-IP with it ($remote_addr).
+  - The gateway must trust X-Forwarded-For only from a configured outer proxy CIDR, using its rightmost entry (the address appended by the trusted proxy) and verifying it matches X-Real-IP when present.
+  - The gateway must ignore client-supplied Forwarded headers and untrusted X-Forwarded-For headers rather than rejecting them.
   - The outer forwarder must reject work above each connection and queue limit.
   - Retry-After must contain a bounded integer count of seconds.
   - Fail2ban may protect operator access. It must not serve as public DDoS protection.

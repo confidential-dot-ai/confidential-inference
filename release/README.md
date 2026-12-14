@@ -29,7 +29,6 @@ image digests. The release commit is the image source commit.
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit. `check-c8s-protocol-lockstep.py` compares them with the source lock |
-| `inputs/c8s-seeds/<commit>.json` | `bump-c8s.py` | The allowlist seed of a pinned C8s commit and the inputs it was rendered with |
 | `inputs/c8s-component-sets/<commit>.json` | `bump-c8s.py` | The component set file of a pinned C8s commit: the bytes of the `component-set-tdx.json` asset of its release. The release manifest binds its SHA-256 as `c8s.componentSet.sha256` |
 | `trust/` | A person | The release-signing policy and the Sigstore trusted root |
 
@@ -47,6 +46,12 @@ evidence:
 | `confidential-inference-X.Y.Z.tgz` | The chart package at version X.Y.Z (the tag without `v`). The manifest binds its SHA-256 as `chart.archiveSha256` and the registry reference the publish job pushes it to as `chart.reference` (`ghcr.io/confidential-dot-ai/confidential-inference/charts/confidential-inference:X.Y.Z`). `chart.sha256` is the tree hash of `helm/confidential-inference` at the tag |
 | `ta-manifest.json` | The C8s `manifest.json` of the pinned Trust Authority guest image (`release/ta-manifest.json`). The manifest binds its SHA-256 as `taImage.manifestSha256` |
 | `recipes.json` | Every recipe of `recipes/` with its files (`recipes/README.md`). The manifest binds its SHA-256 as `recipes.sha256` and the SHA-256 of each `recipe.yaml` |
+
+Before it signs, the workflow asks each registry for every image digest of
+the manifest with no credentials (`check-public-images.py`). It refuses to
+sign a manifest that names an image a client cannot pull. To run the same
+check on a downloaded release: `python3 scripts/check-public-images.py
+release-bundle.json`.
 
 The build takes the image digests from two signed sources:
 
@@ -82,7 +87,9 @@ so the build does not use it.
    platform digests. It then pushes the first audited OCI archive, so the
    pushed digest is the audited digest. The run writes one publication
    artifact, `release-image-publication-<commit>`. When no image changed
-   since the newest image run, skip this step.
+   since the newest image run, skip this step. A package that the run
+   creates is private: make it public before you tag, or the release
+   workflow refuses to sign.
 3. Tag the commit `vX.Y.Z` and push the tag. The release workflow builds,
    signs, and publishes the release. A fix is a new patch version. Tags never
    move, so a failed release uses the next patch number.
@@ -100,13 +107,17 @@ python3 scripts/build-release-manifest.py \
 
 With `--check`, each file in `--output-dir` must equal a new build.
 Downloading the base release needs no token; the build sends `GH_TOKEN` to
-GitHub when it is set. Verifying the base release needs `cosign`.
+GitHub when it is set. Verifying the base release needs `cosign`. The build
+also takes the C8s seed images from the signed release of the pinned C8s
+commit, so it needs `gh` signed in to GitHub and `cosign`.
 
 ## Render a deployment allowlist
 
 The operator runs this for each deployment, from a checkout at the framework
 release's source commit. It needs `helm`, `cosign`, `crane` with read access
-to the registry, and a C8s CLI built from the pinned C8s commit:
+to the registry, `gh` signed in to GitHub (it downloads the signed statement
+and the allowlist seed of the pinned C8s release), and a C8s CLI built from
+the pinned C8s commit:
 
 ```sh
 python3 scripts/render-allowlist.py \
@@ -156,13 +167,14 @@ scripts/bump-c8s.py --tag vX.Y.Z --c8s-repo <clean c8s checkout at the tag>
 For a signed beta, add `--allow-beta`. The signature check still requires the
 exact beta workflow and source commit.
 
-It needs `crane`, Go, read access to the C8s Go module, and first on `PATH`
-the Helm version that the worker image build pins (`HELM_VERSION` in its
-`mkosi.sync`; v3.14.4 at C8s v0.124.3). `--c8s` gives a C8s CLI built from the
-tag; without it the script builds one. It changes the C8s pins in `spec.yaml`,
-the source lock, the seed record, the component set file, the node and Trust
-Authority manifests, the image config, and the allowlist test fixture, and
-then runs the release checks.
+It needs `crane`, `gh`, `cosign`, and first on `PATH` the Helm version that the
+worker image build pins (`HELM_VERSION` in its `mkosi.sync`; v3.14.4 at C8s
+v0.124.3). It uses only the C8s CLI that the signed release statement names for
+the host, after it checks the SHA-256 (or `--c8s` for another CLI of the tag);
+it never builds the CLI from source, and a release without a signed CLI for the
+host stops the bump. It changes the C8s pins in `spec.yaml`, the source lock,
+the component set file, the node and Trust Authority manifests, the image
+config, and the allowlist test fixture, and then runs the release checks.
 The script stops when the attestation
 protocol files move or change, or the NVIDIA inputs of the node image change.
 Do those steps by hand. Review the full diff before you commit.
@@ -170,7 +182,8 @@ Do those steps by hand. Review the full diff before you commit.
 ## Move a deployment from a release before C8s v0.99.29
 
 A release that pins C8s v0.99.29 or later runs only on workers of the
-pinned C8s release with the Trust Authority on its own VM. This release pins C8s v0.124.3.
+pinned C8s release with the Trust Authority on its own VM. `c8s.release` in
+`spec.yaml` names the C8s release this source pins.
 From v0.99.38 each GPU worker runs the NVIDIA device plugin and
 dcgm-exporter as static pods (C8s #1700). The old cluster's Trust Authority state does
 not carry over: a new Trust Authority keeps its secrets in process memory, starts empty,
@@ -292,16 +305,18 @@ pod specification, the `kubernetes` Service variables and `HOSTNAME`, the
 mounts that the C8s webhook adds, and the NVIDIA CDI record for GPU
 containers. `c8s allowlist derive` of the pinned C8s release writes each
 entry. The C8s core entries mirror the seed byte for byte: the Trust Authority serves the
-uploaded allowlist as it is, so it must carry the seed. C8s publishes the
-seed as the `allowlist-seed-tdx.json` release asset from v0.102.0, and
-`bump-c8s.py` renders the same seed with
-`c8s node-image render` of the pinned commit, with the kubelet and Helm
-versions of the worker image build, and records it in
-`inputs/c8s-seeds/<source commit>.json`. The generator reads the record of
-the pinned commit, and the framework manifest names its images
-(`c8s.seedImages`). `render-allowlist.py` renders the seed again with the
-pinned CLI and the record's inputs, with the record's Helm version first on
-`PATH`, and fails unless the canonical render equals the record. `tools/c8s-allowlist-canonical`,
+uploaded allowlist as it is, so it must carry the seed. C8s publishes the seed as the `allowlist-seed-tdx.json` release asset from
+v0.102.0, and the signed release statement names its SHA-256
+(`allowlistSeeds.tdx`, added in C8s #1070). Only a C8s release whose signed
+statement names `allowlistSeeds.tdx` can be pinned; any pin whose statement
+lacks it (including a dev or pseudo-version build) stops the manifest build and
+allowlist render. The repository holds no copy of the seed. The generator,
+`build-release-manifest.py` and `render-allowlist.py` download the statement
+and the seed of the pinned C8s release with `gh`, and use the seed only when
+`cosign` verifies the statement against the C8s release workflow, the statement
+names the pinned tag and source commit, and the seed has the SHA-256 that it
+names (`scripts/c8s_release.py`). Otherwise they stop. The framework manifest
+names the seed's images (`c8s.seedImages`). `tools/c8s-allowlist-canonical`,
 built against the pinned C8s module, writes the canonical bytes. `c8s allowlist lint --strict` must pass,
 except for the findings that the deployment accepts. The generator fails on
 any other finding, and on an accepted finding that no longer appears. A
@@ -310,15 +325,35 @@ deployment without accepted findings accepts no finding.
 The allowlist also carries one component set, the set of the pinned C8s
 release. Its entries admit the injected sidecars, the router and volumed, and
 grant them their platform roles; the volumed entry holds host privilege.
-`bump-c8s.py` renders the set file with the same `c8s node-image render`,
+`bump-c8s.py` renders the set file with `c8s node-image render` of the pinned
+CLI, with the kubelet and Helm versions of the worker image build,
 requires the SHA-256 that the signed C8s release statement names for
 `component-set-tdx.json`, and records those bytes in
 `inputs/c8s-component-sets/<source commit>.json`. The framework manifest
-names that SHA-256 (`c8s.componentSet`). `render-allowlist.py` renders the
-file again and fails unless the bytes are equal, and fails unless the
-allowlist holds the schema, the workloads and that set, and no other
-section. A workload that has the name of a set entry must equal that
+names that SHA-256 (`c8s.componentSet`). `render-allowlist.py` fails
+unless the file has the SHA-256 that the signed statement names, and fails
+unless the allowlist holds the schema, the workloads and that set, and no
+other section. A workload that has the name of a set entry must equal that
 entry, as the seed's router and volumed entries do.
+
+No tool accepts an unsigned seed or component set. If the signed statement's
+SHA-256 differs from the committed `inputs/c8s-component-sets/<commit>.json`,
+the pin is out of sync and `bump-c8s.py` must be re-run against the C8s
+release. If a downloaded C8s release asset no longer matches its signed
+statement, stop and escalate to the release authority rather than editing any
+committed file.
+
+From C8s v0.137.0 a node gives a container its pod's service-account volume
+only when the container's mounts policy declares it with `serviceAccount`
+(C8s #2118). The generator sets it on each container of a pod that mounts the
+volume: the pod's `automountServiceAccountToken`, else its ServiceAccount's,
+else on. An injected container keeps `any`, which takes no `serviceAccount`.
+`c8s allowlist derive` never adds the member itself. Readers before C8s
+v0.136.0 (C8s #2125) refuse a document that carries it, so the Trust
+Authority, every worker and the `c8s` CLI of a deployment must run a release
+that reads it before the deployment takes an allowlist that has it. A
+deployment on an older C8s moves through such a release first, or starts
+again on the new one.
 
 The allowlist pins the `kubernetes` Service address `10.53.0.1`. From C8s
 v0.99.29 the control plane runs outside the TEE and the worker's launch file

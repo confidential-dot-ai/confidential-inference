@@ -203,7 +203,7 @@
           }
         },
         "seedImages": {
-          "description": "The images of the C8s node seed. Every deployment allowlist mirrors the seed entries.",
+          "description": "The images of the C8s node seed: the allowlist-seed-tdx.json asset of the C8s release, whose SHA-256 the signed C8s release statement names. Every deployment allowlist mirrors the seed entries.",
           "type": "array",
           "uniqueItems": true,
           "items": {

@@ -83,15 +83,42 @@ behavior:
     messages: {}
   # As deepseek-v41-flash-262k-4xb200. The pinned plan is dsv41-1m-ced; the
   # CED v1 branch it came from (confidential-sglang dsv41-1m) added DSpark
-  # logprobs, min_p and n > 1 under PD. Drop entries here only after the
+  # logprobs, min_p and n > 1 under PD. Relax constraints here only after the
   # functional suite passes on a boot of dsv41-1m-ced with this image.
-  unsupportedParameters:
-    # Quoted: in YAML 1.1 a bare n is false.
-    - {name: "n", allowed: [1]}
-    # Completions only.
-    - {name: best_of, allowed: [1]}
+  supportedParameters:
+    - {name: model}
+    - {name: messages}
+    - {name: prompt}
+    - {name: stream}
+    - {name: stream_options}
+    - {name: max_tokens}
+    - {name: max_completion_tokens}
+    - {name: temperature}
+    - {name: top_p}
+    - {name: top_k}
     - {name: min_p, allowed: [0]}
+    - {name: frequency_penalty}
+    - {name: presence_penalty}
+    - {name: repetition_penalty}
+    - {name: seed}
+    - {name: stop}
+    - {name: logit_bias}
     # Chat: a boolean. Completions: a count, where 0 still returns logprobs.
     # Responses: an include of message.output_text.logprobs counts as true.
     - {name: logprobs, allowed: [false]}
     - {name: top_logprobs, allowed: [0]}
+    # Quoted: in YAML 1.1 a bare n is false.
+    - {name: "n", allowed: [1]}
+    # Completions only.
+    - {name: best_of, allowed: [1]}
+    - {name: tools}
+    - {name: tool_choice}
+    - {name: parallel_tool_calls}
+    - {name: response_format}
+    - {name: reasoning_effort}
+    - {name: chat_template_kwargs}
+    - {name: user}
+    - {name: echo}
+    - {name: suffix}
+    - {name: service_tier}
+    - {name: modalities}

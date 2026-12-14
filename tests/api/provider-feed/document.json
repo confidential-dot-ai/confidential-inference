@@ -1,0 +1,123 @@
+{
+  "data": [
+    {
+      "schema_version": "2.4",
+      "id": "example/model",
+      "name": "Example Model",
+      "quantization": "fp8",
+      "input_modalities": [
+        {
+          "type": "text",
+          "supported_inputs": {
+            "max_context_length": {
+              "value": 1048576,
+              "unit": "token"
+            }
+          },
+          "pricing": [
+            {
+              "type": "prompt",
+              "unit": "token",
+              "cost_usd": "0.00000014"
+            },
+            {
+              "type": "cached_prompt",
+              "unit": "token",
+              "cost_usd": "0.00000007"
+            }
+          ]
+        }
+      ],
+      "output_modalities": [
+        {
+          "type": "text",
+          "max_length": {
+            "value": 65536,
+            "unit": "token"
+          },
+          "streaming": true,
+          "supported_parameters": {
+            "frequency_penalty": {
+              "type": "range",
+              "min": -2,
+              "max": 2
+            },
+            "include_reasoning": {
+              "type": "boolean"
+            },
+            "logit_bias": {
+              "type": "boolean"
+            },
+            "presence_penalty": {
+              "type": "range",
+              "min": -2,
+              "max": 2
+            },
+            "reasoning": {
+              "type": "boolean"
+            },
+            "repetition_penalty": {
+              "type": "range",
+              "min": 0,
+              "max": 2
+            },
+            "response_format": {
+              "type": "boolean"
+            },
+            "seed": {
+              "type": "integer"
+            },
+            "stop": {
+              "type": "array",
+              "max_items": 16
+            },
+            "structured_outputs": {
+              "type": "boolean"
+            },
+            "temperature": {
+              "type": "range",
+              "min": 0,
+              "max": 2
+            },
+            "tool_choice": {
+              "type": "boolean"
+            },
+            "tools": {
+              "type": "boolean"
+            },
+            "top_k": {
+              "type": "integer",
+              "min": 1
+            },
+            "top_p": {
+              "type": "range",
+              "min": 0,
+              "max": 1
+            },
+            "max_tokens": {
+              "type": "integer",
+              "min": 1,
+              "max": 65536,
+              "unit": "token"
+            }
+          },
+          "pricing": [
+            {
+              "type": "completion",
+              "unit": "token",
+              "cost_usd": "0.00000028"
+            }
+          ]
+        }
+      ],
+      "is_ready": true,
+      "hugging_face_id": "example/model",
+      "datacenters": [
+        {
+          "country_code": "US",
+          "region": "Iowa"
+        }
+      ]
+    }
+  ]
+}

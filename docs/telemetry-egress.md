@@ -53,8 +53,10 @@ collector is a second gate. It does not trust the agents or the senders.
 The SGLang workers and the SGLang router do not write their own output.
 Each runs under a supervisor that keeps the output in memory, never on
 stdout or disk, and writes only fixed events (`wait-for-model` in
-`images/sglang-confidential/wait_for_model.py`, the router launcher in
-`images/sglang-router/private_router.py`).
+confidential-sglang `confidential/helpers/wait_for_model.py`, the router
+launcher in confidential-sglang `confidential/router/private_router.py`).
+`tests/images/engine-contract` checks the pinned engine's `wait-for-model`
+output against the worker log policy.
 
 | Layer | Control | Source |
 |---|---|---|
@@ -66,14 +68,16 @@ stdout or disk, and writes only fixed events (`wait-for-model` in
 | Gateway | The audit record holds a key pseudonym, not the key record ID. | `TracingAuditSink`, `KeyPseudonyms` |
 | Gateway | The client address is used in memory for rate limits only. No log, metric, or event holds it. | `protection.rs` |
 | Maintenance gateway | The same HTTP library filter and panic hook. It sends no telemetry. | `services/maintenance-gateway/src/main.rs` |
-| Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | `images/sglang-confidential/wait_for_model.py`, `tests/images/sglang-confidential/test_server_output.py` |
-| Router | The launcher keeps the router's output in memory and writes only the reviewed events. | `images/sglang-router/private_router.py` |
-| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields, checks each one against its pattern, and drops the others. A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
+| Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | confidential-sglang `confidential/helpers/wait_for_model.py`, `confidential/tests/helpers/test_server_output.py`; `tests/images/engine-contract` |
+| Router | The launcher keeps the router's output in memory and writes only the reviewed events. | confidential-sglang `confidential/router/private_router.py`, `confidential/tests/router/test_private_router.py` |
+| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend` and `error_class`); `msg` is instead bounded by the next row (token and address replacement and the 256-character cut). A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
 | Node log agent | In a message of a text source, replaces Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses, and cuts it to 256 characters. | `transform/classify` |
 | Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. | `count` connector |
-| Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. | `transform/logs` |
-| Collector | Replaces a body that is not a JSON object of a listed source with a listed event (or a text source's message), and removes the fields that the log policy does not list for that source. If a statement fails, the body is replaced. | `transform/logs` |
-| Collector | Adds `environment`, `deployment` and `framework_release` to every body. | `transform/logs` |
+| Collector | Takes logs and agent metrics only on the OTLP/HTTP port, and traces only on the OTLP/gRPC port, which it opens only with `telemetry.traces.enabled`. A sender on the trace port reaches no log or metric pipeline. | receivers `otlp/agents` and `otlp/traces` |
+| Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. A `service.name` that is no log source becomes `unlisted`. A namespace that the agents read no source from is removed, and so is a pod or container that is no Kubernetes name. | `transform/logs` |
+| Collector | Clears every field of a record outside its time and body: severity, trace and span IDs, flags, event name, scope name and version, and schema URLs. | `transform/logs` |
+| Collector | Replaces a body that is not a JSON object of a listed source with a listed event (or a text source's message), removes the fields that the log policy does not list for that source, and removes a listed field that fails its pattern. If a statement fails, the body is replaced. | `transform/logs` |
+| Collector | Removes a `level` that is no level code and a `node` that is no Kubernetes name. Sets `service` in every body from `service.name`, and `namespace`, `pod` and `container` from the checked `k8s.namespace.name`, `k8s.pod.name` and `k8s.container.name`. A `node` stays the name that the sender wrote. Adds `environment`, `deployment` and `framework_release`. | `transform/logs` |
 | Collector | Replaces Bearer tokens and IPv4 and IPv6 addresses in all log bodies. | `transform/logs` |
 | Collector | Cuts log times to whole seconds. | `transform/logs` |
 | Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`). | `telemetry.labels` in `values.yaml` |
@@ -104,7 +108,8 @@ exit, to the admin service. The maintenance gateway has no exit.
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
 | `key_id` | `key_fa83...` | The opaque record ID of an API key (no name, no email). The admin console shows each customer the metrics of its own keys, and the deploy checks read one key's counter. See the open item below. |
-| `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile` | `200`, `stop` | Fixed values from the gateway code. |
+| `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`). |
+| Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
 | Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
 
@@ -167,10 +172,11 @@ Gateway bodies. The log policy lets only these leave:
 | `request_id` | A UUID (Universally Unique Identifier) that the gateway makes for each request. The caller gets it in `x-ci-request-id`. A customer can give it to support, and support can find the record. It is never the caller's own `x-request-id`. |
 | `key_ref` | The pseudonym of the API key record: `kp_` and the first 96 bits of HMAC-SHA256. The key is derived from the API key pepper, a secret of each environment that only the gateway and the admin hold. It lets support find the requests of one key. A log reader without the pepper cannot find the key. `null` for routes without a key. |
 
-Router bodies: the fixed events of `images/sglang-router/README.md` with the
+Router bodies: the fixed events of confidential-sglang
+`confidential/router/README.md` with the
 fields `event`, `role`, `status`, `code`, `timestamp` and `source_revision`.
 
-Worker bodies (`images/sglang-confidential/README.md`):
+Worker bodies (confidential-sglang `confidential/helpers/wait_for_model.py`):
 
 | Event | Fields | Reason |
 |---|---|---|
@@ -219,6 +225,35 @@ C8s, collector and agent bodies: `level` and `msg`. These components do not
 read request content. The agent replaces tokens, header values and addresses
 in `msg` and cuts it to 256 characters.
 
+The c8s source also carries the router's backend-failure diagnostic fields
+(confidential-kubernetes#2115), so the cause of a 502 `backend unavailable` is
+readable. The two shipped fields carry no raw client byte — only a fixed code
+and a manifest/discovery address; the raw client-controlled error text is
+parsed in the agent for classification only and never leaves:
+
+- `backend`: the matched route's upstream address (`route.Backend.Address`,
+  from the route manifest or agent discovery). It is client-independent because
+  the router writes it from the route, not the request, and the node agent
+  captures `backend` only after the slog-quoted `host` and `path` groups, so
+  client bytes in those fields cannot resync into the `backend` capture; the
+  checked `host[:port]` shape is a second gate. The collector's generic IP
+  replacement runs over the whole body, so an IP-literal upstream ships as
+  `backend=[ip]:443` (still attributable by port and `error_class`); a DNS-name
+  upstream (e.g. `agent.c8s.svc:8443`) is unaffected.
+- `error_class`: a fixed code (`connection_refused`, `connection_reset`,
+  `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, else
+  `unknown`). The router's error is a net/http `*url.Error` that embeds the
+  outbound URL, i.e. the client's path AND query, so the raw error is
+  client-controlled and never leaves. The node agent matches the error text to
+  a code and ships only the code; the matched text never reaches the body.
+  Classification is best-effort: the patterns are substring matches on the raw
+  error text (which can embed client path/query bytes), so an ambiguous error
+  resolves to the first matching code in the order listed in `errorClasses`
+  (`templates/_log-policy.tpl`).
+
+Left out on purpose: the request path, the Host header (a client controls
+both) and the raw error string.
+
 ### 3.2a Node log agent metrics (OTLP to the collector, then 3.1)
 
 The agents send `node_log_agent.records{source, kept, node}` and their own
@@ -248,7 +283,9 @@ names and these labels.
 
 ## 4. What does not leave
 
-- Request bodies, response bodies, and upstream error texts.
+- Request bodies, response bodies, and error texts (the router's transport
+  error is a `*url.Error` carrying the client path and query; only its fixed
+  `error_class` leaves, never the text).
 - Prompts, completions, tool calls, and model output.
 - HTTP headers, API keys, and the caller `x-request-id`.
 - Client IP addresses and forwarding headers.
@@ -294,6 +331,9 @@ events keep millisecond time for billing.
   deployments differ only in the identity labels (`tests/helm/test_render.py`).
 - A new metric label must be added to `telemetry.labels`, and this document
   must give its reason.
+- A new metric name must be documented in §3.1. If it has no recording rule
+  (an alert queries the raw counter), say so there; otherwise add it to
+  `docs/observability-metrics.yaml`.
 - Do not log a request, a response, a header, an error from `serde_json` on
   request data, or a value with `{:?}` that holds request data.
 
@@ -307,3 +347,16 @@ events keep millisecond time for billing.
   Loki. Follow-up: a journal reader for these units.
 - kube-system pods (Cilium, CoreDNS, kube-proxy): dropped and counted as
   `unlisted`.
+- A forged text record. A sender that reaches the collector's OTLP/HTTP port
+  can name itself a text source (`c8s`, `telemetry-collector`,
+  `node-log-agent`) and send 256 characters of free text as `msg`, or a pod,
+  container or node name of its choice. A NetworkPolicy admits only the node
+  log agents to that port, and the Kubernetes control plane, which is outside
+  the TEE, holds that policy. Follow-up: an exact list of the messages of the
+  text sources.
+- A forged agent metric. The same sender can post a `node_log_agent.records`
+  or `otelcol_process_*` metric with free text in the `source`, `kept`,
+  `receiver` or `exporter` label, or in the rest of an `otelcol_process_*`
+  name. In the `node` label, the collector only replaces the characters
+  outside `a-z`, `0-9`, `.` and `-`. Follow-up: value patterns for these
+  labels and an exact name list.

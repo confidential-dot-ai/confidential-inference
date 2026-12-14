@@ -7,6 +7,31 @@ pub(crate) const MAXIMUM_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 const MAXIMUM_TOKENS: u64 = 9_007_199_254_740_991;
 
+/// An error object the upstream sent inside a stream, such as a prompt over
+/// the context length found after the stream began. The client gets the
+/// API's own fixed error event; the upstream text never passes.
+#[derive(Debug)]
+pub(crate) struct UpstreamErrorEvent {
+    /// The upstream status was 4xx other than 429: the request, not the
+    /// service, failed.
+    pub(crate) client_error: bool,
+    /// The upstream status was 429: a retryable rate-limit refusal, which
+    /// becomes an in-stream rate-limit error rather than a server error.
+    pub(crate) rate_limited: bool,
+}
+
+impl std::fmt::Display for UpstreamErrorEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("upstream error event")
+    }
+}
+
+impl std::error::Error for UpstreamErrorEvent {}
+
+pub(crate) fn upstream_error_event(error: &io::Error) -> Option<&UpstreamErrorEvent> {
+    error.get_ref()?.downcast_ref()
+}
+
 /// Output consumes parsed values. It does not read or parse response bytes.
 pub(crate) trait Output {
     fn value(
@@ -33,11 +58,15 @@ pub(crate) trait Output {
 #[derive(Default)]
 pub(crate) struct OpenAiOutput {
     exclude_reasoning: bool,
+    streaming: bool,
 }
 
 impl OpenAiOutput {
-    pub(crate) fn new(exclude_reasoning: bool) -> Self {
-        Self { exclude_reasoning }
+    pub(crate) fn new(exclude_reasoning: bool, streaming: bool) -> Self {
+        Self {
+            exclude_reasoning,
+            streaming,
+        }
     }
 }
 
@@ -75,25 +104,43 @@ impl Output for OpenAiOutput {
         output.extend_from_slice(ending);
         Ok(output)
     }
-}
 
-fn strip_cache_counts(value: &mut Value) {
-    match value {
-        Value::Object(fields) => {
-            fields.remove("cached_tokens");
-            fields.remove("cache_read_input_tokens");
-            fields.values_mut().for_each(strip_cache_counts);
+    // A stream ends with an error event and a clean end of the body, so a
+    // client sees an upstream failure, not a dropped connection.
+    fn failure(&mut self, error: io::Error) -> io::Result<Vec<u8>> {
+        if !self.streaming {
+            return Err(error);
         }
-        Value::Array(values) => values.iter_mut().for_each(strip_cache_counts),
-        _ => {}
+        let incomplete = "The inference response failed before it was complete.";
+        let (message, code, kind) = if error.kind() == io::ErrorKind::TimedOut {
+            (incomplete, "upstream_timeout", "server_error")
+        } else if upstream_error_event(&error).is_some_and(|event| event.rate_limited) {
+            (
+                "The service is busy. Wait, then retry the request.",
+                "rate_limited",
+                "rate_limit_error",
+            )
+        } else if upstream_error_event(&error).is_some_and(|event| event.client_error) {
+            (incomplete, "invalid_request", "invalid_request_error")
+        } else {
+            (incomplete, "upstream_error", "server_error")
+        };
+        let event = serde_json::json!({"error": {
+            "message": message,
+            "type": kind,
+            "code": code,
+        }});
+        Ok(format!("data: {event}\n\n").into_bytes())
     }
 }
 
+// The cache counts (`prompt_tokens_details.cached_tokens`) pass through:
+// every inference request carries the key's cache salt (`crate::proxy_inference`),
+// so a cache hit can only come from the same key's earlier requests.
 fn rewrite_value(value: &mut Value, model: &str) {
     if let Some(name) = value.get_mut("model") {
         *name = Value::String(model.to_owned());
     }
-    strip_cache_counts(value);
 }
 
 // These flags describe independent wire-format and accounting state.
@@ -296,6 +343,15 @@ impl<W: Output> ModelResponse<W> {
         }
         let mut value: Value = serde_json::from_slice(payload)
             .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
+        if value.get("choices").is_none() && value.get("error").is_some_and(Value::is_object) {
+            let code = value["error"]["code"].as_u64();
+            let rate_limited = code == Some(429);
+            let client_error = code.is_some_and(|code| (400..500).contains(&code) && code != 429);
+            return Err(io::Error::other(UpstreamErrorEvent {
+                client_error,
+                rate_limited,
+            }));
+        }
         let final_usage = value
             .get("choices")
             .and_then(Value::as_array)
@@ -330,6 +386,11 @@ impl<W: Output> ModelResponse<W> {
             // Consume the final pending line only once.
             let result = self.line(observe)?;
             self.pending.clear();
+            // A stream that ends before `[DONE]` was cut upstream; the
+            // caller turns this into the API's error event.
+            if !self.stream_done {
+                return Err(io::Error::other("upstream stream ended early"));
+            }
             result
         } else {
             let mut value: Value = serde_json::from_slice(&self.pending)
@@ -422,6 +483,19 @@ mod tests {
     }
 
     #[test]
+    fn messages_and_responses_streams_pass_upstream_comments() {
+        let input = b": keep-alive\n\n";
+        let mut messages = ModelResponse::new("public".into(), true)
+            .with_output(crate::messages::MessagesOutput::new(true));
+        let mut responses = ModelResponse::new("public".into(), true)
+            .with_output(crate::responses::ResponsesOutput::new(true));
+        let messages = messages.push(input).unwrap();
+        let responses = responses.push(input).unwrap();
+        assert_eq!(messages, input);
+        assert_eq!(responses, input);
+    }
+
+    #[test]
     fn bounded_invalid_response_fails() {
         let mut response = ModelResponse::new("public".into(), false);
         assert!(response.push(&vec![0; MAXIMUM_PENDING_BYTES + 1]).is_err());
@@ -470,5 +544,47 @@ mod tests {
         response.finish().unwrap();
         assert!(response.observation().input.is_none());
         assert!(!response.observation().final_usage);
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_in_stream_rate_limit_error() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(OpenAiOutput::new(false, true));
+        let event = response
+            .failure(io::Error::other(UpstreamErrorEvent {
+                client_error: false,
+                rate_limited: true,
+            }))
+            .unwrap();
+        let text = String::from_utf8(event).unwrap();
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+        assert!(!text.contains("server_error"), "{text}");
+        // A non-429 upstream failure after the early 200 stays a server error.
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(OpenAiOutput::new(false, true));
+        let other = response
+            .failure(io::Error::other(UpstreamErrorEvent {
+                client_error: false,
+                rate_limited: false,
+            }))
+            .unwrap();
+        assert!(
+            String::from_utf8(other)
+                .unwrap()
+                .contains("\"code\":\"upstream_error\"")
+        );
+    }
+
+    #[test]
+    fn an_in_stream_429_error_object_renders_a_rate_limit_event() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(OpenAiOutput::new(false, true));
+        let error = response
+            .push(b"data: {\"error\":{\"message\":\"x\",\"code\":429}}\n\n")
+            .unwrap_err();
+        let text = String::from_utf8(response.failure(error).unwrap()).unwrap();
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
     }
 }

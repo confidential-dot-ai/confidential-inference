@@ -153,7 +153,8 @@ async fn gateway() -> Gateway {
             maximum_body_bytes: 4096,
             upstream_timeout: Duration::from_secs(5),
             protection: ProtectionConfig::default(),
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         audit.clone(),
@@ -239,7 +240,7 @@ async fn a_json_response_is_translated_rewritten_and_accounted() {
     assert_eq!(body["output"][1]["type"], "message");
     assert_eq!(body["output"][1]["content"][0]["text"], "private-output");
     assert_eq!(body["usage"]["input_tokens"], 10);
-    assert!(!body["usage"].to_string().contains("cached_tokens"));
+    assert_eq!(body["usage"]["input_tokens_details"]["cached_tokens"], 4);
     assert_eq!(
         body["usage"]["output_tokens_details"]["reasoning_tokens"],
         2
@@ -297,8 +298,7 @@ async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
         &json!({
             "model": PUBLIC_MODEL,
             "input": [{"role": "user", "content": [
-                {"type": "input_text", "text": "private-prompt"},
-                {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}
+                {"type": "input_text", "text": "private-prompt"}
             ]}],
             "stream": true
         }),
@@ -321,7 +321,10 @@ async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
     // The caller sees its usage in the terminal event; no `[DONE]` is added.
     assert!(text.contains("\"output_tokens\":5"), "{text}");
     assert!(!text.contains("[DONE]"), "{text}");
-    assert!(!text.contains("cached_tokens"), "{text}");
+    assert!(
+        text.contains("\"input_tokens_details\":{\"cached_tokens\":4}"),
+        "{text}"
+    );
 
     let received = gateway
         .received
@@ -329,8 +332,8 @@ async fn an_event_stream_is_translated_and_accounted_from_chat_completions() {
         .unwrap_or_else(|_| unreachable!())
         .clone();
     assert_eq!(
-        received[0]["messages"][0]["content"][1]["image_url"]["url"],
-        "data:image/png;base64,aGVsbG8="
+        received[0]["messages"][0]["content"][0]["text"],
+        "private-prompt"
     );
     assert_eq!(received[0]["stream_options"]["include_usage"], true);
 
@@ -442,9 +445,9 @@ async fn the_body_limit_and_model_check_apply() {
         &json!({"model": "other", "input": "hello"}),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-    assert_eq!(body["error"]["code"], "model_not_authorized");
+    assert_eq!(body["error"]["code"], "model_not_found");
     assert!(
         gateway
             .received
@@ -454,7 +457,7 @@ async fn the_body_limit_and_model_check_apply() {
     );
     let rendered = gateway.metrics.render_prometheus();
     assert!(
-        rendered.contains("key_id=\"key_record_1\",reason=\"model_not_authorized\""),
+        rendered.contains("key_id=\"key_record_1\",reason=\"model_not_found\""),
         "{rendered}"
     );
 }

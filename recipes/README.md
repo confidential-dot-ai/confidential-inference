@@ -48,9 +48,11 @@ also match its launch plan, whose SHA-256 the manifest binds
 - `worker`: one replica is one aggregated SGLang worker pod
   (`templates/inference-workers.yaml`). The recipe gives its flags (`worker`).
 - `pair`: one replica is one prefill/decode pair pod and its own PD router pod
-  (`templates/inference-pairs.yaml`). The pair pod runs the prefill and the
-  decode worker in one `sglang-pair` container, so prefill writes KV into
-  decode's GPU memory over NVLink. The recipe names a launch plan that the
+  (`templates/inference-pairs.yaml`). The pair pod runs the plan's prefill
+  workers (one, or several such as `dsv41-b300-4x-ced`'s two) and its one
+  decode worker in one `sglang-pair` container, so a prefill writes KV into
+  decode's GPU memory over NVLink. One prefill renders as `inference.pair.prefill`,
+  several as the list `inference.pair.prefills`. The recipe names a launch plan that the
   engine image bakes (`/opt/sglang/layouts/<plan>.json`, confidential-sglang
   `confidential/layouts/README.md`) and copies none of its flags.
   `scripts/confidential_sglang_release.py pin` commits the plans of the pinned
@@ -73,7 +75,7 @@ error.
 | `schema` | `confidential.ai/recipe/v2` | |
 | `name` | The directory name: lowercase letters, digits, `.` and `-`, at most 63 characters | |
 | `description` | One line, at most 500 characters | |
-| `engine.image` | The chart image key of the engine: `confidentialSglangEngine` (confidential-sglang) or `sglangConfidential` (this repository, until its removal) | `inference.engineImage` |
+| `engine.image` | The chart image key of the engine: `confidentialSglangEngine` (the confidential-sglang engine image) | `inference.engineImage` |
 | `engine.flashinferDisableJit` | `true` when the engine image carries every FlashInfer kernel the model needs. FlashInfer then fails a missing kernel instead of compiling it inside the scheduler | `inference.flashinferDisableJit` |
 | `replica.layout` | `worker` or `pair` (above) | `inference.layout` |
 | `replica.plan` | `pair` only: the launch plan the engine image bakes, `/opt/sglang/layouts/<plan>.json` | `inference.pair` |
@@ -94,9 +96,9 @@ error.
 | `worker.extraArgs` | `worker` only: other SGLang flags, each `--flag` or `--flag=value`. A flag that the chart sets itself is refused (`CHART_FLAGS` in the script) | `inference.workerExtraArgs` |
 | `routing.kind` | `sglang-router` | |
 | `routing.policy` | `cache_aware`, the policy the chart's router runs | |
-| `routing.image` | Optional (`pair`: `confidentialSglangRouter`, which also runs each replica's PD router). The router chart image key: `confidentialSglangRouter` or `sglangRouter` | `router.image` |
+| `routing.image` | Optional (`pair`: `confidentialSglangRouter`, which also runs each replica's PD router). The router chart image key: `confidentialSglangRouter`, also the chart default | `router.image` |
 | `behavior.apis` | The public APIs the model serves: any of `chat`, `completions`, `responses`, `messages`. Each maps to `{}` or `{minOutputTokens: N}`, the least `max_tokens` (or `max_output_tokens`, which translates to `max_tokens` on `/v1/responses`) that validation probes request; the gateway does not enforce a floor when callers omit `max_tokens`/`max_output_tokens` | |
-| `behavior.unsupportedParameters` | Optional. The request parameters the model does not support, 1 to 64 entries `{name: <body field>, allowed: [<value>, ...]}`. The gateway checks the translated upstream body and answers a request that sets one to any value but `null` or an `allowed` value with HTTP 400 `unsupported_parameter`, before the router. `allowed` is optional (none: every non-null value is refused) and holds booleans, numbers or strings; numbers compare by value. Request parameters that an API translator drops cannot be refused per model; on `/v1/responses`, an `include` of `message.output_text.logprobs` is normalized to `logprobs: true` during translation before this check runs. Example: `{name: n, allowed: [1]}` refuses `n` > 1 | `gateway.unsupportedParameters` |
+| `behavior.supportedParameters` | Optional. Fail-closed allowlist of upstream request parameters the model supports, 1 to 128 entries `{name: <body field>}` or `{name: <body field>, allowed: [<value>, ...]}` (never `chat_template`). When omitted, the gateway uses its built-in safe OpenAI default allowlist. The gateway checks the translated upstream body and answers a request that sets any unlisted non-null parameter, a value not in `allowed`, or a disallowed `chat_template_kwargs` key with HTTP 400 `unsupported_parameter`, before the router. `allowed` is optional (omitted: any value is accepted) and holds booleans, numbers or strings; numbers compare by value. On `/v1/responses`, an `include` of `message.output_text.logprobs` is normalized to `logprobs: true` during translation before this check runs. Example: `{name: "n", allowed: [1]}` refuses `n` > 1 | `gateway.supportedParameters` |
 
 `behavior.apis` has no chart value. Validation tools read it from the recipe in
 the release. A recipe sets no warm-up: the chart runs confidential-sglang's

@@ -1,5 +1,4 @@
 import copy
-import hashlib
 import json
 import re
 import subprocess
@@ -26,24 +25,6 @@ def validate(instance: dict, schema: dict) -> None:
     )
 
 
-class ContractTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.source_lock = load(ROOT / "images/sglang-confidential/source.lock")
-
-    def test_source_lock_has_required_immutable_pins(self):
-        lock = self.source_lock
-        self.assertRegex(lock["source"]["commit"], r"^[0-9a-f]{40}$")
-        self.assertRegex(lock["source"]["upstream"]["commit"], r"^[0-9a-f]{40}$")
-        for image in (lock["image"], lock["uv"]):
-            self.assertRegex(image["digest"], r"^sha256:[0-9a-f]{64}$")
-        self.assertEqual(lock["deploymentImage"], {
-            "reference": "ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential",
-        })
-        self.assertEqual(lock["python"]["requirementsLockSha256"], hashlib.sha256(
-            (ROOT / "images/sglang-confidential/requirements.lock").read_bytes()).hexdigest())
-
-
 class GatewayInferenceContractTests(unittest.TestCase):
     """Checks api/gateway-inference.openapi.json against the gateway source."""
 
@@ -51,6 +32,7 @@ class GatewayInferenceContractTests(unittest.TestCase):
         "/health",
         "/ready",
         "/v1/models",
+        "/v1/provider/models",
         "/v1/chat/completions",
         "/v1/completions",
         "/v1/responses",
@@ -60,6 +42,7 @@ class GatewayInferenceContractTests(unittest.TestCase):
         "/.well-known/mesh-ca.pem",
         "/.well-known/c8s/{path}",
         "/allowlist",
+        "/allowlist/objects/sha256/{digest}",
         "/readyz",
         "/healthz",
     }

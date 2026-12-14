@@ -1,0 +1,21 @@
+inference:
+  contextLength: 1048576
+gateway:
+  protection:
+    maximumBodyBytes: 33554432
+    bodyMemoryBytes: 4294967296
+  providerFeed:
+    frontDoorMaxRequestBodyBytes: 34603008
+    models:
+    - id: example/model
+      name: Example Model
+      quantization: fp8
+      maxOutputTokens: 65536
+      isReady: true
+      pricingUsdPerMillionTokens:
+        prompt: '0.14'
+        cachedPrompt: '0.07'
+        completion: '0.28'
+      datacenters:
+      - countryCode: US
+        region: Iowa

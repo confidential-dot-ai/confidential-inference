@@ -5,7 +5,11 @@ use std::{
     io,
 };
 
-use crate::{inference_api::ErrorCode, model_response::Output, usage::Observation};
+use crate::{
+    inference_api::ErrorCode,
+    model_response::{Output, upstream_error_event},
+    usage::Observation,
+};
 use axum::{
     Json,
     body::Body,
@@ -44,24 +48,7 @@ fn content_part(block: &Value) -> Result<Value, Invalid> {
         Some("text") => Ok(
             json!({"type":"text", "text":block["text"].as_str().ok_or("invalid_messages_content")?}),
         ),
-        Some("image") => {
-            let source = &block["source"];
-            let url = match source["type"].as_str() {
-                Some("url") => text(source, "url")?,
-                Some("base64") => {
-                    let media = text(source, "media_type")?;
-                    if !matches!(
-                        media.as_str(),
-                        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-                    ) {
-                        return Err("unsupported_messages_image");
-                    }
-                    format!("data:{media};base64,{}", text(source, "data")?)
-                }
-                _ => return Err("unsupported_messages_image"),
-            };
-            Ok(json!({"type":"image_url", "image_url":{"url":url}}))
-        }
+        Some("image") => Err("unsupported_modality"),
         _ => Err("unsupported_messages_content"),
     }
 }
@@ -90,11 +77,6 @@ fn parse_thinking(value: &Value) -> Result<Option<bool>, Invalid> {
         return Ok(None);
     }
     let object = value.as_object().ok_or("invalid_messages_thinking")?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "type" | "budget_tokens" | "display") {
-            return Err("invalid_messages_thinking");
-        }
-    }
     let budget = object.get("budget_tokens").filter(|v| !v.is_null());
     let display = object.get("display").filter(|v| !v.is_null());
     if let Some(d) = display
@@ -118,11 +100,6 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
         return Ok(None);
     }
     let object = value.as_object().ok_or("invalid_messages_output_config")?;
-    for key in object.keys() {
-        if key != "effort" {
-            return Err("unsupported_messages_field");
-        }
-    }
     let Some(effort) = object.get("effort").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -139,30 +116,12 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
-    let object = payload.as_object().ok_or("invalid_messages_request")?;
-    // Refuse features that cannot be represented by this backend. Do not
-    // silently discard a caller's control fields or retain their values.
-    for key in object.keys() {
-        if !matches!(
-            key.as_str(),
-            "model"
-                | "messages"
-                | "max_tokens"
-                | "system"
-                | "stream"
-                | "temperature"
-                | "top_p"
-                | "top_k"
-                | "stop_sequences"
-                | "tools"
-                | "tool_choice"
-                | "thinking"
-                | "output_config"
-                | "metadata"
-        ) {
-            return Err("unsupported_messages_field");
-        }
-    }
+    let _object = payload.as_object().ok_or("invalid_messages_request")?;
+    // Translate only known Messages fields into a fresh upstream Chat payload.
+    // Unrecognized top-level client/harness fields (such as service_tier,
+    // context_management, betas, or container) are ignored rather than
+    // rejected so Anthropic SDK / Claude Code updates do not break callers,
+    // and never reach the inference engine.
     let maximum = payload["max_tokens"]
         .as_u64()
         .filter(|n| *n > 0)
@@ -180,10 +139,12 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         .filter(|v| !v.is_empty())
         .ok_or("messages_required")?;
     for turn in turns {
-        let role = text(turn, "role")?;
-        if !matches!(role.as_str(), "user" | "assistant") {
-            return Err("invalid_messages_role");
-        }
+        let raw_role = text(turn, "role")?;
+        let role = match raw_role.as_str() {
+            "user" | "assistant" | "system" => raw_role,
+            "developer" => "system".to_owned(),
+            _ => return Err("invalid_messages_role"),
+        };
         let content = &turn["content"];
         if content.is_string() {
             messages.push(json!({"role":role,"content":content}));
@@ -266,7 +227,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         let mut converted = Vec::new();
         for tool in tools {
             if tool.get("type").is_some_and(|v| v != "custom") {
-                return Err("unsupported_messages_tool");
+                continue;
             }
             if !tool["input_schema"].is_object() {
                 return Err("invalid_tool_schema");
@@ -277,9 +238,13 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
             }
             converted.push(json!({"type":"function","function":function}));
         }
-        result["tools"] = json!(converted);
+        if !converted.is_empty() {
+            result["tools"] = json!(converted);
+        }
     }
-    if let Some(choice) = payload.get("tool_choice") {
+    if result.get("tools").is_some()
+        && let Some(choice) = payload.get("tool_choice")
+    {
         result["tool_choice"] = match choice["type"].as_str() {
             Some("auto") => json!("auto"),
             Some("any") => json!("required"),
@@ -331,9 +296,12 @@ fn stop_reason(reason: &str) -> Result<&'static str, io::Error> {
     }
 }
 
+// As in the Messages API, `input_tokens` leaves out the tokens read from the
+// prompt cache, which `cache_read_input_tokens` counts.
 fn usage(value: Observation) -> Value {
     let input = value.input.unwrap_or(0);
-    json!({"input_tokens":input,"output_tokens":value.output.unwrap_or(0),"cache_creation_input_tokens":0})
+    let cached = value.cached.unwrap_or(0).min(input);
+    json!({"input_tokens":input - cached,"output_tokens":value.output.unwrap_or(0),"cache_creation_input_tokens":0,"cache_read_input_tokens":cached})
 }
 
 fn message(value: &Value, observation: Observation) -> io::Result<Value> {
@@ -459,8 +427,14 @@ impl Output for MessagesOutput {
             serde_json::to_vec(&message(&value, observation)?).map_err(io::Error::other)
         }
     }
-    fn raw(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(Vec::new())
+    // An SSE comment, such as an upstream keep-alive, passes as its own
+    // block; other lines outside the converted events do not.
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(if bytes.starts_with(b":") {
+            [bytes, b"\n"].concat()
+        } else {
+            Vec::new()
+        })
     }
     fn done(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
         self.stream.finish()
@@ -471,9 +445,16 @@ impl Output for MessagesOutput {
         }
         Ok(Vec::new())
     }
-    fn failure(&mut self, _: io::Error) -> io::Result<Vec<u8>> {
+    fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            Ok(event("error", &error(StatusCode::BAD_GATEWAY)))
+            let status = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+                StatusCode::TOO_MANY_REQUESTS
+            } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            Ok(event("error", &error(status)))
         } else {
             Err(invalid_upstream())
         }
@@ -763,9 +744,12 @@ mod tests {
         req["output_config"] = json!({"effort":"extreme"});
         assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_config");
 
+        // Unrecognized output_config keys (such as format) are ignored safely.
         let mut req = base.clone();
         req["output_config"] = json!({"format":{"type":"json_schema"}});
-        assert_eq!(request(&req).unwrap_err(), "unsupported_messages_field");
+        let translated = request(&req).unwrap();
+        assert!(translated.get("output_config").is_none());
+        assert!(translated.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -837,5 +821,24 @@ mod tests {
             .find("\"index\":1,\"type\":\"content_block_start\"")
             .unwrap();
         assert!(stop0 < start1);
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_rate_limit_error_event() {
+        let mut response = decoder();
+        let text = String::from_utf8(
+            response
+                .failure(io::Error::other(
+                    crate::model_response::UpstreamErrorEvent {
+                        client_error: false,
+                        rate_limited: true,
+                    },
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("event: error"), "{text}");
+        assert!(text.contains("\"type\":\"rate_limit_error\""), "{text}");
+        assert!(!text.contains("api_error"), "{text}");
     }
 }

@@ -14,6 +14,25 @@ app.kubernetes.io/part-of: {{ include "confidential-inference.name" .root }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
+{{- /* Selector for the headless telemetry scrape Services. It omits
+app.kubernetes.io/part-of on purpose: a workload rolled as a slot Deployment
+(zero-error roll) has its part-of rewritten to the slot name (ci-<name>-<slot>),
+so a part-of selector would match no pods after the first slot roll and the
+scrape target would silently go empty. component is unique per workload in the
+release, so it keeps matching across slots. Do not use this for a Deployment or
+StatefulSet .spec.selector (that selector is immutable and must match the pod
+labels, part-of included). */}}
+{{- define "confidential-inference.scrapeSelector" -}}
+app.kubernetes.io/component: {{ .component }}
+{{- end }}
+
+{{- /* The gateway Deployment and its allowlist entry: `gateway`, or
+`gateway-<slot>` with gateway.slot. The C8s operator names the Deployment's
+route Service c8s-<Deployment>. */}}
+{{- define "confidential-inference.gatewayDeployment" -}}
+gateway{{ with .Values.gateway.slot }}-{{ . }}{{ end }}
+{{- end }}
+
 {{- /* The headless router Service. The gateway accepts `sglang-router` or a
        `router-` name here. */}}
 {{- define "confidential-inference.routerService" -}}
@@ -77,11 +96,12 @@ layer cannot remove a key of a map, but it replaces a list.
 {{/* Apply source-controlled workload changes to the same chart used for release generation and deployment. */}}
 {{- define "confidential-inference.applyWorkloadOverrides" -}}
 {{- $root := .root -}}
+{{- $aliases := .aliases | default dict -}}
 {{- range $fragment := splitList "\n---\n" .body -}}
 {{- $document := fromYaml $fragment -}}
 {{- if hasKey $document "Error" -}}{{- fail (get $document "Error") -}}{{- end -}}
 {{- if hasKey $document "kind" -}}
-{{- $key := printf "%s/%s" $document.kind $document.metadata.name -}}
+{{- $key := printf "%s/%s" $document.kind (get $aliases $document.metadata.name | default $document.metadata.name) -}}
 {{- if and $root.Values.workloadOverridesEnabled (hasKey $root.Values.workloadOverrides $key) -}}
 {{- $override := fromYaml (tpl (toYaml (get $root.Values.workloadOverrides $key)) $root) -}}
 {{- if hasKey $override "Error" -}}{{- fail (get $override "Error") -}}{{- end -}}
@@ -123,6 +143,9 @@ Trust Authority address; the schema refuses an empty list, which would open the 
 every address. */}}
 {{- define "confidential-inference.taEgress" -}}
 {{- $ta := .Values.c8s.ta -}}
+{{- if and .Release.IsUpgrade (has "192.0.2.1/32" $ta.cidrs) }}
+{{- fail "c8s.ta.cidrs still contains the documentation placeholder 192.0.2.1/32; pass the live cluster's Trust Authority CIDR on helm upgrade" }}
+{{- end }}
 - ports:
     - {protocol: TCP, port: {{ $ta.port }}}
   to:
@@ -147,6 +170,28 @@ fetch-model keeps the files that already match. */}}
 {{- define "confidential-inference.modelDownloadDirectory" -}}/mnt/c8s-data/model-download{{- end }}
 {{- define "confidential-inference.modelManifestDirectory" -}}/mnt/c8s-data/model-manifest{{- end }}
 {{- define "confidential-inference.kernelCacheManifestDirectory" -}}/mnt/c8s-data/kernel-cache-manifest{{- end }}
+
+{{/* The pair's prefill workers in launch order, as a JSON array: the one
+inference.pair.prefill, or the list inference.pair.prefills (a plan with
+several prefill workers). Each carries `name`, sglang-pair's name for it and
+its port name ("prefill" alone, "prefill<i>" for several), and `where`, its
+values path for error messages. */}}
+{{- define "confidential-inference.pairPrefills" -}}
+{{- $pair := .Values.inference.pair -}}
+{{- $many := $pair.prefills | default list -}}
+{{- if and $many $pair.prefill -}}
+{{- fail "inference.pair sets both prefill and prefills: a recipe renders one of them (scripts/recipe-values.py)" -}}
+{{- end -}}
+{{- $found := list -}}
+{{- range $index, $worker := $many -}}
+{{- $name := ternary "prefill" (printf "prefill%d" $index) (eq (len $many) 1) -}}
+{{- $found = append $found (merge (dict "name" $name "where" (printf "inference.pair.prefills[%d]" $index)) $worker) -}}
+{{- end -}}
+{{- if $pair.prefill -}}
+{{- $found = append $found (merge (dict "name" "prefill" "where" "inference.pair.prefill") $pair.prefill) -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
 
 {{/* Check the download values; return the SHA-256 of the manifest. */}}
 {{- define "confidential-inference.modelDownloadManifestSha256" -}}
@@ -339,19 +384,15 @@ tolerations:
 {{- if hasKey .Values.inference "workerImage" -}}
 {{- fail "inference.workerImage was removed: every worker runs the one engine image, images[inference.engineImage]; choose the model with inference.model" -}}
 {{- end -}}
-{{- $key := .Values.inference.engineImage | default "sglangConfidential" -}}
+{{- $key := .Values.inference.engineImage | default "confidentialSglangEngine" -}}
 {{- required (printf "images.%s is required (inference.engineImage)" $key) (index .Values.images $key) -}}
 {{- end }}
 
-{{/* The router image: images[router.image] when a recipe names one
-(confidentialSglangRouter), else images.sglangRouter, else the engine image
-images.sglangConfidential. */}}
+{{/* The router image: images[router.image], by default the
+confidential-sglang router image images.confidentialSglangRouter. */}}
 {{- define "confidential-inference.routerImage" -}}
-{{- if .Values.router.image -}}
-{{- required (printf "images.%s is required (router.image)" .Values.router.image) (index .Values.images .Values.router.image) -}}
-{{- else -}}
-{{- default .Values.images.sglangConfidential .Values.images.sglangRouter -}}
-{{- end -}}
+{{- $key := .Values.router.image | default "confidentialSglangRouter" -}}
+{{- required (printf "images.%s is required (router.image)" $key) (index .Values.images $key) -}}
 {{- end }}
 
 {{/* The --max-running-requests of one worker (of a pair's decode worker with
@@ -373,4 +414,23 @@ workerExtraArgs. 0 when the worker uses its own default. */}}
 {{- end -}}
 {{- $found -}}
 {{- end -}}
+{{- end }}
+
+{{- /* How long sglang-pair lets its workers finish their requests after
+       SIGTERM before it kills them: at least the longest request the gateway
+       lets run (SGLang drains in-flight requests on SIGTERM). */}}
+{{- define "confidential-inference.pairShutdownSeconds" -}}
+{{- max (int .Values.inference.pair.shutdownTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
+
+{{- /* The router's wait for running requests after SIGTERM: at least the
+       longest request the gateway lets run. */}}
+{{- define "confidential-inference.routerShutdownGraceSeconds" -}}
+{{- max (int .Values.router.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
+{{- end }}
+
+{{- /* The gateway's wait for running requests after its endpoint drain: at
+       least the longest request it lets run. */}}
+{{- define "confidential-inference.gatewayShutdownGraceSeconds" -}}
+{{- max (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) -}}
 {{- end }}

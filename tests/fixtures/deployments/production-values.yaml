@@ -60,9 +60,9 @@ inference:
   moeRunnerBackend: auto
   privateServerOutput: true
   gpuMetricsEnabled: true
+  contextLength: 131072
   workerExtraArgs:
   - --attention-backend=dsv4
-  - --context-length=131072
   - --sampling-backend=pytorch
   - --max-running-requests=16
   - --flashinfer-allreduce-fusion-backend=trtllm

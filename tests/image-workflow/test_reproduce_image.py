@@ -189,9 +189,8 @@ class BuildTests(FakeDockerTestCase):
     def test_build_flags_match_workflow_for_every_standard_image(self):
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         epoch = subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"], cwd=ROOT, text=True).strip()
-        standard = [image for image in TABLE["IMAGES"] if image.image not in TABLE["LARGE_IMAGES"]]
-        self.assertTrue(standard)
-        for image in standard:
+        self.assertTrue(TABLE["IMAGES"])
+        for image in TABLE["IMAGES"]:
             with self.subTest(image=image.image):
                 result, calls, _ = self.build(image.image)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -222,14 +221,6 @@ class BuildTests(FakeDockerTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for record in records:
             self.assertFalse({"BUILDX_GIT_LABELS", "SOURCE_DATE_EPOCH", "BUILDX_CONFIG"} & set(record["env"]))
-
-    def test_large_image_is_refused(self):
-        for image in TABLE["LARGE_IMAGES"]:
-            with self.subTest(image=image):
-                result, calls, _ = self.build(image)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("not supported", result.stderr)
-                self.assertFalse(self.builds(calls))
 
     def test_other_buildx_version_warns(self):
         result, _, _ = self.build("rollout-client", buildx_version="v0.1.0")
@@ -311,6 +302,16 @@ class VerifyTests(FakeDockerTestCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn("not a single-platform image manifest", result.stderr)
+        self.assertFalse(self.builds(calls))
+
+    def test_large_image_of_an_older_table_is_refused(self):
+        table = self.repo / "scripts/affected-release-images.py"
+        table.write_text(table.read_text() + 'LARGE_IMAGES = ("rollout-client",)\n')
+        git(self.repo, "commit", "--quiet", "-am", "large")
+        result, calls, _ = self.verify(
+            f"ghcr.io/x/rollout-client@{DIGEST}", self.labels(git(self.repo, "rev-parse", "HEAD")))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not supported", result.stderr)
         self.assertFalse(self.builds(calls))
 
     def test_unpinned_buildkit_is_refused(self):

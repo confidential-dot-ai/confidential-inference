@@ -65,8 +65,9 @@ SPECULATIVE = re.compile(r"[A-Z0-9_]{0,32}")
 FLAG = re.compile(r"--[a-z0-9][a-z0-9-]*(=.*)?")
 # The files of a recipe directory.
 FILES = {"recipe.yaml", "model-manifest.json"}
-ENGINE_IMAGES = ("sglangConfidential", "confidentialSglangEngine")
-ROUTER_IMAGES = ("sglangRouter", "confidentialSglangRouter")
+# The chart image keys of the confidential-sglang images (release/spec.yaml confidentialSglang).
+ENGINE_IMAGES = ("confidentialSglangEngine",)
+ROUTER_IMAGES = ("confidentialSglangRouter",)
 GPU_ARCHITECTURES = ("HOPPER", "BLACKWELL")
 APIS = ("chat", "completions", "responses", "messages")
 LAYOUTS = ("worker", "pair")
@@ -219,27 +220,28 @@ def check(recipe: Any, directory_name: str) -> None:
         require(routing.get("image") == "confidentialSglangRouter",
                 "a pair replica needs routing.image confidentialSglangRouter: its PD router runs that image")
 
-    behavior = fields(recipe["behavior"], "behavior", {"apis"}, {"unsupportedParameters"})
+    behavior = fields(recipe["behavior"], "behavior", {"apis"}, {"supportedParameters"})
     apis = behavior["apis"]
     require(isinstance(apis, dict) and apis and set(apis) <= set(APIS), f"behavior.apis keys must be from {list(APIS)}")
     for name, api in apis.items():
         fields(api if api is not None else {}, f"behavior.apis.{name}", set(), {"minOutputTokens"})
         if api and "minOutputTokens" in api:
             integer(api["minOutputTokens"], f"behavior.apis.{name}.minOutputTokens", 1, context)
-    if "unsupportedParameters" in behavior:
-        unsupported_parameters(behavior["unsupportedParameters"])
+    if "supportedParameters" in behavior:
+        supported_parameters(behavior["supportedParameters"])
     # No warm-up field: the chart runs confidential-sglang's warmup on every worker
     # (--warmups=confidential_cold_path), before the server listens.
 
 
-def unsupported_parameters(items: Any) -> None:
-    """behavior.unsupportedParameters: what services/gateway/src/settings.rs accepts."""
-    where = "behavior.unsupportedParameters"
-    require(isinstance(items, list) and 0 < len(items) <= 64, f"{where} must be a list of 1 to 64 entries")
+def supported_parameters(items: Any) -> None:
+    """behavior.supportedParameters: what services/gateway/src/settings.rs accepts."""
+    where = "behavior.supportedParameters"
+    require(isinstance(items, list) and 0 < len(items) <= 128, f"{where} must be a list of 1 to 128 entries")
     names = []
     for index, item in enumerate(items):
         entry = fields(item, f"{where}[{index}]", {"name"}, {"allowed"})
         text(entry["name"], f"{where}[{index}].name", PARAMETER)
+        require(entry["name"] != "chat_template", f"{where}[{index}].name must not allow chat_template")
         names.append(entry["name"])
         if "allowed" in entry:
             allowed = entry["allowed"]
@@ -309,11 +311,11 @@ def ced_encoder(worker: dict[str, Any]) -> bool:
     return isinstance(env, dict) and env.get(CED_SPLIT_ENV) == "1"
 
 
-def pair_worker(worker: Any, role: str, layout: dict[str, Any], recipe: dict[str, Any]) -> dict[str, Any]:
-    """The chart values of one worker of a pair plan."""
-    where = f"layout {layout['layout']} worker {role}"
-    require(isinstance(worker, dict) and worker.get("name") == role, f"layout {layout['layout']}: the workers "
-            "must be one prefill and one decode, prefill first")
+def pair_worker(worker: Any, role: str, name: str, layout: dict[str, Any], recipe: dict[str, Any]) -> dict[str, Any]:
+    """The chart values of one worker of a pair plan: `role` prefill or decode, `name` its plan name."""
+    where = f"layout {layout['layout']} worker {name}"
+    require(isinstance(worker, dict) and worker.get("name") == name, f"layout {layout['layout']}: the workers "
+            "must be the prefill workers (prefill, or prefill0, prefill1, ...) and then one decode")
     python = layout["paths"]["python"]
     command = worker.get("command")
     require(isinstance(command, list) and command[:3] == [python, "-m", "sglang.launch_server"],
@@ -364,7 +366,8 @@ def pair_worker(worker: Any, role: str, layout: dict[str, Any], recipe: dict[str
     return entry
 
 
-def pair_router(router: Any, layout: dict[str, Any], prefill: dict[str, Any], decode: dict[str, Any]) -> dict[str, Any]:
+def pair_router(router: Any, layout: dict[str, Any], prefills: list[dict[str, Any]],
+                decode: dict[str, Any]) -> dict[str, Any]:
     """The chart values of a pair plan's PD router: its arguments less the chart's, its ports."""
     where = f"layout {layout['layout']} router"
     python = layout["paths"]["python"]
@@ -376,8 +379,8 @@ def pair_router(router: Any, layout: dict[str, Any], prefill: dict[str, Any], de
             f"{where} does not run --pd-disaggregation once")
     loopback = "http://127.0.0.1:{}"
     require([values for flag, values in items if flag == "--prefill"]
-            == [[loopback.format(prefill["port"]), str(prefill["bootstrapPort"])]],
-            f"{where}: --prefill is not the plan's one prefill")
+            == [[loopback.format(prefill["port"]), str(prefill["bootstrapPort"])] for prefill in prefills],
+            f"{where}: --prefill is not the plan's prefill workers, in order")
     require([values for flag, values in items if flag == "--decode"] == [[loopback.format(decode["port"])]],
             f"{where}: --decode is not the plan's one decode")
     port = int(one(items, "--port", where) or "0")
@@ -392,8 +395,9 @@ def pair_values(recipe: dict[str, Any], layout: dict[str, Any]) -> dict[str, Any
     """The inference.pair values of a pair recipe and its checked layout."""
     plan, replica = layout.get("plan"), recipe["replica"]
     name = replica["plan"]
-    require(isinstance(plan, dict) and isinstance(plan.get("workers"), list) and len(plan["workers"]) == 2,
-            f"layout {name} is not one prefill/decode pair")
+    # sglang-pair runs one decode worker and one to seven prefill workers.
+    require(isinstance(plan, dict) and isinstance(plan.get("workers"), list) and 2 <= len(plan["workers"]) <= 8,
+            f"layout {name} is not one decode worker and one to seven prefill workers")
     require(layout.get("target", {}).get("gpu_count") == replica["gpus"],
             f"layout {name} uses {layout.get('target', {}).get('gpu_count')} GPUs; replica.gpus is {replica['gpus']}")
     paths = layout.get("paths")
@@ -406,27 +410,33 @@ def pair_values(recipe: dict[str, Any], layout: dict[str, Any]) -> dict[str, Any
     require(re.fullmatch(r"/tmp/[A-Za-z0-9._/-]+", paths["kernel_cache_dir"]) is not None
             and "/../" not in paths["kernel_cache_dir"] + "/",
             f"layout {name}: paths.kernel_cache_dir {paths['kernel_cache_dir']} is not below /tmp")
-    prefill = pair_worker(plan["workers"][0], "prefill", layout, recipe)
-    decode = pair_worker(plan["workers"][1], "decode", layout, recipe)
-    require(prefill["gpus"] + decode["gpus"] == replica["gpus"],
-            f"layout {name}: the workers use {prefill['gpus'] + decode['gpus']} GPUs; replica.gpus is {replica['gpus']}")
-    # sglang-pair gives prefill the first GPUs of the pod, then decode. The
-    # plan must agree, or its NVLink pairing would be another one.
-    visible = [plan["workers"][index].get("env", {}).get("CUDA_VISIBLE_DEVICES") for index in (0, 1)]
-    expected = [",".join(map(str, range(prefill["gpus"]))),
-                ",".join(map(str, range(prefill["gpus"], replica["gpus"])))]
+    count = len(plan["workers"]) - 1
+    names = ["prefill"] if count == 1 else [f"prefill{index}" for index in range(count)]
+    prefills = [pair_worker(worker, "prefill", worker_name, layout, recipe)
+                for worker, worker_name in zip(plan["workers"][:count], names)]
+    decode = pair_worker(plan["workers"][count], "decode", "decode", layout, recipe)
+    workers = [*prefills, decode]
+    gpus = sum(worker["gpus"] for worker in workers)
+    require(gpus == replica["gpus"], f"layout {name}: the workers use {gpus} GPUs; replica.gpus is {replica['gpus']}")
+    # sglang-pair gives the workers the pod's GPUs in plan order, prefills
+    # first. The plan must agree, or its NVLink pairing would be another one.
+    visible = [worker.get("env", {}).get("CUDA_VISIBLE_DEVICES") for worker in plan["workers"]]
+    starts = [sum(worker["gpus"] for worker in workers[:index]) for index in range(len(workers))]
+    expected = [",".join(map(str, range(start, start + worker["gpus"]))) for start, worker in zip(starts, workers)]
     require(visible == expected, f"layout {name}: the workers see GPUs {visible}; sglang-pair gives {expected}")
-    require(len({prefill["port"], decode["port"], prefill["bootstrapPort"]}) == 3,
-            f"layout {name}: the worker and bootstrap ports must differ")
-    router = pair_router(plan.get("router"), layout, prefill, decode)
-    require(router["port"] not in (prefill["port"], decode["port"]), f"layout {name}: the router port is a worker port")
+    ports = [worker["port"] for worker in workers] + [prefill["bootstrapPort"] for prefill in prefills]
+    require(len(set(ports)) == len(ports), f"layout {name}: the worker and bootstrap ports must differ")
+    router = pair_router(plan.get("router"), layout, prefills, decode)
+    require(router["port"] not in [worker["port"] for worker in workers],
+            f"layout {name}: the router port is a worker port")
     return {
         "plan": name,
         "layoutSha256": layout["_sha256"],
         "python": paths["python"],
         "engramHolder": paths["engram_holder"],
         "kernelCache": {"planDirectory": paths["kernel_cache_dir"].rstrip("/")},
-        "prefill": prefill,
+        # One prefill renders as prefill, as before; several as prefills, in order.
+        **({"prefill": prefills[0]} if count == 1 else {"prefills": prefills}),
         "decode": decode,
         "router": router,
     }
@@ -490,10 +500,10 @@ def values(recipe: dict[str, Any], images: dict[str, Any], layout: dict[str, Any
         "download": {"manifest": recipe["_modelManifest"]},
     }
     rendered: dict[str, Any] = {"inference": inference}
-    parameters = recipe["behavior"].get("unsupportedParameters")
+    parameters = recipe["behavior"].get("supportedParameters")
     if parameters:
-        # The gateway refuses them (GATEWAY_RUNTIME_CONFIG unsupportedParameters).
-        rendered["gateway"] = {"unsupportedParameters": [
+        # The gateway enforces this allowlist (GATEWAY_RUNTIME_CONFIG supportedParameters).
+        rendered["gateway"] = {"supportedParameters": [
             {"name": item["name"], **({"allowed": list(item["allowed"])} if "allowed" in item else {})}
             for item in parameters]}
     if "image" in routing:

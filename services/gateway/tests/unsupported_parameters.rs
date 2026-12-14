@@ -1,6 +1,7 @@
-//! `unsupportedParameters` of the gateway settings: a request that sets a
-//! listed parameter to a refused value gets 400 `unsupported_parameter`
-//! before it reaches the router, on every inference API.
+//! `supportedParameters` of the gateway settings: a request that sets an
+//! unlisted parameter, a disallowed value, or a disallowed `chat_template_kwargs`
+//! key gets 400 `unsupported_parameter` before it reaches the router, on every
+//! inference API.
 
 use std::{
     net::SocketAddr,
@@ -21,7 +22,7 @@ use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
     metrics::{GatewayMetrics, MetricsSource},
     router,
-    settings::UnsupportedParameter,
+    settings::{SupportedParameter, default_supported_parameters},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -40,27 +41,45 @@ impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
 }
 
-/// The parameters of recipe deepseek-v41-flash-262k-4xb200.
-fn parameters() -> Vec<UnsupportedParameter> {
-    serde_json::from_value(json!([
-        {"name":"n","allowed":[1]},
-        {"name":"best_of","allowed":[1]},
-        {"name":"min_p","allowed":[0]},
-        {"name":"logprobs","allowed":[false]},
-        {"name":"top_logprobs","allowed":[0]},
-    ]))
-    .unwrap_or_else(|_| unreachable!())
+/// The parameters of recipe deepseek-v41-flash-262k-4xb200: the standard
+/// `OpenAI` allowlist with constrained values for `n`, `best_of`, `min_p`,
+/// `logprobs`, and `top_logprobs`.
+fn parameters() -> Vec<SupportedParameter> {
+    let constraints: &[(&str, Value)] = &[
+        ("n", json!([1])),
+        ("best_of", json!([1])),
+        ("min_p", json!([0])),
+        ("logprobs", json!([false])),
+        ("top_logprobs", json!([0])),
+    ];
+    default_supported_parameters()
+        .into_iter()
+        .map(|mut param| {
+            if let Some((_, allowed)) = constraints.iter().find(|(name, _)| *name == param.name) {
+                param.allowed =
+                    serde_json::from_value(allowed.clone()).unwrap_or_else(|_| unreachable!());
+            }
+            param
+        })
+        .collect()
 }
 
-async fn spawn_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
+async fn spawn_upstream(
+    hits: Arc<AtomicUsize>,
+    forwarded: Arc<std::sync::Mutex<Vec<Value>>>,
+) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     let answer = move |Json(value): Json<Value>| {
         let hits = Arc::clone(&hits);
+        let forwarded = Arc::clone(&forwarded);
         async move {
             hits.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = forwarded.lock() {
+                guard.push(value.clone());
+            }
             Json(json!({
                 "id":"response-1","object":"chat.completion","model":value["model"],
                 "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"text":"ok","finish_reason":"stop"}],
@@ -83,12 +102,14 @@ async fn spawn_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
 struct Gateway {
     app: Router,
     hits: Arc<AtomicUsize>,
+    forwarded: Arc<std::sync::Mutex<Vec<Value>>>,
     metrics: Arc<GatewayMetrics>,
 }
 
 async fn gateway() -> Gateway {
     let hits = Arc::new(AtomicUsize::new(0));
-    let address = spawn_upstream(hits.clone()).await;
+    let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let address = spawn_upstream(hits.clone(), forwarded.clone()).await;
     let metrics = Arc::new(GatewayMetrics::new("test"));
     let app = router(
         GatewayConfig {
@@ -98,14 +119,20 @@ async fn gateway() -> Gateway {
             maximum_body_bytes: 1_024 * 1_024,
             upstream_timeout: Duration::from_secs(5),
             protection: confidential_gateway::protection::ProtectionConfig::default(),
-            unsupported_parameters: parameters(),
+            supported_parameters: parameters(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         Arc::new(Audit),
         metrics.clone(),
         reqwest::Client::new(),
     );
-    Gateway { app, hits, metrics }
+    Gateway {
+        app,
+        hits,
+        forwarded,
+        metrics,
+    }
 }
 
 async fn send(gateway: &Gateway, route: &str, body: &Value) -> (StatusCode, Value) {
@@ -153,6 +180,7 @@ fn responses() -> Value {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn refused_values_get_400_before_the_router() {
     let gateway = gateway().await;
     let cases = [
@@ -207,6 +235,49 @@ async fn refused_values_get_400_before_the_router() {
             responses(),
             json!({"include":["message.output_text.logprobs"]}),
             "logprobs",
+        ),
+        // Template-engine and arbitrary unlisted parameters are refused fail-closed.
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"chat_template":"{{ 7 * 7 }}"}),
+            "chat_template",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"chat_template_kwargs":{"evil":"{{ 7 * 7 }}"}}),
+            "chat_template_kwargs",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"chat_template_kwargs":"not-an-object"}),
+            "chat_template_kwargs",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"lora_path":"/etc/passwd"}),
+            "lora_path",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"custom_logit_processor":"evil"}),
+            "custom_logit_processor",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"sampling_params":{"temperature":0.1}}),
+            "sampling_params",
+        ),
+        (
+            "/v1/completions",
+            completions(),
+            json!({"chat_template":"{{ 7 * 7 }}"}),
+            "chat_template",
         ),
     ];
     for (route, base, extra, name) in &cases {
@@ -268,14 +339,122 @@ async fn absent_null_and_allowed_values_pass() {
 
 #[tokio::test]
 async fn messages_never_forward_a_listed_parameter() {
-    // The Messages API refuses fields it cannot translate first, and its
-    // translation sets none of the listed parameters.
+    // The Messages API builds a fresh upstream payload from known fields only,
+    // so unrecognized fields (including Chat parameters like `n`) are stripped
+    // and never reach the upstream worker.
     let gateway = gateway().await;
     let base =
         json!({"model":"deepseek","max_tokens":16,"messages":[{"role":"user","content":"hi"}]});
-    let (status, body) = send(&gateway, "/v1/messages", &with(&base, &json!({"n":2}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_ne!(body.to_string(), "null");
+    let (status, _) = send(&gateway, "/v1/messages", &with(&base, &json!({"n":2}))).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let forwarded = gateway.forwarded.lock().unwrap_or_else(|_| unreachable!());
+        assert_eq!(forwarded.len(), 1);
+        assert!(forwarded[0].get("n").is_none());
+    }
     let (status, _) = send(&gateway, "/v1/messages", &base).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn responses_strips_builtin_tools_for_codex_compat() {
+    let gateway = gateway().await;
+    let (status, body) = send(
+        &gateway,
+        "/v1/responses",
+        &with(
+            &responses(),
+            &json!({
+                "tools": [
+                    {"type": "web_search"},
+                    {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+                ]
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let forwarded = gateway.forwarded.lock().unwrap_or_else(|_| unreachable!());
+    assert_eq!(forwarded.len(), 1);
+    let tools = forwarded[0]["tools"]
+        .as_array()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["function"]["name"], "shell");
+}
+
+#[tokio::test]
+async fn benign_unlisted_openai_sdk_parameters_are_stripped_and_pass() {
+    let gateway = gateway().await;
+    let (status, body) = send(
+        &gateway,
+        "/v1/chat/completions",
+        &with(
+            &chat(),
+            &json!({
+                "store": false,
+                "metadata": {"source": "pi"},
+                "prompt_cache_key": "abc",
+                "safety_identifier": "user-1",
+                "SECRET_KEY_NAME": 1,
+                "unknown_null": null,
+                "lora_path": null
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = send(
+        &gateway,
+        "/v1/completions",
+        &with(
+            &completions(),
+            &json!({"store": false, "unknown_null": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 2);
+
+    let forwarded = gateway.forwarded.lock().unwrap_or_else(|_| unreachable!());
+    assert_eq!(forwarded.len(), 2);
+    for key in [
+        "store",
+        "metadata",
+        "prompt_cache_key",
+        "safety_identifier",
+        "SECRET_KEY_NAME",
+        "unknown_null",
+        "lora_path",
+    ] {
+        assert!(
+            forwarded[0].get(key).is_none(),
+            "chat upstream must not receive stripped key `{key}`: {}",
+            forwarded[0]
+        );
+    }
+    for key in ["store", "unknown_null"] {
+        assert!(
+            forwarded[1].get(key).is_none(),
+            "completions upstream must not receive stripped key `{key}`: {}",
+            forwarded[1]
+        );
+    }
+}
+
+#[tokio::test]
+async fn allowed_chat_template_kwargs_pass() {
+    let gateway = gateway().await;
+    let (status, body) = send(
+        &gateway,
+        "/v1/chat/completions",
+        &with(
+            &chat(),
+            &json!({"chat_template_kwargs":{"thinking":true,"enable_thinking":true,"reasoning_effort":"high"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 1);
 }

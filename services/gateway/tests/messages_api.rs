@@ -164,7 +164,8 @@ async fn gateway_with_usage(recording: bool) -> Gateway {
             maximum_body_bytes: 4096,
             upstream_timeout: Duration::from_secs(5),
             protection: ProtectionConfig::default(),
-            unsupported_parameters: Vec::new(),
+            supported_parameters: Vec::new(),
+            provider_feed: None,
         },
         Arc::new(Keys),
         audit.clone(),
@@ -253,8 +254,10 @@ async fn sdk_key_json_tools_and_usage() {
         json!({"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}})
     );
     assert_eq!(response["stop_reason"], "tool_use");
-    assert_eq!(response["usage"]["input_tokens"], 10);
-    assert!(response["usage"].get("cache_read_input_tokens").is_none());
+    // Messages counts cache reads apart from input_tokens; the usage record
+    // keeps the Chat Completions totals (assert_usage).
+    assert_eq!(response["usage"]["input_tokens"], 6);
+    assert_eq!(response["usage"]["cache_read_input_tokens"], 4);
     let received = g.received.lock().unwrap();
     assert_eq!(
         received[0].1["messages"][0],
@@ -301,11 +304,8 @@ async fn streaming_text_and_tool_arguments_have_messages_events() {
         .find(|e| e["type"] == "message_delta")
         .unwrap();
     assert_eq!(final_delta["usage"]["output_tokens"], 5);
-    assert!(
-        final_delta["usage"]
-            .get("cache_read_input_tokens")
-            .is_none()
-    );
+    assert_eq!(final_delta["usage"]["input_tokens"], 6);
+    assert_eq!(final_delta["usage"]["cache_read_input_tokens"], 4);
     assert_eq!(final_delta["delta"]["stop_reason"], "tool_use");
     assert_eq!(
         g.received.lock().unwrap()[0].1["stream_options"]["include_usage"],
@@ -335,7 +335,7 @@ async fn authentication_model_and_body_limits_apply() {
     body["model"] = json!("other");
     assert_eq!(
         send(&g, &body, &[("x-api-key", "accepted")]).await.0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::NOT_FOUND
     );
     body = payload();
     body["system"] = json!("x".repeat(8192));
@@ -348,13 +348,23 @@ async fn authentication_model_and_body_limits_apply() {
 #[tokio::test]
 async fn unsupported_features_and_worker_errors_are_safe() {
     let g = gateway().await;
+    // Unrecognized client/harness fields (such as Claude Code's service_tier
+    // and context_management) and built-in server tools are stripped rather
+    // than rejected, and never reach the worker.
     let mut body = payload();
     body["service_tier"] = json!("auto");
-    let (status, _, bytes) = send(&g, &body, &[("x-api-key", "accepted")]).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let response: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(response["error"]["message"], "unsupported_messages_field");
-    assert!(g.received.lock().unwrap().is_empty());
+    body["context_management"] = json!({"edits": []});
+    body["tools"] = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+    let (status, _, _) = send(&g, &body, &[("x-api-key", "accepted")]).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let received = g.received.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].1.get("service_tier").is_none());
+        assert!(received[0].1.get("context_management").is_none());
+        assert!(received[0].1.get("tools").is_none());
+    }
+    g.received.lock().unwrap().clear();
     body = payload();
     body["thinking"] = json!({"type":"enabled","budget_tokens":32});
     let (status, _, bytes) = send(&g, &body, &[("x-api-key", "accepted")]).await;
@@ -390,19 +400,16 @@ async fn thinking_and_effort_forward_to_chat_completions() {
     assert_eq!(forwarded["reasoning_effort"], json!("low"));
 }
 #[tokio::test]
-async fn tool_result_round_trip_and_images_use_chat_fields() {
+async fn tool_result_round_trip_uses_chat_fields() {
     let g = gateway().await;
-    let body = json!({"model":"public","max_tokens":64,"tools":[{"name":"weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"rain"},{"type":"text","text":"explain"}]}]});
+    let body = json!({"model":"public","max_tokens":64,"tools":[{"name":"weather","description":"Weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}],"tool_choice":{"type":"tool","name":"weather","disable_parallel_tool_use":true},"messages":[{"role":"user","content":[{"type":"text","text":"check weather"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"weather","input":{"city":"London"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"rain"},{"type":"text","text":"explain"}]}]});
     assert_eq!(
         send(&g, &body, &[("x-api-key", "accepted")]).await.0,
         StatusCode::OK
     );
     let received = g.received.lock().unwrap();
     let value = &received[0].1;
-    assert_eq!(
-        value["messages"][0]["content"][0]["image_url"]["url"],
-        "data:image/png;base64,aGVsbG8="
-    );
+    assert_eq!(value["messages"][0]["content"][0]["text"], "check weather");
     assert_eq!(
         value["messages"][1]["tool_calls"][0]["function"]["arguments"],
         "{\"city\":\"London\"}"

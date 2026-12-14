@@ -3,7 +3,7 @@ use crate::{
     messages,
     model_response::{OpenAiOutput, Output},
     responses::{self, ResponsesError},
-    settings::UnsupportedParameter,
+    settings::{DEFAULT_SUPPORTED_PARAMETER_NAMES, SupportedParameter},
 };
 use axum::{
     Json,
@@ -75,6 +75,16 @@ impl Api {
         }
     }
 
+    /// A fixed, bounded metric label. Never caller data.
+    pub(crate) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Completions => "completions",
+            Self::ChatCompletions => "chat_completions",
+            Self::Responses => "responses",
+            Self::Messages => "messages",
+        }
+    }
+
     pub(crate) fn output(self, streaming: bool, exclude_reasoning: bool) -> ClientOutput {
         match self {
             Self::Messages => {
@@ -83,7 +93,7 @@ impl Api {
             Self::Responses => {
                 ClientOutput::Responses(Box::new(responses::ResponsesOutput::new(streaming)))
             }
-            _ => ClientOutput::OpenAi(OpenAiOutput::new(exclude_reasoning)),
+            _ => ClientOutput::OpenAi(OpenAiOutput::new(exclude_reasoning, streaming)),
         }
     }
 
@@ -182,6 +192,58 @@ fn parse_chat_effort(value: &Value, error: &'static str) -> Result<ParsedEffort,
     Err(error)
 }
 
+/// Reject non-text content parts and non-text output modalities on Chat
+/// Completions so multimodal payloads never reach the inference worker.
+/// Normalizes valid `OpenAI` assistant `refusal` text parts into `text` parts
+/// (matching `/v1/responses`), because `sgl-model-gateway` only accepts `text`.
+fn reject_non_text_chat_content(
+    object: &mut serde_json::Map<String, Value>,
+) -> Result<(), &'static str> {
+    if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            let is_assistant = message
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"));
+            match message.get_mut("content") {
+                None | Some(Value::Null | Value::String(_)) => {}
+                Some(Value::Array(parts)) => {
+                    for part in parts {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("text") => {}
+                            Some("refusal") if is_assistant => {
+                                let Some(text) = part
+                                    .get("refusal")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                else {
+                                    return Err("invalid_chat_content");
+                                };
+                                *part = json!({"type": "text", "text": text});
+                            }
+                            Some(_) => return Err("unsupported_modality"),
+                            None => return Err("invalid_chat_content"),
+                        }
+                    }
+                }
+                Some(_) => return Err("invalid_chat_content"),
+            }
+        }
+    }
+    if let Some(modalities) = object.get("modalities").filter(|v| !v.is_null()) {
+        let Some(items) = modalities.as_array() else {
+            return Err("unsupported_modality");
+        };
+        if items.is_empty() || items.iter().any(|m| m.as_str() != Some("text")) {
+            return Err("unsupported_modality");
+        }
+    }
+    if object.get("audio").is_some_and(|v| !v.is_null()) {
+        return Err("unsupported_modality");
+    }
+    Ok(())
+}
+
 /// Normalize Chat Completions reasoning parameters into the canonical upstream
 /// fields (`reasoning_effort` string + `chat_template_kwargs`) so
 /// `sgl-model-gateway` forwards them cleanly without custom schema extensions.
@@ -202,6 +264,8 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
             exclude_reasoning: false,
         });
     };
+
+    reject_non_text_chat_content(object)?;
 
     let has_reasoning_effort = object.get("reasoning_effort").is_some_and(|v| !v.is_null());
     let has_reasoning = object.get("reasoning").is_some_and(|v| !v.is_null());
@@ -385,39 +449,136 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
     Ok(PreparedRequest { exclude_reasoning })
 }
 
-/// The first configured parameter that the upstream body sets to a refused
-/// value: anything but absent, `null`, or one of its `allowed` values. A body
-/// that is not a JSON object passes; the upstream rejects it.
-pub(crate) fn unsupported_parameter<'a>(
-    payload: &Value,
-    parameters: &'a [UnsupportedParameter],
-) -> Option<&'a str> {
-    let object = payload.as_object()?;
-    parameters.iter().find_map(|parameter| {
-        let value = match object.get(&parameter.name) {
-            None | Some(Value::Null) => return None,
-            Some(value) => value,
-        };
-        let allowed = parameter
-            .allowed
-            .iter()
-            .any(|candidate| match (candidate, value) {
-                (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-                _ => candidate == value,
-            });
-        (!allowed).then_some(parameter.name.as_str())
+/// Keys permitted inside `chat_template_kwargs`. Anything else is refused so
+/// callers cannot smuggle arbitrary template-engine arguments to the worker.
+const ALLOWED_CHAT_TEMPLATE_KWARGS: &[&str] = &["thinking", "enable_thinking", "reasoning_effort"];
+
+fn valid_chat_template_kwargs(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.iter().all(|(key, entry)| {
+        ALLOWED_CHAT_TEMPLATE_KWARGS.contains(&key.as_str())
+            && matches!(
+                entry,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+            )
     })
 }
 
-/// 400 `unsupported_parameter`. It names the parameter from the gateway
-/// settings and never quotes the request's value.
+/// Engine-internal or template-injection parameters that are always rejected
+/// with 400 `unsupported_parameter` rather than silently stripped.
+const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
+    "bootstrap_host",
+    "bootstrap_pair_key",
+    "bootstrap_port",
+    "bootstrap_room",
+    "cache_salt",
+    "chat_template",
+    "custom_logit_processor",
+    "custom_params",
+    "data_parallel_rank",
+    "extra_key",
+    "lora_id",
+    "lora_path",
+    "priority",
+    "return_hidden_states",
+    "return_logprob",
+    "return_routed_experts",
+    "rid",
+    "routed_dp_rank",
+    "sampling_params",
+    "session_params",
+];
+
+/// Validate and sanitize top-level upstream request parameters against the
+/// `supportedParameters` allowlist:
+/// - Rejects explicitly dangerous engine-internal parameters (`chat_template`,
+///   `lora_path`, `custom_logit_processor`, etc.) when non-null with
+///   `Some(name)`.
+/// - Rejects allowlisted parameters whose non-null value is not in `allowed`,
+///   or `chat_template_kwargs` with disallowed keys, with `Some(name)`.
+/// - Strips any other unlisted top-level parameter (including `null`-valued
+///   unlisted keys and `OpenAI` SDK / harness fields like `store`, `metadata`,
+///   `prompt_cache_key`) before the body is forwarded upstream, so the
+///   inference engine only ever receives allowlisted parameters while clients
+///   are not broken by benign SDK fields.
+///
+/// A body that is not a JSON object passes; the upstream rejects it.
+pub(crate) fn sanitize_parameters(
+    payload: &mut Value,
+    parameters: &[SupportedParameter],
+) -> Option<String> {
+    let object = payload.as_object_mut()?;
+    let mut strip_keys = Vec::new();
+    for (key, value) in object.iter() {
+        if REJECTED_ENGINE_PARAMETERS.contains(&key.as_str()) {
+            if value.is_null() {
+                strip_keys.push(key.clone());
+                continue;
+            }
+            return Some(key.clone());
+        }
+        if parameters.is_empty() {
+            if !DEFAULT_SUPPORTED_PARAMETER_NAMES.contains(&key.as_str()) {
+                strip_keys.push(key.clone());
+                continue;
+            }
+            if value.is_null() {
+                continue;
+            }
+        } else {
+            let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
+                strip_keys.push(key.clone());
+                continue;
+            };
+            if value.is_null() {
+                continue;
+            }
+            if !entry.allowed.is_empty() {
+                let allowed = entry
+                    .allowed
+                    .iter()
+                    .any(|candidate| match (candidate, value) {
+                        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+                        _ => candidate == value,
+                    });
+                if !allowed {
+                    return Some(key.clone());
+                }
+            }
+        }
+        if key == "chat_template_kwargs" && !valid_chat_template_kwargs(value) {
+            return Some(key.clone());
+        }
+    }
+    for key in strip_keys {
+        object.remove(&key);
+    }
+    None
+}
+
+/// 400 `unsupported_parameter`. Names the parameter only when it is a safe
+/// lowercase identifier so arbitrary untrusted request keys are never echoed.
 pub(crate) fn unsupported_parameter_response(name: &str) -> Response<Body> {
+    let safe_name = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    let message = if safe_name {
+        format!(
+            "The model does not support the request parameter `{name}` with this value. Remove it."
+        )
+    } else {
+        "The model does not support an unknown request parameter. Remove it.".to_owned()
+    };
     tag_error(
         (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":{
                 "code":"unsupported_parameter",
-                "message":format!("The model does not support the request parameter `{name}` with this value. Remove it."),
+                "message":message,
             }})),
         )
             .into_response(),

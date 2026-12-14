@@ -1,0 +1,37 @@
+{
+  "images": [
+    {
+      "builds": [
+        "sha256:70f0ee1f110343f7d24b665ceeda1c44f1f9493e70a2de0df015fd44676ea444",
+        "sha256:70f0ee1f110343f7d24b665ceeda1c44f1f9493e70a2de0df015fd44676ea444"
+      ],
+      "digest": "sha256:70f0ee1f110343f7d24b665ceeda1c44f1f9493e70a2de0df015fd44676ea444",
+      "image": "ghcr.io/confidential-dot-ai/confidential-sglang/engine",
+      "name": "engine",
+      "reference": "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:70f0ee1f110343f7d24b665ceeda1c44f1f9493e70a2de0df015fd44676ea444",
+      "tag": "sha-c780b3ba387bb9e85a34a4cb765502504c49635e"
+    },
+    {
+      "builds": [
+        "sha256:51f7c250022839b4cbe2f22355a194542d7432614c28decf4788bdf8131dbc70",
+        "sha256:51f7c250022839b4cbe2f22355a194542d7432614c28decf4788bdf8131dbc70"
+      ],
+      "digest": "sha256:51f7c250022839b4cbe2f22355a194542d7432614c28decf4788bdf8131dbc70",
+      "image": "ghcr.io/confidential-dot-ai/confidential-sglang/router",
+      "name": "router",
+      "reference": "ghcr.io/confidential-dot-ai/confidential-sglang/router@sha256:51f7c250022839b4cbe2f22355a194542d7432614c28decf4788bdf8131dbc70",
+      "tag": "sha-c780b3ba387bb9e85a34a4cb765502504c49635e"
+    }
+  ],
+  "repository": "https://github.com/confidential-dot-ai/confidential-sglang",
+  "run": {
+    "attempt": 1,
+    "id": 47947649021,
+    "repository": "confidential-dot-ai/confidential-sglang",
+    "url": "https://github.com/confidential-dot-ai/confidential-sglang/actions/runs/47947649021/attempts/1",
+    "workflow": "confidential-dot-ai/confidential-sglang/.github/workflows/images.yml@refs/heads/main"
+  },
+  "schema": "confidential.ai/confidential-sglang-images/v1",
+  "sourceCommit": "c780b3ba387bb9e85a34a4cb765502504c49635e",
+  "sourceDateEpoch": 1796687211
+}

@@ -41,6 +41,8 @@ DSV41 = ROOT / "recipes/deepseek-v41-flash-262k-4xb200/recipe.yaml"
 LAYOUT = "dsv41-262k"
 CED = ROOT / "recipes/deepseek-v41-flash-1m-4xb200/recipe.yaml"
 CED_LAYOUT = "dsv41-1m-ced"
+B300 = ROOT / "recipes/deepseek-v41-flash-1m-4xb300/recipe.yaml"
+B300_LAYOUT = "dsv41-b300-4x-ced"
 CHART = ROOT / "helm/confidential-inference"
 
 
@@ -60,7 +62,6 @@ def release_images() -> dict[str, str]:
     """Chart image keys of a release: the spec's external images plus the fixture record."""
     pin = CSR.release_pin({"record": RECORD}, FIXTURES)
     images = {key: value for key, value in MAN.read_spec()["images"].items() if "@" in value}
-    images["sglangConfidential"] = "ghcr.io/confidential-dot-ai/confidential-inference/sglang-confidential@sha256:" + "1" * 64
     images["gateway"] = "ghcr.io/confidential-dot-ai/confidential-inference/gateway@sha256:" + "2" * 64
     return {**images, **CSR.chart_images(pin)}
 
@@ -230,8 +231,8 @@ class RecipeTests(unittest.TestCase):
             "--served-model-name=Qwen/Qwen3.5-0.8B", "--revision=2fc06364715b967f1860aea9cf38778875588b17",
             "--tool-call-parser=qwen3_coder", "--reasoning-parser=qwen3", "--tp=1", "--moe-runner-backend=auto",
             "--warmups=confidential_cold_path", "--context-length=262144", "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
-            "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--host=0.0.0.0",
-            "--port=30000"])
+            "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--enable-cache-report",
+            "--host=0.0.0.0", "--port=30000"])
         env = {item["name"]: item.get("value") for item in container["env"]}
         self.assertEqual(env["FLASHINFER_DISABLE_JIT"], "1")
         router = next(item for item in documents if item["kind"] == "Deployment"
@@ -266,18 +267,19 @@ class RecipeTests(unittest.TestCase):
             (set_path("extra", value=1), "unknown fields"),
             (set_path("behavior", "apis", "embeddings", value={}), "behavior.apis keys"),
             (set_path("behavior", "warmup", value=[]), "unknown fields"),
-            (set_path("behavior", "unsupportedParameters", value=[]), "list of 1 to 64"),
-            (set_path("behavior", "unsupportedParameters", value={"n": [1]}), "list of 1 to 64"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "N"}]), r"\[0\]\.name is invalid"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": True}]), r"\[0\]\.name is invalid"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "when": 1}]), "unknown fields"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "allowed": [None]}]),
+            (set_path("behavior", "supportedParameters", value=[]), "list of 1 to 128"),
+            (set_path("behavior", "supportedParameters", value={"n": [1]}), "list of 1 to 128"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "N"}]), r"\[0\]\.name is invalid"),
+            (set_path("behavior", "supportedParameters", value=[{"name": True}]), r"\[0\]\.name is invalid"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "chat_template"}]), "must not allow chat_template"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "when": 1}]), "unknown fields"),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "allowed": [None]}]),
              "booleans, numbers or strings"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "allowed": [[1]]}]),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "allowed": [[1]]}]),
              "booleans, numbers or strings"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n", "allowed": []}]),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n", "allowed": []}]),
              "booleans, numbers or strings"),
-            (set_path("behavior", "unsupportedParameters", value=[{"name": "n"}, {"name": "n"}]),
+            (set_path("behavior", "supportedParameters", value=[{"name": "n"}, {"name": "n"}]),
              "names a parameter twice"),
             (set_path("worker", "extraArgs", value=["--warmups=other"]), "which the chart sets"),
             (set_path("worker", "extraArgs", value=["--warmup=other"]), "sets --warmups, which the chart sets"),
@@ -338,16 +340,19 @@ class PairRecipeTests(unittest.TestCase):
         self.assertIs(recipe["engine"]["flashinferDisableJit"], True)
         self.assertIs(self.values()["inference"]["flashinferDisableJit"], True)
 
-    def test_the_gateway_refuses_the_parameters_the_pair_does_not_support(self):
+    def test_the_gateway_enforces_the_supported_parameters_allowlist(self):
         # n > 1 holds a decode slot until it times out; the others the pair refuses
-        # only after it tokenizes the prompt.
-        self.assertEqual(self.values()["gateway"], {"unsupportedParameters": [
-            {"name": "n", "allowed": [1]},
-            {"name": "best_of", "allowed": [1]},
-            {"name": "min_p", "allowed": [0]},
-            {"name": "logprobs", "allowed": [False]},
-            {"name": "top_logprobs", "allowed": [0]},
-        ]})
+        # only after it tokenizes the prompt; unlisted parameters fail closed.
+        params = self.values()["gateway"]["supportedParameters"]
+        by_name = {item["name"]: item for item in params}
+        self.assertIn("model", by_name)
+        self.assertIn("messages", by_name)
+        self.assertNotIn("chat_template", by_name)
+        self.assertEqual(by_name["n"], {"name": "n", "allowed": [1]})
+        self.assertEqual(by_name["best_of"], {"name": "best_of", "allowed": [1]})
+        self.assertEqual(by_name["min_p"], {"name": "min_p", "allowed": [0]})
+        self.assertEqual(by_name["logprobs"], {"name": "logprobs", "allowed": [False]})
+        self.assertEqual(by_name["top_logprobs"], {"name": "top_logprobs", "allowed": [0]})
         # Helm reads YAML 1.1: the values file must keep n a string.
         self.assertIn('- name: "n"', RV.dump(self.values()))
 
@@ -405,7 +410,7 @@ class PairRecipeTests(unittest.TestCase):
         cases = {
             "runs warmups other": changed(lambda plan: plan["workers"][0]["command"].extend(["--warmups", "other"])),
             "sglang-pair gives": changed(lambda plan: plan["workers"][1]["env"].update(CUDA_VISIBLE_DEVICES="0,1")),
-            "one prefill and one decode": changed(lambda plan: plan["workers"].reverse()),
+            "the prefill workers .* and then one decode": changed(lambda plan: plan["workers"].reverse()),
             "--disaggregation-mode is not decode": changed(set_flag(1, "--disaggregation-mode", "prefill")),
             "sglang-pair control": changed(lambda plan: plan["workers"][0]["env"].update(SGLANG_PAIR_ROLE="x")),
             "which the pair refuses": changed(lambda plan: plan["workers"][1]["command"].append("--log-requests")),
@@ -487,11 +492,76 @@ class CedPairRecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(RV.RecipeError, "worker decode sets --speculative-algorithm None"):
             self.values(layout=layout)
 
-    def test_a_plan_with_two_prefills_is_refused(self):
+    def test_a_second_prefill_needs_its_own_name_gpus_and_router_entry(self):
         layout = copy.deepcopy(self.layout())
         layout["plan"]["workers"].insert(0, copy.deepcopy(layout["plan"]["workers"][0]))
-        with self.assertRaisesRegex(RV.RecipeError, "is not one prefill/decode pair"):
+        # Two prefills are prefill0 and prefill1 (launch.py), not prefill twice.
+        with self.assertRaisesRegex(RV.RecipeError, "the workers must be the prefill workers"):
             self.values(layout=layout)
+
+
+class TwoPrefillRecipeTests(unittest.TestCase):
+    """The 4x B300 CED recipe: one replica is the plan dsv41-b300-4x-ced, two TP1 encoder prefills
+    (GPUs 0 and 1) and one TP2 DSPARK decode (GPUs 2-3)."""
+
+    def layout(self) -> dict:
+        return CSR.read_layout(RECORD, B300_LAYOUT, FIXTURES)
+
+    def values(self, layout: dict | None = None) -> dict:
+        return RV.values(RV.load(B300), release_images(), layout or self.layout())
+
+    def test_the_recipe_names_the_layout_and_the_model_of_the_b200_1m_recipe(self):
+        recipe = yaml.safe_load(B300.read_text())
+        self.assertEqual(recipe["replica"], {"layout": "pair", "plan": B300_LAYOUT, "gpus": 4,
+                                             "gpuArchitectures": ["BLACKWELL"], "attestedGpuCount": 4})
+        b200 = yaml.safe_load(CED.read_text())
+        for key in ("model", "worker", "routing", "behavior"):
+            self.assertEqual(recipe[key], b200[key], key)
+        self.assertEqual((B300.parent / "model-manifest.json").read_bytes(),
+                         (CED.parent / "model-manifest.json").read_bytes())
+
+    def test_the_pair_values_list_both_prefills_in_plan_order(self):
+        inference = self.values()["inference"]
+        self.assertEqual((inference["layout"], inference["gpusPerReplica"], inference["contextLength"]),
+                         ("pair", 4, 1048576))
+        pair = inference["pair"]
+        self.assertNotIn("prefill", pair)
+        prefills, decode = pair["prefills"], pair["decode"]
+        self.assertEqual([(p["gpus"], p["port"], p["bootstrapPort"]) for p in prefills], [(1, 8041, 8999), (1, 8042, 9000)])
+        self.assertEqual((decode["gpus"], decode["port"], decode["maxRunningRequests"]), (2, 8043, 256))
+        for prefill in prefills:
+            self.assertNotIn("--speculative-algorithm", prefill["args"])
+            self.assertEqual(prefill["env"]["SGLANG_OPT_DSV41_CED_SPLIT"], "1")
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", prefill["env"])
+        self.assertIn("--speculative-algorithm", decode["args"])
+        self.assertEqual(pair["router"]["args"][:4], ["--prefill-policy", "manual", "--assignment-mode", "min_group"])
+
+    def test_a_two_prefill_layout_the_chart_cannot_run_is_refused(self):
+        def changed(edit):
+            layout = copy.deepcopy(self.layout())
+            edit(layout["plan"])
+            return layout
+
+        def swap_router_prefills(plan):
+            command = plan["router"]["command"]
+            first, second = command.index("http://127.0.0.1:8041"), command.index("http://127.0.0.1:8042")
+            command[first:first + 2], command[second:second + 2] = command[second:second + 2], command[first:first + 2]
+
+        def share_bootstrap(plan):
+            command = plan["workers"][1]["command"]
+            command[command.index("--disaggregation-bootstrap-port") + 1] = "8999"
+
+        cases = {
+            "--prefill is not the plan's prefill workers, in order": changed(swap_router_prefills),
+            "sglang-pair gives": changed(lambda plan: plan["workers"][1]["env"].update(CUDA_VISIBLE_DEVICES="0")),
+            "ports must differ": changed(share_bootstrap),
+            "the workers must be the prefill workers": changed(lambda plan: plan["workers"][1].update(name="prefill")),
+            "one decode worker and one to seven prefill workers": changed(
+                lambda plan: plan["workers"].__setitem__(slice(0, 0), [copy.deepcopy(plan["workers"][0])] * 7)),
+        }
+        for message, layout in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(RV.RecipeError, message):
+                self.values(layout=layout)
 
 
 class LayoutImageTests(unittest.TestCase):

@@ -4,17 +4,69 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-/// A request parameter the served model does not support (the recipe's
-/// `behavior.unsupportedParameters`). The gateway refuses a request that sets
-/// it to any value but `null` or one of `allowed`.
+/// A request parameter the served model supports (the recipe's
+/// `behavior.supportedParameters`). The gateway refuses any non-null top-level
+/// upstream request parameter not in this allowlist, and when `allowed` is
+/// non-empty, refuses any value not in `allowed`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UnsupportedParameter {
+pub struct SupportedParameter {
     pub name: String,
-    /// The values that stay accepted, such as `1` for `n`. Numbers compare by
+    /// Optional list of accepted values, such as `[1]` for `n` or `[false]`
+    /// for `logprobs`. Empty means any value is accepted. Numbers compare by
     /// value, so `1` also accepts `1.0`.
     #[serde(default)]
     pub allowed: Vec<Value>,
+}
+
+/// Safe default upstream request parameter allowlist used when
+/// `supportedParameters` is omitted (fail-closed; never includes
+/// `chat_template` or arbitrary engine extensions).
+pub const DEFAULT_SUPPORTED_PARAMETER_NAMES: &[&str] = &[
+    "best_of",
+    "chat_template_kwargs",
+    "echo",
+    "frequency_penalty",
+    "logit_bias",
+    "logprobs",
+    "max_completion_tokens",
+    "max_tokens",
+    "messages",
+    "min_p",
+    "modalities",
+    "model",
+    "n",
+    "parallel_tool_calls",
+    "presence_penalty",
+    "prompt",
+    "reasoning_effort",
+    "repetition_penalty",
+    "response_format",
+    "seed",
+    "service_tier",
+    "stop",
+    "stream",
+    "stream_options",
+    "suffix",
+    "temperature",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_logprobs",
+    "top_p",
+    "user",
+];
+
+/// Build the default `SupportedParameter` allowlist.
+#[must_use]
+pub fn default_supported_parameters() -> Vec<SupportedParameter> {
+    DEFAULT_SUPPORTED_PARAMETER_NAMES
+        .iter()
+        .map(|name| SupportedParameter {
+            name: (*name).to_owned(),
+            allowed: Vec::new(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -37,6 +89,12 @@ pub struct GatewaySettings {
     pub first_token_timeout_seconds: Option<u64>,
     #[serde(default)]
     pub body_memory_bytes: Option<usize>,
+    #[serde(default)]
+    pub stream_keep_alive_seconds: Option<u64>,
+    #[serde(default)]
+    pub non_stream_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    pub stream_header_wait_seconds: Option<u64>,
     pub attestation_cache_seconds: u64,
     pub global_request_concurrency: usize,
     pub per_address_concurrency: usize,
@@ -46,9 +104,12 @@ pub struct GatewaySettings {
     pub per_key_concurrency: usize,
     pub attestation_concurrency: usize,
     pub requests_per_address_per_second: u32,
-    // Optional: a chart without the field has none.
+    // Optional: a chart without the field uses DEFAULT_SUPPORTED_PARAMETER_NAMES.
     #[serde(default)]
-    pub unsupported_parameters: Vec<UnsupportedParameter>,
+    pub supported_parameters: Vec<SupportedParameter>,
+    /// The provider models feed (`crate::provider_feed`). Absent: none.
+    #[serde(default)]
+    pub provider_feed: Option<crate::provider_feed::ProviderFeed>,
 }
 
 impl GatewaySettings {
@@ -91,8 +152,8 @@ impl GatewaySettings {
         {
             return Err("invalid gateway settings".into());
         }
-        let parameters = &self.unsupported_parameters;
-        if parameters.len() > 64
+        let parameters = &self.supported_parameters;
+        if parameters.len() > 128
             || parameters
                 .iter()
                 .map(|parameter| &parameter.name)
@@ -102,6 +163,7 @@ impl GatewaySettings {
             || !parameters.iter().all(|parameter| {
                 !parameter.name.is_empty()
                     && parameter.name.len() <= 64
+                    && parameter.name != "chat_template"
                     && parameter.name.bytes().all(|byte| {
                         byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
                     })
@@ -111,8 +173,40 @@ impl GatewaySettings {
                     })
             })
         {
-            return Err("invalid gateway settings: unsupportedParameters".into());
+            return Err("invalid gateway settings: supportedParameters".into());
+        }
+        if let Some(feed) = &self.provider_feed {
+            feed.validate(&self.catalog_model_ids)
+                .map_err(|error| format!("invalid gateway settings: {error}"))?;
         }
         Ok(())
+    }
+
+    /// The provider feed body, keeping only parameters enabled by
+    /// `supportedParameters`. `None` without a feed.
+    #[must_use]
+    pub fn provider_feed_document(&self) -> Option<serde_json::Value> {
+        let defaults;
+        let active: &[SupportedParameter] = if self.supported_parameters.is_empty() {
+            defaults = default_supported_parameters();
+            &defaults
+        } else {
+            &self.supported_parameters
+        };
+        let mut enabled: std::collections::BTreeSet<&str> = active
+            .iter()
+            .filter(|parameter| parameter.allowed.is_empty())
+            .map(|parameter| parameter.name.as_str())
+            .collect();
+        if enabled.contains("reasoning_effort") || enabled.contains("chat_template_kwargs") {
+            enabled.insert("reasoning");
+            enabled.insert("include_reasoning");
+        }
+        if enabled.contains("response_format") {
+            enabled.insert("structured_outputs");
+        }
+        self.provider_feed
+            .as_ref()
+            .map(|feed| feed.document(&enabled))
     }
 }

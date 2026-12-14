@@ -19,7 +19,11 @@ use axum::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{inference_api::tag_error, model_response::Output, usage::Observation};
+use crate::{
+    inference_api::tag_error,
+    model_response::{Output, upstream_error_event},
+    usage::Observation,
+};
 
 #[derive(Debug)]
 pub(crate) enum ResponsesError {
@@ -92,25 +96,8 @@ fn parse_content_part(part: &Value) -> Result<Value, ResponsesError> {
                 .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
             Ok(json!({"type": "text", "text": text}))
         }
-        Some("input_image") => {
-            let url = match part.get("image_url") {
-                Some(Value::String(s)) if !s.is_empty() => s.as_str(),
-                Some(Value::Object(obj)) => obj
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .ok_or(ResponsesError::Invalid("invalid_responses_image"))?,
-                _ => return Err(ResponsesError::Invalid("invalid_responses_image")),
-            };
-            let mut image_url = json!({"url": url});
-            if let Some(detail) = part.get("detail").and_then(Value::as_str).or_else(|| {
-                part.get("image_url")
-                    .and_then(|v| v.get("detail"))
-                    .and_then(Value::as_str)
-            }) {
-                image_url["detail"] = json!(detail);
-            }
-            Ok(json!({"type": "image_url", "image_url": image_url}))
+        Some("input_image" | "input_audio" | "input_file") => {
+            Err(ResponsesError::Invalid("unsupported_modality"))
         }
         _ => Err(ResponsesError::Invalid("unsupported_responses_content")),
     }
@@ -238,13 +225,15 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
             }
             None | Some("message") => {
                 let role = non_empty_str(item, "role")?;
-                if !matches!(role, "user" | "assistant" | "system" | "developer") {
-                    return Err(ResponsesError::Invalid("invalid_responses_role"));
-                }
+                let mapped_role = match role {
+                    "user" | "assistant" | "system" => role,
+                    "developer" => "system",
+                    _ => return Err(ResponsesError::Invalid("invalid_responses_role")),
+                };
                 let content = item
                     .get("content")
                     .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
-                let mut msg = json!({"role": role, "content": convert_content(content)?});
+                let mut msg = json!({"role": mapped_role, "content": convert_content(content)?});
                 if role == "assistant" && !pending_reasoning.is_empty() {
                     msg["reasoning_content"] =
                         json!(std::mem::take(&mut pending_reasoning).join("\n"));
@@ -271,11 +260,6 @@ fn parse_reasoning(value: &Value) -> Result<Option<(&'static str, bool)>, Respon
     let object = value
         .as_object()
         .ok_or(ResponsesError::Invalid("invalid_responses_reasoning"))?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "effort" | "summary") {
-            return Err(ResponsesError::Invalid("invalid_responses_reasoning"));
-        }
-    }
     if let Some(summary) = object.get("summary").filter(|v| !v.is_null())
         && !matches!(summary.as_str(), Some("auto" | "concise" | "detailed"))
     {
@@ -306,7 +290,7 @@ fn convert_tools(value: &Value) -> Result<Vec<Value>, ResponsesError> {
     let mut converted = Vec::with_capacity(tools.len());
     for tool in tools {
         if tool.get("type").and_then(Value::as_str) != Some("function") {
-            return Err(ResponsesError::Invalid("unsupported_responses_tool"));
+            continue;
         }
         let name = non_empty_str(tool, "name")?;
         let mut function = json!({"name": name});
@@ -473,7 +457,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             result["tools"] = Value::Array(converted);
         }
     }
-    if let Some(choice) = object.get("tool_choice").filter(|v| !v.is_null()) {
+    if result.get("tools").is_some()
+        && let Some(choice) = object.get("tool_choice").filter(|v| !v.is_null())
+    {
         result["tool_choice"] = convert_tool_choice(choice)?;
     }
     if let Some(text) = object.get("text")
@@ -506,9 +492,10 @@ fn responses_usage(observation: Observation) -> Value {
     let input = observation.input.unwrap_or(0);
     let output = observation.output.unwrap_or(0);
     let reasoning = observation.reasoning.unwrap_or(0).min(output);
+    let cached = observation.cached.unwrap_or(0).min(input);
     json!({
         "input_tokens": input,
-        "input_tokens_details": {},
+        "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": output,
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "total_tokens": input.saturating_add(output)
@@ -657,8 +644,14 @@ impl Output for ResponsesOutput {
         }
     }
 
-    fn raw(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
-        Ok(Vec::new())
+    // An SSE comment, such as an upstream keep-alive, passes as its own
+    // block; other lines outside the converted events do not.
+    fn raw(&mut self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        Ok(if bytes.starts_with(b":") {
+            [bytes, b"\n"].concat()
+        } else {
+            Vec::new()
+        })
     }
 
     fn done(&mut self, _: &[u8]) -> io::Result<Vec<u8>> {
@@ -673,9 +666,16 @@ impl Output for ResponsesOutput {
         Ok(Vec::new())
     }
 
-    fn failure(&mut self, _: io::Error) -> io::Result<Vec<u8>> {
+    fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            Ok(self.stream.failed_event())
+            let code = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+                "rate_limited"
+            } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
+                "invalid_request"
+            } else {
+                "server_error"
+            };
+            Ok(self.stream.failed_event(code))
         } else {
             Err(invalid_upstream())
         }
@@ -1145,13 +1145,13 @@ impl ResponsesStream {
         Ok(out)
     }
 
-    fn failed_event(&mut self) -> Vec<u8> {
+    fn failed_event(&mut self, code: &str) -> Vec<u8> {
         let id = if self.response_id.is_empty() {
             format!("resp_{}", Uuid::new_v4().simple())
         } else {
             self.response_id.clone()
         };
-        let failed = response_envelope(
+        let mut failed = response_envelope(
             &id,
             if self.created_at == 0 {
                 unix_now()
@@ -1164,6 +1164,12 @@ impl ResponsesStream {
             &[],
             &Value::Null,
         );
+        let message = if code == "rate_limited" {
+            "The service is busy. Wait, then retry the request."
+        } else {
+            "The response failed before it was complete."
+        };
+        failed["error"] = json!({"code": code, "message": message});
         self.emit("response.failed", json!({"response": failed}))
     }
 }
@@ -1179,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn request_translates_reasoning_images_tools_and_text_format() {
+    fn request_translates_reasoning_tools_and_text_format() {
         let body = json!({
             "model": "public",
             "instructions": "Be brief.",
@@ -1190,8 +1196,7 @@ mod tests {
             "tool_choice": {"type": "function", "name": "calc"},
             "input": [
                 {"type": "message", "role": "user", "content": [
-                    {"type": "input_text", "text": "describe"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8=", "detail": "high"}
+                    {"type": "input_text", "text": "describe"}
                 ]},
                 {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "step 1"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "calc", "arguments": "{}"},
@@ -1204,8 +1209,8 @@ mod tests {
             json!({"role": "system", "content": "Be brief."})
         );
         assert_eq!(
-            chat["messages"][1]["content"][1],
-            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8=", "detail": "high"}})
+            chat["messages"][1]["content"][0],
+            json!({"type": "text", "text": "describe"})
         );
         assert_eq!(chat["messages"][2]["role"], "assistant");
         assert_eq!(chat["messages"][2]["reasoning_content"], "step 1");
@@ -1327,5 +1332,25 @@ mod tests {
         assert!(text.contains("event: response.function_call_arguments.delta"));
         assert!(text.contains("event: response.function_call_arguments.done"));
         assert!(text.contains("event: response.completed"));
+    }
+
+    #[test]
+    fn a_late_upstream_429_is_a_retryable_response_failed_event() {
+        let mut response =
+            ModelResponse::new("public".into(), true).with_output(ResponsesOutput::new(true));
+        let text = String::from_utf8(
+            response
+                .failure(io::Error::other(
+                    crate::model_response::UpstreamErrorEvent {
+                        client_error: false,
+                        rate_limited: true,
+                    },
+                ))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("event: response.failed"), "{text}");
+        assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
+        assert!(!text.contains("server_error"), "{text}");
     }
 }

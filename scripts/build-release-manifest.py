@@ -553,10 +553,10 @@ def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
 def seed_images(c8s: dict[str, Any]) -> list[str]:
     """The images of the C8s node seed: the core entries that every allowlist mirrors.
 
-    The seed is the record of the pinned commit in release/inputs/c8s-seeds/,
-    which scripts/bump-c8s.py renders with the c8s CLI of that commit, and
-    scripts/render-allowlist.py renders again. It can name images that are
-    not C8s core images, for example kube-state-metrics.
+    The seed is the allowlist-seed-tdx.json asset of the pinned C8s release,
+    taken only when cosign verifies the release statement and the asset has
+    the SHA-256 that the statement names. It can name images that are not
+    C8s core images, for example kube-state-metrics.
     """
     try:
         seed = ALLOWLIST_GENERATOR["core_seed"](c8s)

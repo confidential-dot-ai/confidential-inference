@@ -186,6 +186,10 @@ class GatewayAdminContractTests(unittest.TestCase):
             self.assertNotIn(field, key["required"])
             self.assertIn({"type": "null"}, key["properties"][field]["oneOf"])
         self.assertNotIn("tokenUsage", snapshot["required"])
+        concurrency = key["properties"]["concurrency"]
+        self.assertNotIn("concurrency", key["required"])
+        self.assertEqual(concurrency["type"], ["integer", "null"])
+        self.assertEqual((concurrency["minimum"], concurrency["maximum"]), (1, 65536))
         rate = schemas["RateLimit"]
         self.assertFalse(rate["additionalProperties"])
         self.assertEqual(rate["required"], ["requestsPerMinute"])

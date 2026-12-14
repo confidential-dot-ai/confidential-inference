@@ -25,12 +25,13 @@ receipts in a separate private deployment repository.
 ## Components
 
 - `services/gateway`: API-key checks, request limits, and routing.
-- `images/sglang-confidential`: the one SGLang engine image (plain upstream
-  SGLang). It holds no model: each worker gets its model from a model server
-  or a C8s model volume, and the chart values choose the model (DeepSeek-V4.1
-  in production, Qwen3.5-0.8B in a staging recipe). It can also run a GPU-free
-  simulator for tests.
-- `images/sglang-router`: the separate router image and build inputs.
+- The SGLang engine and router images come from
+  [confidential-sglang](https://github.com/confidential-dot-ai/confidential-sglang),
+  pinned by its release record (`release/spec.yaml` `confidentialSglang`,
+  `docs/confidential-sglang-images.md`). The engine holds no model: each
+  worker gets its model from a model server or a C8s model volume, and the
+  chart values choose the model (DeepSeek-V4.1 in production, Qwen3.5-0.8B in
+  a staging recipe). It also runs the GPU-free simulator for tests.
 - `services/maintenance-gateway`: the fallback API.
 - `helm/confidential-inference`: the generic Kubernetes application chart.
 - `api`: public API and release schemas.
@@ -44,8 +45,9 @@ each Linux AMD64 platform digest and the selected publication record.
 See [release publication](release/README.md) and
 [the developer workflow](docs/runbooks/developer-workflow.md).
 
-To rebuild a published image on your own machine and compare its digest, see
-[Reproduce a published image](docs/verify-images.md).
+To rebuild a published image on your own machine and compare it, see
+[Verify a published image](docs/verify-images.md). It covers the images that
+this repository builds and the upstream images that the chart runs.
 
 Local builds are for development tests. Do not use them for production or
 for a deployment that the `candidate` or `production` alias will point to.
@@ -130,15 +132,18 @@ request. It passes only when both of these pass:
 - the component checks: they test and lint only changed Rust components, check
   Python syntax only after a Python change, lint only changed Helm charts, and
   parse only changed configuration;
-- the image reproducibility check: when a change affects a standard image
-  recipe, it rebuilds that image with `scripts/reproduce-image.sh` on
-  `ubuntu-24.04` and `ubuntu-22.04` and requires equal digests. A change to
-  the rebuild tooling rebuilds `kube-state-metrics`. When no image is
-  affected, the rebuild is skipped and the check passes.
+- the image reproducibility check: when a change affects an image recipe, it
+  rebuilds that image with `scripts/reproduce-image.sh` on `ubuntu-24.04` and
+  `ubuntu-22.04` and requires equal digests. A change to the rebuild tooling
+  rebuilds `gateway`. When no image is affected, the rebuild is skipped and the
+  check passes.
 
-The test suites and the router tests in the same workflow report their own
-checks; branch rules do not require them. Documentation changes do not start
-documentation checks.
+The test suites in the same workflow report their own check; branch rules do
+not require it. Documentation changes do not start documentation checks.
+
+`.github/workflows/upstream-images.yml` rebuilds the binary of each upstream
+image that has a lock in `upstream/`. It runs weekly and on pull requests that
+change a lock, a recipe or the verifier. Branch rules do not require it.
 
 `.github/workflows/release-images.yml` is manual. It selects affected images for
 an intended release candidate. It does not run on pull requests or pushes to

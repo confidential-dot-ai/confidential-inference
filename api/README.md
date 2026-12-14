@@ -38,9 +38,10 @@ enforce this.
 
 ### Per-key limits
 
-The admin can set two optional limits on each key row of the snapshot. An
-absent or `null` limit means "no limit". A snapshot from an older admin is
-still valid, and all its keys have no limits.
+The admin can set three optional limits on each key row of the snapshot. An
+absent or `null` limit means "no limit" (for `concurrency`: the deployment's
+value). A snapshot from an older admin is still valid, and all its keys have
+no limits.
 
 - `rateLimit` (`requestsPerMinute`, optional `burst`): a token bucket.
   **Each gateway replica keeps its own bucket in memory.** The chart has no
@@ -52,9 +53,16 @@ still valid, and all its keys have no limits.
   gets `429 insufficient_quota` and `Retry-After` until the window ends.
   We use 429, not 402, because the OpenAI API uses 429 with this code, and
   OpenAI clients know it.
+- `concurrency` (1 to 65536): the requests of the key in flight on each
+  gateway replica. It replaces the chart's `perKeyConcurrency` for this key,
+  so one high-volume key can run more requests at once than the others,
+  still within `inferenceConcurrency`. A full key gets `429
+  inference_capacity` and `Retry-After: 1` at once; nothing waits in a queue.
 
-The gateway checks both limits after authentication and before it reads the
-request body or forwards anything upstream. The error body has only `code`
+The gateway checks `rateLimit` and `tokenBudget` after authentication and
+before it reads the request body. It checks `concurrency` after it reads and
+checks the body, just before it forwards the request upstream. Nothing goes
+upstream before all three admit the request. The error body has only `code`
 and `message`. It never names the key, a limit value, or the spend.
 
 The gateway learns the spend from the admin. The envelope field

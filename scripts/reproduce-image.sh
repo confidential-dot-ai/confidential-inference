@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Rebuild a release image as .github/workflows/release-images.yml does, and
-# compare it with a published image. See docs/verify-images.md.
+# compare it with a published image; or rebuild the binary of an upstream
+# image from its lock in upstream/. See docs/verify-images.md.
 set -euo pipefail
 
 readonly repository=https://github.com/confidential-dot-ai/confidential-inference
@@ -12,11 +13,16 @@ usage() {
 Usage:
   scripts/reproduce-image.sh build IMAGE [--revision COMMIT] [--output OCI_TAR]
   scripts/reproduce-image.sh verify IMAGE_REF@sha256:DIGEST
+  scripts/reproduce-image.sh verify-upstream IMAGE_REF@sha256:DIGEST [--revision COMMIT] [--memory LIMIT]
 
-build   Rebuilds IMAGE at COMMIT (default: HEAD of a clean checkout) and
-        prints its image digest.
-verify  Reads the source commit from the published image, rebuilds it at
-        that commit, and compares the digests.
+build            Rebuilds IMAGE at COMMIT (default: HEAD of a clean checkout)
+                 and prints its image digest.
+verify           Reads the source commit from the published image, rebuilds
+                 it at that commit, and compares the digests.
+verify-upstream  Rebuilds the binary of an upstream image from the lock in
+                 upstream/ (of COMMIT, default: this checkout) that pins
+                 DIGEST, and accounts for every file of its linux/amd64 image.
+                 --memory caps the build container's memory.
 EOF
   exit 2
 }
@@ -57,13 +63,25 @@ root="$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 work=""
 builder=""
 output_dir=""
+container=""
+pulled=()
 
 cleanup() {
+  local image
   if [[ -n $builder ]]; then
     docker_ buildx rm --force "$builder" >/dev/null 2>&1 || true
   fi
+  if [[ -n $container ]]; then
+    docker_ rm --force "$container" >/dev/null 2>&1 || true
+  fi
+  for image in "${pulled[@]}"; do
+    docker_ image rm "$image" >/dev/null 2>&1 || true
+  done
   if [[ -n $work ]]; then
     git_ worktree remove --force "$work/src" >/dev/null 2>&1 || true
+    git_ worktree remove --force "$work/recipes" >/dev/null 2>&1 || true
+    # The Go module cache is read-only.
+    chmod -R u+w -- "$work" 2>/dev/null || true
     rm -rf -- "$work"
   fi
   if [[ -n $output_dir ]]; then
@@ -95,7 +113,8 @@ for call in values["IMAGES"].elts:
     arguments = dict(zip(fields, call.args))
     arguments.update((keyword.arg, keyword.value) for keyword in call.keywords if keyword.arg in fields)
     images.append({field: ast.literal_eval(arguments[field]) for field in fields})
-# Tables before LARGE_IMAGES named the engine image "sglang".
+# Tables before LARGE_IMAGES named the engine image "sglang"; current tables
+# have no large image.
 large = ast.literal_eval(values["LARGE_IMAGES"]) if "LARGE_IMAGES" in values else ("sglang",)
 
 matches = [image for image in images if title and image["title"] == title]
@@ -275,8 +294,124 @@ cmd_verify() {
   printf 'reproduced: %s@%s from commit %s\n' "$rebuilt_image" "$published" "$revision"
 }
 
+upstream_() {
+  python3 -I "$root/scripts/upstream-image.py" "$@"
+}
+
+# Pulls an image pinned by digest, and removes it on exit if it was not here.
+pull() {
+  if ! docker_ image inspect "$1" >/dev/null 2>&1; then
+    pulled+=("$1")
+  fi
+  docker_ pull --quiet --platform linux/amd64 "$1" >/dev/null || fail "cannot pull $1"
+}
+
+# recipe NETWORK PHASE: runs upstream/NAME/build.sh PHASE in the pinned
+# toolchain image as your user, without capabilities, on a read-only root.
+recipe() {
+  container="reproduce-image-$$-$RANDOM"
+  docker_ run --rm --name "$container" --platform linux/amd64 --pull never \
+    --network "$1" --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges --read-only \
+    ${memory:+--memory "$memory"} \
+    --env-file "$work/env" --env HOME=/home/build \
+    --mount "type=bind,source=$work/go,target=/go" \
+    --mount "type=bind,source=$work/home,target=/home/build" \
+    --mount "type=bind,source=$work/tmp,target=/tmp" \
+    --mount "type=bind,source=$work/src,target=$directory" \
+    --mount "type=bind,source=$recipe_dir,target=/recipe,readonly" \
+    --mount "type=bind,source=$work/out,target=/out" \
+    --workdir "$directory" \
+    "$toolchain" bash /recipe/build.sh "$2" >&2 || fail "the recipe failed in its $2 phase"
+  container=""
+}
+
+cmd_verify_upstream() {
+  local reference="" revision="" recipes=$root name digest lock_name lock image version manifest
+  local toolchain source_repository commit directory recipe_dir memory=""
+  while (($#)); do
+    case $1 in
+      --revision) revision=${2:?--revision needs a commit}; shift 2 ;;
+      --memory) memory=${2:?--memory needs a limit}; shift 2 ;;
+      -*) usage ;;
+      *) [[ -z $reference ]] || usage; reference=$1; shift ;;
+    esac
+  done
+  [[ $reference =~ ^([a-z0-9][a-z0-9._/:-]*)@(sha256:[0-9a-f]{64})$ ]] \
+    || fail "pass an image reference pinned by digest: IMAGE@sha256:DIGEST"
+  name=${BASH_REMATCH[1]}
+  digest=${BASH_REMATCH[2]}
+  [[ -z $memory || $memory =~ ^[1-9][0-9]*[kmg]$ ]] || fail "--memory takes a size such as 8g"
+
+  work="$(mktemp -d)"
+  [[ $work$root != *[,:]* ]] || fail "paths with a comma or colon cannot be mounted: $work, $root"
+  if [[ -n $revision ]]; then
+    # A commit already in this clone is your own choice; a fetched one must
+    # be on the public main branch.
+    ensure_commit "$revision" local-ok
+    revision="$(git_ rev-parse --verify "$revision^{commit}")"
+    (umask 022 && git_ worktree add --quiet --detach "$work/recipes" "$revision")
+    recipes=$work/recipes
+  elif [[ -n "$(git_ status --porcelain --untracked-files=all -- upstream scripts)" ]]; then
+    printf 'warning: using uncommitted changes to upstream/ or scripts/ in %s\n' "$root" >&2
+  fi
+
+  IFS=$'\t' read -r lock_name lock image version _ manifest toolchain source_repository commit directory \
+    < <(upstream_ select --recipes "$recipes" --digest "$digest" --env-file "$work/env") \
+    || fail "no usable lock"
+  recipe_dir=$recipes/upstream/$lock_name
+  printf 'lock: upstream/%s/source.lock (%s %s)\n' "$lock_name" "$image" "$version" >&2
+  if [[ $name != "$image" ]]; then
+    printf 'warning: the lock names %s; reading %s\n' "$image" "$name" >&2
+  fi
+
+  docker_ buildx imagetools inspect --raw "$name@$digest" > "$work/top.json" || fail "cannot read $reference"
+  manifest="$(upstream_ resolve --lock "$lock" --digest "$digest" --top "$work/top.json")" || exit 1
+  if [[ $manifest == "$digest" ]]; then
+    cp -- "$work/top.json" "$work/manifest.json"
+  else
+    docker_ buildx imagetools inspect --raw "$name@$manifest" > "$work/manifest.json" \
+      || fail "cannot read $name@$manifest"
+  fi
+
+  pull "$name@$manifest"
+  docker_ save --output "$work/image.tar" "$name@$manifest" || fail "cannot save $name@$manifest"
+  upstream_ inspect --lock "$lock" --manifest "$work/manifest.json" --archive "$work/image.tar" \
+    --files "$work/files.json" >&2 || exit 1
+  rm -f -- "$work/image.tar"
+
+  mkdir "$work/src" "$work/go" "$work/home" "$work/tmp" "$work/out"
+  # Docker would create a mount point under /go as root, which cleanup cannot remove.
+  if [[ $directory == /go/* ]]; then
+    mkdir -p -- "$work/go/${directory#/go/}"
+  fi
+  (
+    umask 022
+    upstream_git() {
+      clean_env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        git -c core.attributesFile=/dev/null -c core.autocrlf=false -C "$work/src" "$@"
+    }
+    upstream_git init --quiet
+    upstream_git fetch --quiet --depth 1 "$source_repository" "$commit"
+    upstream_git checkout --quiet --detach FETCH_HEAD
+    [[ "$(upstream_git rev-parse HEAD)" == "$commit" ]]
+  ) || fail "cannot check out $commit from $source_repository"
+
+  pull "$toolchain"
+  recipe bridge fetch
+  recipe none build
+  upstream_ compare --lock "$lock" --files "$work/files.json" --out "$work/out" >&2 || exit 1
+
+  printf 'verified: %s@%s\n' "$name" "$digest"
+  if [[ $digest != "$manifest" ]]; then
+    printf '  linux/amd64 manifest: %s\n' "$manifest"
+  fi
+  printf '  rebuilt from %s at %s with upstream/%s\n' "$source_repository" "$commit" "$lock_name"
+  printf '  other platforms are not verified\n'
+}
+
 case ${1:-} in
   build) shift; cmd_build "$@" ;;
   verify) shift; cmd_verify "$@" ;;
+  verify-upstream) shift; cmd_verify_upstream "$@" ;;
   *) usage ;;
 esac

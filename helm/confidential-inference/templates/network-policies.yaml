@@ -238,7 +238,9 @@ spec:
             matchLabels:
               app.kubernetes.io/component: inference-pair
       ports:
-        - {protocol: TCP, port: {{ .Values.inference.pair.prefill.port }}}
+        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
 ---
 apiVersion: networking.k8s.io/v1
@@ -256,7 +258,9 @@ spec:
             matchLabels:
               app.kubernetes.io/component: pd-router
       ports:
-        - {protocol: TCP, port: {{ .Values.inference.pair.prefill.port }}}
+        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
     {{- if .Values.telemetry.enabled }}
     - from:
@@ -264,7 +268,9 @@ spec:
             matchLabels:
               app.kubernetes.io/component: telemetry-collector
       ports:
-        - {protocol: TCP, port: {{ .Values.inference.pair.prefill.port }}}
+        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
     {{- end }}
@@ -318,7 +324,9 @@ spec:
                 operator: In
                 values: [inference-pair, pd-router]
       ports:
-        - {protocol: TCP, port: {{ .Values.inference.pair.prefill.port }}}
+        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
         - {protocol: TCP, port: {{ .Values.inference.pair.router.metricsPort }}}

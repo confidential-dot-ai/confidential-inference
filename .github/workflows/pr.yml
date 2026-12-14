@@ -45,7 +45,7 @@ jobs:
               scripts/*.py|images/*/*.py) python=true ;;
               helm/confidential-inference/*) helm_app=true ;;
               helm/maintenance-gateway/*) helm_maintenance=true ;;
-              api/*.json|release/*.json|images/*/source.lock)
+              api/*.json|release/*.json|images/*/source.lock|upstream/*/source.lock)
                 config=true
                 ;;
               .github/workflows/pr.yml)
@@ -78,6 +78,32 @@ jobs:
       - name: rustfmt
         if: steps.changes.outputs.gateway == 'true' || steps.changes.outputs.maintenance == 'true'
         run: cargo fmt --all -- --check
+
+      # The ring provider has no post-quantum key exchange, and with both
+      # providers enabled rustls cannot pick a process default. The feature
+      # names are those of rustls 0.23 (docs/threat-model.md).
+      - name: rustls uses aws-lc-rs only
+        if: steps.changes.outputs.gateway == 'true' || steps.changes.outputs.maintenance == 'true'
+        run: |
+          features() {
+            cargo tree --locked --target all --package "$1" --edges features,normal \
+              --invert rustls --prefix none | sed -E 's/ \(\*\)$//' | grep '^rustls feature '
+          }
+          for package in confidential-gateway maintenance-gateway; do
+            found="$(features "$package")"
+            if ! grep -Eqx 'rustls feature "(aws-lc-rs|ring)"' <<<"$found"; then
+              echo "::error::$package: no known rustls provider feature; recheck the names for the rustls version in Cargo.lock:"$'\n'"$found"
+              exit 1
+            fi
+            if grep -qx 'rustls feature "ring"' <<<"$found" || ! grep -qx 'rustls feature "aws-lc-rs"' <<<"$found"; then
+              echo "::error::$package: rustls features are not aws-lc-rs only:"$'\n'"$found"
+              exit 1
+            fi
+          done
+          if ! grep -qx 'rustls feature "prefer-post-quantum"' <<<"$(features confidential-gateway)"; then
+            echo "::error::confidential-gateway: rustls feature prefer-post-quantum is off"
+            exit 1
+          fi
 
       - name: test gateway
         if: steps.changes.outputs.gateway == 'true'
@@ -120,7 +146,7 @@ jobs:
               *.json|*/source.lock) python3 -m json.tool "$path" >/dev/null ;;
             esac
           done < <(git diff --name-only -z "$BASE_SHA" "$GITHUB_SHA" -- \
-            'api/**' 'release/**' 'images/*/source.lock')
+            'api/**' 'release/**' 'images/*/source.lock' 'upstream/*/source.lock')
 
   # Every test suite, on every pull request: together they take about a minute.
   tests:
@@ -137,9 +163,9 @@ jobs:
           python3 -m pip install --user --break-system-packages --require-hashes \
             --requirement scripts/requirements-release-signing.txt
 
-      # The Helm version of the C8s worker image build, which renders the C8s
-      # seed (release/inputs/c8s-seeds/*.json helmVersion). The render and the
-      # release build require it, so the tests use it too.
+      # The release tests render the chart with `helm template`, and the chart
+      # test runs Helm too. This is the Helm version of the C8s worker image
+      # build, which the bump uses to render the C8s component set.
       - name: install helm
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
@@ -151,7 +177,7 @@ jobs:
         run: |
           failed=0
           run() { echo "::group::$*"; "$@" || { echo "::error::failed: $*"; failed=1; }; echo "::endgroup::"; }
-          for suite in api image-workflow images/engine-contract images/gateway images/sglang-confidential images/sglang-router images/kube-state-metrics network-v0 release-v1; do
+          for suite in api image-workflow images/engine-contract images/gateway network-v0 release-v1; do
             run python3 -m unittest discover -s "tests/$suite" -p 'test_*.py'
           done
           exit "$failed"
@@ -161,41 +187,9 @@ jobs:
           bash tests/helm/run.sh
           scripts/validate-kubernetes.sh
 
-  # The router is upstream SGLang plus the patches in images/sglang-router;
-  # only the image build compiles it, and it runs no tests. This job builds the
-  # patched router and runs its Rust tests (the patches carry tests, such as
-  # the circuit-breaker rules) when the router recipe changes.
-  sglang-router:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    permissions:
-      contents: read
-    steps:
-      - name: checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          fetch-depth: 0
-
-      - name: classify changes
-        id: changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          router=false
-          while IFS= read -r path; do
-            case "$path" in
-              images/sglang-router/*|tests/images/sglang-router/*|.github/workflows/pr.yml) router=true ;;
-            esac
-          done < <(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")
-          echo "router=$router" >> "$GITHUB_OUTPUT"
-
-      - name: patched router tests
-        if: steps.changes.outputs.router == 'true'
-        run: tests/images/sglang-router/run_router_tests.sh "$RUNNER_TEMP/sglang-router"
-
-  # Rebuilds each standard image whose recipe changed with
-  # scripts/reproduce-image.sh on two runner images, and requires equal
-  # digests, so that a customer's machine can reproduce a release.
+  # Rebuilds each image whose recipe changed with scripts/reproduce-image.sh
+  # on two runner images, and requires equal digests, so that a customer's
+  # machine can reproduce a release.
   image-reproducibility-select:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -217,15 +211,15 @@ jobs:
         run: |
           # Capture first: a failure inside a pipe in $(...) would select nothing and pass.
           selection="$(python3 scripts/affected-release-images.py --base-ref "$BASE_SHA" --head "$GITHUB_SHA")"
-          standard="$(sed -n 's/^standard_names=//p' <<< "$selection")"
+          names="$(sed -n 's/^names=//p' <<< "$selection")"
           changed="$(git diff --name-only "$BASE_SHA" "$GITHUB_SHA")"
-          # A change to the rebuild itself is checked on kube-state-metrics: a
-          # quick build whose COPY and RUN steps depend on file modes and times.
-          if [[ -z "$standard" ]] && grep -xE 'scripts/(reproduce-image\.sh|affected-release-images\.py)|\.github/workflows/(pr|release-images)\.yml' \
+          # A change to the rebuild itself is checked on gateway: its COPY
+          # steps depend on file modes and times, and it builds in minutes.
+          if [[ -z "$names" ]] && grep -xE 'scripts/(reproduce-image\.sh|affected-release-images\.py)|\.github/workflows/(pr|release-images)\.yml' \
             <<< "$changed" >/dev/null; then
-            standard=kube-state-metrics
+            names=gateway
           fi
-          python3 - "$standard" >> "$GITHUB_OUTPUT" <<'PY'
+          python3 - "$names" >> "$GITHUB_OUTPUT" <<'PY'
           import json, sys
           images = [name for name in sys.argv[1].split(",") if name]
           runners = ["ubuntu-24.04", "ubuntu-22.04"]
