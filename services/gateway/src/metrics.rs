@@ -369,7 +369,8 @@ impl GatewayMetrics {
         GaugeGuard::new(self.streams_read_after_close.clone())
     }
 
-    /// Count an authenticated request from body read through stream close.
+    /// Count an authenticated request from body read until its stream ends,
+    /// including a read on after the client closed it.
     #[must_use]
     pub fn router_request(&self, router: &str) -> GaugeGuard {
         GaugeGuard::new(self.router_requests.with_label_values(&[router]))
@@ -555,7 +556,7 @@ impl MetricsSource for GatewayMetrics {
     }
 }
 
-/// Decrements a gauge when the request, or its response body, ends.
+/// Decrements a gauge when the request, or its stream, ends.
 pub struct GaugeGuard(IntGauge);
 
 impl GaugeGuard {

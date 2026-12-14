@@ -987,7 +987,8 @@ impl<S: futures_util::Stream + Send + 'static> Drop for ClientBody<S> {
 
 /// The client's body of a router response: the converted chunks, SSE
 /// keep-alives while the router is silent, and the API's error event when it
-/// fails. `held` lives as long as the body: capacity permits and gauges.
+/// fails. `held` lives as long as the relay, which can outlive the body
+/// (`ClientBody`): capacity permits and gauges.
 #[allow(clippy::too_many_lines)]
 fn relay_stream<H: Send + 'static>(
     upstream: reqwest::Response,
