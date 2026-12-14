@@ -26,6 +26,15 @@
               "cost_usd": "0.00000007"
             }
           ]
+        },
+        {
+          "type": "image",
+          "supported_inputs": {
+            "sources": {
+              "type": "enum",
+              "values": []
+            }
+          }
         }
       ],
       "output_modalities": [

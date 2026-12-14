@@ -337,13 +337,21 @@ impl ProviderFeed {
             "id": model.id,
             "name": model.name,
             "quantization": model.quantization.map(Quantization::name),
-            "input_modalities": [{
-                "type": "text",
-                "supported_inputs": {
-                    "max_context_length": {"value": model.max_context_tokens, "unit": "token"}
+            "input_modalities": [
+                {
+                    "type": "text",
+                    "supported_inputs": {
+                        "max_context_length": {"value": model.max_context_tokens, "unit": "token"}
+                    },
+                    "pricing": input_pricing,
                 },
-                "pricing": input_pricing,
-            }],
+                {
+                    "type": "image",
+                    "supported_inputs": {
+                        "sources": {"type": "enum", "values": []}
+                    }
+                }
+            ],
             "output_modalities": [{
                 "type": "text",
                 "max_length": {"value": model.max_output_tokens, "unit": "token"},
