@@ -607,11 +607,19 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     };
     let internal_stream_usage = api.stream_usage(&payload, usage_request.is_some());
     let hide_final_usage = api.hide_usage(&payload, internal_stream_usage);
+    // Usage in every chunk keeps the observation current when the client
+    // closes the stream before the final usage frame.
+    let continuous_usage = internal_stream_usage && usage_request.is_some();
+    let intermediate_usage = api.intermediate_usage(&payload, continuous_usage);
+    let choices_per_prompt = payload.get("n").and_then(Value::as_u64).unwrap_or(1);
     if internal_stream_usage {
         if !payload.get("stream_options").is_some_and(Value::is_object) {
             payload["stream_options"] = json!({});
         }
         payload["stream_options"]["include_usage"] = json!(true);
+        if continuous_usage {
+            payload["stream_options"]["continuous_usage_stats"] = json!(true);
+        }
     }
     // Drop the read body before serialization. The parsed value holds the text.
     let capacity = body.len().saturating_add(256);
@@ -686,6 +694,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 api,
                 exclude_reasoning,
                 hide_final_usage,
+                intermediate_usage,
+                choices_per_prompt,
                 first_token_timeout: config.protection.first_token_timeout,
                 idle_timeout: config.protection.stream_idle_timeout,
                 keep_alive: config.protection.stream_keep_alive,
@@ -828,6 +838,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         api,
         exclude_reasoning,
         hide_final_usage,
+        intermediate_usage,
+        choices_per_prompt,
         first_token_timeout: config.protection.first_token_timeout,
         idle_timeout: config.protection.stream_idle_timeout,
         keep_alive: config.protection.stream_keep_alive,
@@ -885,6 +897,8 @@ struct Relay {
     api: Api,
     exclude_reasoning: bool,
     hide_final_usage: bool,
+    intermediate_usage: model_response::IntermediateUsage,
+    choices_per_prompt: u64,
     first_token_timeout: Duration,
     idle_timeout: Duration,
     keep_alive: Duration,
@@ -911,6 +925,8 @@ fn relay_stream<H: Send + 'static>(
             api,
             exclude_reasoning,
             hide_final_usage,
+            intermediate_usage,
+            choices_per_prompt,
             first_token_timeout,
             idle_timeout,
             keep_alive,
@@ -922,7 +938,7 @@ fn relay_stream<H: Send + 'static>(
             response_metrics.observe(value, observation, &metrics, &metric_model, &metric_key_id, started);
         };
         let expected_model = usage_request.as_ref().map(|usage| usage.served_model().to_owned());
-        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
+        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).intermediate_usage(intermediate_usage).choices_per_prompt(choices_per_prompt).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
         let mut deadline = tokio::time::Instant::now() + first_token_timeout;

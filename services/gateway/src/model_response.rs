@@ -1,11 +1,28 @@
 //! Keep internal model aliases out of public completion responses.
 use crate::usage::Observation;
 use serde_json::Value;
-use std::io;
+use std::{collections::BTreeMap, io};
 
 pub(crate) const MAXIMUM_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 const MAXIMUM_TOKENS: u64 = 9_007_199_254_740_991;
+
+/// Bounds the per-choice usage a stream keeps: the choice index comes from
+/// the upstream.
+const MAXIMUM_CHOICES: usize = 4096;
+
+/// What a client gets in place of a per-chunk `usage` object that the
+/// gateway asked for and the client did not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IntermediateUsage {
+    /// The client asked for it too: pass it on.
+    #[default]
+    Pass,
+    /// A chat completion chunk without the option has no `usage` member.
+    Remove,
+    /// A text completion chunk without the option has `"usage": null`.
+    Null,
+}
 
 /// An error object the upstream sent inside a stream, such as a prompt over
 /// the context length found after the stream began. The client gets the
@@ -152,6 +169,12 @@ pub(crate) struct ModelResponse<W = OpenAiOutput> {
     pending: Vec<u8>,
     observation: Observation,
     hide_final_usage: bool,
+    intermediate_usage: IntermediateUsage,
+    /// The latest per-chunk usage of each choice index, until the final
+    /// aggregate arrives.
+    choices: BTreeMap<u64, Observation>,
+    /// The request's `n`: choices `i * n .. (i + 1) * n` share prompt `i`.
+    choices_per_prompt: u64,
     stream_done: bool,
     expected_model: Option<String>,
     model_mismatch: bool,
@@ -166,6 +189,9 @@ impl ModelResponse<OpenAiOutput> {
             pending: Vec::new(),
             observation: Observation::default(),
             hide_final_usage: false,
+            intermediate_usage: IntermediateUsage::Pass,
+            choices: BTreeMap::new(),
+            choices_per_prompt: 1,
             stream_done: false,
             expected_model: None,
             model_mismatch: false,
@@ -181,6 +207,9 @@ impl<W: Output> ModelResponse<W> {
             pending,
             observation,
             hide_final_usage,
+            intermediate_usage,
+            choices,
+            choices_per_prompt,
             stream_done,
             expected_model,
             model_mismatch,
@@ -193,6 +222,9 @@ impl<W: Output> ModelResponse<W> {
             pending,
             observation,
             hide_final_usage,
+            intermediate_usage,
+            choices,
+            choices_per_prompt,
             stream_done,
             expected_model,
             model_mismatch,
@@ -205,6 +237,16 @@ impl<W: Output> ModelResponse<W> {
 
     pub(crate) fn hide_final_usage(mut self, hide: bool) -> Self {
         self.hide_final_usage = hide;
+        self
+    }
+
+    pub(crate) fn intermediate_usage(mut self, usage: IntermediateUsage) -> Self {
+        self.intermediate_usage = usage;
+        self
+    }
+
+    pub(crate) fn choices_per_prompt(mut self, n: u64) -> Self {
+        self.choices_per_prompt = n.max(1);
         self
     }
 
@@ -230,64 +272,53 @@ impl<W: Output> ModelResponse<W> {
         }
         if self.model_mismatch {
             self.observation = Observation::default();
+            self.choices.clear();
             return;
         }
-        if let Some(usage) = value.get("usage").filter(|v| v.is_object()) {
-            let number = |field: &str| {
-                usage
-                    .get(field)
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n <= MAXIMUM_TOKENS)
-            };
-            // Replace cumulative observations. A final aggregate supersedes
-            // all per-choice intermediate messages.
+        let Some(usage) = value.get("usage").filter(|v| v.is_object()) else {
+            return;
+        };
+        if final_usage {
+            self.choices.clear();
             self.observation = Observation {
-                input: number("prompt_tokens"),
-                output: number("completion_tokens"),
-                cached: usage
-                    .get("prompt_tokens_details")
-                    .and_then(|d| {
-                        if d.is_null() {
-                            Some(0)
-                        } else {
-                            d.get("cached_tokens").and_then(Value::as_u64)
-                        }
-                    })
-                    .or_else(|| number("cache_read_input_tokens"))
-                    .filter(|n| *n <= MAXIMUM_TOKENS),
-                reasoning: number("reasoning_tokens")
-                    .or_else(|| {
-                        usage
-                            .get("completion_tokens_details")
-                            .and_then(|d| d.get("reasoning_tokens"))
-                            .and_then(Value::as_u64)
-                    })
-                    .filter(|n| *n <= MAXIMUM_TOKENS),
-                final_usage,
+                final_usage: true,
+                ..counts(usage)
             };
-            if self
-                .observation
-                .cached
-                .zip(self.observation.input)
-                .is_some_and(|(a, b)| a > b)
-            {
-                self.observation.cached = None;
+        } else if !self.observation.final_usage {
+            // Per-chunk usage counts one choice. Sum the latest of each so a
+            // stream cut before the final aggregate is not undercounted.
+            let index = value["choices"][0]["index"].as_u64().unwrap_or(0);
+            if self.choices.len() < MAXIMUM_CHOICES || self.choices.contains_key(&index) {
+                self.choices.insert(index, counts(usage));
             }
-            if self.observation.input.is_none() {
-                self.observation.cached = None;
-            }
-            if self
-                .observation
-                .reasoning
-                .zip(self.observation.output)
-                .is_some_and(|(a, b)| a > b)
-            {
-                self.observation.reasoning = None;
-            }
-            if self.observation.output.is_none() {
-                self.observation.reasoning = None;
-            }
+            self.observation = self.choice_sum();
         }
+        let observation = &mut self.observation;
+        if observation.input.is_none() || observation.cached > observation.input {
+            observation.cached = None;
+        }
+        if observation.output.is_none() || observation.reasoning > observation.output {
+            observation.reasoning = None;
+        }
+    }
+
+    /// Completion counts add up over all choices; the prompt counts once.
+    fn choice_sum(&self) -> Observation {
+        let mut prompts: BTreeMap<u64, (Option<u64>, Option<u64>)> = BTreeMap::new();
+        let mut sum = Observation::default();
+        for (index, choice) in &self.choices {
+            let prompt = prompts.entry(index / self.choices_per_prompt).or_default();
+            if prompt.0.is_none() {
+                *prompt = (choice.input, choice.cached);
+            }
+            sum.output = add(sum.output, choice.output);
+            sum.reasoning = add(sum.reasoning, choice.reasoning);
+        }
+        for (input, cached) in prompts.into_values() {
+            sum.input = add(sum.input, input);
+            sum.cached = add(sum.cached, cached);
+        }
+        sum
     }
 
     #[cfg(test)]
@@ -362,6 +393,20 @@ impl<W: Output> ModelResponse<W> {
         if final_usage && self.hide_final_usage {
             return Ok(Vec::new());
         }
+        if !final_usage
+            && value.get("usage").is_some_and(Value::is_object)
+            && let Some(object) = value.as_object_mut()
+        {
+            match self.intermediate_usage {
+                IntermediateUsage::Pass => {}
+                IntermediateUsage::Remove => {
+                    object.remove("usage");
+                }
+                IntermediateUsage::Null => {
+                    object.insert("usage".to_owned(), Value::Null);
+                }
+            }
+        }
         rewrite_value(&mut value, &self.model);
         let ending: &[u8] = if self.pending.ends_with(b"\r\n") {
             b"\r\n"
@@ -403,6 +448,46 @@ impl<W: Output> ModelResponse<W> {
         };
         output.extend(self.output.finish()?);
         Ok(output)
+    }
+}
+
+fn counts(usage: &Value) -> Observation {
+    let number = |field: &str| {
+        usage
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= MAXIMUM_TOKENS)
+    };
+    Observation {
+        input: number("prompt_tokens"),
+        output: number("completion_tokens"),
+        cached: usage
+            .get("prompt_tokens_details")
+            .and_then(|d| {
+                if d.is_null() {
+                    Some(0)
+                } else {
+                    d.get("cached_tokens").and_then(Value::as_u64)
+                }
+            })
+            .or_else(|| number("cache_read_input_tokens"))
+            .filter(|n| *n <= MAXIMUM_TOKENS),
+        reasoning: number("reasoning_tokens")
+            .or_else(|| {
+                usage
+                    .get("completion_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens"))
+                    .and_then(Value::as_u64)
+            })
+            .filter(|n| *n <= MAXIMUM_TOKENS),
+        final_usage: false,
+    }
+}
+
+fn add(sum: Option<u64>, count: Option<u64>) -> Option<u64> {
+    match (sum, count) {
+        (Some(sum), Some(count)) => Some(sum.saturating_add(count).min(MAXIMUM_TOKENS)),
+        (sum, count) => sum.or(count),
     }
 }
 
@@ -522,6 +607,70 @@ mod tests {
         assert_eq!(response.observation().reasoning, Some(2));
         assert!(response.observation().final_usage);
         assert!(response.stream_done());
+    }
+
+    #[test]
+    fn per_chunk_usage_sums_the_choices_and_counts_the_prompt_once() {
+        let chunk = |index: u64, prompt: u64, completion: u64| {
+            format!(
+                "data: {{\"model\":\"backend\",\"choices\":[{{\"index\":{index},\"delta\":{{\"content\":\"x\"}}}}],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"prompt_tokens_details\":{{\"cached_tokens\":3}},\"reasoning_tokens\":1}}}}\n\n"
+            )
+        };
+        // Two prompts with n = 2: choices 0 and 1 share prompt 0.
+        let mut response = ModelResponse::new("public".into(), true).choices_per_prompt(2);
+        for (index, prompt, completion) in
+            [(0, 10, 1), (1, 10, 1), (0, 10, 4), (2, 7, 2), (1, 10, 3)]
+        {
+            response
+                .push(chunk(index, prompt, completion).as_bytes())
+                .unwrap();
+        }
+        let observation = response.observation();
+        assert_eq!(observation.input, Some(17));
+        assert_eq!(observation.output, Some(9));
+        assert_eq!(observation.cached, Some(6));
+        assert_eq!(observation.reasoning, Some(3));
+        assert!(!observation.final_usage);
+
+        response
+            .push(b"data: {\"model\":\"backend\",\"choices\":[],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":11}}\n\n")
+            .unwrap();
+        // A late per-chunk object does not undo the final aggregate.
+        response.push(chunk(0, 10, 1).as_bytes()).unwrap();
+        assert_eq!(response.observation().output, Some(11));
+        assert!(response.observation().final_usage);
+    }
+
+    #[test]
+    fn per_chunk_usage_the_client_did_not_ask_for_keeps_the_upstream_shape() {
+        let input = "data: {\"model\":\"backend\",\"choices\":[{\"index\":0,\"text\":\"x\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: {\"model\":\"backend\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        for (usage, expected) in [
+            (
+                IntermediateUsage::Remove,
+                "data: {\"choices\":[{\"index\":0,\"text\":\"x\"}],\"model\":\"public\"}\n\n",
+            ),
+            (
+                IntermediateUsage::Null,
+                "data: {\"choices\":[{\"index\":0,\"text\":\"x\"}],\"model\":\"public\",\"usage\":null}\n\n",
+            ),
+            (
+                IntermediateUsage::Pass,
+                "data: {\"choices\":[{\"index\":0,\"text\":\"x\"}],\"model\":\"public\",\"usage\":{\"completion_tokens\":1,\"prompt_tokens\":3}}\n\n",
+            ),
+        ] {
+            let mut response = ModelResponse::new("public".into(), true)
+                .hide_final_usage(true)
+                .intermediate_usage(usage);
+            let mut output = response.push(input.as_bytes()).unwrap();
+            output.extend(response.finish().unwrap());
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                // The hidden final frame leaves its empty line.
+                format!("{expected}\ndata: [DONE]\n\n"),
+                "{usage:?}"
+            );
+            assert_eq!(response.observation().output, Some(1));
+        }
     }
 
     #[test]
