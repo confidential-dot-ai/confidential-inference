@@ -611,7 +611,13 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     // closes the stream before the final usage frame.
     let continuous_usage = internal_stream_usage && usage_request.is_some();
     let intermediate_usage = api.intermediate_usage(&payload, continuous_usage);
-    let choices_per_prompt = payload.get("n").and_then(Value::as_u64).unwrap_or(1);
+    // `n: 2.0` passes the parameter checks, which compare numbers as floats.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let choices_per_prompt = payload
+        .get("n")
+        .and_then(Value::as_f64)
+        .filter(|n| n.fract() == 0.0 && *n >= 1.0)
+        .map_or(1, |n| n as u64);
     if internal_stream_usage {
         if !payload.get("stream_options").is_some_and(Value::is_object) {
             payload["stream_options"] = json!({});
