@@ -75,6 +75,9 @@ enum Script {
     ErrorOnRelease,
     /// No response headers until released, then a 503 refusal.
     RefusalOnRelease,
+    /// Response headers, then a content chunk with per-chunk usage once
+    /// released, then silence.
+    PerChunkUsageOnRelease,
 }
 
 struct Upstream {
@@ -102,6 +105,15 @@ fn content() -> Bytes {
         "model-a",
         r#"[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]"#,
         "",
+    )
+}
+
+/// A content chunk with the cumulative usage of a per-chunk report.
+fn content_with_usage() -> Bytes {
+    frame(
+        "model-a",
+        r#"[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]"#,
+        r#","usage":{"prompt_tokens":60,"completion_tokens":1}"#,
     )
 }
 
@@ -138,6 +150,7 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
         let upstream = shared.clone();
         async move {
             assert_eq!(payload["stream_options"]["include_usage"], true);
+            assert_eq!(payload["stream_options"]["continuous_usage_stats"], true);
             if matches!(
                 upstream.script,
                 Script::HeadersOnRelease | Script::RefusalOnRelease
@@ -155,8 +168,15 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
             let frames = async_stream::stream! {
                 let dropped = dropped;
                 let upstream = &dropped.0;
-                if upstream.script == Script::FramesOnRelease {
+                if matches!(
+                    upstream.script,
+                    Script::FramesOnRelease | Script::PerChunkUsageOnRelease
+                ) {
                     upstream.release.notified().await;
+                }
+                if upstream.script == Script::PerChunkUsageOnRelease {
+                    yield Ok::<_, std::io::Error>(content_with_usage());
+                    std::future::pending::<()>().await;
                 }
                 let first = if upstream.script == Script::OtherModelThenComments {
                     frame("other-model", r#"[{"index":0,"delta":{"content":"hi"}}]"#, "")
@@ -599,4 +619,21 @@ async fn a_router_refusal_after_a_close_is_cancelled() -> TestResult {
         },
     )
     .await
+}
+
+#[tokio::test]
+async fn a_read_ends_at_the_first_chunk_with_usage() -> TestResult {
+    let gateway = start(Script::PerChunkUsageOnRelease, protection()).await?;
+    drop(gateway.stream().await?);
+    gateway.read_starts().await?;
+    gateway.upstream.release.notify_one();
+    // The upstream holds the rest of the stream back: only the end of the
+    // read at the first chunk drops the upstream request.
+    tokio::time::timeout(Duration::from_secs(10), gateway.upstream.dropped.notified()).await?;
+    let event = gateway.cancelled_event().await?;
+    assert_eq!(event.input_tokens, Some(60));
+    assert_eq!(event.output_tokens, Some(1));
+    assert!(!event.final_usage);
+    assert_eq!(gateway.keys.spent_tokens(KEY_ID), Some(61));
+    Ok(())
 }
