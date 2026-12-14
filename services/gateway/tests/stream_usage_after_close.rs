@@ -64,6 +64,17 @@ enum Script {
     OtherModelThenComments,
     /// The content and `finish_reason` chunks, then silence.
     NoUsage,
+    /// The content and `finish_reason` chunks, then the usage frame and
+    /// keep-alive comments once released.
+    UsageOnReleaseThenComments,
+    /// The content and `finish_reason` chunks, then the end of the stream
+    /// once released, with neither usage nor `[DONE]`.
+    EndOnRelease,
+    /// The content and `finish_reason` chunks, then a read error once
+    /// released.
+    ErrorOnRelease,
+    /// No response headers until released, then a 503 refusal.
+    RefusalOnRelease,
 }
 
 struct Upstream {
@@ -127,8 +138,18 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
         let upstream = shared.clone();
         async move {
             assert_eq!(payload["stream_options"]["include_usage"], true);
-            if upstream.script == Script::HeadersOnRelease {
+            if matches!(
+                upstream.script,
+                Script::HeadersOnRelease | Script::RefusalOnRelease
+            ) {
                 upstream.release.notified().await;
+            }
+            if upstream.script == Script::RefusalOnRelease {
+                return (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"message": "overloaded"}})),
+                )
+                    .into_response();
             }
             let dropped = Dropped(upstream.clone());
             let frames = async_stream::stream! {
@@ -152,11 +173,25 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
                 yield Ok(finish());
                 match upstream.script {
                     Script::NoUsage => std::future::pending::<()>().await,
-                    Script::UsageOnRelease => upstream.release.notified().await,
+                    Script::UsageOnRelease | Script::UsageOnReleaseThenComments => {
+                        upstream.release.notified().await;
+                    }
+                    Script::EndOnRelease => {
+                        upstream.release.notified().await;
+                        return;
+                    }
+                    Script::ErrorOnRelease => {
+                        upstream.release.notified().await;
+                        yield Err(std::io::Error::other("worker failed"));
+                        return;
+                    }
                     _ => {}
                 }
                 yield Ok(usage());
-                if upstream.script == Script::UsageThenComments {
+                if matches!(
+                    upstream.script,
+                    Script::UsageThenComments | Script::UsageOnReleaseThenComments
+                ) {
                     loop {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         yield Ok(Bytes::from_static(b": ping\n\n"));
@@ -509,4 +544,59 @@ async fn a_close_with_nothing_left_to_observe_drops_the_upstream_request() -> Te
             .contains(&format!("{READING} 1"))
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_read_that_observes_usage_drops_the_upstream_request() -> TestResult {
+    let gateway = start(Script::UsageOnReleaseThenComments, protection()).await?;
+    let mut response = gateway.stream().await?;
+    read_until(&mut response, "\"finish_reason\":\"stop\"").await?;
+    drop(response);
+    gateway.read_starts().await?;
+    gateway.upstream.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), gateway.upstream.dropped.notified()).await?;
+    gateway.assert_final_usage_counted().await
+}
+
+/// A read that ends without usage: the event is `cancelled` with null
+/// counts, and the key's concurrency is released.
+async fn assert_read_ends_cancelled(script: Script, protection: ProtectionConfig) -> TestResult {
+    let gateway = start(
+        script,
+        ProtectionConfig {
+            per_key_concurrency: 1,
+            ..protection
+        },
+    )
+    .await?;
+    let mut response = gateway.stream_as(FREE_BEARER).await?;
+    read_until(&mut response, ": keep-alive").await?;
+    drop(response);
+    gateway.read_starts().await?;
+    gateway.upstream.release.notify_one();
+    let event = gateway.cancelled_event().await?;
+    assert_eq!(event.input_tokens, None);
+    assert_eq!(event.output_tokens, None);
+    assert!(!event.final_usage);
+    let admitted = gateway.stream_as(FREE_BEARER).await?;
+    assert_eq!(admitted.status(), 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_ended_by_the_upstream_is_cancelled() -> TestResult {
+    assert_read_ends_cancelled(Script::EndOnRelease, protection()).await?;
+    assert_read_ends_cancelled(Script::ErrorOnRelease, protection()).await
+}
+
+#[tokio::test]
+async fn a_router_refusal_after_a_close_is_cancelled() -> TestResult {
+    assert_read_ends_cancelled(
+        Script::RefusalOnRelease,
+        ProtectionConfig {
+            stream_header_wait: Duration::from_millis(50),
+            ..protection()
+        },
+    )
+    .await
 }
