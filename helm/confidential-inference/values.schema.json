@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
-  "required": ["environment", "imagePullSecret", "images", "scheduling", "gateway", "inference", "router", "telemetry", "kubeStateMetrics", "frameworkRelease", "attestationReceipts"],
+  "required": ["environment", "imagePullSecret", "images", "scheduling", "gateway", "inference", "router", "telemetry", "frameworkRelease", "attestationReceipts"],
   "properties": {
     "stagingValidation": {
       "type": "object", "additionalProperties": false, "required": ["enabled"],
@@ -35,7 +35,7 @@
     },
     "images": {
       "type": "object",
-      "required": ["gateway", "confidentialSglangEngine", "telemetryCollector", "nodeExporter", "kubeStateMetrics", "c8sOperator"],
+      "required": ["gateway", "confidentialSglangEngine", "telemetryCollector", "c8sOperator"],
       "additionalProperties": false,
       "properties": {
         "gateway": {"$ref": "#/definitions/image"},
@@ -43,8 +43,6 @@
         "confidentialSglangRouter": {"$ref": "#/definitions/image"},
         "rolloutClient": {"$ref": "#/definitions/image"},
         "telemetryCollector": {"$ref": "#/definitions/image"},
-        "nodeExporter": {"$ref": "#/definitions/image"},
-        "kubeStateMetrics": {"$ref": "#/definitions/image"},
         "c8sOperator": {"type": "string", "pattern": "^ghcr\\.io/confidential-dot-ai/c8s-operator@sha256:[a-f0-9]{64}$"}
       }
     },
@@ -597,28 +595,6 @@
           "type": "array", "uniqueItems": true,
           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.]*$"}
         }
-      }
-    },
-    "kubeStateMetrics": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enabled", "attestedWorkload", "port", "kubeApiPort", "resources"],
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
-        "port": {"const": 8080},
-        "kubeApiPort": {"const": 6443},
-        "resources": {"$ref": "#/definitions/resources"}
-      }
-    },
-    "nodeExporter": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enabled", "port", "resources"],
-      "properties": {
-        "enabled": {"type": "boolean"},
-        "port": {"const": 9100},
-        "resources": {"$ref": "#/definitions/resources"}
       }
     },
     "network": {
