@@ -173,7 +173,7 @@ pub(crate) struct ModelResponse<W = OpenAiOutput> {
     intermediate_usage: IntermediateUsage,
     /// The latest per-chunk usage of each choice index, until the final
     /// aggregate arrives.
-    choices: BTreeMap<u64, Observation>,
+    choices: ChoiceSum,
     /// A choice past `MAXIMUM_CHOICES` reported usage that the observation
     /// leaves out, until the final aggregate arrives.
     untracked_choices: bool,
@@ -194,7 +194,7 @@ impl ModelResponse<OpenAiOutput> {
             observation: Observation::default(),
             hide_final_usage: false,
             intermediate_usage: IntermediateUsage::Pass,
-            choices: BTreeMap::new(),
+            choices: ChoiceSum::default(),
             untracked_choices: false,
             choices_per_prompt: 1,
             stream_done: false,
@@ -303,12 +303,13 @@ impl<W: Output> ModelResponse<W> {
             // Per-chunk usage counts one choice. Sum the latest of each so a
             // stream cut before the final aggregate is not undercounted.
             let index = value["choices"][0]["index"].as_u64().unwrap_or(0);
-            if self.choices.len() < MAXIMUM_CHOICES || self.choices.contains_key(&index) {
-                self.choices.insert(index, counts(usage));
-            } else {
+            if !self
+                .choices
+                .update(index / self.choices_per_prompt, index, counts(usage))
+            {
                 self.untracked_choices = true;
             }
-            self.observation = self.choice_sum();
+            self.observation = self.choices.observation();
         }
         let observation = &mut self.observation;
         if observation.input.is_none() || observation.cached > observation.input {
@@ -317,25 +318,6 @@ impl<W: Output> ModelResponse<W> {
         if observation.output.is_none() || observation.reasoning > observation.output {
             observation.reasoning = None;
         }
-    }
-
-    /// Completion counts add up over all choices; the prompt counts once.
-    fn choice_sum(&self) -> Observation {
-        let mut prompts: BTreeMap<u64, (Option<u64>, Option<u64>)> = BTreeMap::new();
-        let mut sum = Observation::default();
-        for (index, choice) in &self.choices {
-            let prompt = prompts.entry(index / self.choices_per_prompt).or_default();
-            if prompt.0.is_none() {
-                *prompt = (choice.input, choice.cached);
-            }
-            sum.output = add(sum.output, choice.output);
-            sum.reasoning = add(sum.reasoning, choice.reasoning);
-        }
-        for (input, cached) in prompts.into_values() {
-            sum.input = add(sum.input, input);
-            sum.cached = add(sum.cached, cached);
-        }
-        sum
     }
 
     #[cfg(test)]
@@ -505,10 +487,78 @@ fn counts(usage: &Value) -> Observation {
     }
 }
 
-fn add(sum: Option<u64>, count: Option<u64>) -> Option<u64> {
-    match (sum, count) {
-        (Some(sum), Some(count)) => Some(sum.saturating_add(count).min(MAXIMUM_TOKENS)),
-        (sum, count) => sum.or(count),
+/// The per-chunk usage of a stream's choices: completion counts add up over
+/// all choices, the prompt counts once. Running totals keep each update
+/// independent of the number of choices.
+#[derive(Default)]
+struct ChoiceSum {
+    choices: BTreeMap<u64, Observation>,
+    /// The latest input and cached counts reported for each prompt.
+    prompts: BTreeMap<u64, (Option<u64>, Option<u64>)>,
+    input: Total,
+    output: Total,
+    cached: Total,
+    reasoning: Total,
+}
+
+impl ChoiceSum {
+    /// Replace the counts of choice `index` of `prompt`. Returns false when
+    /// the choice is new and `MAXIMUM_CHOICES` are already tracked.
+    fn update(&mut self, prompt: u64, index: u64, counts: Observation) -> bool {
+        if self.choices.len() >= MAXIMUM_CHOICES && !self.choices.contains_key(&index) {
+            return false;
+        }
+        let old = self.choices.insert(index, counts).unwrap_or_default();
+        self.output.replace(old.output, counts.output);
+        self.reasoning.replace(old.reasoning, counts.reasoning);
+        if counts.input.is_some() {
+            let (input, cached) = self
+                .prompts
+                .insert(prompt, (counts.input, counts.cached))
+                .unwrap_or_default();
+            self.input.replace(input, counts.input);
+            self.cached.replace(cached, counts.cached);
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observation(&self) -> Observation {
+        Observation {
+            input: self.input.value(),
+            output: self.output.value(),
+            cached: self.cached.value(),
+            reasoning: self.reasoning.value(),
+            final_usage: false,
+        }
+    }
+}
+
+/// A sum of optional counts: none until one is reported.
+#[derive(Default)]
+struct Total {
+    sum: u128,
+    reported: usize,
+}
+
+impl Total {
+    fn replace(&mut self, old: Option<u64>, new: Option<u64>) {
+        if let Some(old) = old {
+            self.sum -= u128::from(old);
+            self.reported -= 1;
+        }
+        if let Some(new) = new {
+            self.sum += u128::from(new);
+            self.reported += 1;
+        }
+    }
+
+    fn value(&self) -> Option<u64> {
+        (self.reported > 0)
+            .then(|| u64::try_from(self.sum).map_or(MAXIMUM_TOKENS, |sum| sum.min(MAXIMUM_TOKENS)))
     }
 }
 
@@ -729,6 +779,30 @@ mod tests {
             .push(b"data: {\"model\":\"backend\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":9000}}\n\n")
             .unwrap();
         assert!(!response.untracked_choices());
+    }
+
+    #[test]
+    fn per_chunk_usage_of_many_choices_costs_one_update_per_chunk() {
+        let stream: String = (1..=2)
+            .flat_map(|completion| {
+                (0..MAXIMUM_CHOICES).map(move |index| format!(
+                    "data: {{\"model\":\"backend\",\"choices\":[{{\"index\":{index},\"text\":\"x\"}}],\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":{completion}}}}}\n\n"
+                ))
+            })
+            .collect();
+        let mut response = ModelResponse::new("public".into(), true);
+        let started = std::time::Instant::now();
+        response.push(stream.as_bytes()).unwrap();
+        // Rescanning every tracked choice on each chunk takes several
+        // seconds here; one update per chunk takes a fraction of one.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let choices = u64::try_from(MAXIMUM_CHOICES).unwrap();
+        assert_eq!(response.observation().output, Some(2 * choices));
+        assert_eq!(response.observation().input, Some(3 * choices));
     }
 
     #[test]

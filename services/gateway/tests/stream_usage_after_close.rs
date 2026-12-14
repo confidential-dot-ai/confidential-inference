@@ -78,6 +78,11 @@ enum Script {
     /// Response headers, then a content chunk with per-chunk usage once
     /// released, then silence.
     PerChunkUsageOnRelease,
+    /// Response headers, then one read holding a content chunk with
+    /// per-chunk usage and an error event once released.
+    PerChunkUsageAndErrorOnRelease,
+    /// The same frames as `PerChunkUsageAndErrorOnRelease`, in two reads.
+    PerChunkUsageThenErrorOnRelease,
 }
 
 struct Upstream {
@@ -133,8 +138,24 @@ fn usage() -> Bytes {
     )
 }
 
+fn error() -> Bytes {
+    Bytes::from_static(b"data: {\"error\":{\"message\":\"failed\",\"code\":500}}\n\n")
+}
+
 fn done() -> Bytes {
     Bytes::from_static(b"data: [DONE]\n\n")
+}
+
+/// The reads of a per-chunk usage script, which then goes silent.
+fn per_chunk_frames(script: Script) -> Option<Vec<Bytes>> {
+    match script {
+        Script::PerChunkUsageOnRelease => Some(vec![content_with_usage()]),
+        Script::PerChunkUsageAndErrorOnRelease => {
+            Some(vec![Bytes::from([content_with_usage(), error()].concat())])
+        }
+        Script::PerChunkUsageThenErrorOnRelease => Some(vec![content_with_usage(), error()]),
+        _ => None,
+    }
 }
 
 async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), std::io::Error> {
@@ -168,14 +189,14 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
             let frames = async_stream::stream! {
                 let dropped = dropped;
                 let upstream = &dropped.0;
-                if matches!(
-                    upstream.script,
-                    Script::FramesOnRelease | Script::PerChunkUsageOnRelease
-                ) {
+                let per_chunk = per_chunk_frames(upstream.script);
+                if upstream.script == Script::FramesOnRelease || per_chunk.is_some() {
                     upstream.release.notified().await;
                 }
-                if upstream.script == Script::PerChunkUsageOnRelease {
-                    yield Ok::<_, std::io::Error>(content_with_usage());
+                if let Some(frames) = per_chunk {
+                    for frame in frames {
+                        yield Ok::<_, std::io::Error>(frame);
+                    }
                     std::future::pending::<()>().await;
                 }
                 let first = if upstream.script == Script::OtherModelThenComments {
@@ -635,5 +656,24 @@ async fn a_read_ends_at_the_first_chunk_with_usage() -> TestResult {
     assert_eq!(event.output_tokens, Some(1));
     assert!(!event.final_usage);
     assert_eq!(gateway.keys.spent_tokens(KEY_ID), Some(61));
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_before_an_error_in_one_read_is_counted() -> TestResult {
+    for script in [
+        Script::PerChunkUsageAndErrorOnRelease,
+        Script::PerChunkUsageThenErrorOnRelease,
+    ] {
+        let gateway = start(script, protection()).await?;
+        drop(gateway.stream().await?);
+        gateway.read_starts().await?;
+        gateway.upstream.release.notify_one();
+        let event = gateway.cancelled_event().await?;
+        assert_eq!(event.input_tokens, Some(60));
+        assert_eq!(event.output_tokens, Some(1));
+        assert!(!event.final_usage);
+        assert_eq!(gateway.keys.spent_tokens(KEY_ID), Some(61));
+    }
     Ok(())
 }

@@ -1080,9 +1080,12 @@ fn relay_stream<H: Send + 'static>(
                 Ok(Some(Ok(chunk))) => {
                     deadline = tokio::time::Instant::now() + idle_timeout;
                     if rewrite_model {
-                        match model_response.push_observed(&chunk, &mut observe) {
+                        let pushed = model_response.push_observed(&chunk, &mut observe);
+                        // A chunk that ends in an error can still carry usage before it.
+                        if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); }
+                        match pushed {
                             Ok(output) => {
-                                if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
+                                if let Some(usage) = &mut usage_request && model_response.stream_done() { usage.finish(usage::Outcome::Completed); }
                                 if let Some(usage) = &usage_request {
                                     let observed = usage.observation.input.is_some() || usage.observation.output.is_some();
                                     // An observation that leaves choices out is read on to the final aggregate.
@@ -1108,10 +1111,11 @@ fn relay_stream<H: Send + 'static>(
                 }
                 Ok(None) => {
                     if rewrite_model {
-                        match model_response.finish_observed(&mut observe) {
+                        let finished = model_response.finish_observed(&mut observe);
+                        if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); }
+                        match finished {
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request {
-                                    usage.observation = model_response.observation();
                                     usage.finish(if !is_event_stream || model_response.stream_done() { usage::Outcome::Completed } else { usage::Outcome::Interrupted });
                                 }
                                 if !output.is_empty() { yield Ok(axum::body::Bytes::from(output)); }
