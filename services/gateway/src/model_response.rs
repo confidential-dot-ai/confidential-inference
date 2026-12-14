@@ -174,6 +174,9 @@ pub(crate) struct ModelResponse<W = OpenAiOutput> {
     /// The latest per-chunk usage of each choice index, until the final
     /// aggregate arrives.
     choices: BTreeMap<u64, Observation>,
+    /// A choice past `MAXIMUM_CHOICES` reported usage that the observation
+    /// leaves out, until the final aggregate arrives.
+    untracked_choices: bool,
     /// The request's `n`: choices `i * n .. (i + 1) * n` share prompt `i`.
     choices_per_prompt: u64,
     stream_done: bool,
@@ -192,6 +195,7 @@ impl ModelResponse<OpenAiOutput> {
             hide_final_usage: false,
             intermediate_usage: IntermediateUsage::Pass,
             choices: BTreeMap::new(),
+            untracked_choices: false,
             choices_per_prompt: 1,
             stream_done: false,
             expected_model: None,
@@ -210,6 +214,7 @@ impl<W: Output> ModelResponse<W> {
             hide_final_usage,
             intermediate_usage,
             choices,
+            untracked_choices,
             choices_per_prompt,
             stream_done,
             expected_model,
@@ -225,6 +230,7 @@ impl<W: Output> ModelResponse<W> {
             hide_final_usage,
             intermediate_usage,
             choices,
+            untracked_choices,
             choices_per_prompt,
             stream_done,
             expected_model,
@@ -261,6 +267,10 @@ impl<W: Output> ModelResponse<W> {
     pub(crate) fn stream_done(&self) -> bool {
         self.stream_done
     }
+    /// The observation leaves out a choice the upstream reported usage for.
+    pub(crate) fn untracked_choices(&self) -> bool {
+        self.untracked_choices
+    }
     /// The response cannot supply usage: its model did not match.
     pub(crate) fn usage_blocked(&self) -> bool {
         self.model_mismatch
@@ -284,6 +294,7 @@ impl<W: Output> ModelResponse<W> {
         };
         if final_usage {
             self.choices.clear();
+            self.untracked_choices = false;
             self.observation = Observation {
                 final_usage: true,
                 ..counts(usage)
@@ -294,6 +305,8 @@ impl<W: Output> ModelResponse<W> {
             let index = value["choices"][0]["index"].as_u64().unwrap_or(0);
             if self.choices.len() < MAXIMUM_CHOICES || self.choices.contains_key(&index) {
                 self.choices.insert(index, counts(usage));
+            } else {
+                self.untracked_choices = true;
             }
             self.observation = self.choice_sum();
         }
@@ -708,9 +721,14 @@ mod tests {
         }
         let tracked = u64::try_from(MAXIMUM_CHOICES).unwrap();
         assert_eq!(response.observation().output, Some(tracked));
+        assert!(response.untracked_choices());
         // A tracked choice still moves on.
         response.push(chunk(0, 5).as_bytes()).unwrap();
         assert_eq!(response.observation().output, Some(tracked + 4));
+        response
+            .push(b"data: {\"model\":\"backend\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":9000}}\n\n")
+            .unwrap();
+        assert!(!response.untracked_choices());
     }
 
     #[test]

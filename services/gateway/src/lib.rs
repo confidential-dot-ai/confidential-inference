@@ -1083,7 +1083,12 @@ fn relay_stream<H: Send + 'static>(
                         match model_response.push_observed(&chunk, &mut observe) {
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
-                                if model_response.stream_done() || model_response.usage_blocked() || usage_request.as_ref().is_some_and(|usage| usage.observation.input.is_some() || usage.observation.output.is_some()) { read_on.want(false); }
+                                if let Some(usage) = &usage_request {
+                                    let observed = usage.observation.input.is_some() || usage.observation.output.is_some();
+                                    // An observation that leaves choices out is read on to the final aggregate.
+                                    let counted = observed && !model_response.untracked_choices();
+                                    read_on.want(is_event_stream && !(model_response.stream_done() || model_response.usage_blocked() || counted));
+                                }
                                 for &byte in &output {
                                     match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
                                 }

@@ -20,7 +20,7 @@ use confidential_gateway::{
     AuditEvent, AuditSink, GatewayConfig,
     api_keys::KeyStore,
     key_registry::SnapshotPush,
-    metrics::GatewayMetrics,
+    metrics::{GatewayMetrics, MetricsSource},
     protection::ProtectionConfig,
     router_with_usage,
     usage::{MAX_PENDING_EVENTS, Model, Recorder},
@@ -56,6 +56,8 @@ enum Mode {
     HoldFinal,
     /// Hold after the second content chunk.
     HoldMidStream,
+    /// Hold the final usage frame back until `Upstream::release`.
+    ReleaseFinal,
 }
 
 struct Upstream {
@@ -63,6 +65,7 @@ struct Upstream {
     /// Honor `stream_options.continuous_usage_stats`, as the worker does.
     continuous: bool,
     payloads: Mutex<Vec<Value>>,
+    release: tokio::sync::Notify,
 }
 
 fn usage(completion: u64) -> Value {
@@ -109,6 +112,7 @@ async fn upstream_answer(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let n = payload["n"].as_f64().map_or(1, |n| n as u64);
     let mode = upstream.mode;
+    let held = upstream.clone();
     // Choice `i` reports `k * (i + 1)` completion tokens after its `k`th chunk.
     let count = move |index: u64, chunks: u64| chunks * (index + 1);
     let frames = async_stream::stream! {
@@ -156,6 +160,9 @@ async fn upstream_answer(
         if mode == Mode::HoldFinal {
             futures_util::future::pending::<()>().await;
         }
+        if mode == Mode::ReleaseFinal {
+            held.release.notified().await;
+        }
         if include_usage {
             let total = (0..n).map(|index| count(index, 3)).sum();
             let object = if completions { "text_completion" } else { "chat.completion.chunk" };
@@ -177,6 +184,7 @@ async fn start_upstream(mode: Mode, continuous: bool) -> (SocketAddr, Arc<Upstre
         mode,
         continuous,
         payloads: Mutex::new(Vec::new()),
+        release: tokio::sync::Notify::new(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -233,6 +241,7 @@ fn keys(budget: Option<u64>) -> Arc<KeyStore> {
 struct Gateway {
     url: String,
     recorder: Arc<Recorder>,
+    metrics: Arc<GatewayMetrics>,
 }
 
 /// `keep_alive`: the gateway's SSE comment interval on a silent stream.
@@ -262,7 +271,7 @@ async fn start_gateway(upstream: SocketAddr, keys: Arc<KeyStore>, keep_alive: Du
         },
         keys,
         Arc::new(Audit),
-        metrics,
+        metrics.clone(),
         reqwest::Client::new(),
         Some(recorder.clone()),
     );
@@ -274,6 +283,7 @@ async fn start_gateway(upstream: SocketAddr, keys: Arc<KeyStore>, keep_alive: Du
     Gateway {
         url: format!("http://{address}"),
         recorder,
+        metrics,
     }
 }
 
@@ -307,10 +317,16 @@ async fn stream(gateway: &Gateway, route: &str, body: &Value, until: Option<&str
     let mut chunks = response.bytes_stream();
     let mut text = String::new();
     while let Some(chunk) = chunks.next().await {
+        // Search only the new bytes and a marker's length before them: a
+        // stream of many choices is megabytes long.
+        let mut start = text.len().saturating_sub(until.map_or(0, str::len));
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
         text.push_str(&String::from_utf8_lossy(
             &chunk.unwrap_or_else(|error| panic!("{route}: {error}")),
         ));
-        if until.is_some_and(|marker| text.contains(marker)) {
+        if until.is_some_and(|marker| text[start..].contains(marker)) {
             return text;
         }
     }
@@ -422,6 +438,44 @@ async fn per_chunk_usage_of_two_choices_adds_their_completions_and_counts_the_pr
         // Choice 0 reported 3 tokens, choice 1 reported 6.
         assert_eq!(event["output_tokens"], 9, "{n}: {event}");
     }
+}
+
+#[tokio::test]
+async fn a_stream_with_more_choices_than_the_gateway_tracks_is_read_on_to_its_final_usage() {
+    let route = "/v1/chat/completions";
+    // One past the number of choices whose per-chunk usage the gateway adds up.
+    let n: u64 = 4097;
+    let (upstream, received) = start_upstream(Mode::ReleaseFinal, true).await;
+    let keys = keys(Some(1_000_000_000));
+    let gateway = start_gateway(upstream, keys.clone(), SHORT_KEEP_ALIVE).await;
+    stream(
+        &gateway,
+        route,
+        &request(route, &json!({"n": n})),
+        Some(FINISHED),
+    )
+    .await;
+    // Release the final frame only once the gateway noticed the close.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !gateway
+        .metrics
+        .render_prometheus()
+        .contains("gateway_streams_read_after_close{env=\"staging\"} 1")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the gateway did not read on after the close"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    received.release.notify_one();
+    let event = event(&gateway).await;
+    let output = (0..n).map(|index| 3 * (index + 1)).sum::<u64>();
+    assert_eq!(event["outcome"], "cancelled", "{event}");
+    assert_eq!(event["final_usage"], true, "{event}");
+    assert_eq!(event["input_tokens"], PROMPT_TOKENS, "{event}");
+    assert_eq!(event["output_tokens"], output, "{event}");
+    assert_eq!(keys.spent_tokens(KEY_ID), Some(PROMPT_TOKENS + output));
 }
 
 /// Replace the identifiers and times the gateway makes for each Messages
