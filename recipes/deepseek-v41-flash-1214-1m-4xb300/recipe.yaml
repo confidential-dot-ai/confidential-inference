@@ -1,0 +1,103 @@
+# DeepSeek-V4.1-Flash-1214 at 1,048,576 tokens on one 4x B300 per replica:
+# deepseek-v41-flash-1m-4xb300 with DeepSeek's 1214 weights. Same layout, plan
+# and flags: two TP1 CED encoder prefills and one TP2 DSpark decode, KV over
+# NVLink (that recipe's notes describe the plan).
+#
+# 1214 is new weights on the 1017 architecture: its config.json is
+# byte-identical to 1017's (sha256 8be45ce0...), the routed experts are MXFP4
+# and the Engram tables FP8 as in 1017, so the engine runs it with no change.
+# The chat template differs only in tool results with content blocks and a
+# check for image placeholders in text; the prompt format is the same.
+#
+# The byte manifest pins the release commit 8108c1f4. The repository head
+# (1589ebaa) changes only README.md.
+#
+# Status: unqualified. Never booted. Qualify as deepseek-v41-flash-1m-4xb300:
+# the cluster-stress suite (confidential-sglang
+# recipes/deepseek-v41/loadtest/CLUSTER-STRESS.md) with 0 errors, plus a
+# quality check against 1017 (GPQA, tau2) before it serves traffic.
+schema: confidential.ai/recipe/v2
+name: deepseek-v41-flash-1214-1m-4xb300
+description: DeepSeek-V4.1-Flash-1214 at 1M context; each replica is two TP1 CED encoder prefills and one TP2 decode (NVLink KV) on one 4x B300; cache-aware routing between replicas.
+engine:
+  # The confidential-sglang engine image (release/spec.yaml confidentialSglang).
+  image: confidentialSglangEngine
+  # As deepseek-v41-flash-1m-4xb200: FlashInfer may compile a kernel that the
+  # image lacks for 1M prompts. Set true once a run of this plan shows no
+  # MissingJITCacheError with FLASHINFER_DISABLE_JIT=1.
+  flashinferDisableJit: false
+replica:
+  layout: pair
+  plan: dsv41-b300-4x-ced
+  gpus: 4
+  gpuArchitectures: [BLACKWELL]
+  # The pod's GPU evidence shows its four devices.
+  attestedGpuCount: 4
+model:
+  # The official 1214 checkpoint with its FP8 Engram tables.
+  repository: deepseek-ai/DeepSeek-V4.1-Flash-1214
+  revision: 8108c1f477ea07125394e8be834696f6f9b13cfe
+  # 85 files, 475 GiB.
+  manifest: model-manifest.json
+  manifestSha256: d22f93c75eaf3ad06f03dbd669f80661d3cc5df4b72bee3e7170ed5623b1d75e
+  # The Engram holder reads the index first.
+  checkFiles: [config.json, tokenizer_config.json, model.safetensors.index.json]
+  contextLength: 1048576
+worker:
+  # What the plan must set; recipe-values.py checks every worker. The CED
+  # prefills run the encoder only, so they set no speculative algorithm; the
+  # decode runs DSPARK.
+  toolCallParser: deepseekv41
+  reasoningParser: deepseek-v41
+  speculativeAlgorithm: DSPARK
+routing:
+  kind: sglang-router
+  policy: cache_aware
+  # The confidential-sglang router image: the cache-aware router between
+  # replicas and each replica's PD router.
+  image: confidentialSglangRouter
+behavior:
+  apis:
+    chat: {}
+    completions: {}
+    # A reasoning model can spend short outputs on reasoning.
+    responses: {minOutputTokens: 16}
+    messages: {}
+  # As deepseek-v41-flash-1m-4xb200, the same engine stack.
+  supportedParameters:
+    - {name: model}
+    - {name: messages}
+    - {name: prompt}
+    - {name: stream}
+    - {name: stream_options}
+    - {name: max_tokens}
+    - {name: max_completion_tokens}
+    - {name: temperature}
+    - {name: top_p}
+    - {name: top_k}
+    - {name: min_p, allowed: [0]}
+    - {name: frequency_penalty}
+    - {name: presence_penalty}
+    - {name: repetition_penalty}
+    - {name: seed}
+    - {name: stop}
+    - {name: logit_bias}
+    # Chat: a boolean. Completions: a count, where 0 still returns logprobs.
+    # Responses: an include of message.output_text.logprobs counts as true.
+    - {name: logprobs, allowed: [false]}
+    - {name: top_logprobs, allowed: [0]}
+    # Quoted: in YAML 1.1 a bare n is false.
+    - {name: "n", allowed: [1]}
+    # Completions only.
+    - {name: best_of, allowed: [1]}
+    - {name: tools}
+    - {name: tool_choice}
+    - {name: parallel_tool_calls}
+    - {name: response_format}
+    - {name: reasoning_effort}
+    - {name: chat_template_kwargs}
+    - {name: user}
+    - {name: echo}
+    - {name: suffix}
+    - {name: service_tier}
+    - {name: modalities}
