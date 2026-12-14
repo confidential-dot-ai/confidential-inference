@@ -18,7 +18,8 @@ pub(crate) enum IntermediateUsage {
     /// The client asked for it too: pass it on.
     #[default]
     Pass,
-    /// A chat completion chunk without the option has no `usage` member.
+    /// A chat completion chunk without the option has no `usage` member,
+    /// except one whose delta has `"role": null`: it has `"usage": null`.
     Remove,
     /// A text completion chunk without the option has `"usage": null`.
     Null,
@@ -272,7 +273,6 @@ impl<W: Output> ModelResponse<W> {
         }
         if self.model_mismatch {
             self.observation = Observation::default();
-            self.choices.clear();
             return;
         }
         let Some(usage) = value.get("usage").filter(|v| v.is_object()) else {
@@ -393,17 +393,21 @@ impl<W: Output> ModelResponse<W> {
         if final_usage && self.hide_final_usage {
             return Ok(Vec::new());
         }
-        if !final_usage
-            && value.get("usage").is_some_and(Value::is_object)
-            && let Some(object) = value.as_object_mut()
-        {
-            match self.intermediate_usage {
-                IntermediateUsage::Pass => {}
-                IntermediateUsage::Remove => {
-                    object.remove("usage");
-                }
-                IntermediateUsage::Null => {
+        if !final_usage && value.get("usage").is_some_and(Value::is_object) {
+            let null = match self.intermediate_usage {
+                IntermediateUsage::Pass => None,
+                IntermediateUsage::Remove => Some(
+                    value["choices"][0]["delta"]
+                        .get("role")
+                        .is_some_and(Value::is_null),
+                ),
+                IntermediateUsage::Null => Some(true),
+            };
+            if let (Some(null), Some(object)) = (null, value.as_object_mut()) {
+                if null {
                     object.insert("usage".to_owned(), Value::Null);
+                } else {
+                    object.remove("usage");
                 }
             }
         }
@@ -671,6 +675,38 @@ mod tests {
             );
             assert_eq!(response.observation().output, Some(1));
         }
+    }
+
+    #[test]
+    fn per_chunk_usage_on_a_chat_chunk_with_a_null_role_becomes_null() {
+        let mut response =
+            ModelResponse::new("public".into(), true).intermediate_usage(IntermediateUsage::Remove);
+        let output = response
+            .push(b"data: {\"model\":\"backend\",\"choices\":[{\"index\":0,\"delta\":{\"role\":null,\"content\":null,\"tool_calls\":[]}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n")
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "data: {\"choices\":[{\"delta\":{\"content\":null,\"role\":null,\"tool_calls\":[]},\"index\":0}],\"model\":\"public\",\"usage\":null}\n\n"
+        );
+        assert_eq!(response.observation().output, Some(1));
+    }
+
+    #[test]
+    fn per_chunk_usage_keeps_a_bounded_number_of_choices() {
+        let chunk = |index: usize, completion: u64| {
+            format!(
+                "data: {{\"model\":\"backend\",\"choices\":[{{\"index\":{index},\"text\":\"x\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":{completion}}}}}\n\n"
+            )
+        };
+        let mut response = ModelResponse::new("public".into(), true);
+        for index in 0..=MAXIMUM_CHOICES {
+            response.push(chunk(index, 1).as_bytes()).unwrap();
+        }
+        let tracked = u64::try_from(MAXIMUM_CHOICES).unwrap();
+        assert_eq!(response.observation().output, Some(tracked));
+        // A tracked choice still moves on.
+        response.push(chunk(0, 5).as_bytes()).unwrap();
+        assert_eq!(response.observation().output, Some(tracked + 4));
     }
 
     #[test]

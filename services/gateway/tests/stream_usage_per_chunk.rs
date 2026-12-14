@@ -69,8 +69,8 @@ fn usage(completion: u64) -> Value {
     json!({"prompt_tokens": PROMPT_TOKENS, "completion_tokens": completion, "total_tokens": PROMPT_TOKENS + completion})
 }
 
-/// The worker's chunk shapes: a chat chunk has `usage` only with continuous
-/// usage; a text completion chunk always has it, `null` without.
+/// The worker's chunk shapes: a chat content chunk has `usage` only with
+/// continuous usage; a text completion chunk always has it, `null` without.
 fn chunk(completions: bool, index: u64, text: Option<&str>, usage: Option<Value>) -> String {
     let finish = if text.is_none() {
         json!("stop")
@@ -106,7 +106,8 @@ async fn upstream_answer(
     let continuous =
         upstream.continuous && payload["stream_options"]["continuous_usage_stats"] == true;
     let include_usage = payload["stream_options"]["include_usage"] == true;
-    let n = payload["n"].as_u64().unwrap_or(1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = payload["n"].as_f64().map_or(1, |n| n as u64);
     let mode = upstream.mode;
     // Choice `i` reports `k * (i + 1)` completion tokens after its `k`th chunk.
     let count = move |index: u64, chunks: u64| chunks * (index + 1);
@@ -128,6 +129,21 @@ async fn upstream_answer(
             if chunks == 2 && mode == Mode::HoldMidStream {
                 yield Ok(Bytes::from(format!("{MID_STREAM}\n\n")));
                 futures_util::future::pending::<()>().await;
+            }
+        }
+        if !completions {
+            for index in 0..n {
+                // A tool call chunk lists every delta member and always has
+                // `usage`, `null` without continuous usage.
+                let usage = if continuous { usage(count(index, 3)) } else { Value::Null };
+                yield Ok(Bytes::from(format!(
+                    "data: {}\n\n",
+                    json!({"id":"chatcmpl-1","object":"chat.completion.chunk","created":0,"model":"model-a",
+                        "choices":[{"index":index,"delta":{"role":null,"content":null,"reasoning_content":null,
+                            "tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+                            "logprobs":null,"finish_reason":null,"matched_stop":null}],
+                        "usage":usage})
+                )));
             }
         }
         for index in 0..n {
@@ -390,20 +406,22 @@ async fn a_stream_closed_mid_stream_is_charged_the_usage_of_its_last_chunk() {
 #[tokio::test]
 async fn per_chunk_usage_of_two_choices_adds_their_completions_and_counts_the_prompt_once() {
     let route = "/v1/chat/completions";
-    let (upstream, _) = start_upstream(Mode::HoldFinal, true).await;
-    let gateway = start_gateway(upstream, keys(None), SHORT_KEEP_ALIVE).await;
-    stream(
-        &gateway,
-        route,
-        &request(route, &json!({"n": 2})),
-        Some(FINISHED),
-    )
-    .await;
-    let event = event(&gateway).await;
-    assert_eq!(event["final_usage"], false, "{event}");
-    assert_eq!(event["input_tokens"], PROMPT_TOKENS, "{event}");
-    // Choice 0 reported 3 tokens, choice 1 reported 6.
-    assert_eq!(event["output_tokens"], 9, "{event}");
+    for n in [json!(2), json!(2.0)] {
+        let (upstream, _) = start_upstream(Mode::HoldFinal, true).await;
+        let gateway = start_gateway(upstream, keys(None), SHORT_KEEP_ALIVE).await;
+        stream(
+            &gateway,
+            route,
+            &request(route, &json!({"n": n})),
+            Some(FINISHED),
+        )
+        .await;
+        let event = event(&gateway).await;
+        assert_eq!(event["final_usage"], false, "{n}: {event}");
+        assert_eq!(event["input_tokens"], PROMPT_TOKENS, "{n}: {event}");
+        // Choice 0 reported 3 tokens, choice 1 reported 6.
+        assert_eq!(event["output_tokens"], 9, "{n}: {event}");
+    }
 }
 
 /// Replace the identifiers and times the gateway makes for each Messages
@@ -463,20 +481,41 @@ async fn a_client_that_did_not_ask_for_per_chunk_usage_gets_the_same_stream() {
         }
     }
 
-    // A client that asks for per-chunk usage gets it.
-    let route = "/v1/chat/completions";
-    let body = request(
-        route,
-        &json!({"stream_options": {"include_usage": true, "continuous_usage_stats": true}}),
-    );
-    let text = stream(&honoring, route, &body, None).await;
-    let with_usage = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data: "))
-        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
-        .filter(|frame| {
-            frame["choices"][0]["delta"]["content"].is_string() && frame["usage"].is_object()
-        })
-        .count();
-    assert_eq!(with_usage, WORDS.len(), "{text}");
+    // A client that asks for per-chunk usage gets it, with or without the
+    // final usage frame.
+    for route in ["/v1/chat/completions", "/v1/completions"] {
+        for include_usage in [true, false] {
+            let body = request(
+                route,
+                &json!({"stream_options": {"include_usage": include_usage, "continuous_usage_stats": true}}),
+            );
+            let text = stream(&honoring, route, &body, None).await;
+            let frames: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|frame| serde_json::from_str(frame).ok())
+                .collect();
+            let with_usage = frames
+                .iter()
+                .filter(|frame| {
+                    let choice = &frame["choices"][0];
+                    (choice["delta"]["content"].is_string() || choice["text"].is_string())
+                        && choice["finish_reason"].is_null()
+                        && frame["usage"].is_object()
+                })
+                .count();
+            assert_eq!(with_usage, WORDS.len(), "{route} {include_usage}: {text}");
+            let finals = frames
+                .iter()
+                .filter(|frame| frame["choices"] == json!([]))
+                .count();
+            assert_eq!(
+                finals,
+                usize::from(include_usage),
+                "{route} {include_usage}: {text}"
+            );
+            let (last, _) = honoring.recorder.batch(1).unwrap_or_else(|| unreachable!());
+            honoring.recorder.acknowledge(last);
+        }
+    }
 }
