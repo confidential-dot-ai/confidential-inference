@@ -356,8 +356,10 @@ async fn main() -> Result<()> {
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("serve the public gateway")?;
-    // Every request has finished, so every usage event is queued.
     if let Some(usage) = usage {
+        // A stream read on after its client closed outlives its connection.
+        // `end_streams` ends it before the graceful shutdown deadline.
+        usage.records_closed().await;
         usage.flush(&admin, USAGE_FLUSH_TIMEOUT).await;
     }
     Ok(())

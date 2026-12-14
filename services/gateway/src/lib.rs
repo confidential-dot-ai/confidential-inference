@@ -1,7 +1,12 @@
 //! The public confidential inference gateway.
 
 use std::{
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -670,6 +675,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         upstream = upstream.header(routing_key::HEADER.clone(), value);
     }
     let mut send = Box::pin(upstream.body(body).send());
+    // Set before the body is first polled: a client can close it before that.
+    let read_on = Arc::new(ReadOn::default());
+    read_on.want(streaming && usage_request.is_some());
     let header_wait = config.protection.stream_header_wait;
     let upstream = if streaming && !header_wait.is_zero() {
         let waited = tokio::time::timeout(header_wait, &mut send).await;
@@ -689,15 +697,15 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 first_token_timeout: config.protection.first_token_timeout,
                 idle_timeout: config.protection.stream_idle_timeout,
                 keep_alive: config.protection.stream_keep_alive,
+                read_on: Arc::clone(&read_on),
             };
             let held = (permits, active_request, router_request);
             let mut response = Response::builder()
                 .status(StatusCode::OK)
-                .body(Body::from_stream(early_stream(
-                    send,
-                    body_reservation,
-                    relay,
-                    held,
+                .body(Body::from_stream(ClientBody::new(
+                    early_stream(send, body_reservation, relay, held),
+                    read_on,
+                    &state.metrics,
                 )))
                 .unwrap_or_else(|_| Response::new(Body::empty()));
             response.headers_mut().insert(
@@ -831,6 +839,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         first_token_timeout: config.protection.first_token_timeout,
         idle_timeout: config.protection.stream_idle_timeout,
         keep_alive: config.protection.stream_keep_alive,
+        read_on: Arc::clone(&read_on),
     };
     let stream = relay_stream(
         upstream,
@@ -842,7 +851,11 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     );
     let mut response = Response::builder()
         .status(status)
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(ClientBody::new(
+            stream,
+            read_on,
+            &state.metrics,
+        )))
         .unwrap_or_else(|_| Response::new(Body::empty()));
     if let Some(value) = content_type {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
@@ -888,11 +901,94 @@ struct Relay {
     first_token_timeout: Duration,
     idle_timeout: Duration,
     keep_alive: Duration,
+    read_on: Arc<ReadOn>,
+}
+
+/// Shared by a stream body and its relay: whether the client closed the
+/// body, and whether reading on would still observe the request's usage.
+#[derive(Default)]
+struct ReadOn {
+    closed: AtomicBool,
+    wanted: AtomicBool,
+}
+
+impl ReadOn {
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    fn want(&self, wanted: bool) {
+        self.wanted.store(wanted, Ordering::Relaxed);
+    }
+}
+
+/// The body of a streamed response. When the client closes it before its
+/// usage was observed, the relay goes on in a task without a reader, so the
+/// tokens the upstream reports are still counted (`relay_stream`).
+struct ClientBody<S: futures_util::Stream + Send + 'static> {
+    relay: Option<Pin<Box<S>>>,
+    read_on: Arc<ReadOn>,
+    metrics: Arc<GatewayMetrics>,
+}
+
+impl<S: futures_util::Stream + Send + 'static> ClientBody<S> {
+    fn new(relay: S, read_on: Arc<ReadOn>, metrics: &Arc<GatewayMetrics>) -> Self {
+        Self {
+            relay: Some(Box::pin(relay)),
+            read_on,
+            metrics: Arc::clone(metrics),
+        }
+    }
+}
+
+impl<S: futures_util::Stream + Send + 'static> futures_util::Stream for ClientBody<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        let Some(relay) = self.relay.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let polled = relay.as_mut().poll_next(context);
+        // A relay that ended has nothing left to read on.
+        if matches!(polled, Poll::Ready(None)) {
+            self.relay = None;
+        }
+        polled
+    }
+}
+
+impl<S: futures_util::Stream + Send + 'static> Drop for ClientBody<S> {
+    fn drop(&mut self) {
+        let Some(mut relay) = self.relay.take() else {
+            return;
+        };
+        if !self.read_on.wanted() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.read_on.closed.store(true, Ordering::Relaxed);
+        let reading = self.metrics.read_after_close();
+        // Bounded: the relay stops at observed usage, the end or failure of
+        // the upstream stream, its first-token or idle deadline, or
+        // `STREAMS_ENDING`. It keeps its permits and gauges until then.
+        runtime.spawn(async move {
+            while relay.next().await.is_some() {}
+            drop(relay);
+            drop(reading);
+        });
+    }
 }
 
 /// The client's body of a router response: the converted chunks, SSE
 /// keep-alives while the router is silent, and the API's error event when it
 /// fails. `held` lives as long as the body: capacity permits and gauges.
+#[allow(clippy::too_many_lines)]
 fn relay_stream<H: Send + 'static>(
     upstream: reqwest::Response,
     status: StatusCode,
@@ -914,8 +1010,10 @@ fn relay_stream<H: Send + 'static>(
             first_token_timeout,
             idle_timeout,
             keep_alive,
+            read_on,
         } = relay;
         let _held = held;
+        read_on.want(usage_request.is_some() && rewrite_model && is_event_stream);
         let mut upstream_stream = upstream.bytes_stream();
         let mut response_metrics = ResponseMetrics::new();
         let mut observe = |value: &Value, observation| {
@@ -932,6 +1030,7 @@ fn relay_stream<H: Send + 'static>(
         let (mut event_ended, mut line_open) = (true, false);
         let mut ending = STREAMS_ENDING.subscribe();
         loop {
+            if read_on.closed() && !read_on.wanted() { break; }
             let tick = if is_event_stream && event_ended {
                 deadline.min(tokio::time::Instant::now() + keep_alive)
             } else {
@@ -961,6 +1060,7 @@ fn relay_stream<H: Send + 'static>(
                         match model_response.push_observed(&chunk, &mut observe) {
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
+                                if model_response.stream_done() || model_response.usage_blocked() || usage_request.as_ref().is_some_and(|usage| usage.observation.input.is_some() || usage.observation.output.is_some()) { read_on.want(false); }
                                 for &byte in &output {
                                     match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
                                 }
@@ -1003,6 +1103,7 @@ fn relay_stream<H: Send + 'static>(
                 }
             }
         }
+        if read_on.closed() && let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Cancelled); }
         response_metrics.finish(&metrics, &metric_model, &metric_key_id);
     }
 }
@@ -1090,7 +1191,7 @@ where
             }
         };
         if let Some(usage) = &mut relay.usage_request {
-            usage.finish(usage::Outcome::Failed);
+            usage.finish(if relay.read_on.closed() { usage::Outcome::Cancelled } else { usage::Outcome::Failed });
         }
         let mut model_response = model_response::ModelResponse::new(relay.model.clone(), true)
             .with_output(relay.api.output(true, relay.exclude_reasoning));

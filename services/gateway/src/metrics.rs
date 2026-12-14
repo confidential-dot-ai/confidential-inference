@@ -42,6 +42,7 @@ pub struct GatewayMetrics {
     stream_errors: IntCounterVec,
     upstream_reachable: IntGauge,
     active_requests: IntGauge,
+    streams_read_after_close: IntGauge,
     router_requests: IntGaugeVec,
     queue_depth: IntGauge,
     queue_duration: Histogram,
@@ -159,6 +160,11 @@ impl GatewayMetrics {
                 r,
                 "gateway_inference_active",
                 "Authenticated inference requests currently executing",
+            ),
+            streams_read_after_close: gauge(
+                r,
+                "gateway_streams_read_after_close",
+                "Streams the gateway reads on after the client closed them, until it observes their usage",
             ),
             router_requests: register(
                 r,
@@ -355,6 +361,12 @@ impl GatewayMetrics {
     #[must_use]
     pub fn active_request(&self) -> GaugeGuard {
         GaugeGuard::new(self.active_requests.clone())
+    }
+
+    /// Count one stream read on after its client closed it.
+    #[must_use]
+    pub fn read_after_close(&self) -> GaugeGuard {
+        GaugeGuard::new(self.streams_read_after_close.clone())
     }
 
     /// Count an authenticated request from body read through stream close.
