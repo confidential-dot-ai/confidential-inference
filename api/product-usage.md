@@ -22,11 +22,17 @@ One event describes one completed, failed, cancelled, or interrupted request. Th
 
 The event has exactly these fields. Null means not observed; zero is a measured zero. The served model, model revision, producer, environment, cluster, and key realm are not event fields. The admin takes them from the token's binding.
 
+### Cancelled streams
+
+A client can close a streamed response before the upstream reports its usage. The gateway then reads the upstream stream on and discards it. The read stops at the first of: the upstream reports usage, the upstream stream ends or fails, the first-token or idle deadline passes, or the gateway shuts down. The gateway then ends the upstream request and records a `cancelled` event with the counts it observed. `final_usage` is true when the upstream sent its final usage report. Null counts mean the upstream reported no usage before the read stopped. Until the read stops, the request keeps its concurrency slots.
+
+When the client closes the response after the gateway observed usage, or the response cannot supply usage, the gateway ends the upstream request at once and records the event.
+
 ## Delivery
 
 The gateway keeps events in an in-memory queue of at most 100,000 events. When the queue is full, the gateway drops the oldest event, keeps serving, and counts the drop in `gateway_usage_events_dropped_total`.
 
-Every five seconds the gateway sends the queue in batches of at most 500 events, one batch at a time: `POST <endpoint>` with `Authorization: Bearer <token>` and the body `{"events":[...]}`. Any 2xx response delivers the batch. On any other result the events stay queued, and the delay doubles up to 60 seconds. Redirects are disabled. TLS verifies the receiver. On shutdown, after the HTTP drain, the gateway sends the remaining events for up to 20 seconds.
+Every five seconds the gateway sends the queue in batches of at most 500 events, one batch at a time: `POST <endpoint>` with `Authorization: Bearer <token>` and the body `{"events":[...]}`. Any 2xx response delivers the batch. On any other result the events stay queued, and the delay doubles up to 60 seconds. Redirects are disabled. TLS verifies the receiver. On shutdown, after the HTTP drain and the end of every cancelled stream it still reads, the gateway sends the remaining events for up to 20 seconds.
 
 Delivery is at least once. A batch may arrive more than once after a timeout or a lost response. The admin stores each `request_id` once, so a repeated event is not counted again. Events still queued when a gateway process ends without a flush are lost.
 
@@ -46,10 +52,10 @@ The admin computes totals from the stored events by minute of `ended_at_ms`, pro
 
 The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `endpoint` (the HTTPS ingest URL), `token`, optional `tls_ca_pem` (when set, the only trusted CA), optional `connect_address`, and `models` (each requested model with its served model and model revision). The origin of `endpoint` also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
 
-The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`.
+The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`. `gateway_streams_read_after_close` counts the streams it reads on after their client closed them.
 
 ## Accounting limits
 
-Streaming usage is requested internally even when callers omit it. Injected final usage frames are removed when the caller did not request them. Collection handles split bytes and records final cumulative totals once. Disconnects, missing final usage, and router retries limit gateway-observed accounting. This interface does not claim complete accounting of all GPU work.
+Streaming usage is requested internally even when callers omit it. Injected final usage frames are removed when the caller did not request them. Collection handles split bytes and records final cumulative totals once. Missing usage reports, streams that end before the upstream reports usage, and router retries limit gateway-observed accounting. This interface does not claim complete accounting of all GPU work.
 
 Prompts, response content, plaintext keys, arbitrary headers, caller metadata, and exception text are not permitted fields. Reports expose only approved usage fields and completeness, never registry verifier material.
