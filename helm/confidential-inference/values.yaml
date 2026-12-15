@@ -288,7 +288,11 @@ gateway:
     inferenceConcurrency: 48
     inferenceQueue: 0
     queueTimeoutSeconds: 2
-    perKeyConcurrency: 128
+    # The share of one replica's inferenceConcurrency that a single API key
+    # may hold, so one key cannot take the whole pool. At most
+    # inferenceConcurrency: the chart and the gateway refuse more. A
+    # single-tenant deployment sets it equal to inferenceConcurrency.
+    perKeyConcurrency: 12
     attestationConcurrency: 4
     requestsPerAddressPerSecond: 256
     # Add only a trusted front door that appends $remote_addr to X-Forwarded-For (and overwrites X-Real-IP).

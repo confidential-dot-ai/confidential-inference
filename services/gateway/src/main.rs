@@ -563,6 +563,10 @@ fn validate_args(args: &Args) -> Result<()> {
     {
         bail!("the public protection limits are outside the safe range");
     }
+    // A key row's own `concurrency` is not bound by this (key_limits.rs).
+    if args.per_key_concurrency > args.inference_concurrency {
+        bail!("GATEWAY_PER_KEY_CONCURRENCY must not exceed GATEWAY_INFERENCE_CONCURRENCY");
+    }
     if !(1..=600).contains(&args.secret_wait_seconds) {
         bail!("GATEWAY_SECRET_WAIT_SECONDS is outside the safe range");
     }
@@ -705,7 +709,7 @@ mod tests {
             "catalogModelIds":["test"],"inferenceModelIds":["test"],"maximumBodyBytes":1024,
             "upstreamTimeoutSeconds":30,"bodyTimeoutSeconds":10,"streamIdleTimeoutSeconds":20,
             "attestationCacheSeconds":3,"globalRequestConcurrency":256,"perAddressConcurrency":16,
-            "inferenceConcurrency":1,"inferenceQueue":0,"queueTimeoutSeconds":2,"perKeyConcurrency":4,
+            "inferenceConcurrency":1,"inferenceQueue":0,"queueTimeoutSeconds":2,"perKeyConcurrency":1,
             "attestationConcurrency":4,"requestsPerAddressPerSecond":30
         })
     }
@@ -936,6 +940,7 @@ mod tests {
     #[test]
     fn per_key_and_per_address_concurrency_accept_up_to_1024() {
         let mut value = args();
+        value.inference_concurrency = 1_024;
         value.per_key_concurrency = 1_024;
         value.per_address_concurrency = 1_024;
         assert!(validate_args(&value).is_ok());
@@ -946,6 +951,22 @@ mod tests {
         assert!(validate_args(&value).is_err());
         value.per_address_concurrency = 0;
         assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn one_key_cannot_hold_more_than_the_inference_pool() -> Result<()> {
+        let mut value = args();
+        value.inference_concurrency = 48;
+        value.per_key_concurrency = 48;
+        assert!(validate_args(&value).is_ok());
+        value.per_key_concurrency = 49;
+        assert!(validate_args(&value).is_err());
+        let mut limits = settings(None);
+        limits.per_key_concurrency = 2;
+        let mut value = args();
+        apply_settings(&mut value, &limits)?;
+        assert!(validate_args(&value).is_err());
+        Ok(())
     }
 
     #[test]

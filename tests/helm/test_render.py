@@ -1321,13 +1321,20 @@ def check_provider_feed() -> None:
 
 
 def check_gateway_concurrency_caps() -> None:
-    """The chart schema accepts per-key and per-address concurrency up to 1024,
-    matching the gateway's validate_args, and rejects anything above it."""
-    render_values({"gateway": {"protection": {"perKeyConcurrency": 1024, "perAddressConcurrency": 1024}}})
+    """The chart accepts per-key and per-address concurrency up to 1024, and
+    per-key concurrency up to inferenceConcurrency, as the gateway's
+    validate_args does, and rejects anything above it."""
+    render_values({"gateway": {"protection": {"perKeyConcurrency": 1024, "perAddressConcurrency": 1024,
+                                              "inferenceConcurrency": 1024}}})
     assert "perKeyConcurrency" in render_values(
         {"gateway": {"protection": {"perKeyConcurrency": 1025}}}, success=False)
     assert "perAddressConcurrency" in render_values(
         {"gateway": {"protection": {"perAddressConcurrency": 1025}}}, success=False)
+    # One key cannot hold more than the inference pool of a replica.
+    assert Gateway(render_values({})).settings["perKeyConcurrency"] == 12
+    render_values({"gateway": {"protection": {"perKeyConcurrency": 48}}})
+    assert "perKeyConcurrency must not exceed" in render_values(
+        {"gateway": {"protection": {"perKeyConcurrency": 49}}}, success=False)
 
 
 def check_cold_path_warmup(production: list[dict]) -> None:

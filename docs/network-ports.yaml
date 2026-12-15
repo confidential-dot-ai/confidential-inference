@@ -120,7 +120,7 @@ publicProtection:
     inferenceConcurrency: 48
     inferenceQueue: 0
     queueTimeoutSeconds: 2
-    perKeyConcurrency: 128
+    perKeyConcurrency: 12
     attestationConcurrency: 4
     nonceEncoding: base64url-no-padding-32-bytes
     nonceReplayTtlSeconds: 900

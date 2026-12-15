@@ -74,12 +74,15 @@ gateway:
   protection:
     inferenceConcurrency: <N>
     inferenceQueue: 0
-    # One client or key can use all of N, for a load test or a large tenant.
+    # One key can use all of N, for a load test or a single tenant. With
+    # several tenants, choose the share one key may hold (at most N).
     perKeyConcurrency: <min(N, 1024)>
     perAddressConcurrency: <N or more, at most 1024>
     globalRequestConcurrency: <N plus the expected short requests, at least>
 ```
 
+`perKeyConcurrency` must not exceed `inferenceConcurrency`: the chart fails
+to render and the gateway refuses to start above it.
 `perKeyConcurrency` and `perAddressConcurrency` each accept 1 to 1024, and
 both are bounded by `globalRequestConcurrency`: a per-key or per-address value
 above it has no extra effect, because the global limit admits a request first.

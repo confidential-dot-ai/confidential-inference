@@ -522,9 +522,13 @@ The gateway admits at most `gateway.protection.inferenceConcurrency`
 inference requests, holds up to `gateway.protection.inferenceQueue` more for
 `queueTimeoutSeconds`, and answers the rest with 429 `inference_capacity` at
 once. The chart default is 48 with no queue.
-`perKeyConcurrency` (128 by default) still bounds one API key. A key row of
-the admin snapshot may set its own `concurrency` in its place
-(`api/README.md`).
+`perKeyConcurrency` (12 by default, a quarter of the pool) bounds one API
+key: it is the share of one replica's `inferenceConcurrency` that a single
+key may hold. Choose it so that one busy key leaves room for the others. It
+must not exceed `inferenceConcurrency`: the chart fails to render and the
+gateway refuses to start above it. A dedicated single-tenant deployment sets
+it equal to `inferenceConcurrency`. A key row of the admin snapshot may set
+its own `concurrency` in its place (`api/README.md`).
 
 ## Provider models feed
 

@@ -361,7 +361,7 @@ def build_runtime_config(
         "inferenceConcurrency": 48,
         "inferenceQueue": 0,
         "queueTimeoutSeconds": 2,
-        "perKeyConcurrency": 128,
+        "perKeyConcurrency": 12,
         "attestationConcurrency": 4,
         "requestsPerAddressPerSecond": 256,
         "supportedParameters": supported_parameters,

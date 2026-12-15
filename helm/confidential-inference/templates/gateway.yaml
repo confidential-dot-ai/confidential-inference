@@ -16,6 +16,9 @@
 {{- if lt (int64 $protection.nonStreamTimeoutSeconds) (int64 $protection.firstTokenTimeoutSeconds) }}
 {{- fail "gateway.protection.nonStreamTimeoutSeconds must be at least gateway.protection.firstTokenTimeoutSeconds: a non-streaming request waits for the same queue and prefill as a stream's first token" }}
 {{- end }}
+{{- if gt (int64 $protection.perKeyConcurrency) (int64 $protection.inferenceConcurrency) }}
+{{- fail "gateway.protection.perKeyConcurrency must not exceed gateway.protection.inferenceConcurrency: the gateway refuses to start above it" }}
+{{- end }}
 {{- /* services/gateway/src/request_body.rs minimum_budget: one request of the largest body. */}}
 {{- if lt (int64 $protection.bodyMemoryBytes) (add (mul 5 (int64 $protection.maximumBodyBytes)) 65536) }}
 {{- fail "gateway.protection.bodyMemoryBytes must be at least 5 x maximumBodyBytes + 65536: the gateway refuses to start below it" }}
