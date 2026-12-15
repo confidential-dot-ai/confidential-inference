@@ -190,9 +190,22 @@ The operator role can read pod logs, Kubernetes Secrets, and ConfigMaps.
 Protect request data and confidential keys from those readable resources.
 The gateway's admin credentials are Kubernetes Secrets: the admin signer
 certificate (`gateway-admin-mtls`) and the SHA-256 of each admin API key
-(`gateway-admin-api-key`). Reading the hashes does not give a usable key, but
-whoever can write either Secret and restart the gateway holds the gateway
-admin channel. The gateway refuses an API-key snapshot with
+(`gateway-admin-api-key`). Despite its name, `gateway-admin-mtls` holds only
+the signer's public certificate: the gateway verifies request signatures with
+its key and requests no client certificate. Reading the hashes does not give a
+usable key, but whoever can write either Secret and restart the gateway holds
+the gateway admin channel.
+
+The admin API (`/admin/v1/*`) shares the public listener and entry path. A
+request needs a valid admin API key or v1 request signature. With
+`gateway.admin.allowedCidrs` set, the gateway first refuses a client address
+outside the list (`403 source_not_allowed`), resolved through
+`gateway.protection.trustedProxyCidrs` as for the rate limits. The
+allowlist is a second control, not a credential: whoever can change the chart
+values can change it. Every admin decision, accepted or refused, writes one
+`gateway_admin_decision` log record with the request ID, method, route and
+refusal code ([telemetry egress](telemetry-egress.md)), and every admin
+response carries `x-ci-request-id`. The gateway refuses an API-key snapshot with
 a lower revision than the one it holds, so that channel cannot roll the key
 set back through the snapshot route; it can still remove keys, which is a
 denial of service, not a loss of confidentiality.
