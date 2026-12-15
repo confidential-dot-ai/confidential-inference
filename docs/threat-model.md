@@ -197,8 +197,9 @@ a lower revision than the one it holds, so that channel cannot roll the key
 set back through the snapshot route; it can still remove keys, which is a
 denial of service, not a loss of confidentiality.
 The gateway keeps its keys in memory only. It pulls them from the admin over
-HTTPS: the admin URL, its CA and the gateway's admin token are a Trust Authority
-application secret, so only the attested gateway reads them. A restarted
+HTTPS: the gateway's admin token is a Trust Authority application secret, so
+only the attested gateway reads it, and the admin URL is a pinned environment
+value. A restarted
 gateway holds no revision, so it accepts the admin's current snapshot at any
 revision; the admin that owns the registry is trusted for the key set either
 way.
