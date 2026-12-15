@@ -529,6 +529,19 @@ impl Admin {
     }
 
     fn with_body_timeout(allowed: &[&str], body_timeout: Duration) -> Self {
+        Self::with_limits(
+            allowed,
+            body_timeout,
+            confidential_gateway::protection::ProtectionConfig::default()
+                .global_request_concurrency,
+        )
+    }
+
+    fn with_limits(
+        allowed: &[&str],
+        body_timeout: Duration,
+        global_request_concurrency: usize,
+    ) -> Self {
         use confidential_gateway::admin_auth::{
             AdminRequestVerifier, require_signed_admin_request,
         };
@@ -577,6 +590,7 @@ impl Admin {
                 protection: confidential_gateway::protection::ProtectionConfig {
                     trusted_proxy_cidrs: trusted,
                     requests_per_address_per_second: 100_000,
+                    global_request_concurrency,
                     ..confidential_gateway::protection::ProtectionConfig::default()
                 },
                 supported_parameters: Vec::new(),
@@ -967,6 +981,39 @@ async fn an_unknown_path_is_not_an_admin_request() {
         Some("source_not_allowed"),
     )
     .await;
+}
+
+/// A source refusal frees its request capacity before it drains the body, so a
+/// stalled upload from outside the allowlist does not hold a global slot.
+#[tokio::test]
+async fn a_source_refusal_releases_capacity_before_draining() {
+    let (captured, _guard) = capture();
+    let admin = Admin::with_limits(
+        &["203.0.113.0/24"],
+        confidential_gateway::protection::ProtectionConfig::default().body_timeout,
+        1,
+    );
+    let peer = Some([10, 0, 0, 9]);
+    let (drain_started, mut drain_started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut stalled = admin_request(peer, &[], "");
+    *stalled.body_mut() = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+        let _ = drain_started.send(());
+        std::task::Poll::<Option<Result<Bytes, std::io::Error>>>::Pending
+    }));
+    let refused = tokio::spawn(admin.app.clone().oneshot(stalled));
+    drain_started_rx
+        .recv()
+        .await
+        .unwrap_or_else(|| unreachable!("the source refusal began draining the body"));
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::FORBIDDEN,
+        Some("source_not_allowed"),
+    )
+    .await;
+    refused.abort();
 }
 
 /// A client outside the allowlist that is still uploading gets the 403 on a

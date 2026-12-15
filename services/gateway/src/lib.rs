@@ -447,7 +447,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if !state.keys.is_ready() {
         state.metrics.record_rejection("key_registry_not_ready");
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
-        release_capacity(&request);
         return protection::refuse_unread(
             &config.protection,
             config.protection.body_timeout,
@@ -465,10 +464,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // The handler, not the middleware, refuses a per-key limit after the
         // middleware admitted the request, so it drains the body itself (same
         // as the middleware) to keep the connection and the router's pool
-        // healthy. It releases the capacity slots first so the drain of a slow
-        // refused upload does not hold a global or per-address slot.
+        // healthy.
         let refusal = limit_rejected(&state, &key_id, rejection);
-        release_capacity(&request);
         return protection::refuse_unread(
             &config.protection,
             config.protection.body_timeout,
@@ -490,10 +487,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // instead of a reset (`protection::refuse_oversize`); the front door
         // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
         let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
-        // Release the capacity slots first (same as the other handler
-        // refusals) so draining a slow oversize upload holds no global or
-        // per-address slot.
-        release_capacity(&request);
         return protection::refuse_oversize(
             config.protection.body_timeout,
             config.maximum_body_bytes,
@@ -515,7 +508,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Ok(reservation) => reservation,
         Err(error) => {
             let refusal = body_memory_refused(&state, &error);
-            release_capacity(&request);
             return protection::refuse_unread(
                 &config.protection,
                 config.protection.body_timeout,
@@ -1119,16 +1111,6 @@ fn stream_failure(
         };
         axum::body::Bytes::from([start, &frame].concat())
     })
-}
-
-/// Releases the capacity permits of a request the handler refuses before it
-/// reads the body (`protection::CapacityPermits`), so the drain that follows
-/// does not hold a global or per-address slot. A request refused by the
-/// middleware before the handler ran carries no permits, so this is a no-op.
-fn release_capacity(request: &Request) {
-    if let Some(permits) = request.extensions().get::<protection::CapacityPermits>() {
-        permits.release();
-    }
 }
 
 fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> Response<Body> {

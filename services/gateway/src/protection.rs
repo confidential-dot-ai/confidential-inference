@@ -214,11 +214,8 @@ pub async fn enforce_public_limits(
 ) -> Response<Body> {
     match admit(&state, &request) {
         Ok(permits) => {
-            // The capacity permits are shared with the inference handler so a
-            // refusal it raises before reading the body can release them before
-            // draining, instead of holding a global or per-address slot for the
-            // whole drain. The normal path keeps them until the response is
-            // returned.
+            // Shared with the handlers so a refusal that drains the body can
+            // release them first (`drain_body`).
             let permits = Arc::new(Mutex::new(Some(permits)));
             request
                 .extensions_mut()
@@ -242,11 +239,9 @@ pub async fn enforce_public_limits(
     }
 }
 
-/// The capacity permits of an admitted request, shared with the inference
-/// handler. A refusal the handler raises before it reads the body releases them
-/// before draining, so a slow refused upload does not hold a global or
-/// per-address slot for the whole drain; the normal path keeps them until the
-/// response returns.
+/// The capacity permits of an admitted request, shared with the handlers. A
+/// refusal raised before the body is read releases them when it drains
+/// (`drain_body`); the normal path keeps them until the response returns.
 #[derive(Clone)]
 pub struct CapacityPermits(Arc<Mutex<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>>>);
 
@@ -466,8 +461,12 @@ pub async fn refuse_oversize(
 /// streamed and dropped frame by frame, so a refusal holds no more memory than
 /// one frame and does not draw on the body-memory budget. A chunked body, one
 /// whose declared length is over `drain_cap`, or one that stalls is not
-/// drained.
+/// drained. The request's capacity permits are released first, so a slow
+/// refused upload does not hold a global or per-address slot for the drain.
 async fn drain_body(drain_timeout: Duration, drain_cap: usize, request: Request) -> bool {
+    if let Some(permits) = request.extensions().get::<CapacityPermits>() {
+        permits.release();
+    }
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
