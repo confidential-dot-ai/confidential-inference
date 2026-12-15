@@ -568,6 +568,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_at_the_pool_size_queues_only_with_its_own_limit() {
+        let state = Arc::new(ProtectionState::new(ProtectionConfig {
+            inference_concurrency: 1,
+            inference_queue: 1,
+            per_key_concurrency: 1,
+            ..ProtectionConfig::default()
+        }));
+        let running = state.inference_permits("key", None).await;
+        assert!(running.is_ok());
+        assert!(state.inference_permits("key", None).await.is_err());
+
+        let queued = tokio::spawn({
+            let state = state.clone();
+            async move { state.inference_permits("key", Some(2)).await.is_ok() }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!queued.is_finished());
+        drop(running);
+        assert!(queued.await.unwrap_or_default());
+    }
+
+    #[tokio::test]
     async fn idle_address_slots_do_not_lock_out_new_addresses() {
         let state = Arc::new(ProtectionState::new(ProtectionConfig::default()));
         {

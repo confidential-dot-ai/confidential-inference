@@ -291,7 +291,9 @@ gateway:
     # The share of one replica's inferenceConcurrency that a single API key
     # may hold, so one key cannot take the whole pool. At most
     # inferenceConcurrency: the chart and the gateway refuse more. A
-    # single-tenant deployment sets it equal to inferenceConcurrency.
+    # single-tenant deployment sets it equal to inferenceConcurrency. It
+    # counts the key's queued requests too, so a key on this value cannot
+    # use inferenceQueue; a key row's own `concurrency` can (api/README.md).
     perKeyConcurrency: 12
     attestationConcurrency: 4
     requestsPerAddressPerSecond: 256
