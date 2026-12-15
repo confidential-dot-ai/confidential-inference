@@ -202,8 +202,16 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("hosts", inference["model"]["download"])
         self.assertNotIn("enabled", inference["model"]["download"])
         self.assertNotIn("scheduling", values)
-        # The qwen recipe lists no unsupported parameter: the gateway settings stay as they were.
-        self.assertNotIn("gateway", values)
+        # The gateway's built-in default, stated in the recipe: the names of
+        # its siblings, with min_p open.
+        by_name = {item["name"]: item for item in values["gateway"]["supportedParameters"]}
+        sibling = yaml.safe_load(DSV41.read_text())["behavior"]["supportedParameters"]
+        self.assertEqual(sorted(by_name), sorted(item["name"] for item in sibling))
+        self.assertEqual(by_name["n"], {"name": "n", "allowed": [1]})
+        self.assertEqual(by_name["best_of"], {"name": "best_of", "allowed": [1]})
+        self.assertEqual(by_name["logprobs"], {"name": "logprobs", "allowed": [False]})
+        self.assertEqual(by_name["top_logprobs"], {"name": "top_logprobs", "allowed": [0]})
+        self.assertEqual(by_name["min_p"], {"name": "min_p"})
 
     def test_the_values_render_the_worker_and_router_of_the_recipe(self):
         if shutil.which("helm") is None:

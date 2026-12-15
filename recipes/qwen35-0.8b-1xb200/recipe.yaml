@@ -51,3 +51,44 @@ behavior:
     # request asks for at least 16 output tokens.
     responses: {minOutputTokens: 16}
     messages: {}
+  # The gateway's built-in default, stated as the DeepSeek recipes state
+  # theirs. min_p stays open: an aggregated worker without speculative
+  # decoding samples with it. Log probabilities and n > 1 stay off until a
+  # deployment needs them.
+  supportedParameters:
+    - {name: model}
+    - {name: messages}
+    - {name: prompt}
+    - {name: stream}
+    - {name: stream_options}
+    - {name: max_tokens}
+    - {name: max_completion_tokens}
+    - {name: temperature}
+    - {name: top_p}
+    - {name: top_k}
+    - {name: min_p}
+    - {name: frequency_penalty}
+    - {name: presence_penalty}
+    - {name: repetition_penalty}
+    - {name: seed}
+    - {name: stop}
+    - {name: logit_bias}
+    # Chat: a boolean. Completions: a count, where 0 still returns logprobs.
+    # Responses: an include of message.output_text.logprobs counts as true.
+    - {name: logprobs, allowed: [false]}
+    - {name: top_logprobs, allowed: [0]}
+    # Quoted: in YAML 1.1 a bare n is false.
+    - {name: "n", allowed: [1]}
+    # Completions only.
+    - {name: best_of, allowed: [1]}
+    - {name: tools}
+    - {name: tool_choice}
+    - {name: parallel_tool_calls}
+    - {name: response_format}
+    - {name: reasoning_effort}
+    - {name: chat_template_kwargs}
+    - {name: user}
+    - {name: echo}
+    - {name: suffix}
+    - {name: service_tier}
+    - {name: modalities}

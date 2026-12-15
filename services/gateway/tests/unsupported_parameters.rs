@@ -107,6 +107,10 @@ struct Gateway {
 }
 
 async fn gateway() -> Gateway {
+    gateway_with(parameters()).await
+}
+
+async fn gateway_with(supported_parameters: Vec<SupportedParameter>) -> Gateway {
     let hits = Arc::new(AtomicUsize::new(0));
     let forwarded = Arc::new(std::sync::Mutex::new(Vec::new()));
     let address = spawn_upstream(hits.clone(), forwarded.clone()).await;
@@ -119,7 +123,7 @@ async fn gateway() -> Gateway {
             maximum_body_bytes: 1_024 * 1_024,
             upstream_timeout: Duration::from_secs(5),
             protection: confidential_gateway::protection::ProtectionConfig::default(),
-            supported_parameters: parameters(),
+            supported_parameters,
             provider_feed: None,
         },
         Arc::new(Keys),
@@ -302,6 +306,75 @@ async fn refused_values_get_400_before_the_router() {
         .find(|line| line.contains("unsupported_parameter") && !line.starts_with('#'))
         .unwrap_or_else(|| unreachable!("no unsupported_parameter rejection: {metrics}"));
     assert!(line.ends_with(&format!(" {}", cases.len())), "{line}");
+}
+
+#[tokio::test]
+async fn the_built_in_default_refuses_log_probabilities_and_more_choices() {
+    let gateway = gateway_with(Vec::new()).await;
+    let refused = [
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"logprobs":true}),
+            "logprobs",
+        ),
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"top_logprobs":5}),
+            "top_logprobs",
+        ),
+        ("/v1/chat/completions", chat(), json!({"n":2}), "n"),
+        (
+            "/v1/completions",
+            completions(),
+            json!({"logprobs":0}),
+            "logprobs",
+        ),
+        (
+            "/v1/completions",
+            completions(),
+            json!({"best_of":2}),
+            "best_of",
+        ),
+        (
+            "/v1/responses",
+            responses(),
+            json!({"include":["message.output_text.logprobs"]}),
+            "logprobs",
+        ),
+    ];
+    for (route, base, extra, name) in &refused {
+        let (status, body) = send(&gateway, route, &with(base, extra)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {extra}");
+        assert_eq!(
+            body["error"]["code"], "unsupported_parameter",
+            "{route} {extra}"
+        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("`{name}`")),
+            "{route} {extra}: {message}"
+        );
+    }
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), 0);
+    let allowed = [
+        (
+            "/v1/chat/completions",
+            chat(),
+            json!({"n":1,"logprobs":false,"top_logprobs":0,"min_p":0.05}),
+        ),
+        (
+            "/v1/completions",
+            completions(),
+            json!({"n":1.0,"best_of":1,"logprobs":null}),
+        ),
+    ];
+    for (route, base, extra) in &allowed {
+        let (status, body) = send(&gateway, route, &with(base, extra)).await;
+        assert_eq!(status, StatusCode::OK, "{route} {extra}: {body}");
+    }
+    assert_eq!(gateway.hits.load(Ordering::SeqCst), allowed.len());
 }
 
 #[tokio::test]

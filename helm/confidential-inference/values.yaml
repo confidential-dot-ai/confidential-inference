@@ -162,7 +162,9 @@ gateway:
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
   # top-level upstream parameter not listed here (or with a value not in
   # allowed) gets 400 unsupported_parameter. An empty list uses the gateway's
-  # built-in safe OpenAI default allowlist (never includes chat_template).
+  # built-in OpenAI default allowlist (never includes chat_template), which
+  # accepts only logprobs: false, top_logprobs: 0, n: 1 and best_of: 1. To
+  # serve log probabilities or more choices, list them here.
   supportedParameters: []
   # The provider models feed, GET /v1/provider/models: strict V2 model
   # documents for a model router that resells this endpoint

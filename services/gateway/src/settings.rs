@@ -22,6 +22,7 @@ pub struct SupportedParameter {
 /// Safe default upstream request parameter allowlist used when
 /// `supportedParameters` is omitted (fail-closed; never includes
 /// `chat_template` or arbitrary engine extensions).
+/// `default_supported_parameters` constrains some of them.
 pub const DEFAULT_SUPPORTED_PARAMETER_NAMES: &[&str] = &[
     "best_of",
     "chat_template_kwargs",
@@ -57,14 +58,21 @@ pub const DEFAULT_SUPPORTED_PARAMETER_NAMES: &[&str] = &[
     "user",
 ];
 
-/// Build the default `SupportedParameter` allowlist.
+/// Build the default `SupportedParameter` allowlist. It accepts no log
+/// probabilities and one choice per request, as the recipes do: a deployment
+/// that serves them lists them in `supportedParameters`.
 #[must_use]
 pub fn default_supported_parameters() -> Vec<SupportedParameter> {
     DEFAULT_SUPPORTED_PARAMETER_NAMES
         .iter()
         .map(|name| SupportedParameter {
             name: (*name).to_owned(),
-            allowed: Vec::new(),
+            allowed: match *name {
+                "logprobs" => vec![Value::Bool(false)],
+                "top_logprobs" => vec![Value::from(0)],
+                "n" | "best_of" => vec![Value::from(1)],
+                _ => Vec::new(),
+            },
         })
         .collect()
 }

@@ -3,7 +3,7 @@ use crate::{
     messages,
     model_response::{OpenAiOutput, Output},
     responses::{self, ResponsesError},
-    settings::{DEFAULT_SUPPORTED_PARAMETER_NAMES, SupportedParameter},
+    settings::{SupportedParameter, default_supported_parameters},
 };
 use axum::{
     Json,
@@ -12,7 +12,7 @@ use axum::{
     response::IntoResponse,
 };
 use serde_json::{Value, json};
-use std::io;
+use std::{io, sync::LazyLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Api {
@@ -492,7 +492,8 @@ const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
 ];
 
 /// Validate and sanitize top-level upstream request parameters against the
-/// `supportedParameters` allowlist:
+/// `supportedParameters` allowlist (`default_supported_parameters` when it is
+/// empty):
 /// - Rejects explicitly dangerous engine-internal parameters (`chat_template`,
 ///   `lora_path`, `custom_logit_processor`, etc.) when non-null with
 ///   `Some(name)`.
@@ -509,6 +510,13 @@ pub(crate) fn sanitize_parameters(
     payload: &mut Value,
     parameters: &[SupportedParameter],
 ) -> Option<String> {
+    static DEFAULTS: LazyLock<Vec<SupportedParameter>> =
+        LazyLock::new(default_supported_parameters);
+    let parameters = if parameters.is_empty() {
+        DEFAULTS.as_slice()
+    } else {
+        parameters
+    };
     let object = payload.as_object_mut()?;
     let mut strip_keys = Vec::new();
     for (key, value) in object.iter() {
@@ -519,33 +527,23 @@ pub(crate) fn sanitize_parameters(
             }
             return Some(key.clone());
         }
-        if parameters.is_empty() {
-            if !DEFAULT_SUPPORTED_PARAMETER_NAMES.contains(&key.as_str()) {
-                strip_keys.push(key.clone());
-                continue;
-            }
-            if value.is_null() {
-                continue;
-            }
-        } else {
-            let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
-                strip_keys.push(key.clone());
-                continue;
-            };
-            if value.is_null() {
-                continue;
-            }
-            if !entry.allowed.is_empty() {
-                let allowed = entry
-                    .allowed
-                    .iter()
-                    .any(|candidate| match (candidate, value) {
-                        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-                        _ => candidate == value,
-                    });
-                if !allowed {
-                    return Some(key.clone());
-                }
+        let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
+            strip_keys.push(key.clone());
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if !entry.allowed.is_empty() {
+            let allowed = entry
+                .allowed
+                .iter()
+                .any(|candidate| match (candidate, value) {
+                    (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+                    _ => candidate == value,
+                });
+            if !allowed {
+                return Some(key.clone());
             }
         }
         if key == "chat_template_kwargs" && !valid_chat_template_kwargs(value) {
