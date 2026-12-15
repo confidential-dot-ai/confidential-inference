@@ -76,8 +76,17 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether the key has a token budget. The default has none.
+    fn has_token_budget(&self, _key_id: &str) -> bool {
+        false
+    }
+
     /// Count the tokens of one finished request against the key's budget.
     fn record_tokens(&self, _key_id: &str, _tokens: u64) {}
+
+    /// Like [`Self::record_tokens`], for tokens no usage event carries, so
+    /// the admin's spend never includes them.
+    fn record_unreported_tokens(&self, _key_id: &str, _tokens: u64) {}
 
     /// The key's own limit of requests in flight, in place of
     /// `perKeyConcurrency`. The default has none.
@@ -457,7 +466,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
     };
-    if let Err(rejection) = state.keys.admit(&key_id) {
+    // Without usage recording no request is charged, so a budget never
+    // trips: refuse the key instead of serving it without a limit.
+    let admitted = if state.usage.is_none() && state.keys.has_token_budget(&key_id) {
+        Err(key_limits::LimitRejection::SpendNotRecorded)
+    } else {
+        state.keys.admit(&key_id)
+    };
+    if let Err(rejection) = admitted {
         // The handler, not the middleware, refuses a per-key limit after the
         // middleware admitted the request, so it drains the body itself (same
         // as the middleware) to keep the connection and the router's pool
@@ -1197,14 +1213,19 @@ fn limit_rejected(
         } => (
             "rate_limit_exceeded",
             "The API key sent too many requests. Wait, then try again.",
-            retry_after_seconds,
+            Some(retry_after_seconds),
         ),
         key_limits::LimitRejection::TokenBudgetExhausted {
             retry_after_seconds,
         } => (
             "insufficient_quota",
             "The API key used its token budget for this period.",
-            retry_after_seconds,
+            Some(retry_after_seconds),
+        ),
+        key_limits::LimitRejection::SpendNotRecorded => (
+            "token_budget_unavailable",
+            "The API key has a token budget that this gateway cannot count.",
+            None,
         ),
     };
     state.metrics.record_key_rejection(code, key_id);
@@ -1216,9 +1237,11 @@ fn limit_rejected(
     response
         .extensions_mut()
         .insert(inference_api::ErrorCode(code));
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_seconds));
+    if let Some(seconds) = retry_after_seconds {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
