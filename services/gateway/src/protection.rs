@@ -307,7 +307,11 @@ fn admit(
             None,
         )));
     }
-    let Ok(client) = client_address(request.headers(), request.extensions().get(), config) else {
+    let Ok(client) = client_address(
+        request.headers(),
+        request.extensions().get(),
+        &config.trusted_proxy_cidrs,
+    ) else {
         return Err(Box::new(error(
             StatusCode::BAD_REQUEST,
             "invalid_forwarding_headers",
@@ -489,10 +493,12 @@ async fn discard(body: Body, cap: usize) -> bool {
     true
 }
 
-fn client_address(
+/// The client address of a request: the connection's peer, or the rightmost
+/// `X-Forwarded-For` entry when the peer is in `trusted_proxy_cidrs`.
+pub(crate) fn client_address(
     headers: &HeaderMap,
     connection: Option<&ConnectInfo<SocketAddr>>,
-    config: &ProtectionConfig,
+    trusted_proxy_cidrs: &[IpNet],
 ) -> Result<IpAddr, ()> {
     let forwarded = headers.get_all("x-forwarded-for").iter().next_back();
     let peer = connection.map(|value| value.0.ip());
@@ -500,11 +506,7 @@ fn client_address(
         return Ok(peer.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
     };
     let peer = peer.ok_or(())?;
-    if !config
-        .trusted_proxy_cidrs
-        .iter()
-        .any(|cidr| cidr.contains(&peer))
-    {
+    if !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(&peer)) {
         // An untrusted header is not an address source. Keep the connection's
         // address so a proxy move cannot reject otherwise valid requests, and
         // changing the header cannot create a new rate-limit bucket.

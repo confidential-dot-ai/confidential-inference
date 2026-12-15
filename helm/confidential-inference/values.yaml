@@ -157,6 +157,12 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+    # The client addresses that may call the gateway's admin API
+    # (/admin/v1/*). The gateway resolves the address through
+    # protection.trustedProxyCidrs and refuses any other with 403
+    # source_not_allowed before it checks a credential. Empty accepts
+    # every address.
+    allowedCidrs: []
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
@@ -293,6 +299,8 @@ gateway:
     trustedProxyCidrs:
       - 10.52.0.0/16
   secrets:
+    # The admin signer's public certificate. The gateway verifies admin
+    # request signatures with its key; it requests no client certificate.
     adminSigner:
       secretName: gateway-admin-mtls
       certificateKey: client.crt

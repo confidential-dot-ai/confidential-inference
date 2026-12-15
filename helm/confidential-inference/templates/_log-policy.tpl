@@ -8,8 +8,8 @@ Each source is one container kind, told apart by namespace, pod and
 container name from the log file path (no Kubernetes API access):
 
 - gateway: the gateway's JSON lines. Only the `message` leaves, and only when
-  it is one of gatewayMessages, or the audit record (auditRecord), which
-  leaves as its own fields. services/gateway/tests/log_privacy.rs fails when
+  it is one of gatewayMessages, or the audit record (auditRecord) or the
+  admin decision record (adminRecord), which leave as their own fields. services/gateway/tests/log_privacy.rs fails when
   a gateway message is not on this list.
 - sglang-router, inference-worker, inference-pair: JSON events of fixed names. Only the listed
   fields leave, each checked: a string field against its pattern, an
@@ -46,11 +46,16 @@ gatewayMessages:
   - "usage delivery delayed"
   - "usage events were not delivered before shutdown"
 auditRecord: '^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|chat/completions|completions|responses)","status":[1-5][0-9][0-9][}]$'
+adminRecord: '^[{]"decision":"(allow|refuse)","event":"gateway_admin_decision","method":"(GET|PUT|POST|DELETE|PATCH|HEAD|OPTIONS|OTHER)","reason":(null|"[a-z_]{1,64}"),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"(/admin/v1/[a-z0-9/-]{1,64}|unmatched)"[}]$'
+# The fields of the audit and admin decision records.
 auditFields:
   request_id: {string: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
-  route: {string: '^/v1/(models|chat/completions|completions|responses)$'}
+  route: {string: '^(/v1/(models|chat/completions|completions|responses)|/admin/v1/[a-z0-9/-]{1,64}|unmatched)$'}
   status: {int: true}
   key_ref: {string: '^kp_[0-9a-f]{24}$'}
+  decision: {string: '^(allow|refuse)$'}
+  method: {string: '^(GET|PUT|POST|DELETE|PATCH|HEAD|OPTIONS|OTHER)$'}
+  reason: {string: '^[a-z_]{1,64}$'}
 structured:
   sglang-router:
     events: [worker_response_read_failed, worker_proxy_failed, pair_selection_failed, request_serialization_failed,

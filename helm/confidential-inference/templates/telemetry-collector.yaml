@@ -20,7 +20,7 @@ first; the collector applies it again to every record they send.
 {{- $b := `log.cache["b"]` -}}
 {{- $svc := `resource.attributes["service.name"]` -}}
 {{- $sources := concat (list "gateway") (keys $p.structured | sortAlpha) $p.textSources -}}
-{{- $gatewayEvents := concat (list "gateway_request_completed") $p.gatewayMessages -}}
+{{- $gatewayEvents := concat (list "gateway_request_completed" "gateway_admin_decision") $p.gatewayMessages -}}
 {{- $isSource := list -}}
 {{- range $sources }}{{ $isSource = append $isSource (printf "%s == %s" $svc (toJson .)) }}{{ end -}}
 {{- /* The namespaces the node log agents read a source from (templates/node-log-agent.yaml). */ -}}

@@ -310,7 +310,8 @@ pub fn router_with_admin(
         .merge(
             admin
                 .layer(limits)
-                .layer(middleware::from_fn(protection::mark_admin_route)),
+                .layer(middleware::from_fn(protection::mark_admin_route))
+                .layer(middleware::from_fn(request_id)),
         )
 }
 

@@ -3,9 +3,14 @@
 //! An admin request carries either an admin API key
 //! (`Authorization: Bearer <key>`) or the v1 request signature. The v1
 //! signature stays until the admin cutover (issue #186).
+//!
+//! Every decision, allow or refuse, writes one `gateway_admin_decision` log
+//! record (`docs/telemetry-egress.md`). An optional source allowlist refuses
+//! a request from outside its CIDRs before any credential is checked.
 
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,12 +18,13 @@ use std::{
 use axum::{
     Json,
     body::{Body, to_bytes},
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    extract::{ConnectInfo, MatchedPath, Request, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ipnet::IpNet;
 use ring::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -44,6 +50,8 @@ pub struct AdminRequestVerifier {
     api_key_hashes: Arc<Vec<[u8; 32]>>,
     signed_body_reads: Arc<Semaphore>,
     body_timeout: Duration,
+    allowed_sources: Arc<Vec<IpNet>>,
+    trusted_proxies: Arc<Vec<IpNet>>,
 }
 
 impl AdminRequestVerifier {
@@ -72,7 +80,49 @@ impl AdminRequestVerifier {
             api_key_hashes: Arc::new(Vec::new()),
             signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
             body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
+            allowed_sources: Arc::new(Vec::new()),
+            trusted_proxies: Arc::new(Vec::new()),
         })
+    }
+
+    /// Accept admin requests only from client addresses inside `allowed`.
+    /// The address is resolved with `trusted_proxies` as the public limits
+    /// resolve it. An empty `allowed` accepts every address.
+    #[must_use]
+    pub fn with_allowed_sources(
+        mut self,
+        allowed: Vec<IpNet>,
+        trusted_proxies: Vec<IpNet>,
+    ) -> Self {
+        self.allowed_sources = Arc::new(allowed);
+        self.trusted_proxies = Arc::new(trusted_proxies);
+        self
+    }
+
+    fn check_source(&self, parts: &Parts) -> Result<(), &'static str> {
+        if self.allowed_sources.is_empty() {
+            return Ok(());
+        }
+        // Without the connection's address the source is unknown: refuse.
+        let connection = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .ok_or("source_not_allowed")?;
+        let address = crate::protection::client_address(
+            &parts.headers,
+            Some(connection),
+            &self.trusted_proxies,
+        )
+        .map_err(|()| "source_not_allowed")?;
+        if self
+            .allowed_sources
+            .iter()
+            .any(|cidr| cidr.contains(&address))
+        {
+            Ok(())
+        } else {
+            Err("source_not_allowed")
+        }
     }
 
     /// Use the gateway's configured request body timeout.
@@ -205,21 +255,28 @@ pub async fn require_signed_admin_request(
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
+    let decision = Decision::new(&parts);
+    if let Err(code) = verifier.check_source(&parts) {
+        return decision.refuse(code, rejection(StatusCode::FORBIDDEN, code));
+    }
     // A request that names an Authorization header is judged by it alone.
     let signed = if parts.headers.contains_key(AUTHORIZATION) {
         if let Err(code) = one_header(&parts.headers, AUTHORIZATION.as_str())
             .and_then(|value| verifier.verify_api_key(value))
         {
-            return rejection(code);
+            return decision.refuse(code, unauthorized(code));
         }
         None
     } else {
         let Ok(permit) = verifier.signed_body_reads.try_acquire() else {
-            return crate::protection::overload("admin_body_capacity");
+            let code = "admin_body_capacity";
+            return decision.refuse(code, crate::protection::overload(code));
         };
         let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
             Ok(value) => value.as_secs(),
-            Err(_) => return rejection("clock_unavailable"),
+            Err(_) => {
+                return decision.refuse("clock_unavailable", unauthorized("clock_unavailable"));
+            }
         };
         Some((permit, now))
     };
@@ -227,8 +284,11 @@ pub async fn require_signed_admin_request(
         tokio::time::timeout(verifier.body_timeout, to_bytes(body, MAX_ADMIN_BODY_BYTES)).await;
     let body = match body {
         Ok(Ok(body)) => body,
-        Ok(Err(_)) => return rejection("invalid_body"),
-        Err(_) => return crate::client_error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+        Ok(Err(_)) => return decision.refuse("invalid_body", unauthorized("invalid_body")),
+        Err(_) => {
+            let code = "request_body_timeout";
+            return decision.refuse(code, crate::client_error(StatusCode::REQUEST_TIMEOUT, code));
+        }
     };
     if let Some((permit, now)) = signed {
         drop(permit);
@@ -238,10 +298,64 @@ pub async fn require_signed_admin_request(
             .map_or_else(|| parts.uri.path(), |value| value.as_str());
         if let Err(code) = verifier.verify(parts.method.as_str(), path, &parts.headers, &body, now)
         {
-            return rejection(code);
+            return decision.refuse(code, unauthorized(code));
         }
     }
+    decision.log(None);
     next.run(Request::from_parts(parts, Body::from(body))).await
+}
+
+/// The fields of one admin decision record. Each is a gateway-made UUID, a
+/// fixed method name, or a route template from the code; the record holds no
+/// header, body, credential, or client address.
+struct Decision {
+    request_id: String,
+    method: &'static str,
+    route: String,
+}
+
+impl Decision {
+    fn new(parts: &Parts) -> Self {
+        // The `request_id` layer of `crate::router_with_admin` sets the ID
+        // that the response carries in `x-ci-request-id`.
+        let request_id = parts
+            .extensions
+            .get::<String>()
+            .cloned()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let method = ["GET", "PUT", "POST", "DELETE", "PATCH", "HEAD", "OPTIONS"]
+            .into_iter()
+            .find(|name| *name == parts.method.as_str())
+            .unwrap_or("OTHER");
+        let route = parts
+            .extensions
+            .get::<MatchedPath>()
+            .map_or_else(|| "unmatched".to_owned(), |path| path.as_str().to_owned());
+        Self {
+            request_id,
+            method,
+            route,
+        }
+    }
+
+    fn log(&self, reason: Option<&'static str>) {
+        // The collector clears log attributes, so the fields go in the body
+        // as the audit record's do.
+        let record = json!({
+            "event": "gateway_admin_decision",
+            "decision": if reason.is_some() { "refuse" } else { "allow" },
+            "method": self.method,
+            "reason": reason,
+            "request_id": self.request_id,
+            "route": self.route,
+        });
+        tracing::info!("{record}");
+    }
+
+    fn refuse(&self, reason: &'static str, response: Response) -> Response {
+        self.log(Some(reason));
+        response
+    }
 }
 
 #[must_use]
@@ -264,9 +378,13 @@ fn one_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, &'stati
     value.to_str().map_err(|_| "invalid_signature_header")
 }
 
-fn rejection(code: &'static str) -> Response {
+fn unauthorized(code: &'static str) -> Response {
+    rejection(StatusCode::UNAUTHORIZED, code)
+}
+
+fn rejection(status: StatusCode, code: &'static str) -> Response {
     (
-        StatusCode::UNAUTHORIZED,
+        status,
         Json(json!({
             "code": code,
             "message": "The admin request is not authorized."
@@ -424,6 +542,8 @@ mod tests {
             api_key_hashes: Arc::new(Vec::new()),
             signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
             body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
+            allowed_sources: Arc::new(Vec::new()),
+            trusted_proxies: Arc::new(Vec::new()),
         }
         .with_api_key_hashes(hashes.as_bytes())
     }
@@ -450,6 +570,8 @@ mod tests {
             api_key_hashes: Arc::new(Vec::new()),
             signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
             body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
+            allowed_sources: Arc::new(Vec::new()),
+            trusted_proxies: Arc::new(Vec::new()),
         };
         assert_eq!(
             without_keys.verify_api_key("Bearer cia_new"),
