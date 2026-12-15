@@ -2,14 +2,17 @@
 
 The gateway reports usage events to the admin. It keeps no usage on disk. The admin stores the events and computes all totals.
 
-The gateway records one event for each inference request that passes authentication, the request limits, and the body, model and parameter checks, when all of these hold:
+The gateway records one event for each inference request that passes authentication, the request rate and capacity limits, and the body, model and parameter checks, when all of these hold:
 
 - Recording is on: `GATEWAY_USAGE_ENABLED` (chart value `gateway.usage.enabled`). Without it, the gateway records no event.
 - `GATEWAY_USAGE_MODELS` binds the requested model. With recording on, the gateway refuses a request for an unbound model with `429` `usage_capacity`, and records no event for it.
 
+A request refused after these checks still gets a `failed` event, for example one refused with `429` `inference_capacity` by the per-key concurrency limit or a full inference queue.
+
 A recorded event can still miss the admin:
 
 - When the queue is full, the gateway drops the oldest event (see Delivery).
+- The gateway drops an event that the admin refuses with `400`, `413` or `422` (see Delivery).
 - Events still queued when the gateway process ends, before or without a flush, are lost.
 
 A stream that the client closes early ends as `cancelled`. Its event carries the token counts that the gateway observed until then, which can be none (null).
@@ -38,7 +41,7 @@ The event has exactly these fields. Null means not observed; zero is a measured 
 
 The gateway keeps events in an in-memory queue of at most 100,000 events. When the queue is full, the gateway drops the oldest event, keeps serving, and counts the drop in `gateway_usage_events_dropped_total`.
 
-Every five seconds the gateway sends the queue in batches of at most 500 events, one batch at a time: `POST <endpoint>` with `Authorization: Bearer <token>` and the body `{"events":[...]}`. Any 2xx response delivers the batch. On any other result the events stay queued, and the delay doubles up to 60 seconds. Redirects are disabled. TLS verifies the receiver. On shutdown, after the HTTP drain, the gateway sends the remaining events for up to 20 seconds.
+Every five seconds the gateway sends the queue in batches of at most 500 events, one batch at a time: `POST <endpoint>` with `Authorization: Bearer <token>` and the body `{"events":[...]}`. Any 2xx response delivers the batch. When the admin answers `400`, `413` or `422`, the gateway halves the batch and retries; it drops a single event that the admin still refuses, and counts it in `gateway_usage_events_rejected_total`. On any other result the events stay queued, and the delay doubles up to 60 seconds. Redirects are disabled. TLS verifies the receiver. On shutdown, after the HTTP drain, the gateway sends the remaining events for up to 20 seconds.
 
 Delivery is at least once. A batch may arrive more than once after a timeout or a lost response. The admin stores each `request_id` once, so a repeated event is not counted again. Events still queued when a gateway process ends without a flush are lost.
 
@@ -68,7 +71,7 @@ The gateway checks the admin's certificate against the image's public roots, for
 
 The secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
 
-The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`.
+The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, `gateway_usage_events_rejected_total`, and `gateway_usage_send_failed_total{reason}`.
 
 ## Accounting limits
 
