@@ -121,6 +121,15 @@ fn app(keys: Arc<KeyStore>, upstream: SocketAddr, metrics: Arc<GatewayMetrics>) 
         },
     )]);
     let recorder = Recorder::new("gateway-test", models, MAX_PENDING_EVENTS, metrics.clone());
+    gateway(keys, upstream, metrics, Some(recorder))
+}
+
+fn gateway(
+    keys: Arc<KeyStore>,
+    upstream: SocketAddr,
+    metrics: Arc<GatewayMetrics>,
+    usage: Option<Arc<Recorder>>,
+) -> Router {
     router_with_usage(
         GatewayConfig {
             catalog_model_ids: vec!["model-a".into()],
@@ -136,7 +145,7 @@ fn app(keys: Arc<KeyStore>, upstream: SocketAddr, metrics: Arc<GatewayMetrics>) 
         Arc::new(Audit),
         metrics,
         reqwest::Client::new(),
-        Some(recorder),
+        usage,
     )
 }
 
@@ -286,6 +295,49 @@ async fn the_token_budget_counts_admin_and_local_spend() -> Result<(), Box<dyn s
     ))
     .map_err(|error| format!("{error:?}"))?;
     assert_eq!(keys.spent_tokens(LIMITED_ID), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_usage_recording_a_budgeted_key_is_refused_and_others_are_served()
+-> Result<(), Box<dyn std::error::Error>> {
+    let keys = store()?;
+    keys.apply(&snapshot(
+        1,
+        vec![
+            row(
+                LIMITED_ID,
+                "limited-key",
+                &Value::Null,
+                &json!({"tokens": 1_000_000, "window": "month"}),
+            ),
+            row(OTHER_ID, "other-key", &Value::Null, &Value::Null),
+        ],
+        None,
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    let (upstream, received) = start_upstream().await?;
+    let metrics = Arc::new(GatewayMetrics::new("staging"));
+    let app = gateway(keys, upstream, metrics.clone(), None);
+
+    let (status, retry_after, body) = send(&app, "limited-key").await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(retry_after, None);
+    assert_eq!(body["error"]["code"], "token_budget_unavailable");
+    let text = body.to_string();
+    assert!(
+        !text.contains(LIMITED_ID) && !text.contains("1000000"),
+        "{text}"
+    );
+    assert_eq!(received.load(Ordering::SeqCst), 0);
+
+    assert_eq!(send(&app, "other-key").await?.0, StatusCode::OK);
+    assert_eq!(received.load(Ordering::SeqCst), 1);
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("reason=\"token_budget_unavailable\""),
+    );
     Ok(())
 }
 

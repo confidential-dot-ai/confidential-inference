@@ -45,8 +45,11 @@
 //! The spend of other replicas since the last pull is not visible. The
 //! overshoot is at most the tokens all replicas use in one pull interval
 //! plus one usage delivery interval, plus the requests in flight.
+//!
 //! Without usage events (`GATEWAY_USAGE_ENABLED=false`) the admin has no
-//! data and this replica counts nothing, so the budget is not enforced.
+//! data and this replica counts nothing, so the gateway cannot enforce a
+//! budget. It then refuses every request of a key with a budget
+//! ([`LimitRejection::SpendNotRecorded`]); keys without a budget are served.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -154,13 +157,16 @@ pub struct ParsedTokenUsage {
 }
 
 /// Why the gateway refused a request before it went upstream. Each answer
-/// is `429` with `Retry-After`.
+/// is `429`; all but [`Self::SpendNotRecorded`] carry `Retry-After`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitRejection {
     /// The request rate limit refused the request.
     RateLimited { retry_after_seconds: u64 },
     /// The key used its whole token budget for this window.
     TokenBudgetExhausted { retry_after_seconds: u64 },
+    /// The key has a token budget, but the gateway records no usage, so it
+    /// cannot count the spend.
+    SpendNotRecorded,
 }
 
 struct Bucket {
@@ -299,6 +305,15 @@ impl KeyLimits {
             }
         }
         Ok(())
+    }
+
+    /// Whether the row of `key_id` sets a token budget.
+    #[must_use]
+    pub fn has_token_budget(&self, key_id: &str) -> bool {
+        self.lock()
+            .policies
+            .get(key_id)
+            .is_some_and(|policy| policy.token_budget.is_some())
     }
 
     /// The concurrency of `key_id` when its row sets one.
@@ -469,6 +484,18 @@ mod tests {
                 .is_valid()
             );
         }
+    }
+
+    #[test]
+    fn only_a_key_with_a_budget_has_one() {
+        let limits = KeyLimits::new();
+        limits.replace_policies(HashMap::from([
+            (KEY.to_owned(), budget(10, BudgetWindow::Day)),
+            ("key_rate".to_owned(), rate(60, None)),
+        ]));
+        assert!(limits.has_token_budget(KEY));
+        assert!(!limits.has_token_budget("key_rate"));
+        assert!(!limits.has_token_budget("key_other"));
     }
 
     #[test]

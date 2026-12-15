@@ -543,7 +543,7 @@
           "tokens",
           "window"
         ],
-        "description": "The largest number of tokens (input tokens plus output tokens of the usage events) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`).",
+        "description": "The largest number of tokens (input tokens plus output tokens of the usage events) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`). A gateway that records no usage events cannot count the spend, so it refuses every request of a key with a budget (`429 token_budget_unavailable`).",
         "properties": {
           "tokens": {
             "type": "integer",

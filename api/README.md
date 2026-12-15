@@ -74,8 +74,10 @@ restart. The gateway pulls a snapshot every 30 s and applies a newer
 replica adds the tokens of the requests it finished itself. The budget is
 therefore a soft limit: the spend can go over the budget by the requests in
 flight and by the tokens other replicas used since the last pull. The
-spend needs usage events; without them the gateway does not enforce the
-budget.
+spend needs usage events. Without them (`gateway.usage.enabled: false`),
+the gateway cannot count the spend, so it refuses every request of a key
+with a budget: `429 token_budget_unavailable`, without `Retry-After`. Keys
+without a budget are served.
 
 ## Maintenance
 
