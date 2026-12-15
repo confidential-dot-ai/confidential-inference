@@ -528,11 +528,11 @@ key may hold. Choose it so that one busy key leaves room for the others. It
 must not exceed `inferenceConcurrency`: the chart fails to render and the
 gateway refuses to start above it. A dedicated single-tenant deployment sets
 it equal to `inferenceConcurrency`. The limit counts the key's queued
-requests too, so a key on this value gets 429 `inference_capacity` at once
-when the pool is full and cannot use `inferenceQueue`. A key row of the admin
-snapshot may set its own `concurrency` in its place (`api/README.md`), up to
-`inferenceConcurrency` plus `inferenceQueue` for a single tenant that needs
-the queue.
+requests too. A key below its limit queues behind other keys' requests, but a
+key whose own requests fill the pool gets 429 `inference_capacity` at once. A
+key row of the admin snapshot may set its own `concurrency` in its place
+(`api/README.md`), up to `inferenceConcurrency` plus `inferenceQueue` for a
+single tenant that needs the queue.
 
 ## Provider models feed
 

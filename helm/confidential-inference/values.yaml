@@ -292,8 +292,8 @@ gateway:
     # may hold, so one key cannot take the whole pool. At most
     # inferenceConcurrency: the chart and the gateway refuse more. A
     # single-tenant deployment sets it equal to inferenceConcurrency. It
-    # counts the key's queued requests too, so a key on this value cannot
-    # use inferenceQueue; a key row's own `concurrency` can (api/README.md).
+    # counts the key's queued requests too: a key that alone fills the pool
+    # cannot queue more unless its key row sets `concurrency` (api/README.md).
     perKeyConcurrency: 12
     attestationConcurrency: 4
     requestsPerAddressPerSecond: 256

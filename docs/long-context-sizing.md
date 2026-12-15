@@ -83,8 +83,8 @@ gateway:
 
 `perKeyConcurrency` must not exceed `inferenceConcurrency`: the chart fails
 to render and the gateway refuses to start above it. The per-key limit
-counts queued requests too: a key that must queue behind the pool sets its
-own `concurrency` on its admin key row (`api/README.md`).
+counts queued requests too: a key that alone fills the pool and must queue
+more sets its own `concurrency` on its admin key row (`api/README.md`).
 `perKeyConcurrency` and `perAddressConcurrency` each accept 1 to 1024, and
 both are bounded by `globalRequestConcurrency`: a per-key or per-address value
 above it has no extra effect, because the global limit admits a request first.
