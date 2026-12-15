@@ -522,6 +522,13 @@ struct Admin {
 
 impl Admin {
     fn new(allowed: &[&str]) -> Self {
+        Self::with_body_timeout(
+            allowed,
+            confidential_gateway::protection::ProtectionConfig::default().body_timeout,
+        )
+    }
+
+    fn with_body_timeout(allowed: &[&str], body_timeout: Duration) -> Self {
         use confidential_gateway::admin_auth::{
             AdminRequestVerifier, require_signed_admin_request,
         };
@@ -543,6 +550,7 @@ impl Admin {
                     .with_api_key_hashes(hex::encode(sha2::Sha256::digest(ADMIN_KEY)).as_bytes())
             })
             .unwrap_or_else(|_| unreachable!())
+            .with_body_timeout(body_timeout)
             .with_allowed_sources(
                 allowed
                     .iter()
@@ -568,7 +576,7 @@ impl Admin {
                 upstream_timeout: Duration::from_secs(5),
                 protection: confidential_gateway::protection::ProtectionConfig {
                     trusted_proxy_cidrs: trusted,
-                    requests_per_address_per_second: 1_000,
+                    requests_per_address_per_second: 100_000,
                     ..confidential_gateway::protection::ProtectionConfig::default()
                 },
                 supported_parameters: Vec::new(),
@@ -676,7 +684,8 @@ async fn assert_decision(
         .to_owned();
     if let Some(reason) = reason {
         let value: Value = serde_json::from_str(&body).unwrap_or_default();
-        assert_eq!(value["code"], reason, "{body}");
+        let code = value.get("code").unwrap_or(&value["error"]["code"]);
+        assert_eq!(code, reason, "{body}");
     }
     let logs = captured.text();
     let records: Vec<Value> = logs
@@ -857,4 +866,157 @@ async fn the_admin_source_allowlist_refuses_outside_addresses_before_any_credent
         .await;
     }
     assert_private(&captured.text());
+}
+
+fn pending_body() -> Body {
+    Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+}
+
+#[tokio::test]
+async fn admin_refusals_around_the_signature_check_write_a_record() {
+    let (captured, _guard) = capture();
+    let admin = Admin::with_body_timeout(&[], Duration::from_millis(100));
+    let peer = Some([10, 0, 0, 9]);
+
+    let mut request = admin_request(peer, &admin.signed(now(), &"a".repeat(32), ""), "");
+    request.headers_mut().insert(
+        "x-admin-nonce",
+        header::HeaderValue::from_bytes(b"\xff").unwrap_or_else(|_| unreachable!()),
+    );
+    let too_large = "x".repeat((1 << 20) + 1);
+    let mut stalled = admin_request(peer, &[], "");
+    *stalled.body_mut() = pending_body();
+    for (request, status, reason) in [
+        (
+            request,
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature_header",
+        ),
+        (
+            admin_request(peer, &[], &too_large),
+            StatusCode::UNAUTHORIZED,
+            "invalid_body",
+        ),
+        (stalled, StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+    ] {
+        assert_decision(&admin, &captured, request, status, Some(reason)).await;
+    }
+
+    // Every signed body read is busy.
+    let mut reads = Vec::new();
+    for _ in 0..8 {
+        let mut request = admin_request(peer, &[], "");
+        *request.body_mut() = pending_body();
+        let mut read = Box::pin(admin.app.clone().oneshot(request));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        reads.push(read);
+    }
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("admin_body_capacity"),
+    )
+    .await;
+    for read in reads {
+        let status = read.await.map(|response| response.status());
+        assert_eq!(status.ok(), Some(StatusCode::REQUEST_TIMEOUT));
+    }
+
+    // Every nonce slot holds a live nonce.
+    let time = now();
+    for index in 0..4_096_u32 {
+        let headers = admin.signed(time, &format!("{index:032x}"), "");
+        let (status, _, body) = send(&admin.app, admin_request(peer, &headers, "")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{index}: {body}");
+    }
+    let headers = admin.signed(time, &"f".repeat(32), "");
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &headers, ""),
+        StatusCode::UNAUTHORIZED,
+        Some("nonce_store_full"),
+    )
+    .await;
+    assert_private(&captured.text());
+}
+
+#[tokio::test]
+async fn an_unknown_path_is_not_an_admin_request() {
+    let (captured, _guard) = capture();
+    let admin = Admin::new(&["203.0.113.0/24"]);
+    let peer = Some([10, 0, 0, 9]);
+    for path in ["/favicon.ico", "/v1/embeddings", "/admin/v1/unknown"] {
+        let mut request = admin_request(peer, &[], "");
+        *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
+        let (status, _, body) = send(&admin.app, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    assert!(
+        !captured.text().contains("gateway_admin_decision"),
+        "{}",
+        captured.text()
+    );
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::FORBIDDEN,
+        Some("source_not_allowed"),
+    )
+    .await;
+}
+
+/// A client outside the allowlist that is still uploading gets the 403 on a
+/// connection that is not reset, so the front door relays it.
+#[tokio::test]
+async fn a_source_refusal_reaches_a_client_that_is_still_uploading() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (_captured, _guard) = capture();
+    let admin = Admin::new(&["203.0.113.0/24"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let app = admin.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let body = vec![b'x'; 64 * 1_024];
+    for attempt in 0..2 {
+        let head = format!(
+            "PUT {SNAPSHOT_ROUTE} HTTP/1.1\r\nHost: gateway\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (first, rest) = body.split_at(body.len() / 2);
+        let mut written = stream.write_all(head.as_bytes()).await.is_ok()
+            && stream.write_all(first).await.is_ok();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        written = written && stream.write_all(rest).await.is_ok();
+        let mut answer = Vec::new();
+        let mut buffer = [0u8; 4_096];
+        while !String::from_utf8_lossy(&answer).contains("source_not_allowed") {
+            match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+                Ok(Ok(read)) if read > 0 => answer.extend_from_slice(&buffer[..read]),
+                _ => break,
+            }
+        }
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(written, "{attempt}: the upload was cut off: {answer:?}");
+        assert!(answer.starts_with("HTTP/1.1 403"), "{attempt}: {answer:?}");
+        assert!(
+            answer.contains("source_not_allowed"),
+            "{attempt}: {answer:?}"
+        );
+    }
 }

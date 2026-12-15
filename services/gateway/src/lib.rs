@@ -284,6 +284,9 @@ pub fn router_with_admin(
         .route("/v1/completions", post(completions))
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(messages))
+        // A custom fallback wins the merge below, so an unknown path is a
+        // plain 404 rather than the admin router's authenticated fallback.
+        .fallback(|| async { StatusCode::NOT_FOUND })
         // The handler enforces the configured limit with the API error body.
         // This layer only bounds the largest limit the settings accept.
         .layer(RequestBodyLimitLayer::new(MAXIMUM_BODY_BYTES_CEILING))

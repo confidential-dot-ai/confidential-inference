@@ -257,7 +257,13 @@ pub async fn require_signed_admin_request(
     let (parts, body) = request.into_parts();
     let decision = Decision::new(&parts);
     if let Err(code) = verifier.check_source(&parts) {
-        return decision.refuse(code, rejection(StatusCode::FORBIDDEN, code));
+        decision.log(Some(code));
+        return crate::protection::refuse_admin_unread(
+            MAX_ADMIN_BODY_BYTES,
+            Request::from_parts(parts, body),
+            rejection(StatusCode::FORBIDDEN, code),
+        )
+        .await;
     }
     // A request that names an Authorization header is judged by it alone.
     let signed = if parts.headers.contains_key(AUTHORIZATION) {

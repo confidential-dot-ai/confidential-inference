@@ -271,9 +271,9 @@ pub async fn mark_admin_route(mut request: Request, next: Next) -> Response<Body
     next.run(request).await
 }
 
-/// The longest an admin refusal drains its body. An admin request is only
-/// refused when the shared public limits are full, and its connection need not
-/// be protected like the router's, so it is not held for the full body timeout.
+/// The longest an admin refusal drains its body: one by the shared public
+/// limits, or by the admin source allowlist. An admin connection need not be
+/// protected like the router's, so it is not held for the full body timeout.
 const ADMIN_REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The permits of an admitted request, or the refusal of one the limits turn
@@ -388,6 +388,21 @@ pub async fn refuse_unread(
     mut refusal: Response<Body>,
 ) -> Response<Body> {
     if !drain_body(drain_timeout, config.maximum_body_bytes, request).await {
+        refusal
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    refusal
+}
+
+/// `refuse_unread` for the admin check: drains up to `drain_cap` bytes for at
+/// most `ADMIN_REFUSAL_DRAIN_TIMEOUT`.
+pub(crate) async fn refuse_admin_unread(
+    drain_cap: usize,
+    request: Request,
+    mut refusal: Response<Body>,
+) -> Response<Body> {
+    if !drain_body(ADMIN_REFUSAL_DRAIN_TIMEOUT, drain_cap, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
