@@ -1,6 +1,18 @@
 # Product usage events
 
-The gateway reports one usage event per request. It keeps no usage on disk. The admin stores the events and computes all totals.
+The gateway reports usage events to the admin. It keeps no usage on disk. The admin stores the events and computes all totals.
+
+The gateway records one event for each inference request that passes authentication, the request limits, and the body, model and parameter checks, when all of these hold:
+
+- Recording is on: `GATEWAY_USAGE_ENABLED` (chart value `gateway.usage.enabled`). Without it, the gateway records no event.
+- `GATEWAY_USAGE_MODELS` binds the requested model. With recording on, the gateway refuses a request for an unbound model with `429` `usage_capacity`, and records no event for it.
+
+A recorded event can still miss the admin:
+
+- When the queue is full, the gateway drops the oldest event (see Delivery).
+- Events still queued when the gateway process ends, before or without a flush, are lost.
+
+A stream that the client closes early ends as `cancelled`. Its event carries the token counts that the gateway observed until then, which can be none (null).
 
 ## Event
 
@@ -44,7 +56,17 @@ The admin computes totals from the stored events by minute of `ended_at_ms`, pro
 
 ## Configuration
 
-The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `endpoint` (the HTTPS ingest URL), `token`, optional `tls_ca_pem` (when set, the only trusted CA), optional `connect_address`, and `models` (each requested model with its served model and model revision). The origin of `endpoint` also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
+The gateway reads one field of the Trust Authority secret `/confidential-inference/gateway/product-usage`: `token`, the bearer token for the admin. It ignores every other field of the secret. The rest comes from pinned environment values, which the allowlist pins with the rest of the gateway's environment:
+
+| Value | Chart value | Meaning |
+| --- | --- | --- |
+| `GATEWAY_ADMIN_ENDPOINT` | `gateway.admin.url` | The HTTPS ingest URL. Its origin also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). |
+| `GATEWAY_USAGE_ENABLED` | `gateway.usage.enabled` | Recording on or off. |
+| `GATEWAY_USAGE_MODELS` | `gateway.usage.models` | Each requested model with its served model and model revision. |
+
+The gateway checks the admin's certificate against the image's public roots, for the host of the URL. The chart maps that host to `gateway.admin.address`, the gateway's allowlist exit. A custom CA and a fixed connect address exist only for tests (`services/gateway/src/admin_client.rs`).
+
+The secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
 
 The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`.
 
