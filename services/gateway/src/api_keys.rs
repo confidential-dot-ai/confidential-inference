@@ -388,6 +388,11 @@ impl ApiKeyVerifier for KeyStore {
             .record_tokens(key_id, tokens, crate::usage::now_ms());
     }
 
+    fn record_unreported_tokens(&self, key_id: &str, tokens: u64) {
+        self.limits
+            .record_unreported_tokens(key_id, tokens, crate::usage::now_ms());
+    }
+
     fn concurrency(&self, key_id: &str) -> Option<usize> {
         self.limits
             .concurrency(key_id)

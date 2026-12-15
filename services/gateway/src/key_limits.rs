@@ -41,6 +41,9 @@
 //!   [`USAGE_GRACE_SECONDS`]: the admin counts them now. The grace keeps
 //!   events that were still in the usage queue at `asOf`. An event in both
 //!   counts makes the spend too high for a short time, never too low.
+//!   Tokens that no event carries (a response from an unapproved model,
+//!   `crate::usage::Observation::model_mismatch`) stay until the window
+//!   ends.
 //!
 //! The spend of other replicas since the last pull is not visible. The
 //! overshoot is at most the tokens all replicas use in one pull interval
@@ -181,13 +184,17 @@ struct LocalSpend {
     recent: VecDeque<(i64, u64)>,
     older: u64,
     older_until: i64,
+    /// Tokens no usage event carries. The admin never counts them, so a
+    /// newer `asOf` keeps them.
+    unreported: u64,
 }
 
 impl LocalSpend {
     fn total(&self) -> u64 {
-        self.recent
-            .iter()
-            .fold(self.older, |sum, (_, tokens)| sum.saturating_add(*tokens))
+        self.recent.iter().fold(
+            self.older.saturating_add(self.unreported),
+            |sum, (_, tokens)| sum.saturating_add(*tokens),
+        )
     }
 }
 
@@ -324,6 +331,16 @@ impl KeyLimits {
 
     /// Count the tokens of one finished request of `key_id`.
     pub fn record_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
+        self.charge(key_id, tokens, now_ms, true);
+    }
+
+    /// Count tokens of `key_id` that no usage event carries. They stay
+    /// counted until the window ends, not only until the admin's next count.
+    pub fn record_unreported_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
+        self.charge(key_id, tokens, now_ms, false);
+    }
+
+    fn charge(&self, key_id: &str, tokens: u64, now_ms: u64, reported: bool) {
         if tokens == 0 {
             return;
         }
@@ -343,6 +360,10 @@ impl KeyLimits {
                 window_start,
                 ..LocalSpend::default()
             };
+        }
+        if !reported {
+            spend.unreported = spend.unreported.saturating_add(tokens);
+            return;
         }
         match spend.recent.back_mut() {
             Some((second, value)) if *second == now => *value = value.saturating_add(tokens),
@@ -589,6 +610,24 @@ mod tests {
             keys: vec![],
         }));
         assert_eq!(limits.spent_tokens(KEY, NOON + 110_000), Some(114));
+    }
+
+    #[test]
+    fn unreported_tokens_survive_a_newer_admin_count_until_the_window_ends() {
+        let limits = limits(budget(100, BudgetWindow::Day));
+        limits.record_unreported_tokens(KEY, 60, NOON);
+        limits.record_tokens(KEY, 30, NOON);
+        assert!(limits.apply_usage(&ParsedTokenUsage {
+            as_of_unix: 1_794_571_200 + 3_600,
+            keys: vec![],
+        }));
+        assert_eq!(limits.spent_tokens(KEY, NOON + 3_600_000), Some(60));
+        limits.record_unreported_tokens(KEY, 40, NOON + 3_600_000);
+        assert!(matches!(
+            limits.admit(KEY, NOON + 3_600_000),
+            Err(LimitRejection::TokenBudgetExhausted { .. })
+        ));
+        assert_eq!(limits.spent_tokens(KEY, NOON + 12 * 3_600_000), Some(0));
     }
 
     #[test]

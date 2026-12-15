@@ -84,6 +84,10 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
     /// Count the tokens of one finished request against the key's budget.
     fn record_tokens(&self, _key_id: &str, _tokens: u64) {}
 
+    /// Like [`Self::record_tokens`], for tokens no usage event carries, so
+    /// the admin's spend never includes them.
+    fn record_unreported_tokens(&self, _key_id: &str, _tokens: u64) {}
+
     /// The key's own limit of requests in flight, in place of
     /// `perKeyConcurrency`. The default has none.
     fn concurrency(&self, _key_id: &str) -> Option<usize> {

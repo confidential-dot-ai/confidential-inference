@@ -22,6 +22,8 @@ One event describes one completed, failed, cancelled, or interrupted request. Th
 
 The event has exactly these fields. Null means not observed; zero is a measured zero. The served model, model revision, producer, environment, cluster, and key realm are not event fields. The admin takes them from the token's binding.
 
+When the upstream response names a model other than the served model of the binding, the event carries null token counts and `final_usage` false, because the admin would attribute the counts to the approved model. The gateway still charges the observed tokens to the key's token budget on that replica until the budget window ends, and counts the request in `gateway_usage_model_mismatch_total`.
+
 ## Delivery
 
 The gateway keeps events in an in-memory queue of at most 100,000 events. When the queue is full, the gateway drops the oldest event, keeps serving, and counts the drop in `gateway_usage_events_dropped_total`.
@@ -46,7 +48,7 @@ The admin computes totals from the stored events by minute of `ended_at_ms`, pro
 
 The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `endpoint` (the HTTPS ingest URL), `token`, optional `tls_ca_pem` (when set, the only trusted CA), optional `connect_address`, and `models` (each requested model with its served model and model revision). The origin of `endpoint` also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
 
-The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`.
+The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, `gateway_usage_send_failed_total{reason}`, and `gateway_usage_model_mismatch_total`.
 
 ## Accounting limits
 

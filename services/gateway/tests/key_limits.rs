@@ -89,6 +89,13 @@ fn rfc3339(unix: i64) -> String {
 /// An upstream that counts the requests it receives and reports 10 input
 /// and 5 output tokens for each.
 async fn start_upstream() -> Result<(SocketAddr, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
+    start_upstream_as("model-a").await
+}
+
+/// Like [`start_upstream`], with `model` as the response's model.
+async fn start_upstream_as(
+    model: &'static str,
+) -> Result<(SocketAddr, Arc<AtomicUsize>), Box<dyn std::error::Error>> {
     let received = Arc::new(AtomicUsize::new(0));
     let counter = received.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -101,7 +108,7 @@ async fn start_upstream() -> Result<(SocketAddr, Arc<AtomicUsize>), Box<dyn std:
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
                     Json(
-                        json!({"model":"model-a","choices":[{"message":{"content":"ok"}}],
+                        json!({"model":model,"choices":[{"message":{"content":"ok"}}],
                         "usage":{"prompt_tokens":10,"completion_tokens":5}}),
                     )
                 }
@@ -113,6 +120,11 @@ async fn start_upstream() -> Result<(SocketAddr, Arc<AtomicUsize>), Box<dyn std:
 }
 
 fn app(keys: Arc<KeyStore>, upstream: SocketAddr, metrics: Arc<GatewayMetrics>) -> Router {
+    let recorder = recorder(&metrics);
+    gateway(keys, upstream, metrics, Some(recorder))
+}
+
+fn recorder(metrics: &Arc<GatewayMetrics>) -> Arc<Recorder> {
     let models = BTreeMap::from([(
         "model-a".to_owned(),
         Model {
@@ -120,8 +132,7 @@ fn app(keys: Arc<KeyStore>, upstream: SocketAddr, metrics: Arc<GatewayMetrics>) 
             model_revision: "revision-1".into(),
         },
     )]);
-    let recorder = Recorder::new("gateway-test", models, MAX_PENDING_EVENTS, metrics.clone());
-    gateway(keys, upstream, metrics, Some(recorder))
+    Recorder::new("gateway-test", models, MAX_PENDING_EVENTS, metrics.clone())
 }
 
 fn gateway(
@@ -338,6 +349,53 @@ async fn without_usage_recording_a_budgeted_key_is_refused_and_others_are_served
             .render_prometheus()
             .contains("reason=\"token_budget_unavailable\""),
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unapproved_upstream_model_still_charges_the_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    let keys = store()?;
+    keys.apply(&snapshot(
+        1,
+        vec![row(
+            LIMITED_ID,
+            "limited-key",
+            &Value::Null,
+            &json!({"tokens": 20, "window": "day"}),
+        )],
+        None,
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    let (upstream, received) = start_upstream_as("model-unapproved").await?;
+    let metrics = Arc::new(GatewayMetrics::new("staging"));
+    let usage = recorder(&metrics);
+    let app = gateway(keys.clone(), upstream, metrics.clone(), Some(usage.clone()));
+
+    assert_eq!(send(&app, "limited-key").await?.0, StatusCode::OK);
+    assert_eq!(keys.spent_tokens(LIMITED_ID), Some(15));
+    let (_, events) = usage.batch(MAX_PENDING_EVENTS).ok_or("no usage event")?;
+    assert_eq!(events[0].input_tokens, None);
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("gateway_usage_model_mismatch_total{env=\"staging\"} 1"),
+    );
+    // The admin's count holds no tokens of that request, yet the next
+    // request finds the spend.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    keys.apply(&snapshot(
+        1,
+        Vec::new(),
+        Some(json!({"asOf": rfc3339(now + 3_600), "keys": []})),
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(keys.spent_tokens(LIMITED_ID), Some(15));
+    assert_eq!(send(&app, "limited-key").await?.0, StatusCode::OK);
+    let (status, _, body) = send(&app, "limited-key").await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "insufficient_quota");
+    assert_eq!(received.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
