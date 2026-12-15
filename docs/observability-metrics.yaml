@@ -21,17 +21,23 @@ collection:
     - inference-workers
     - inference-gpu-workers
     - kube-state-metrics
+  # No series may carry these labels: not in telemetry.labels of the chart's
+  # values.yaml, and not in a recording rule (tests/helm/test_observability_contract.py).
   sensitiveLabelsForbidden:
     - authorization
     - api_key
-    - api_key_id
     - api_key_hash
     - client_secret
     - access_token
     - refresh_token
     - prompt
     - response
+  # Labels only the gateway job may ship, and only gatewayOnly rules may use.
   gatewayOnlyBoundedLabels:
+    # key_id ships: the gateway's key record identifier (key_...), never key
+    # material. Its values come only from the key registry, and
+    # docs/telemetry-egress.md (section 3.1) gives the reason it leaves.
+    - key_id
     - api_key_name
     - api_key_tag
 # GPU series come from NVIDIA dcgm-exporter in each SGLang worker
