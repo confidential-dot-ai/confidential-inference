@@ -641,6 +641,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_empty_allowlist_constrains_log_probabilities_and_choices() {
+        for (name, refused, accepted) in [
+            ("logprobs", json!(true), json!(false)),
+            ("top_logprobs", json!(5), json!(0)),
+            ("n", json!(2), json!(1)),
+            ("best_of", json!(2), json!(1)),
+        ] {
+            let mut body = json!({"model": "public", name: refused});
+            assert_eq!(
+                sanitize_parameters(&mut body, &[]).as_deref(),
+                Some(name),
+                "{name}: {refused}"
+            );
+            let mut body = json!({"model": "public", name: accepted});
+            assert_eq!(
+                sanitize_parameters(&mut body, &[]),
+                None,
+                "{name}: {accepted}"
+            );
+        }
+    }
+
+    #[test]
     fn chat_reasoning_inputs_normalize_to_router_safe_fields() {
         // Top-level thinking object -> chat_template_kwargs + removed from top level.
         let mut body = json!({
