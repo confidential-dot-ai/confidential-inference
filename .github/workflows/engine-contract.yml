@@ -121,3 +121,53 @@ jobs:
             docker run --rm --network none --entrypoint /bin/cat "$ENGINE_IMAGE" "/opt/sglang/layouts/$file" \
               | cmp - "$directory/$file" || { echo "::error::$file differs from the image"; exit 1; }
           done
+
+  contract-cpu:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TMPDIR: /mnt/tmp
+      ENGINE_CONTRACT_TMPDIR: /mnt/tmp
+      ENGINE_VARIANT: cpu
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: install test deps
+        run: |
+          python3 -m pip install --user --break-system-packages --require-hashes \
+            --requirement scripts/requirements-release-signing.txt
+
+      - name: select the CPU engine image
+        id: image
+        run: |
+          image=$(python3 tests/images/engine-contract/pinned_engine.py --component engine-cpu release/spec.yaml)
+          if [ -z "$image" ]; then
+            echo "::notice::release/spec.yaml pins no engine-cpu image: the CPU engine contract tests are skipped"
+          elif ! printf '%s' "$image" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::the CPU engine image must be pinned by digest: $image"
+            exit 1
+          fi
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+
+      - name: pull the CPU engine image
+        if: steps.image.outputs.image != ''
+        env:
+          ENGINE_IMAGE: ${{ steps.image.outputs.image }}
+        run: docker pull --quiet "$ENGINE_IMAGE"
+
+      - name: install helm
+        if: steps.image.outputs.image != ''
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.14.4
+
+      - name: test the CPU engine contract
+        env:
+          ENGINE_IMAGE: ${{ steps.image.outputs.image }}
+          ENGINE_VARIANT: cpu
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          mkdir -p /mnt/tmp 2>/dev/null || sudo install -d -o "$(id -u)" /mnt/tmp
+          python3 -m unittest discover -v -s tests/images/engine-contract -p 'test_*.py'

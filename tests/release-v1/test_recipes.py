@@ -88,6 +88,7 @@ class ConfidentialSglangPinTests(unittest.TestCase):
         self.assertEqual(pin["recordSha256"], CSR.sha256((FIXTURES / f"{RECORD}.json").read_bytes()))
         self.assertEqual(CSR.chart_images(pin), {
             "confidentialSglangEngine": "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "e" * 64,
+            "confidentialSglangEngineCpu": "ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu@sha256:" + "d" * 64,
             "confidentialSglangRouter": "ghcr.io/confidential-dot-ai/confidential-sglang/router@sha256:" + "f" * 64,
         })
 
@@ -102,7 +103,7 @@ class ConfidentialSglangPinTests(unittest.TestCase):
                 builds=["sha256:" + "e" * 64, "sha256:" + "d" * 64])), RECORD),
             "holds exactly": (changed(lambda r: r.update(extra=1)), RECORD),
             "untagged": (changed(lambda r: r["images"][1].update(image="docker.io/library/router")), RECORD),
-            "images are exactly": (changed(lambda r: r["images"].pop()), RECORD),
+            "must include": (changed(lambda r: r["images"].pop()), RECORD),
             "run.id": (changed(lambda r: r["run"].update(id="1")), RECORD),
             "run.repository": (changed(lambda r: r["run"].update(repository="someone/else")), RECORD),
             # The archived confidential-sglang-ci, even with a consistent URL and workflow.

@@ -359,6 +359,27 @@
                 }
               }
             },
+            "engine-cpu": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "buildDigests"
+              ],
+              "properties": {
+                "reference": {
+                  "$ref": "#/$defs/imageReference"
+                },
+                "buildDigests": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "$ref": "#/$defs/sha256Digest"
+                  }
+                }
+              }
+            },
             "router": {
               "type": "object",
               "additionalProperties": false,
