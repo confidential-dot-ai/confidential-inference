@@ -230,6 +230,17 @@ and run the checks for that policy with the earlier bundle. If you do not
 approve a policy, stop: the node ran under it, and its history starts again
 only when the node restarts.
 
+A deployment whose gateway checks keys at Confidential Cloud names it in the
+gateway's settings; read which orgs it serves and where it checks keys (the
+other markers of the mode are in the chart README, "Confidential Cloud keys"):
+
+```sh
+jq -r '.workloads.gateway.containers[0].env.values.GATEWAY_RUNTIME_CONFIG | fromjson | .cloudKeys // "admin"' "$POLICY"
+```
+
+`admin` means the settings carry no `cloudKeys` (or `null`): the deployment
+takes its keys from its own admin. An object means cloud mode.
+
 A policy has three sections: `schema`, `workloads`, and
 `components`. `components` must hold the component set of the pinned C8s
 release and nothing else. A component set admits the containers that C8s

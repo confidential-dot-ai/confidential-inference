@@ -202,6 +202,49 @@ application secret, so only the attested gateway reads them. A restarted
 gateway holds no revision, so it accepts the admin's current snapshot at any
 revision; the admin that owns the registry is trusted for the key set either
 way.
+With `gateway.keySource: cloud` there is no admin channel and no key
+snapshot: Confidential Cloud is trusted for the key set. The gateway sends only
+a string of an inference key's form (`ci_` and 43 characters), as the bearer
+token of `GET /inference/whoami` (any other bearer is refused `401` at the
+gateway and never sent), to the pinned Cloud address over TLS
+checked against the image's public roots (the address is pinned in the
+allowlist, the certificate is not). Every presented bearer of that form is
+sent, also one Cloud will refuse, name another org for, or answer with
+something malformed; the gateway learns that only from the answer. Nothing
+else about the request leaves. An unknown key, a refused key and a live
+key of an org outside `gateway.cloud.allowedOrgs` all get the same `401
+invalid_api_key`, so a caller cannot learn whether a key belongs to another
+org. A check with no answer gets `503 key_registry_not_ready`, not `401`,
+since the key may be valid. A key revoked at Confidential Cloud can still be
+served until the gateway's kept answer ages out, up to a minute, or up to ten
+minutes while Cloud does not answer (not after a `429`, which a caller can
+cause by sending unknown keys); the `expiresAt` that whoami returns is
+the only tighter bound (an `expiresAt` at or before the gateway's clock
+refuses the key with `401`, so clock skew shows as `401`). Any failure other than a `429` (a `5xx`, including
+one caused by load, or no answer) counts as Cloud not answering; a `429`
+makes every live answer from a check that started before the gateway saw the `429` ineligible for the stale window, so no later failure serves such a key stale (a fresh answer, under a minute old, is still served, and a kept refusal still answers `401`). The answer cache is filled per presented key string, so a sustained spray of well-formed unknown keys paced below Cloud's `429` can fill it and trigger clears, each a short burst of `503`s for new keys (an accepted risk). The expiry is checked when the key is checked, not
+again before the request is sent to the model, so a request admitted just
+before `expiresAt` can still be served after it, within the body and queue
+timeouts (`gateway.protection`). This window is an accepted risk of the mode. Cloud is the authority on liveness: a key that Cloud keeps answering
+`200` for, even intermittently, is served; a newer `401` is kept a minute and
+an older `200` cannot undo it. Besides the keys of `allowedOrgs`, the gateway serves the keys
+listed by record ID in `gateway.cloud.monitoringKeyIds` (the operator's
+monitoring keys), whatever their org; the list is pinned in the allowlist, so
+a verifier sees which operator keys can reach the deployment. A monitoring key is trusted by
+identity, not by org: moving it to another org does not change its access,
+and rotating it means editing `monitoringKeyIds` and rolling. The gateway keeps per-key state (rate buckets, pruned at
+100,000 when refilled; concurrency slots, not pruned) for each key ID it has
+served; in cloud mode the IDs are Cloud's record IDs of the live keys of the allowed
+orgs (every live key of each listed org) and the listed `monitoringKeyIds` (up
+to 16, pinned), so this grows with the number of those keys, not with the
+number of orgs, and resets with the pod (an
+accepted risk). Without
+`gateway.cloud.keyDefaults.rateLimit`, a key has no request rate limit of its
+own (its concurrency is `gateway.protection.perKeyConcurrency` unless
+`keyDefaults.concurrency` replaces it), so one key used from many addresses
+can take the shared capacity;
+production sets it, or accepts this only for trusted orgs. The whoami
+contract is in [api/README.md](../api/README.md#confidential-cloud-whoami).
 Trust Authority application secrets are distinct from Kubernetes Secrets. Launch checks
 do not establish that approved application code never writes sensitive data
 to a log or exposes it through an API.

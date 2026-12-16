@@ -65,6 +65,38 @@ pub enum SendError {
     Retry(&'static str),
 }
 
+/// An HTTPS client to `url`'s host with no redirects, for the Confidential
+/// Cloud key check (`crate::cloud_keys`). `tls_ca_pem` and `connect_address`
+/// are for tests.
+///
+/// # Errors
+///
+/// Returns an error for a URL without a host or an invalid CA.
+pub fn https_client(
+    url: &url::Url,
+    tls_ca_pem: Option<&str>,
+    connect_address: Option<IpAddr>,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .timeout(connect_timeout * 2);
+    if let Some(address) = connect_address {
+        let host = url.host_str().ok_or("the URL has no host")?;
+        let port = url.port_or_known_default().unwrap_or(443);
+        builder = builder.resolve(host, std::net::SocketAddr::new(address, port));
+    }
+    if let Some(pem) = tls_ca_pem {
+        let certificate =
+            reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "the CA is invalid")?;
+        builder = builder.tls_certs_only([certificate]);
+    }
+    builder
+        .build()
+        .map_err(|_| "the HTTPS client failed to build".into())
+}
+
 pub struct AdminClient {
     http: reqwest::Client,
     events_url: url::Url,
@@ -226,7 +258,10 @@ impl AdminClient {
     }
 }
 
-async fn bounded_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>, &'static str> {
+pub(crate) async fn bounded_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)

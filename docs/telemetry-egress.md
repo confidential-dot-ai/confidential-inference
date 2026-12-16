@@ -87,7 +87,8 @@ output against the worker log policy.
 ## 3. Destinations
 
 The collector has two exporters and no others. The gateway has one more
-exit, to the admin service. The maintenance gateway has no exit.
+exit: the admin service, or with `gateway.keySource: cloud` Confidential
+Cloud (3.4). The maintenance gateway has no exit.
 
 ### 3.1 Metrics to the relay (Prometheus remote write)
 
@@ -292,6 +293,21 @@ names and these labels.
 | `input_tokens`, `output_tokens`, `cached_input_tokens`, `reasoning_tokens`, `final_usage` | Billing. |
 | `ended_at_ms` | Billing period. Millisecond time is needed to order and bill the events. |
 | `producer_instance` | A random name for each gateway process. Deduplication. |
+
+### 3.4 Key checks to Confidential Cloud
+
+- **Sender**: the gateway, directly, with `gateway.keySource: cloud`.
+- **Destination**: `cloudKeys.origin` (`gateway.cloud.url`) at
+  `/inference/whoami`, pinned to `gateway.cloud.address`, TCP 443, TLS
+  checked against the image's public roots.
+- **Data out**: the caller's API key, only of the inference-key form (also
+  one Cloud then refuses or places in another org), as the bearer token. Reason: key validation; Confidential Cloud owns the key set.
+  At most one check per new key per answer time (60 s), plus retries while
+  Cloud gives no answer. No prompt, usage or client address leaves.
+- **Data in**: `keyId` (Cloud's opaque key record ID, which becomes the key ID
+  in logs and metrics like an admin record ID), `orgId`, `expiresAt`; any
+  other field is ignored, not stored, logged or sent on.
+- **Retention**: at Confidential Cloud, not known.
 
 ## 4. What does not leave
 
