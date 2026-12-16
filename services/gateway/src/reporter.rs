@@ -52,15 +52,13 @@ impl ReporterKey {
             .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
         mac.update(KEY_CONTEXT);
         let seed: [u8; 32] = mac.finalize().into_bytes().into();
-        let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
-
         let pkcs8 = [PKCS8_PREFIX.as_slice(), seed.as_slice()].concat();
         let key_pair = rcgen::KeyPair::try_from(pkcs8.as_slice())
             .map_err(|_| "the reporter key failed to load")?;
         let certificate = rcgen::CertificateParams::new(vec!["usage-reporter".to_owned()])
             .and_then(|params| params.self_signed(&key_pair))
             .map_err(|_| "the reporter certificate failed to build")?;
-        let spki = [SPKI_PREFIX.as_slice(), public.as_bytes().as_slice()].concat();
+        let spki = [SPKI_PREFIX.as_slice(), key_pair.public_key_raw()].concat();
         Ok(Self {
             identity_pem: format!("{}{}", certificate.pem(), key_pair.serialize_pem()),
             public_key_pem: pem::encode(&pem::Pem::new("PUBLIC KEY", spki)),
@@ -100,6 +98,17 @@ mod tests {
         assert_eq!(certificate[1].tag(), "PRIVATE KEY");
         let (_, parsed) = x509_parser::parse_x509_certificate(certificate[0].contents()).unwrap();
         assert_eq!(parsed.public_key().raw, spki.contents());
+    }
+
+    #[test]
+    fn the_key_of_a_secret_never_changes() {
+        // An operator binds this key in Confidential Cloud, so the same secret
+        // must give the same key in every release.
+        let key = ReporterKey::from_secret(&[7; 32]).unwrap();
+        assert_eq!(
+            key.public_key_pem().replace("\r\n", "\n"),
+            "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7WbmhgeKjSU9/2x8Wl5BTiPC+lPlADUvttlx9nJIaeA=\n-----END PUBLIC KEY-----\n"
+        );
     }
 
     #[test]

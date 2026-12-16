@@ -14,7 +14,6 @@ axum = { version = "0.8.9", features = ["http1", "json"] }
 axum-server = "0.7.2"
 bytes = "1.11.1"
 clap = { version = "4.5.60", features = ["derive", "env"] }
-ed25519-dalek = "2.2.0"
 futures-util = "0.3.31"
 getrandom = "0.3.4"
 hex = "0.4.3"
