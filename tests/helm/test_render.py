@@ -1014,6 +1014,7 @@ def main() -> None:
     assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
     # No org, a bad org ID, or usage events: refused.
     for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
+                  ("--set", "gateway.providerFeed.pricingUrl=https://pricing.example.com/v1/inference-models"),
                   ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
                   ("--set", "gateway.usage.enabled=true")):
         helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *extra, success=False)

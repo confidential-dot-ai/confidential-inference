@@ -226,6 +226,8 @@ gateway:
     # Optional pinned https:// URL polled every 30s for live model pricing
     # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
     # Empty disables live pricing updates and serves only the pinned defaults.
+    # Admin key source only: the poll uses the admin client and its token,
+    # so the chart refuses it with gateway.keySource cloud.
     pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
