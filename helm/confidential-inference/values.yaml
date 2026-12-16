@@ -23,14 +23,24 @@ scheduling:
   inferenceNodeName: inference-node
   # The nodes that hold a C8s model volume. The workers run only on these
   # nodes; an empty list places every worker on inferenceNodeName. Not used
-  # with inference.model.download, where the scheduler places the workers.
+  # with inference.model.download, where the scheduler places the workers,
+  # nor for the pairs when inferencePoolSelector is set.
   inferenceNodeNames: []
   # With inference.model.download: the node labels a worker node must have,
   # for example {inference.confidential.ai/role: gpu}. Empty: any node with
   # a free GPU (inference.gpusPerReplica).
   inferenceNodeSelector: {}
+  # The node labels that place the prefill/decode pairs, for example
+  # {cloud.confidential.ai/node-pool: gpu}. When set, it replaces
+  # inferenceNodeName, inferenceNodeNames and inferenceNodeSelector for the
+  # pairs, so a pair can move to another node of the pool. Use it with
+  # inference.model.download, or with a C8s model volume on every pool node.
+  inferencePoolSelector: {}
   # The router node. Empty uses inferenceNodeName.
   routerNodeName: ""
+  # The node labels that place the cache-aware router. When set, it replaces
+  # routerNodeName.
+  routerNodeSelector: {}
   # How long the cache-aware router, the PD routers, the prefill/decode pairs
   # and the aggregated workers stay bound to a node that the control plane marks unreachable or
   # not ready (the node.kubernetes.io/unreachable and not-ready NoExecute

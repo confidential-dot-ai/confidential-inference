@@ -233,9 +233,9 @@ gateway Deployments during a slot change), the telemetry collector and the
 staging validation client. A selector that
 matches no node leaves the pods Pending; after setting it, check that
 `kubectl get nodes -l <selector>` lists a node and that the pods are Ready.
-The router keeps its node-name pin (`scheduling.routerNodeName`, or
-`inferenceNodeName`): when the pool replaces that node, the router needs a
-values change.
+The router has its own placement: `scheduling.routerNodeName` (or
+`inferenceNodeName`) by name, or `scheduling.routerNodeSelector` by node
+labels (see workers and the router).
 
 ## Workers and the router
 
@@ -254,8 +254,22 @@ The scheduler places a worker that downloads its model
 (`inference.model.download`): on a node with free GPUs and, when it is set,
 with the labels of `scheduling.inferenceNodeSelector`. A worker that reads a
 C8s model volume runs only on the nodes of `scheduling.inferenceNodeNames`
-(or on `scheduling.inferenceNodeName`), because the volume is node-local.
+(or on `scheduling.inferenceNodeName`), because the volume is node-local;
+for the pairs, `scheduling.inferencePoolSelector` below replaces that pin.
 Every worker uses the first name of `inference.model.volumeNames`.
+
+`scheduling.inferencePoolSelector` places the prefill/decode pairs by node
+labels instead, for example `cloud.confidential.ai/node-pool: gpu`: it
+replaces `inferenceNodeName`, `inferenceNodeNames` and
+`inferenceNodeSelector` for the pairs, so a pair can move within a managed
+node pool. Use it with a model download, or with a C8s model volume that
+every node of the pool holds. `inferenceNodeName` stays required by the
+schema and is not used for the pairs then. The pair StatefulSet rolls
+`OnDelete`: a running pair does not move to a newly matching node by itself.
+After setting or changing the selector, delete each `inference-pair-<i>` pod
+in turn and wait for it to be Ready before the next (each costs a full pair
+reload); a pair that is evicted or deleted later is placed by the selector. `scheduling.routerNodeSelector` places the
+cache-aware router by node labels instead of `routerNodeName`.
 
 The router finds the workers with Kubernetes service discovery. It watches
 the pods of its namespace with the labels
@@ -475,7 +489,9 @@ scheduling:
   at `/mnt/c8s-data/models/persistent` once the pod's main container runs:
   read-only erofs under dm-verity.
 - The pod is pinned to `scheduling.inferenceNodeNames` (or
-  `scheduling.inferenceNodeName`); `scheduling.inferenceNodeSelector` is not
+  `scheduling.inferenceNodeName`) unless `scheduling.inferencePoolSelector`
+  is set, which replaces that pin: set it only when every node it selects
+  holds the volume. `scheduling.inferenceNodeSelector` is not
   used, because the disk is on one node.
 - The model gate is `wait-for-model` without `--plain-cache`: it waits for the
   dm-verity mount (`c8s-verity-<pod>-persistent`), probes that it refuses
