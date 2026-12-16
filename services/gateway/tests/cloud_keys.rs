@@ -106,6 +106,8 @@ async fn store(
         monitoring_key_ids: vec!["ik-monitor".into()],
         rate_limit: None,
         concurrency: None,
+        usage_url: None,
+        location: None,
     };
     let keys = CloudKeys::new(&config, Some(&ca), Some("127.0.0.1".parse()?))?
         .with_ttls(answer_ttl, stale_ttl);

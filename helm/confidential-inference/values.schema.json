@@ -394,6 +394,15 @@
                 "name": {"const": "product-usage"},
                 "sourcePath": {"const": "/confidential-inference/gateway/product-usage"}
               }
+            },
+            "usageReporter": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "sourcePath"],
+              "properties": {
+                "name": {"const": "GATEWAY_USAGE_REPORTER"},
+                "sourcePath": {"const": "/confidential-inference/gateway/usage-reporter"}
+              }
             }
           }
         },
@@ -467,6 +476,8 @@
             "url": {"type": "string", "pattern": "^https://[a-z0-9.-]+/?$"},
             "address": {"type": "string", "format": "ipv4"},
             "monitoringKeyIds": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "pattern": "^ik-[A-Za-z0-9_-]{1,64}$"}},
+            "usageUrl": {"type": "string", "pattern": "^https://[a-z0-9.-]+/?$"},
+            "location": {"type": "string", "pattern": "^([a-z0-9-]{1,64})?$"},
             "allowedOrgs": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "pattern": "^org-[A-Za-z0-9_-]{1,64}$"}},
             "keyDefaults": {"type": "object", "additionalProperties": false, "properties": {
               "rateLimit": {"type": "object", "additionalProperties": false, "required": ["requestsPerMinute"], "properties": {"requestsPerMinute": {"type": "integer", "minimum": 1, "maximum": 1000000}, "burst": {"type": "integer", "minimum": 1, "maximum": 1000000}}},

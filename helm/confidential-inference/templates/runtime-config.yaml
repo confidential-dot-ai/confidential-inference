@@ -31,6 +31,13 @@
 {{- $cloud := .Values.gateway.cloud }}
 {{- $keys := merge (dict "origin" $cloud.url "allowedOrgs" $cloud.allowedOrgs) $cloud.keyDefaults }}
 {{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}
+{{- if .Values.gateway.usage.enabled }}
+{{- $_ := set $keys "usageUrl" (required "gateway.cloud.usageUrl is required with usage events" $cloud.usageUrl) }}
+{{- $_ := set $keys "location" (required "gateway.cloud.location is required with usage events" $cloud.location) }}
+{{- if not .Values.gateway.usage.models }}
+{{- fail "gateway.usage.models must list the requested models with usage events: an empty map refuses every request (usage_capacity)" }}
+{{- end }}
+{{- end }}
 {{- $_ := set $settings "cloudKeys" $keys }}
 {{- end }}
 {{- with .Values.gateway.providerFeed }}

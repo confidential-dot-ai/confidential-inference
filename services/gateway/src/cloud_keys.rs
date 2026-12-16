@@ -63,6 +63,12 @@ pub struct Config {
     pub rate_limit: Option<RateLimit>,
     #[serde(default)]
     pub concurrency: Option<u32>,
+    /// Where usage reports go, and the location they name
+    /// (`crate::cloud_usage`), when usage events are on.
+    #[serde(default)]
+    pub usage_url: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 impl Config {
@@ -147,6 +153,7 @@ impl CloudKeys {
                 // 5 s to connect, 10 s in all (`https_client` doubles it):
                 // the bound on how long a check holds a request's permits.
                 Duration::from_secs(5),
+                None,
             )?,
             whoami_url,
             allowed_orgs: config.allowed_orgs.clone(),
@@ -355,6 +362,8 @@ mod tests {
             monitoring_key_ids: Vec::new(),
             rate_limit: None,
             concurrency: None,
+            usage_url: None,
+            location: None,
         };
         CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!())
     }
@@ -378,6 +387,8 @@ mod tests {
             monitoring_key_ids: (0..monitors).map(|n| format!("ik-{n}")).collect(),
             rate_limit: None,
             concurrency: None,
+            usage_url: None,
+            location: None,
         };
         assert!(CloudKeys::new(&config(64, 16, false), None, None).is_ok());
         for bad in [

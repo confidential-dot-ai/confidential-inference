@@ -86,13 +86,17 @@ reference for that contract.
   TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
   volumes (`hostname: gateway` and `enableServiceLinks: false` as in admin
   mode). A verifier reads the mode from these.
-- The `confidential.ai/c8s-secrets` annotation releases only the pepper, the
-  secrets grant that C8s enforces.
-- The pod reads only the pepper secret. What leaves it: each new presented key
-  of the inference-key form (also one Cloud then refuses or places in another
-  org), as the bearer token of one whoami over TLS checked against the image's
-  public roots (the address is pinned, the certificate is not); no prompt and
-  no usage.
+- The `confidential.ai/c8s-secrets` annotation releases only the pepper (and
+  the usage reporter secret with usage events on), the secrets grant that C8s
+  enforces.
+- The pod reads only the pepper secret (and the usage reporter secret with
+  usage events on). What leaves it: each new presented key of the
+  inference-key form (also one Cloud then refuses or places in another org), as
+  the bearer token of one whoami over TLS checked against the image's public
+  roots (the address is pinned, the certificate is not), no prompt, and with
+  usage events on the usage reports below, which carry each request's Cloud key
+  record ID (`ik-...`). With usage on, the pod also serves the reporter's
+  public key at `/usage-reporter-key` without a credential.
 
 ### Limits
 
@@ -115,6 +119,39 @@ reference for that contract.
   limits only refusals, by the gateway's address, so after a spray of unknown
   keys it answers `429`; then new keys get `503` and kept live keys are
   served only while their answer is under a minute old (an accepted risk).
+
+### Usage reports (`gateway.usage.enabled`)
+
+- The usage events go to `/inference/usage` on `gateway.cloud.usageUrl` (a
+  bare `https://` origin) as Confidential Cloud usage reports
+  (`services/gateway/src/cloud_usage.rs`): key ID, model,
+  `gateway.cloud.location`, times and token counts. The report format is in
+  [api/product-usage.md](../../api/product-usage.md#confidential-cloud-usage-reports).
+- `gateway.cloud.usageUrl`, `gateway.cloud.location` and a non-empty `gateway.usage.models`
+  (every requested model; another is refused `usage_capacity`; its
+  `served_model` and `model_revision` are not sent to Cloud) are required.
+  The chart refuses the example usage url. `hostAliases` pins the usage host to
+  `gateway.cloud.address` with the API host, so the gateway keeps one exit;
+  Cloud must serve the usage host there.
+- The gateway signs in with a TLS client certificate of an Ed25519 key derived
+  from the operator-written secret `gateway.c8sSecrets.usageReporter` (at
+  least 32 bytes from a cryptographically secure random generator, such as
+  `openssl rand -hex 32`; a guessable one could be found offline from the
+  public key). It serves the public key at `/usage-reporter-key`; bind it only after reading
+  it through an attested connection or deriving it from the secret on a trusted
+  host (see the runbook). Cloud's
+  seed binds the key (not the certificate) to a reporter. Until then Cloud
+  answers `401` and the events wait in the usage queue.
+- The queue holds 100,000 events (about 25 MiB) per pod: enough for an outage
+  of 100,000 requests per replica if delivery (batches of 500, after up to
+  60 s of backoff) then catches up faster than new traffic arrives. Usage is lost when it overflows
+  (`gateway_usage_events_dropped_total`), when a `2xx` answer cannot be read
+  (`gateway_usage_send_failed_total{reason="unreadable_answer"}`), and when a pod stops with events still
+  queued (the log line "usage events were not delivered before shutdown"; the
+  pod's `gateway_usage_events_pending` goes with it). Alert on the pending
+  count, on dropped events and on that log line, and on
+  `gateway_usage_send_failed_total{reason}` rising (`unauthorized` for an
+  unbound key).
 
 ### Revocation
 

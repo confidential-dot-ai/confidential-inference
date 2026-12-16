@@ -65,9 +65,10 @@ pub enum SendError {
     Retry(&'static str),
 }
 
-/// An HTTPS client to `url`'s host with no redirects, for the Confidential
-/// Cloud key check (`crate::cloud_keys`). `tls_ca_pem` and `connect_address`
-/// are for tests.
+/// An HTTPS client to `url`'s host with no redirects, and `identity` as its
+/// TLS client certificate when set, for the Confidential Cloud key check and
+/// usage reports (`crate::cloud_keys`, `crate::cloud_usage`). `tls_ca_pem`
+/// and `connect_address` are for tests.
 ///
 /// # Errors
 ///
@@ -77,6 +78,7 @@ pub fn https_client(
     tls_ca_pem: Option<&str>,
     connect_address: Option<IpAddr>,
     connect_timeout: Duration,
+    identity: Option<reqwest::Identity>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -91,6 +93,9 @@ pub fn https_client(
         let certificate =
             reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "the CA is invalid")?;
         builder = builder.tls_certs_only([certificate]);
+    }
+    if let Some(identity) = identity {
+        builder = builder.identity(identity);
     }
     builder
         .build()
