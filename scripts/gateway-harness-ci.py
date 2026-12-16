@@ -881,6 +881,8 @@ def prepare_harness(
 
     if spec.name == "cline":
         env["CONFIDENTIAL_API_KEY"] = api_key
+        # Newer Cline CLI releases refuse an untrusted workspace.
+        env["CLINE_TRUST_WORKSPACE"] = "1"
         pre = ([spec.binary, "auth", "-p", "openai-compatible", "-k", api_key, "-m", model, "-b", v1_url],)
         command = [spec.binary, "--plan", "--retries", "1", "--json", prompt]
         return PreparedRun(command=command, env=env, cwd=workspace, pre_commands=pre)
