@@ -128,6 +128,12 @@ spec:
                   - key: kubernetes.io/hostname
                     operator: In
                     values: {{ include "confidential-inference.inferenceNodeNames" $ }}
+      {{- else if $.Values.scheduling.inferenceNodeSelector }}
+      # No node is listed: every node with these labels holds the volume, so
+      # a node that replaces one of them takes the worker without a new
+      # render.
+      nodeSelector:
+        {{- toYaml $.Values.scheduling.inferenceNodeSelector | nindent 8 }}
       {{- else }}
       nodeSelector:
         kubernetes.io/hostname: {{ $.Values.scheduling.inferenceNodeName | quote }}

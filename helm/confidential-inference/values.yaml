@@ -17,12 +17,16 @@ scheduling:
   gatewayNodeName: gateway-node
   inferenceNodeName: inference-node
   # The nodes that hold a C8s model volume. The workers run only on these
-  # nodes; an empty list places every worker on inferenceNodeName. Not used
-  # with inference.model.download, where the scheduler places the workers.
+  # nodes. With an empty list they run on the nodes of inferenceNodeSelector
+  # or, when that is empty too, on inferenceNodeName. Not used with
+  # inference.model.download, where the scheduler places the workers.
   inferenceNodeNames: []
-  # With inference.model.download: the node labels a worker node must have,
-  # for example {inference.confidential.ai/role: gpu}. Empty: any node with
-  # a free GPU (inference.gpusPerReplica).
+  # The node labels a worker node must have, for example
+  # {inference.confidential.ai/role: gpu}. With inference.model.download,
+  # empty means any node with a free GPU (inference.gpusPerReplica). With a
+  # C8s model volume the labels apply only while inferenceNodeNames is
+  # empty, and every node that has them must hold the volume: a node that
+  # replaces another then takes its worker without a new render.
   inferenceNodeSelector: {}
   # The router node. Empty uses inferenceNodeName.
   routerNodeName: ""

@@ -151,8 +151,12 @@ has one item for them: `{"name": "inference-worker", "controller":
 The scheduler places a worker that downloads its model
 (`inference.model.download`): on a node with free GPUs and, when it is set,
 with the labels of `scheduling.inferenceNodeSelector`. A worker that reads a
-C8s model volume runs only on the nodes of `scheduling.inferenceNodeNames`
-(or on `scheduling.inferenceNodeName`), because the volume is node-local.
+C8s model volume runs only on nodes that hold it, because the volume is
+node-local: the nodes of `scheduling.inferenceNodeNames` or, when that list
+is empty, the nodes with the labels of `scheduling.inferenceNodeSelector`,
+or else `scheduling.inferenceNodeName`. Node names change when a node is
+replaced and need a new render; labels that every node with the volume
+carries, for example the labels of one node pool, do not.
 Every worker uses the first name of `inference.model.volumeNames`.
 
 The router finds the workers with Kubernetes service discovery. It watches
@@ -372,9 +376,10 @@ scheduling:
   `confidential.ai/c8s-volume-dir: /mnt/c8s-data/models`. C8s opens the volume
   at `/mnt/c8s-data/models/persistent` once the pod's main container runs:
   read-only erofs under dm-verity.
-- The pod is pinned to `scheduling.inferenceNodeNames` (or
-  `scheduling.inferenceNodeName`); `scheduling.inferenceNodeSelector` is not
-  used, because the disk is on one node.
+- The pod is pinned to `scheduling.inferenceNodeNames`. With that list
+  empty it runs on the nodes with the labels of
+  `scheduling.inferenceNodeSelector`, each of which must hold the disk, or
+  else on `scheduling.inferenceNodeName`.
 - The model gate is `wait-for-model` without `--plain-cache`: it waits for the
   dm-verity mount (`c8s-verity-<pod>-persistent`), probes that it refuses
   writes, then checks the revision metadata

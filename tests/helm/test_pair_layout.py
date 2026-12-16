@@ -596,6 +596,21 @@ class PairLayoutTests(unittest.TestCase):
         admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
         self.assertEqual(admission["refusals"](found), [])
 
+    def test_the_pair_on_a_volume_follows_node_labels_when_no_node_is_listed(self):
+        """Every node with the labels holds the volume, so a node that replaces one takes the pair without a new render."""
+        labels = {"example.com/node-pool": "gpu"}
+        selector = ("--set-json", "scheduling.inferenceNodeSelector=" + json.dumps(labels))
+        unlisted = VOLUME[:-2]
+        self.assertNotIn("inferenceNodeNames", " ".join(unlisted))
+        spec = named(documents(render(*unlisted, *selector)), "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        self.assertEqual(spec["nodeSelector"], labels)
+        self.assertNotIn("affinity", spec)
+        # A listed node pins the pair whatever the labels.
+        spec = named(documents(render(*VOLUME, *selector)), "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        self.assertNotIn("nodeSelector", spec)
+        self.assertEqual(spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                         ["nodeSelectorTerms"][0]["matchExpressions"][0]["values"], ["gpu-0"])
+
     def test_the_volume_consumer_allowlist_rules(self):
         """The allowlist generator gives the pair the volume's `data` mount rule and `secrets` grant,
         and one exit per seed address (C8s v0.101.9 docs/volumes.md "The mount policy")."""

@@ -1566,7 +1566,7 @@ def check_router_exit_ranges() -> None:
 
 
 def check_worker_placement() -> None:
-    """A downloading worker is placed by the scheduler; a C8s volume worker stays on its nodes."""
+    """A downloading worker is placed by the scheduler; a C8s volume worker stays on its nodes, listed or labelled."""
     def worker_pod(*arguments, values=None):
         if values is not None:
             documents = render_values(values, *arguments)
@@ -1582,6 +1582,17 @@ def check_worker_placement() -> None:
     (term,) = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
     assert term == {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
                                            "values": ["node-a", "node-b"]}]}
+    # C8s model volumes with no listed node: the node labels, so a node that
+    # replaces another takes the worker without a new render.
+    labels = {"example.com/node-pool": "gpu"}
+    selector = ("--set-json", "scheduling.inferenceNodeSelector=" + json.dumps(labels))
+    pod = worker_pod(*selector)
+    assert pod["nodeSelector"] == labels and "affinity" not in pod
+    # A listed node pins the worker whatever the labels.
+    pod = worker_pod("--set-json", 'scheduling.inferenceNodeNames=["node-a"]', *selector)
+    assert "nodeSelector" not in pod
+    (term,) = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+    assert term["matchExpressions"][0]["values"] == ["node-a"]
     # Model download: no hostname, only the optional node labels.
     download = download_values()
     pod = worker_pod(values=download)
