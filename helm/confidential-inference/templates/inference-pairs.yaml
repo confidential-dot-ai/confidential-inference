@@ -264,7 +264,10 @@ spec:
       # The model and seed source addresses are also the pod's allowlist exits.
       {{- include "confidential-inference.sourceHostAliases" $aliasHosts | nindent 6 }}
       {{- end }}
-      {{- if $download }}
+      {{- if .Values.scheduling.inferencePoolSelector }}
+      nodeSelector:
+        {{- toYaml .Values.scheduling.inferencePoolSelector | nindent 8 }}
+      {{- else if $download }}
       {{- with .Values.scheduling.inferenceNodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
