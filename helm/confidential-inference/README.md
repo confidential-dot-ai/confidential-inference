@@ -630,6 +630,56 @@ could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
 
+## C8s front door load balancer
+
+`c8s.frontDoorLoadBalancer.enabled` renders a Service of type LoadBalancer,
+`<release>-front-door`, in `c8s.frontDoorNamespace`. It selects the front
+door pod by `app.kubernetes.io/name: <c8s.frontDoorPodLabelName>` and
+`app.kubernetes.io/instance: c8s`, and forwards TCP 443 to the router's TLS
+listener 8443 and TCP 80 to its ACME listener 8080, which serves only the
+HTTP challenge and no inference. On a managed cluster it stands in for the
+outer public Service of `docs/network-ports.yaml` (`managedPublicEntry`), with
+the router pod, not a guest host port, as its target: it forwards TCP unchanged
+and TLS still ends in the attested router. Use it where C8s runs the router
+with only a ClusterIP Service, as on a managed cluster (C8s v0.143.0, the
+pinned release: namespace `c8s-router`, name `router`), with
+`c8s.frontDoorNamespace` and `c8s.frontDoorPodLabelName` set for that pin
+(the chart's defaults are for older pins). C8s creates that namespace; the
+chart does not.
+Leave it off where the cluster already exposes the front door. The cluster's
+cloud controller assigns the address; DNS is outside the chart. After the
+install, the Service must have endpoints:
+`kubectl -n <namespace> get endpoints <release>-front-door`. The three
+selector constants (namespace, name label, `instance: c8s`) and the ports
+change together with the C8s pin; for a new pin, compare them with the
+router's own Service (`kubectl -n <namespace> get service -o wide`).
+
+The load balancer rewrites no headers and applies none of the router's
+limits, but a cloud TCP load balancer closes a connection that carries no
+bytes for its idle timeout (often a few minutes). A non-streaming request
+sends nothing until its answer is ready, so the idle timeout must exceed
+`gateway.protection.nonStreamTimeoutSeconds` (3500 s by default) for long
+non-streaming requests. Streams send a keep-alive every 15 s while they wait
+for headers (`streamHeaderWaitSeconds` above 0) and for tokens. Set the
+provider's idle timeout with `c8s.frontDoorLoadBalancer.annotations` (string
+values, for example `"3600"`). Where the provider caps it lower, the chart
+requires `nonStreamTimeoutSeconds` to be at least `firstTokenTimeoutSeconds`,
+so lower both under the cap (a shorter wait for a queued request's first
+token), or accept that long requests must stream. The router still
+ends TLS, applies the outer forwarder limits and writes `X-Forwarded-For` and
+`X-Real-IP` from the address it observes (`docs/network-ports.yaml`,
+`publicProtection`). `c8s.frontDoorLoadBalancer.externalTrafficPolicy` sets
+the Service's policy. With `Cluster` (the default) a node may source-NAT the
+connection: the router then sees a node's address, so its per-address limits
+(32 connections, 10 new connections a second) and the gateway's become one
+budget for all clients behind that node, and logs record the node. `Local`
+keeps the client's address; the cloud load balancer then sends traffic only
+to the node that runs the router pod. Check it once per cluster: send a
+request from a known address and check that the router sees that address,
+not a node's (for example in the router's access log). End to end, verify the assigned address with the deployment's
+hostname as a client does ([client verification](../../docs/verification.md)).
+With the load balancer on, the cloud's load balancer is the public edge.
+
 ## Gateway admission
 
 The gateway admits at most `gateway.protection.inferenceConcurrency`
