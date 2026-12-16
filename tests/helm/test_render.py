@@ -985,6 +985,38 @@ def main() -> None:
     assert "GATEWAY_USAGE_ENABLED" not in Gateway(render("--namespace", "inference")).env
     helm("template", "example", str(CHART), *NEUTRAL_MODE,
          "--set", "gateway.admin.url=http://relay.example.com/x", success=False)
+    # Confidential Cloud keys: the orgs and default limits are settings (so
+    # allowlist input), Cloud's address is the one exit, only the pepper.
+    cloud_args = ("--namespace", "inference", "--set", "gateway.keySource=cloud",
+                  "--set", "gateway.cloud.url=https://api.example.com",
+                  "--set", "gateway.cloud.address=203.0.113.8",
+                  "--set", "gateway.cloud.allowedOrgs[0]=org-tenant",
+                  "--set", "gateway.cloud.keyDefaults.concurrency=8")
+    with_cloud = render(*cloud_args)
+    cloud = Gateway(with_cloud)
+    assert json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"] == {
+        "origin": "https://api.example.com", "allowedOrgs": ["org-tenant"], "monitoringKeyIds": [],
+        "concurrency": 8}
+    monitored = Gateway(render(*cloud_args, "--set", "gateway.cloud.monitoringKeyIds[0]=ik-monitor"))
+    assert json.loads(monitored.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]["monitoringKeyIds"] == ["ik-monitor"]
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args,
+         "--set", "gateway.cloud.monitoringKeyIds[0]=key-monitor", success=False)
+    assert not [name for name in cloud.env if name.startswith("GATEWAY_ADMIN_")], cloud.env
+    cloud_pod = cloud.deployment["spec"]["template"]["spec"]
+    assert cloud_pod["hostAliases"] == [{"ip": "203.0.113.8", "hostnames": ["api.example.com"]}]
+    assert not any(volume["name"].startswith("admin-") for volume in cloud_pod["volumes"])
+    assert cloud.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper")
+    egress = next(item for item in with_cloud if item["kind"] == "NetworkPolicy"
+                  and item["metadata"]["name"] == "gateway-to-router")["spec"]["egress"]
+    blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
+    assert blocks == ["203.0.113.8/32"], blocks
+    assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
+    # No org, a bad org ID, or usage events: refused.
+    for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
+                  ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
+                  ("--set", "gateway.usage.enabled=true")):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *extra, success=False)
     helm(
         "lint", str(CHART), *NEUTRAL_MODE, "--set-string",
         "images.gateway=example.invalid/gateway:latest", success=False,

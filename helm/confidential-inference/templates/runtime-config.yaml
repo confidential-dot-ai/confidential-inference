@@ -27,6 +27,12 @@
 {{- with .Values.gateway.supportedParameters }}
 {{- $_ := set $settings "supportedParameters" . }}
 {{- end }}
+{{- if eq .Values.gateway.keySource "cloud" }}
+{{- $cloud := .Values.gateway.cloud }}
+{{- $keys := merge (dict "origin" $cloud.url "allowedOrgs" $cloud.allowedOrgs) $cloud.keyDefaults }}
+{{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}
+{{- $_ := set $settings "cloudKeys" $keys }}
+{{- end }}
 {{- with .Values.gateway.providerFeed }}
 {{- if .models }}
 {{- if not .frontDoorMaxRequestBodyBytes }}
