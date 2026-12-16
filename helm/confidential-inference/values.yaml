@@ -15,6 +15,11 @@ imagePullSecret:
 
 scheduling:
   gatewayNodeName: gateway-node
+  # The node labels that place the gateway, the telemetry collector and the
+  # staging validation client, for example
+  # {cloud.confidential.ai/node-pool: gateway}. When set, it replaces
+  # gatewayNodeName, so the pods can move to another node of the pool.
+  gatewayNodeSelector: {}
   inferenceNodeName: inference-node
   # The nodes that hold a C8s model volume. The workers run only on these
   # nodes; an empty list places every worker on inferenceNodeName. Not used

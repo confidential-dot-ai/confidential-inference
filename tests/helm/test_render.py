@@ -1191,6 +1191,7 @@ def main() -> None:
     check_model_download_scheme()
     check_model_download_sources()
     check_worker_placement()
+    check_gateway_placement()
     check_router_exit_ranges()
     check_front_door_namespace()
     check_c8s_admission()
@@ -1538,6 +1539,28 @@ def check_router_exit_ranges() -> None:
                   [f"10.{i}.0.0/16" for i in range(9)]):
         error = render_values({"router": {"discovery": {"apiServer": {"cidrs": cidrs}}}}, success=False)
         assert "cidrs" in error, error
+
+
+def check_gateway_placement() -> None:
+    """The gateway's pods run on scheduling.gatewayNodeName, or on any node with the gatewayNodeSelector labels."""
+    staging = ("--values", "tests/fixtures/deployments/production-values.yaml",
+               "--values", "tests/fixtures/deployments/staging-values.yaml",
+               "--values", "tests/release-v1/fixtures/release-values.yaml")
+    def selectors(*arguments):
+        found = {}
+        for profile, names in ((TELEMETRY, {"gateway", "telemetry-collector"}), (staging, {"gateway-update-agent"})):
+            for item in render(*profile, *arguments):
+                if item["kind"] == "Deployment" and item["metadata"]["name"] in names:
+                    found[item["metadata"]["name"]] = item["spec"]["template"]["spec"]["nodeSelector"]
+        assert set(found) == {"gateway", "telemetry-collector", "gateway-update-agent"}, found
+        return found
+    default = selectors()
+    assert default["gateway"] == default["telemetry-collector"] == {"kubernetes.io/hostname": "gateway-node"}
+    assert default["gateway-update-agent"] == {"kubernetes.io/hostname": "gateway-node-1"}
+    for pool in ({"cloud.confidential.ai/node-pool": "gateway"},
+                 {"cloud.confidential.ai/node-pool": "gateway", "kubernetes.io/os": "linux"}):
+        assert all(selector == pool for selector in
+                   selectors("--set-json", f"scheduling.gatewayNodeSelector={json.dumps(pool)}").values())
 
 
 def check_worker_placement() -> None:
