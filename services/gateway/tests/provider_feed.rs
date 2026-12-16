@@ -11,13 +11,8 @@ use axum::{
     http::{Request, StatusCode},
 };
 use confidential_gateway::{
-    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
-    admin_client::{self, AdminClient},
-    metrics::GatewayMetrics,
-    protection::ProtectionConfig,
-    provider_feed::{LiveProviderFeed, PricingFeedResponse},
-    router,
-    settings::GatewaySettings,
+    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, metrics::GatewayMetrics,
+    protection::ProtectionConfig, router, settings::GatewaySettings,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -128,10 +123,6 @@ fn an_invalid_feed_refuses_the_settings() -> Result<(), Box<dyn std::error::Erro
 }
 
 fn app(provider_feed: Option<Value>) -> axum::Router {
-    app_with_live_feed(provider_feed.map(|doc| Arc::new(LiveProviderFeed::from_document(doc))))
-}
-
-fn app_with_live_feed(provider_feed: Option<Arc<LiveProviderFeed>>) -> axum::Router {
     router(
         GatewayConfig {
             catalog_model_ids: vec!["example/model".to_owned()],
@@ -175,118 +166,4 @@ async fn the_route_serves_the_feed_without_a_key() -> Result<(), Box<dyn std::er
     let (status, _) = get(app(None), "/v1/provider/models").await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
-}
-
-#[tokio::test]
-async fn live_pricing_updates_feed_and_rejects_invalid_payloads()
--> Result<(), Box<dyn std::error::Error>> {
-    let settings = settings(&fixture("settings.json")?)?;
-    settings.validate()?;
-    let live = Arc::new(settings.live_provider_feed().ok_or("no feed")?);
-    let initial = live.document();
-    assert_eq!(initial, fixture("document.json")?);
-
-    // Valid Cloud-shaped pricing update for known model + unknown model (ignored).
-    let update: PricingFeedResponse = serde_json::from_value(json!({
-        "items": [
-            {
-                "id": "example/model",
-                "name": "Ignored Display Name",
-                "price": {
-                    "currency": "USD",
-                    "inputPerMillionTokens": "0.25",
-                    "cachedInputPerMillionTokens": "0.006",
-                    "outputPerMillionTokens": "1.05",
-                    "startsOn": "2026-12-16"
-                }
-            },
-            {
-                "id": "other/not-served",
-                "price": {
-                    "currency": "USD",
-                    "inputPerMillionTokens": "9.99",
-                    "outputPerMillionTokens": "19.99"
-                }
-            }
-        ]
-    }))?;
-    assert_eq!(live.apply_pricing(&update), Ok(1));
-
-    let (status, body) = get(
-        app_with_live_feed(Some(live.clone())),
-        "/v1/provider/models",
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    // Only the served model appears; V2 shape and display name stay pinned.
-    assert_eq!(body["data"].as_array().map(Vec::len), Some(1));
-    assert_eq!(body["data"][0]["id"], "example/model");
-    assert_eq!(body["data"][0]["name"], initial["data"][0]["name"]);
-    assert_eq!(
-        body["data"][0]["input_modalities"][0]["pricing"],
-        json!([
-            {"type": "prompt", "unit": "token", "cost_usd": "0.00000025"},
-            {"type": "cached_prompt", "unit": "token", "cost_usd": "0.000000006"}
-        ])
-    );
-    assert_eq!(
-        body["data"][0]["output_modalities"][0]["pricing"],
-        json!([
-            {"type": "completion", "unit": "token", "cost_usd": "0.00000105"}
-        ])
-    );
-
-    // Invalid payloads are rejected wholesale and preserve the last valid prices.
-    let before_bad = live.document();
-    for bad in [
-        // Negative price
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "-0.1", "outputPerMillionTokens": "1.0"}}]}),
-        // Zero input price
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0", "outputPerMillionTokens": "1.0"}}]}),
-        // More than 6 decimal places
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.1234567", "outputPerMillionTokens": "1.0"}}]}),
-        // Out of range (> $1,000,000 / 1M)
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "1000000.01", "outputPerMillionTokens": "1.0"}}]}),
-        // Unsupported currency
-        json!({"items": [{"id": "example/model", "price": {"currency": "EUR", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}}]}),
-        // Duplicate model ID
-        json!({"items": [
-            {"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}},
-            {"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.50", "outputPerMillionTokens": "2.0"}}
-        ]}),
-        // Unknown field (rejected by deny_unknown_fields)
-        json!({"items": [{"id": "example/model", "injected": true, "price": {"currency": "USD", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}}]}),
-    ] {
-        let rejected = serde_json::from_value::<PricingFeedResponse>(bad)
-            .map_or(true, |parsed| live.apply_pricing(&parsed).is_err());
-        assert!(rejected);
-        assert_eq!(live.document(), before_bad);
-    }
-
-    // Missing served model falls back to pinned deploy defaults.
-    let empty: PricingFeedResponse = serde_json::from_value(json!({"items": []}))?;
-    assert_eq!(live.apply_pricing(&empty), Ok(0));
-    assert_eq!(live.document(), initial);
-    Ok(())
-}
-
-#[test]
-fn pricing_url_requires_plain_https() {
-    let base = |pricing_url: &str| admin_client::Config {
-        endpoint: "https://admin.example.com/api/usage/ingest".into(),
-        token: "a".repeat(40),
-        pricing_url: Some(pricing_url.into()),
-        tls_ca_pem: None,
-        connect_address: None,
-        models: std::collections::BTreeMap::new(),
-    };
-    assert!(AdminClient::new(&base("https://admin.example.com/api/gateway/pricing")).is_ok());
-    assert!(AdminClient::new(&base("http://admin.example.com/api/gateway/pricing")).is_err());
-    assert!(
-        AdminClient::new(&base(
-            "https://user:pass@admin.example.com/api/gateway/pricing"
-        ))
-        .is_err()
-    );
-    assert!(AdminClient::new(&base("https://admin.example.com/api/gateway/pricing?x=1")).is_err());
 }

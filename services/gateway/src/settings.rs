@@ -186,13 +186,6 @@ impl GatewaySettings {
     /// `supportedParameters`. `None` without a feed.
     #[must_use]
     pub fn provider_feed_document(&self) -> Option<serde_json::Value> {
-        self.live_provider_feed().map(|feed| feed.document())
-    }
-
-    /// Build a live-updatable provider models feed from these settings.
-    /// `None` without a feed.
-    #[must_use]
-    pub fn live_provider_feed(&self) -> Option<crate::provider_feed::LiveProviderFeed> {
         let defaults;
         let active: &[SupportedParameter] = if self.supported_parameters.is_empty() {
             defaults = default_supported_parameters();
@@ -200,20 +193,20 @@ impl GatewaySettings {
         } else {
             &self.supported_parameters
         };
-        let mut enabled: std::collections::BTreeSet<String> = active
+        let mut enabled: std::collections::BTreeSet<&str> = active
             .iter()
             .filter(|parameter| parameter.allowed.is_empty())
-            .map(|parameter| parameter.name.clone())
+            .map(|parameter| parameter.name.as_str())
             .collect();
         if enabled.contains("reasoning_effort") || enabled.contains("chat_template_kwargs") {
-            enabled.insert("reasoning".into());
-            enabled.insert("include_reasoning".into());
+            enabled.insert("reasoning");
+            enabled.insert("include_reasoning");
         }
         if enabled.contains("response_format") {
-            enabled.insert("structured_outputs".into());
+            enabled.insert("structured_outputs");
         }
         self.provider_feed
-            .clone()
-            .map(|feed| crate::provider_feed::LiveProviderFeed::new(feed, enabled))
+            .as_ref()
+            .map(|feed| feed.document(&enabled))
     }
 }

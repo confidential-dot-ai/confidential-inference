@@ -4,7 +4,8 @@
 Runs the real top-10 AI coding/agent harness CLIs (`claude-code`, `codex`,
 `prime-agent`, `pi`, `openclaw`, `hermes`, `opencode`, `aider`, `cline`,
 `goose`) against a locally built `confidential-gateway` backed by the
-lightweight `mock_sglang` server (`services/gateway/examples/mock_sglang.rs`).
+lightweight `mock_sglang` server (`services/gateway/examples/mock_sglang.rs`)
+and a stand-in for Confidential Cloud's key check (`GET /inference/whoami`).
 
 Subcommands:
 
@@ -27,17 +28,18 @@ runs never touch the caller's `$HOME` or leak API keys into reports.
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
+import http.server
 import json
 import os
 import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -394,74 +396,65 @@ def _wait_http_ok(url: str, *, timeout: float = 15.0, proc: subprocess.Popen[byt
     raise HarnessError(f"timed out waiting for {url} ({last_error})")
 
 
-def _generate_p256_cert(cert_path: Path) -> None:
-    """Generate a throwaway self-signed P-256 certificate for gateway startup."""
+def _generate_localhost_cert(directory: Path) -> tuple[Path, Path, Path]:
+    """Generate a throwaway CA and a `localhost` certificate it signs.
+
+    Returns the CA certificate, the server certificate and its key.
+    """
     openssl = shutil.which("openssl")
     if not openssl:
-        raise HarnessError("openssl is required to generate an ephemeral admin signer certificate")
-    key_path = cert_path.parent / "admin-signer.key"
-    proc = subprocess.run(
-        [openssl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_path)],
-        capture_output=True, text=True, check=False,
+        raise HarnessError("openssl is required to generate the stand-in Cloud's certificate")
+    ca_cert, ca_key = directory / "cloud-ca.crt", directory / "cloud-ca.key"
+    cert_path, key_path = directory / "cloud.crt", directory / "cloud.key"
+    request_path, extensions_path = directory / "cloud.csr", directory / "cloud.ext"
+    extensions_path.write_text(
+        "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n",
+        encoding="utf-8",
     )
-    if proc.returncode != 0:
-        raise HarnessError(f"openssl ecparam failed: {proc.stderr.strip()}")
-    proc = subprocess.run(
-        [
-            openssl, "req", "-new", "-x509",
-            "-key", str(key_path),
-            "-out", str(cert_path),
-            "-days", "1",
-            "-subj", "/CN=ci-harness-admin",
-        ],
-        capture_output=True, text=True, check=False,
-    )
-    key_path.unlink(missing_ok=True)
-    if proc.returncode != 0:
-        raise HarnessError(f"openssl req failed: {proc.stderr.strip()}")
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    for command in (
+        [openssl, "req", "-x509", *ec, "-keyout", str(ca_key), "-out", str(ca_cert),
+         "-days", "1", "-subj", "/CN=ci-harness-cloud-ca"],
+        [openssl, "req", *ec, "-keyout", str(key_path), "-out", str(request_path),
+         "-subj", "/CN=localhost"],
+        [openssl, "x509", "-req", "-in", str(request_path), "-CA", str(ca_cert),
+         "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(cert_path), "-days", "1",
+         "-extfile", str(extensions_path)],
+    ):
+        proc = subprocess.run(command, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise HarnessError(f"openssl failed: {proc.stderr.strip()}")
+    ca_key.unlink(missing_ok=True)
+    return ca_cert, cert_path, key_path
 
 
-def _push_key_snapshot(base_url: str, *, environment: str, admin_key: str, client_key: str) -> None:
-    """Push a single-key SHA-256 snapshot so the local gateway accepts `client_key`."""
-    digest = hashlib.sha256(client_key.encode("utf-8")).digest()
-    key_hash = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = json.dumps({
-        "schemaVersion": "confidential.ai/key-registry-snapshot/v1",
-        "environment": environment,
-        "revision": 1,
-        "generatedAt": now,
-        "pepperFingerprint": "",
-        "keys": [{
-            "id": "ci-harness-key-1",
-            "name": "ci-harness",
-            "owner": "ci",
-            "prefix": client_key[:8],
-            "keyHash": key_hash,
-            "hashAlgorithm": "sha256",
-            "pepperFingerprint": "",
-            "tags": ["ci"],
-            "createdAt": now,
-            "createdBy": "ci",
-            "version": 1,
-        }],
-    }).encode("utf-8")
-    request = urllib.request.Request(
-        f"{base_url}/admin/v1/api-keys/snapshot",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {admin_key}",
-        },
-        method="PUT",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=10.0) as response:  # noqa: S310 - loopback URL
-            if response.status != 200:
-                raise HarnessError(f"key snapshot push returned HTTP {response.status}")
-    except urllib.error.HTTPError as error:
-        body = error.read().decode("utf-8", "replace")
-        raise HarnessError(f"key snapshot push failed (HTTP {error.code}): {body}") from None
+def _start_cloud_keys(api_key: str, cert_path: Path, key_path: Path) -> http.server.ThreadingHTTPServer:
+    """Answer Confidential Cloud's key check: `api_key` is live, any other key is not."""
+
+    class Whoami(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802 - http.server's handler name
+            live = (
+                self.path == "/inference/whoami"
+                and self.headers.get("Authorization") == f"Bearer {api_key}"
+            )
+            body = json.dumps(
+                {"keyId": "ik-ciharness001", "orgId": "org-ci-harness"} if live else {"code": "unauthorized"}
+            ).encode("utf-8")
+            self.send_response(200 if live else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Whoami)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert_path, key_path)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
 
 def _verify_gateway_roundtrip(base_url: str, model: str, api_key: str) -> None:
@@ -507,7 +500,10 @@ class LocalGatewayStack:
         self.supported_parameters = supported_parameters
         self.environment = "ci-harness"
         self.base_url = f"http://127.0.0.1:{GATEWAY_PORT}"
-        self.api_key = f"ci-harness-{secrets.token_urlsafe(24)}"
+        # The form of a Confidential Cloud inference key, which the gateway
+        # checks before it asks Cloud.
+        self.api_key = f"ci_{secrets.token_urlsafe(32)}"
+        self._cloud: http.server.ThreadingHTTPServer | None = None
         self._runtime_dir: Path | None = None
         self._mock_proc: subprocess.Popen[bytes] | None = None
         self._gateway_proc: subprocess.Popen[bytes] | None = None
@@ -552,22 +548,12 @@ class LocalGatewayStack:
             )
             _wait_http_ok(f"{mock_url}/health", proc=self._mock_proc)
 
-            pepper_path = self._runtime_dir / "pepper"
-            write_private_file(pepper_path, secrets.token_hex(32))
+            secret_path = self._runtime_dir / "gateway-secret"
+            write_private_file(secret_path, secrets.token_hex(32))
 
-            admin_token = secrets.token_urlsafe(36)
-            admin_config_path = self._runtime_dir / "admin-config.json"
-            write_private_file(admin_config_path, json.dumps({"token": admin_token}))
-
-            signer_cert_path = self._runtime_dir / "admin-signer.crt"
-            _generate_p256_cert(signer_cert_path)
-
-            admin_api_key = secrets.token_urlsafe(32)
-            admin_hashes_path = self._runtime_dir / "admin-api-key.sha256"
-            write_private_file(
-                admin_hashes_path,
-                hashlib.sha256(admin_api_key.encode("utf-8")).hexdigest() + "\n",
-            )
+            ca_cert, cert_path, key_path = _generate_localhost_cert(self._runtime_dir)
+            self._cloud = _start_cloud_keys(self.api_key, cert_path, key_path)
+            cloud_origin = f"https://localhost:{self._cloud.server_address[1]}"
 
             runtime_config = build_runtime_config(self.model, self.supported_parameters)
             self._gateway_proc = subprocess.Popen(
@@ -579,23 +565,16 @@ class LocalGatewayStack:
                     "--inference-url", mock_url,
                     "--environment", self.environment,
                     "--model", self.model,
-                    "--admin-endpoint", "https://admin.example.invalid/api/usage/ingest",
-                    "--admin-config-file", str(admin_config_path),
-                    "--api-key-pepper-file", str(pepper_path),
-                    "--admin-signer-certificate-file", str(signer_cert_path),
-                    "--admin-api-key-hashes-file", str(admin_hashes_path),
+                    "--secret-file", str(secret_path),
+                    "--cloud-origin", cloud_origin,
                     "--runtime-config", json.dumps(runtime_config),
                 ],
+                # The gateway trusts the stand-in Cloud's CA only.
+                env={**os.environ, "SSL_CERT_FILE": str(ca_cert)},
                 stdout=self._gateway_log_file,
                 stderr=subprocess.STDOUT,
             )
             _wait_http_ok(f"{self.base_url}/health", proc=self._gateway_proc)
-            _push_key_snapshot(
-                self.base_url,
-                environment=self.environment,
-                admin_key=admin_api_key,
-                client_key=self.api_key,
-            )
             _wait_http_ok(f"{self.base_url}/ready", proc=self._gateway_proc)
             _verify_gateway_roundtrip(self.base_url, self.model, self.api_key)
             return self
@@ -621,6 +600,9 @@ class LocalGatewayStack:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+        if self._cloud is not None:
+            self._cloud.shutdown()
+            self._cloud.server_close()
         for handle in (self._gateway_log_file, self._mock_log_file):
             if handle is not None:
                 handle.close()

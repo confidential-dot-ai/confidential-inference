@@ -12,14 +12,19 @@ use std::{
     time::Duration,
 };
 
-use confidential_gateway::admin_client::{AdminClient, Config};
+use confidential_gateway::{
+    ApiKeyVerifier, KeyCheck,
+    cloud_keys::{self, CloudKeys},
+    metrics::GatewayMetrics,
+    reporter::ReporterKey,
+    usage_client::{self, SendError, UsageClient},
+};
 use rcgen::CertifiedKey;
 use rustls::{
     HandshakeKind, NamedGroup, ServerConfig, ServerConnection,
     crypto::{CryptoProvider, aws_lc_rs},
     pki_types::PrivatePkcs8KeyDer,
 };
-use serde_json::json;
 
 type Handshake = (Option<HandshakeKind>, Option<NamedGroup>);
 
@@ -81,18 +86,41 @@ fn handshake(server: JoinHandle<Handshake>) -> Handshake {
 const HYBRID_FIRST: Handshake = (Some(HandshakeKind::Full), Some(NamedGroup::X25519MLKEM768));
 
 #[tokio::test]
-async fn the_admin_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>> {
-    let certified = rcgen::generate_simple_self_signed(vec!["admin.test".to_owned()])?;
+async fn the_cloud_key_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>>
+{
+    let certified = rcgen::generate_simple_self_signed(vec!["cloud.test".to_owned()])?;
     let (address, server) = serve_once(&certified);
-    let config: Config = serde_json::from_value(json!({
-        "endpoint": format!("https://admin.test:{}/api/usage/ingest", address.port()),
-        "token": "t".repeat(32),
-        "tls_ca_pem": certified.cert.pem(),
-        "connect_address": "127.0.0.1",
-    }))?;
-    let client = AdminClient::new(&config)?;
+    let keys = CloudKeys::new(
+        &cloud_keys::Config {
+            tls_ca_pem: Some(certified.cert.pem()),
+            connect_address: Some(address.ip()),
+            ..cloud_keys::Config::new(format!("https://cloud.test:{}", address.port()))
+        },
+        Arc::new(GatewayMetrics::new("test")),
+    )?;
+    // The 418 after a full handshake is the only failure.
+    let key = format!("ci_{}", "a".repeat(43));
+    assert!(matches!(keys.check(&key).await, KeyCheck::Unavailable));
+    assert_eq!(handshake(server), HYBRID_FIRST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_usage_client_offers_x25519mlkem768_first() -> Result<(), Box<dyn std::error::Error>> {
+    let certified = rcgen::generate_simple_self_signed(vec!["usage.test".to_owned()])?;
+    let (address, server) = serve_once(&certified);
+    let reporter = ReporterKey::from_secret(&[7; 32])?;
+    let client = UsageClient::new(&usage_client::Config {
+        origin: format!("https://usage.test:{}", address.port()),
+        identity_pem: reporter.identity_pem().to_owned(),
+        tls_ca_pem: Some(certified.cert.pem()),
+        connect_address: Some(address.ip()),
+    })?;
     // "http_status" means the TLS handshake passed and the 418 was the only failure.
-    assert_eq!(client.key_snapshot().await.err(), Some("http_status"));
+    assert_eq!(
+        client.report(&[]).await.err(),
+        Some(SendError::Retry("http_status"))
+    );
     assert_eq!(handshake(server), HYBRID_FIRST);
     Ok(())
 }

@@ -93,12 +93,9 @@ pub struct ProtectionState {
     inference_admission: Arc<Semaphore>,
     public_requests: Arc<Semaphore>,
     address_slots: Arc<Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<BTreeMap<String, KeySlots>>>,
+    key_slots: Arc<Mutex<BTreeMap<String, Arc<Semaphore>>>>,
     addresses: Arc<Mutex<BTreeMap<IpAddr, AddressWindow>>>,
 }
-
-/// A key's slots and the limit they were made with.
-type KeySlots = (usize, Arc<Semaphore>);
 
 #[derive(Clone, Copy)]
 struct AddressWindow {
@@ -135,30 +132,17 @@ impl ProtectionState {
     }
 
     /// Reserve one key slot, one bounded queue slot, and one execution slot.
-    /// `key_concurrency` is the key's own limit (`crate::key_limits`); `None`
-    /// takes `per_key_concurrency`.
     ///
     /// # Errors
     ///
     /// Returns an error when any capacity limit rejects the request.
-    pub async fn inference_permits(
-        &self,
-        key_id: &str,
-        key_concurrency: Option<usize>,
-    ) -> Result<InferencePermits, CapacityError> {
-        let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
+    pub async fn inference_permits(&self, key_id: &str) -> Result<InferencePermits, CapacityError> {
         let key_slots = {
             let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            let slot = slots
+            slots
                 .entry(key_id.to_owned())
-                .or_insert_with(|| (limit, Arc::new(Semaphore::new(limit))));
-            // A changed limit takes new slots. Requests that hold the old
-            // ones finish on them, so the key can briefly exceed the new
-            // limit by those requests.
-            if slot.0 != limit {
-                *slot = (limit, Arc::new(Semaphore::new(limit)));
-            }
-            slot.1.clone()
+                .or_insert_with(|| Arc::new(Semaphore::new(self.config.per_key_concurrency)))
+                .clone()
         };
         let key = key_slots.try_acquire_owned().map_err(|_| CapacityError)?;
         let admission = self
@@ -228,16 +212,9 @@ pub async fn enforce_public_limits(
             response
         }
         Err(refusal) => {
-            // A public inference refusal drains for the full body timeout so
-            // the c8s router's pooled connection is never reset. The admin
-            // router shares these limits; an admin refusal caps the drain so a
-            // stalled admin upload does not hold the connection that long.
-            let drain_timeout = if request.extensions().get::<AdminRoute>().is_some() {
-                state.config.body_timeout.min(ADMIN_REFUSAL_DRAIN_TIMEOUT)
-            } else {
-                state.config.body_timeout
-            };
-            refuse_unread(&state.config, drain_timeout, request, *refusal).await
+            // A refusal drains for the full body timeout so the c8s router's
+            // pooled connection is never reset.
+            refuse_unread(&state.config, state.config.body_timeout, request, *refusal).await
         }
     }
 }
@@ -259,22 +236,6 @@ impl CapacityPermits {
         }
     }
 }
-
-/// Marks a request handled by the admin router, which shares the public
-/// request limits (`lib::router_with_admin`). A refusal drains an admin body
-/// with `ADMIN_REFUSAL_DRAIN_TIMEOUT` rather than the full body timeout.
-#[derive(Clone, Copy)]
-pub struct AdminRoute;
-
-pub async fn mark_admin_route(mut request: Request, next: Next) -> Response<Body> {
-    request.extensions_mut().insert(AdminRoute);
-    next.run(request).await
-}
-
-/// The longest an admin refusal drains its body. An admin request is only
-/// refused when the shared public limits are full, and its connection need not
-/// be protected like the router's, so it is not held for the full body timeout.
-const ADMIN_REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The permits of an admitted request, or the refusal of one the limits turn
 /// away before its body is read.
@@ -413,13 +374,10 @@ const OVERSIZE_LINGER_FACTOR: usize = 2;
 /// `maximum_body_bytes` is the same limit the caller used to decide the request
 /// was oversize, so the decision and the `OVERSIZE_LINGER_FACTOR x` drain bound
 /// share one value: a body up to the drain bound always drains rather than
-/// closing. The lingering close lasts at most `drain_timeout`, which this caps
-/// at `ADMIN_REFUSAL_DRAIN_TIMEOUT` for a request marked `AdminRoute` (as
-/// `enforce_public_limits` caps `refuse_unread`), so an admin connection is
-/// never held for the full body timeout. No admin route calls this today.
+/// closing. The lingering close lasts at most `drain_timeout`.
 ///
-/// `refuse_unread` still drains its non-oversize pre-body refusals (a per-key
-/// limit, the key store not ready, the body-memory budget) up to
+/// `refuse_unread` still drains its non-oversize pre-body refusals (an org out
+/// of credits, a key check without an answer, the body-memory budget) up to
 /// `ProtectionConfig.maximum_body_bytes`; those are not gated on the oversize
 /// decision, so they need no coupling to the gateway cap this takes.
 pub async fn refuse_oversize(
@@ -428,11 +386,6 @@ pub async fn refuse_oversize(
     request: Request,
     mut refusal: Response<Body>,
 ) -> Response<Body> {
-    let drain_timeout = if request.extensions().get::<AdminRoute>().is_some() {
-        drain_timeout.min(ADMIN_REFUSAL_DRAIN_TIMEOUT)
-    } else {
-        drain_timeout
-    };
     let linger = maximum_body_bytes.saturating_mul(OVERSIZE_LINGER_FACTOR);
     if !drain_body(drain_timeout, linger, request).await {
         refusal
@@ -893,46 +846,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_admin_oversize_refusal_caps_the_drain_short() {
-        // An admin-route oversize refusal uses the short admin drain cap, not
-        // the full body timeout, even when the caller passes `body_timeout`.
-        let config = ProtectionConfig {
-            maximum_body_bytes: 1_024,
-            body_timeout: Duration::from_secs(30),
-            ..ProtectionConfig::default()
-        };
-        // A body over the cap whose bytes never finish arriving.
-        let hanging = Body::from_stream(futures_util::stream::pending::<
-            Result<axum::body::Bytes, std::io::Error>,
-        >());
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/")
-            .header(header::CONTENT_LENGTH, "1536")
-            .body(hanging)
-            .unwrap_or_else(|_| unreachable!());
-        request.extensions_mut().insert(AdminRoute);
-        let refusal = error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None);
-        let started = Instant::now();
-        let response = refuse_oversize(
-            config.body_timeout,
-            config.maximum_body_bytes,
-            request,
-            refusal,
-        )
-        .await;
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the admin cap bounded the drain well below body_timeout"
-        );
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(
-            response.headers().get(header::CONNECTION),
-            Some(&HeaderValue::from_static("close"))
-        );
-    }
-
     /// Sends one request on stream and reads its whole response head and
     /// body; an empty answer means the server closed the connection.
     async fn exchange(stream: &mut tokio::net::TcpStream, body: &[u8], split: bool) -> String {
@@ -1032,57 +945,6 @@ mod tests {
         assert!(
             again.starts_with("HTTP/1.1 429"),
             "the connection did not carry a request after a refusal: {again:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_admin_refusal_caps_the_body_drain_below_the_body_timeout() {
-        // The admin router shares these limits, so a refusal there would reuse
-        // the full body timeout; the cap keeps a stalled admin body from
-        // holding the connection that long.
-        let config = ProtectionConfig {
-            maximum_uri_bytes: 1,
-            maximum_body_bytes: 256 * 1024,
-            body_timeout: Duration::from_secs(30),
-            ..ProtectionConfig::default()
-        };
-        let state = Arc::new(ProtectionState::new(config));
-        let app = Router::new()
-            .route("/admin", axum::routing::post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn_with_state(
-                state,
-                enforce_public_limits,
-            ))
-            .layer(axum::middleware::from_fn(mark_admin_route));
-        // A body that never ends, so the drain can only stop on its timeout.
-        let body = Body::from_stream(futures_util::stream::pending::<
-            Result<axum::body::Bytes, std::io::Error>,
-        >());
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/admin")
-            .header(header::CONTENT_LENGTH, "1024")
-            .body(body)
-            .unwrap_or_else(|_| unreachable!());
-        request.extensions_mut().insert(ConnectInfo(SocketAddr::new(
-            "192.0.2.1".parse().unwrap_or_else(|_| unreachable!()),
-            1234,
-        )));
-        let started = std::time::Instant::now();
-        let refused = app
-            .oneshot(request)
-            .await
-            .unwrap_or_else(|_| unreachable!());
-        let waited = started.elapsed();
-        assert_eq!(refused.status(), StatusCode::URI_TOO_LONG);
-        assert_eq!(
-            refused.headers().get(header::CONNECTION),
-            Some(&HeaderValue::from_static("close")),
-            "a stalled admin body is left unread once the cap passes"
-        );
-        assert!(
-            waited < Duration::from_secs(2),
-            "the admin drain waited {waited:?}, not the ~1s cap below the 30s body timeout"
         );
     }
 }

@@ -14,7 +14,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,63 +25,54 @@ use tower_http::{
 };
 use uuid::Uuid;
 
-pub mod admin_auth;
-pub mod admin_client;
-pub mod api_keys;
+pub mod cloud_keys;
 mod inference_api;
-pub mod key_limits;
-pub mod key_registry;
 pub mod log_privacy;
 mod messages;
 pub mod metrics;
 mod model_response;
 pub mod protection;
 pub mod provider_feed;
+pub mod reporter;
 pub mod request_body;
 mod response_metrics;
 mod responses;
 pub mod routing_key;
 pub mod settings;
 pub mod usage;
+pub mod usage_client;
 
 use inference_api::Api;
 use metrics::GatewayMetrics;
 use protection::{ProtectionConfig, ProtectionState};
 use response_metrics::ResponseMetrics;
 
+/// What a key check found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyCheck {
+    /// A live key, with its stable record ID.
+    Live(String),
+    /// Not a live key: unknown, revoked or expired.
+    Refused,
+    /// A live key of a prepaid org that is out of credits.
+    OutOfCredits,
+    /// The check got no answer, so the request can be neither served nor
+    /// refused as unauthorized.
+    Unavailable,
+}
+
 pub trait ApiKeyVerifier: Send + Sync + 'static {
-    fn verify_bearer(&self, bearer: &str) -> Option<String>;
-
-    /// Return the stable record ID only when the supplied key is revoked.
-    fn verify_revoked_bearer(&self, _bearer: &str) -> Option<String> {
-        None
+    /// Check the key a request presents. The default answers from
+    /// [`Self::verify_bearer`], for a verifier that needs no I/O.
+    fn check<'a>(&'a self, bearer: &'a str) -> BoxFuture<'a, KeyCheck> {
+        let check = self
+            .verify_bearer(bearer)
+            .map_or(KeyCheck::Refused, KeyCheck::Live);
+        Box::pin(std::future::ready(check))
     }
 
-    /// Return whether this verifier can authenticate a request right now.
-    ///
-    /// The key store is not ready before its first snapshot: it holds no
-    /// key material yet, so the gateway refuses every request rather than
-    /// reject every key as invalid, and `/ready` fails.
-    fn is_ready(&self) -> bool {
-        true
-    }
-
-    /// Admit or refuse one request of an authenticated key before it goes
-    /// upstream (`crate::key_limits`). The default has no limits.
-    ///
-    /// # Errors
-    ///
-    /// Returns the limit that refused the request.
-    fn admit(&self, _key_id: &str) -> Result<(), key_limits::LimitRejection> {
-        Ok(())
-    }
-
-    /// Count the tokens of one finished request against the key's budget.
-    fn record_tokens(&self, _key_id: &str, _tokens: u64) {}
-
-    /// The key's own limit of requests in flight, in place of
-    /// `perKeyConcurrency`. The default has none.
-    fn concurrency(&self, _key_id: &str) -> Option<usize> {
+    /// Return the stable record ID of a live key.
+    fn verify_bearer(&self, _bearer: &str) -> Option<String> {
         None
     }
 }
@@ -141,9 +132,9 @@ pub struct GatewayConfig {
     /// (`GATEWAY_RUNTIME_CONFIG` `supportedParameters`). Empty uses
     /// `settings::DEFAULT_SUPPORTED_PARAMETER_NAMES`.
     pub supported_parameters: Vec<settings::SupportedParameter>,
-    /// Live provider models feed for `GET /v1/provider/models`
-    /// (`crate::provider_feed`). `None`: the route answers 404.
-    pub provider_feed: Option<Arc<provider_feed::LiveProviderFeed>>,
+    /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
+    /// `None`: the route answers 404.
+    pub provider_feed: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -237,20 +228,6 @@ pub fn router_with_usage(
     http: reqwest::Client,
     usage: Option<Arc<usage::Recorder>>,
 ) -> Router {
-    router_with_admin(config, keys, audit, metrics, http, usage, Router::new())
-}
-
-/// Build the gateway with admin routes that share the public request limits.
-/// The admin router must already enforce admin authentication.
-pub fn router_with_admin(
-    config: GatewayConfig,
-    keys: Arc<dyn ApiKeyVerifier>,
-    audit: Arc<dyn AuditSink>,
-    metrics: Arc<GatewayMetrics>,
-    http: reqwest::Client,
-    usage: Option<Arc<usage::Recorder>>,
-    admin: Router,
-) -> Router {
     let protection = Arc::new(ProtectionState::new(config.protection.clone()));
     let limits =
         middleware::from_fn_with_state(protection.clone(), protection::enforce_public_limits);
@@ -307,11 +284,6 @@ pub fn router_with_admin(
                 ])),
         )
         .with_state(state)
-        .merge(
-            admin
-                .layer(limits)
-                .layer(middleware::from_fn(protection::mark_admin_route)),
-        )
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response<Body> {
@@ -350,15 +322,10 @@ async fn health() -> impl IntoResponse {
     Json(json!({"status":"ok"}))
 }
 
-async fn ready(State(state): State<Arc<AppState>>) -> Response<Body> {
-    if !state.keys.is_ready() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status":"key_registry_not_ready"})),
-        )
-            .into_response();
-    }
-    (StatusCode::OK, Json(json!({"status":"ready"}))).into_response()
+/// Ready needs nothing outside the gateway: a key check that gets no answer
+/// fails only the request that needed it.
+async fn ready() -> impl IntoResponse {
+    Json(json!({"status":"ready"}))
 }
 
 async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
@@ -387,7 +354,7 @@ async fn provider_models(State(state): State<Arc<AppState>>, headers: HeaderMap)
         status: 200,
         key_id: None,
     });
-    (StatusCode::OK, Json(feed.document())).into_response()
+    (StatusCode::OK, Json(feed.clone())).into_response()
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
@@ -440,39 +407,28 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .get::<String>()
         .cloned()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    if !state.keys.is_ready() {
-        state.metrics.record_rejection("key_registry_not_ready");
-        let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
-        release_capacity(&request);
-        return protection::refuse_unread(
-            &config.protection,
-            config.protection.body_timeout,
-            request,
-            refusal,
-        )
-        .await;
-    }
-    let (key_id, salt) = match authenticate(&state, request.headers()) {
-        Authentication::Active(key_id, salt) => (key_id, salt),
-        Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
-        Authentication::Invalid => return unauthorized(&state),
+    let (key_id, salt) = match authenticate(&state, request.headers()).await {
+        Authentication::Live(key_id, salt) => (key_id, salt),
+        Authentication::Refused => return unauthorized(&state),
+        // Like the other refusals before inference, these drain the body
+        // first, so the connection and the router's pool stay healthy.
+        refusal @ (Authentication::OutOfCredits | Authentication::Unavailable) => {
+            let response = if matches!(refusal, Authentication::OutOfCredits) {
+                out_of_credits(&state)
+            } else {
+                state.metrics.record_rejection("key_check_unavailable");
+                client_error(StatusCode::SERVICE_UNAVAILABLE, "key_check_unavailable")
+            };
+            release_capacity(&request);
+            return protection::refuse_unread(
+                &config.protection,
+                config.protection.body_timeout,
+                request,
+                response,
+            )
+            .await;
+        }
     };
-    if let Err(rejection) = state.keys.admit(&key_id) {
-        // The handler, not the middleware, refuses a per-key limit after the
-        // middleware admitted the request, so it drains the body itself (same
-        // as the middleware) to keep the connection and the router's pool
-        // healthy. It releases the capacity slots first so the drain of a slow
-        // refused upload does not hold a global or per-address slot.
-        let refusal = limit_rejected(&state, &key_id, rejection);
-        release_capacity(&request);
-        return protection::refuse_unread(
-            &config.protection,
-            config.protection.body_timeout,
-            request,
-            refusal,
-        )
-        .await;
-    }
     let started = Instant::now();
     let router_request = state.metrics.router_request(&state.router_label);
     let declared = request
@@ -594,15 +550,15 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .and_then(|keys| keys.derive(&key_id, api.upstream_route(), &payload));
     payload["cache_salt"] = Value::String(salt);
     let mut usage_request = match &state.usage {
-        Some(recorder) => {
-            let Some(guard) = recorder.reserve(&key_id, model) else {
-                state
-                    .metrics
-                    .record_key_rejection("usage_capacity", &key_id);
-                return protection::overload("usage_capacity");
-            };
-            Some(guard.charge_to(state.keys.clone()))
-        }
+        Some(recorder) => match recorder.reserve(&key_id, model) {
+            Ok(guard) => Some(guard),
+            Err(usage::Unrecorded::UnknownModel) => return protection::overload("usage_capacity"),
+            // Serve nothing whose usage could not be kept.
+            Err(usage::Unrecorded::Full) => {
+                state.metrics.record_rejection("usage_backlog_full");
+                return client_error(StatusCode::SERVICE_UNAVAILABLE, "usage_backlog_full");
+            }
+        },
         None => None,
     };
     let internal_stream_usage = api.stream_usage(&payload, usage_request.is_some());
@@ -639,10 +595,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let _ = body_reservation.resize(body.len(), body_memory);
     let queue_started = Instant::now();
     state.metrics.enter_queue();
-    let permits = state
-        .protection
-        .inference_permits(&key_id, state.keys.concurrency(&key_id))
-        .await;
+    let permits = state.protection.inference_permits(&key_id).await;
     state
         .metrics
         .leave_queue(queue_started.elapsed().as_secs_f64());
@@ -1140,35 +1093,36 @@ fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> 
 }
 
 enum Authentication {
-    Active(String, String),
-    Revoked(String),
-    Invalid,
+    /// A live key, with its record ID and the cache salt of its bearer.
+    Live(String, String),
+    Refused,
+    OutOfCredits,
+    Unavailable,
 }
 
-fn authenticate(state: &AppState, headers: &HeaderMap) -> Authentication {
-    let Some(value) = headers
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Authentication {
+    let Some(bearer) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
     else {
-        return Authentication::Invalid;
-    };
-    let Some(bearer) = value.strip_prefix("Bearer ") else {
-        return Authentication::Invalid;
+        return Authentication::Refused;
     };
     if bearer.is_empty() || bearer.len() > 256 {
-        return Authentication::Invalid;
+        return Authentication::Refused;
     }
-    if let Some(key_id) = state.keys.verify_bearer(bearer) {
-        // A domain-specific MAC keyed by the bearer is stable across
-        // gateway replicas and changes when the credential changes.
-        let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
-        mac.update(b"confidential.ai/gateway-cache-salt/v1");
-        Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
-    } else if let Some(key_id) = state.keys.verify_revoked_bearer(bearer) {
-        Authentication::Revoked(key_id)
-    } else {
-        Authentication::Invalid
+    match state.keys.check(bearer).await {
+        KeyCheck::Live(key_id) => {
+            // A domain-specific MAC keyed by the bearer is stable across
+            // gateway replicas and changes when the credential changes.
+            let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
+                .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+            mac.update(b"confidential.ai/gateway-cache-salt/v1");
+            Authentication::Live(key_id, hex::encode(mac.finalize().into_bytes()))
+        }
+        KeyCheck::Refused => Authentication::Refused,
+        KeyCheck::OutOfCredits => Authentication::OutOfCredits,
+        KeyCheck::Unavailable => Authentication::Unavailable,
     }
 }
 
@@ -1177,52 +1131,34 @@ fn unauthorized(state: &AppState) -> Response<Body> {
     client_error(StatusCode::UNAUTHORIZED, "invalid_api_key")
 }
 
-fn revoked_key(state: &AppState, key_id: &str) -> Response<Body> {
-    state
-        .metrics
-        .record_key_rejection("revoked_api_key", key_id);
-    client_error(StatusCode::UNAUTHORIZED, "invalid_api_key")
-}
-
-/// A per-key limit refused the request. The body names only the limit
-/// kind: no key ID, no limit value and no spend.
-fn limit_rejected(
-    state: &AppState,
-    key_id: &str,
-    rejection: key_limits::LimitRejection,
-) -> Response<Body> {
-    let (code, message, retry_after_seconds) = match rejection {
-        key_limits::LimitRejection::RateLimited {
-            retry_after_seconds,
-        } => (
-            "rate_limit_exceeded",
-            "The API key sent too many requests. Wait, then try again.",
-            retry_after_seconds,
-        ),
-        key_limits::LimitRejection::TokenBudgetExhausted {
-            retry_after_seconds,
-        } => (
-            "insufficient_quota",
-            "The API key used its token budget for this period.",
-            retry_after_seconds,
-        ),
-    };
-    state.metrics.record_key_rejection(code, key_id);
+/// `429 insufficient_quota`, exactly as OpenAI-compatible clients expect an
+/// exhausted quota, so their handling of it works unchanged. A client may
+/// retry it; the answer is kept, so a retry never reaches Confidential Cloud.
+fn out_of_credits(state: &AppState) -> Response<Body> {
+    state.metrics.record_rejection("out_of_credits");
+    let code = inference_api::ErrorCode("insufficient_quota");
     let mut response = (
         StatusCode::TOO_MANY_REQUESTS,
-        Json(json!({"error":{"code":code,"message":message}})),
+        Json(json!({"error":{
+            "code":code.0,
+            "message":"Your org is out of inference credits. An owner of the org buys more in Billing.",
+        }})),
     )
         .into_response();
+    response.extensions_mut().insert(code);
     response
-        .extensions_mut()
-        .insert(inference_api::ErrorCode(code));
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_seconds));
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+}
+
+/// The reporter public key, which an operator reads through the attested
+/// channel and binds in Confidential Cloud.
+pub fn reporter_key_router(public_key_pem: String) -> Router {
+    Router::new().route(
+        "/usage-reporter-key",
+        get(move || {
+            let pem = public_key_pem.clone();
+            async move { ([(header::CONTENT_TYPE, "application/x-pem-file")], pem) }
+        }),
+    )
 }
 
 fn client_error(status: StatusCode, code: &'static str) -> Response<Body> {
@@ -1323,10 +1259,6 @@ mod tests {
         fn verify_bearer(&self, value: &str) -> Option<String> {
             (value == "accepted").then(|| "key_record_1".to_owned())
         }
-
-        fn verify_revoked_bearer(&self, value: &str) -> Option<String> {
-            (value == "revoked").then(|| "key_record_revoked".to_owned())
-        }
     }
 
     struct Audit;
@@ -1334,16 +1266,11 @@ mod tests {
         fn record(&self, _: AuditEvent) {}
     }
 
-    /// A key store before its first snapshot: it holds no key material, so
-    /// the gateway must refuse every request.
-    struct NotReadyKeys;
-    impl ApiKeyVerifier for NotReadyKeys {
-        fn verify_bearer(&self, _value: &str) -> Option<String> {
-            None
-        }
-
-        fn is_ready(&self) -> bool {
-            false
+    /// A verifier whose checks get no answer.
+    struct UnavailableKeys;
+    impl ApiKeyVerifier for UnavailableKeys {
+        fn check<'a>(&'a self, _bearer: &'a str) -> BoxFuture<'a, KeyCheck> {
+            Box::pin(std::future::ready(KeyCheck::Unavailable))
         }
     }
 
@@ -1372,50 +1299,6 @@ mod tests {
 
     fn authorization() -> (&'static str, &'static str) {
         ("authorization", "Bearer accepted")
-    }
-
-    #[tokio::test]
-    async fn admin_and_public_routes_share_request_capacity()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let admin_path = "/admin";
-        let admin = Router::new().route(admin_path, get(std::future::pending::<StatusCode>));
-        let app = router_with_admin(
-            GatewayConfig {
-                catalog_model_ids: vec!["deepseek".to_owned()],
-                inference_model_ids: vec!["deepseek".to_owned()],
-                upstream_base_url: "http://127.0.0.1:1".to_owned(),
-                maximum_body_bytes: 1_024,
-                upstream_timeout: Duration::from_secs(1),
-                protection: ProtectionConfig {
-                    global_request_concurrency: 1,
-                    ..ProtectionConfig::default()
-                },
-                supported_parameters: Vec::new(),
-                provider_feed: None,
-            },
-            Arc::new(Keys),
-            Arc::new(Audit),
-            Arc::new(GatewayMetrics::new("test")),
-            reqwest::Client::new(),
-            None,
-            admin,
-        );
-        let mut waiting = Box::pin(
-            app.clone()
-                .oneshot(Request::get(admin_path).body(Body::empty())?),
-        );
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        let response = app
-            .clone()
-            .oneshot(Request::get("/health").body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        drop(waiting);
-        let response = app
-            .oneshot(Request::get("/health").body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        Ok(())
     }
 
     #[tokio::test]
@@ -1473,8 +1356,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_store_without_keys_keeps_the_catalog_and_rejects_inference() {
-        let app = app_with_keys(Arc::new(NotReadyKeys));
+    async fn unanswered_key_checks_keep_the_catalog_and_refuse_inference() {
+        let app = app_with_keys(Arc::new(UnavailableKeys));
         let response = app
             .clone()
             .oneshot(
@@ -1505,20 +1388,6 @@ mod tests {
                     .header(authorization().0, authorization().1)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"model":"deepseek"}"#))
-                    .unwrap_or_else(|_| unreachable!()),
-            )
-            .await
-            .unwrap_or_else(|_| unreachable!());
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn readiness_waits_for_the_keys() {
-        let response = app_with_keys(Arc::new(NotReadyKeys))
-            .oneshot(
-                Request::builder()
-                    .uri("/ready")
-                    .body(Body::empty())
                     .unwrap_or_else(|_| unreachable!()),
             )
             .await
@@ -1573,8 +1442,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cold_start_registry_verifier_answers_service_unavailable() {
-        let app = app_with_keys(Arc::new(NotReadyKeys));
+    async fn an_unanswered_key_check_answers_service_unavailable() {
+        let app = app_with_keys(Arc::new(UnavailableKeys));
         let response = app
             .oneshot(
                 Request::builder()
@@ -1593,7 +1462,7 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap_or_default()["error"]["code"],
-            "key_registry_not_ready"
+            "key_check_unavailable"
         );
     }
 
@@ -1709,18 +1578,11 @@ mod tests {
         assert!(!rendered.contains("SENSITIVE_OUTPUT_456"));
     }
 
-    /// A key store that authenticates one bearer and then refuses it with a
-    /// per-key rate limit, the refusal a burst on the candidate hits.
-    struct RateLimitedKeys;
-    impl ApiKeyVerifier for RateLimitedKeys {
-        fn verify_bearer(&self, value: &str) -> Option<String> {
-            (value == "accepted").then(|| "key_record_1".to_owned())
-        }
-
-        fn admit(&self, _key_id: &str) -> Result<(), key_limits::LimitRejection> {
-            Err(key_limits::LimitRejection::RateLimited {
-                retry_after_seconds: 1,
-            })
+    /// A verifier whose keys belong to an org out of credits.
+    struct OutOfCreditsKeys;
+    impl ApiKeyVerifier for OutOfCreditsKeys {
+        fn check<'a>(&'a self, _bearer: &'a str) -> BoxFuture<'a, KeyCheck> {
+            Box::pin(std::future::ready(KeyCheck::OutOfCredits))
         }
     }
 
@@ -1758,11 +1620,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_per_key_limit_refusal_drains_the_body_and_keeps_the_connection() {
-        // The handler, not the middleware, raises the per-key refusal, so it is
-        // the handler that must drain the body for the connection to survive.
+    async fn an_out_of_credits_refusal_drains_the_body_and_keeps_the_connection() {
+        // The handler, not the middleware, raises the out-of-credits refusal,
+        // so it is the handler that must drain the body for the connection to
+        // survive.
         let app = app_with_protection(
-            Arc::new(RateLimitedKeys),
+            Arc::new(OutOfCreditsKeys),
             ProtectionConfig {
                 maximum_body_bytes: 256 * 1024,
                 ..ProtectionConfig::default()
@@ -1774,19 +1637,18 @@ mod tests {
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(response.headers().contains_key(header::RETRY_AFTER));
         assert!(
             response.headers().get(header::CONNECTION).is_none(),
-            "a per-key refusal that drained the body keeps the connection"
+            "an out-of-credits refusal that drained the body keeps the connection"
         );
     }
 
     #[tokio::test]
-    async fn a_per_key_limit_refusal_closes_an_oversized_body() {
+    async fn an_out_of_credits_refusal_closes_an_oversized_body() {
         // A body whose declared length is over the accepted size is left
-        // unread, so the per-key refusal says the connection closes.
+        // unread, so the out-of-credits refusal says the connection closes.
         let app = app_with_protection(
-            Arc::new(RateLimitedKeys),
+            Arc::new(OutOfCreditsKeys),
             ProtectionConfig {
                 maximum_body_bytes: 256 * 1024,
                 ..ProtectionConfig::default()
@@ -1804,9 +1666,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_not_ready_refusal_drains_the_body_and_keeps_the_connection() {
+    async fn an_unanswered_key_check_drains_the_body_and_keeps_the_connection() {
         let app = app_with_protection(
-            Arc::new(NotReadyKeys),
+            Arc::new(UnavailableKeys),
             ProtectionConfig {
                 maximum_body_bytes: 256 * 1024,
                 ..ProtectionConfig::default()
@@ -1820,7 +1682,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             response.headers().get(header::CONNECTION).is_none(),
-            "a not-ready refusal that drained the body keeps the connection"
+            "an unanswered key check that drained the body keeps the connection"
         );
     }
 
@@ -1849,8 +1711,8 @@ mod tests {
         );
     }
 
-    // Each handler refusal that drains the body (a per-key limit, the key store
-    // not ready, the body-memory budget) must release its capacity permits
+    // Each handler refusal that drains the body (an org out of credits, a key
+    // check without an answer, the body-memory budget) must release its capacity permits
     // before the drain, so a slow refused upload does not hold a global or
     // per-address slot. Both global and per-address capacity are pinned to 1,
     // so a second request reaches its own refusal only if the first released
@@ -1898,31 +1760,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_per_key_refusal_releases_capacity_before_draining() {
+    async fn an_out_of_credits_refusal_releases_capacity_before_draining() {
         a_refusal_releases_capacity_before_draining(
-            Arc::new(RateLimitedKeys),
+            Arc::new(OutOfCreditsKeys),
             ProtectionConfig {
                 global_request_concurrency: 1,
                 per_address_concurrency: 1,
                 maximum_body_bytes: 256 * 1024,
                 ..ProtectionConfig::default()
             },
-            "rate_limit_exceeded",
+            "insufficient_quota",
         )
         .await;
     }
 
     #[tokio::test]
-    async fn a_not_ready_refusal_releases_capacity_before_draining() {
+    async fn an_unanswered_key_check_releases_capacity_before_draining() {
         a_refusal_releases_capacity_before_draining(
-            Arc::new(NotReadyKeys),
+            Arc::new(UnavailableKeys),
             ProtectionConfig {
                 global_request_concurrency: 1,
                 per_address_concurrency: 1,
                 maximum_body_bytes: 256 * 1024,
                 ..ProtectionConfig::default()
             },
-            "key_registry_not_ready",
+            "key_check_unavailable",
         )
         .await;
     }
