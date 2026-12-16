@@ -202,6 +202,10 @@ gateway:
   # and writes max_tokens from maxOutputTokens.
   providerFeed:
     models: []
+    # Optional pinned https:// URL polled every 30s for live model pricing
+    # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
+    # Empty disables live pricing updates and serves only the pinned defaults.
+    pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
       temperature: {type: range, min: 0, max: 2}

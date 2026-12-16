@@ -153,6 +153,10 @@ spec:
             # the rest of the environment. The secret holds only the token.
             - name: GATEWAY_ADMIN_ENDPOINT
               value: {{ .Values.gateway.admin.url | quote }}
+            {{- if .Values.gateway.providerFeed.pricingUrl }}
+            - name: GATEWAY_PRICING_URL
+              value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}
+            {{- end }}
             {{- if .Values.gateway.usage.enabled }}
             - name: GATEWAY_USAGE_ENABLED
               value: "true"

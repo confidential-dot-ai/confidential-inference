@@ -68,6 +68,10 @@ struct Args {
     // control plane cannot point the gateway's exit at anything else.
     #[arg(long, env = "GATEWAY_ADMIN_ENDPOINT", default_value = "")]
     admin_endpoint: String,
+    /// Optional pinned `https://` URL polled every 30 s for live model pricing
+    /// (`GET /v1/inference-models` / `GET /api/gateway/pricing` JSON shape).
+    #[arg(long, env = "GATEWAY_PRICING_URL", default_value = "")]
+    pricing_url: String,
     #[arg(long, env = "GATEWAY_USAGE_MODELS", default_value = "{}")]
     usage_models: String,
     #[arg(long, env = "GATEWAY_USAGE_ENABLED", default_value_t = false)]
@@ -225,7 +229,7 @@ async fn main() -> Result<()> {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
         apply_settings(&mut args, &settings).context("load gateway settings")?;
-        provider_feed = settings.provider_feed_document();
+        provider_feed = settings.live_provider_feed().map(Arc::new);
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         supported_parameters = settings.supported_parameters;
@@ -251,6 +255,7 @@ async fn main() -> Result<()> {
     let admin_config = admin_client::Config {
         endpoint: args.admin_endpoint.clone(),
         token: secret.token,
+        pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
         tls_ca_pem: None,
         connect_address: None,
         models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
@@ -261,6 +266,15 @@ async fn main() -> Result<()> {
         keys.clone(),
         metrics.clone(),
     ));
+    if admin.has_pricing_url()
+        && let Some(feed) = provider_feed.clone()
+    {
+        tokio::spawn(admin_client::sync_pricing(
+            admin.clone(),
+            feed,
+            metrics.clone(),
+        ));
+    }
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
     let http = confidential_gateway::inference_client(timeout, &args.inference_url)
         .context("build the internal inference client")?;
@@ -807,6 +821,7 @@ mod tests {
         Args {
             admin_config_file: PathBuf::from("/run/c8s/secrets/product-usage"),
             admin_endpoint: "https://admin.example.com/api/usage/ingest".into(),
+            pricing_url: String::new(),
             usage_models: "{}".into(),
             usage_enabled: false,
             router_namespace: None,

@@ -38,6 +38,8 @@ gatewayMessages:
   - "no routing key secret: the router routes requests at random"
   - "refused the pulled key snapshot"
   - "the key snapshot pull failed"
+  - "refused the pulled pricing feed"
+  - "the pricing feed pull failed"
   - "applied a key registry snapshot"
   - "refused a key registry snapshot: the pepper does not match"
   - "usage model identity did not match its approved binding"

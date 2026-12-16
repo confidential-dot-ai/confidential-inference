@@ -141,9 +141,9 @@ pub struct GatewayConfig {
     /// (`GATEWAY_RUNTIME_CONFIG` `supportedParameters`). Empty uses
     /// `settings::DEFAULT_SUPPORTED_PARAMETER_NAMES`.
     pub supported_parameters: Vec<settings::SupportedParameter>,
-    /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
-    /// `None`: the route answers 404.
-    pub provider_feed: Option<Value>,
+    /// Live provider models feed for `GET /v1/provider/models`
+    /// (`crate::provider_feed`). `None`: the route answers 404.
+    pub provider_feed: Option<Arc<provider_feed::LiveProviderFeed>>,
 }
 
 #[derive(Clone)]
@@ -387,7 +387,7 @@ async fn provider_models(State(state): State<Arc<AppState>>, headers: HeaderMap)
         status: 200,
         key_id: None,
     });
-    (StatusCode::OK, Json(feed.clone())).into_response()
+    (StatusCode::OK, Json(feed.document())).into_response()
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
