@@ -59,7 +59,9 @@ From C8s v0.99.29, the image tuple does not identify the Trust Authority. Pin th
 seed of the worker's reviewed launch file too: the launch file selects the Trust Authority
 image and configuration that admit workers and issue their identities.
 
-The gateway's outbound TLS clients (admin and inference) offer an
+The gateway's outbound TLS clients (admin, inference and, with
+`gateway.keySource: cloud`, the Confidential Cloud key check, built by the
+same `admin_client::https_client`) offer an
 X25519MLKEM768 key share first; they still accept a peer without it. The
 rustls `aws-lc-rs` provider with the `prefer-post-quantum` feature gives them
 this order. The gateway and the maintenance gateway must not enable the rustls

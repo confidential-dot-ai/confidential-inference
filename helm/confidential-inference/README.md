@@ -25,8 +25,8 @@ has no values files: each environment keeps its own
 
 The gateway uses one internal HTTP service behind the C8s router. Public inference
 requests and signed admin requests use that same entry path. The gateway reads
-its API-key pepper and its admin client configuration from C8s
-application-secret memory. It keeps no state on disk. With
+its API-key pepper (and, with `gateway.keySource: admin`, its admin client
+configuration) from C8s application-secret memory. It keeps no state on disk. With
 `gateway.keySource: admin` (the default), it pulls the API keys from the admin
 (`gateway.admin` is its egress), is Ready only once it holds them, and sends
 usage events back to the admin (`gateway.usage.enabled`).
@@ -47,8 +47,9 @@ The chart has no operator-key values. Clients pin the reviewed policy and
 route digest instead.
 
 The gateway's settings are one environment variable, `GATEWAY_RUNTIME_CONFIG`,
-so the exact allowlist pins them. The gateway mounts only the admin signer
-certificate and the admin API key hashes, which differ per deployment.
+so the exact allowlist pins them. With `gateway.keySource: admin` the gateway
+mounts only the admin signer certificate and the admin API key hashes, which
+differ per deployment; with `cloud` it mounts neither.
 
 The chart does not own public addresses, DNS, secret-manager paths, machine
 names, or resource sizes. Keep those values in the operator repository.
@@ -57,7 +58,8 @@ names, or resource sizes. Keep those values in the operator repository.
 
 With `gateway.keySource: cloud`, Confidential Cloud keeps the keys instead
 (`services/gateway/src/cloud_keys.rs`). The gateway checks each new key at
-`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`. What
+`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, plus
+the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
 each whoami answer means (`401 invalid_api_key`, `503
 key_registry_not_ready`) is in
 [api/README.md](../../api/README.md#confidential-cloud-whoami), the one
@@ -80,7 +82,10 @@ reference for that contract.
 - `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
   the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
   must be Cloud's routable IPv4 address: the chart refuses the example url and
-  address and `0.0.0.0`.
+  address and `0.0.0.0`. It must be a stable address that Cloud publishes for
+  the API origin (one that does not change without an operator action): a
+  moved address makes every new key `503` until the value is updated and the
+  gateway rolled (`docs/runbooks/cloud-key-source.md`).
 - `hostAliases` pins the origin's host to `gateway.cloud.address`; the
   `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
   TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
