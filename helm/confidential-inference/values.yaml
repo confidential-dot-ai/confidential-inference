@@ -164,7 +164,7 @@ gateway:
     address: 192.0.2.10
   # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
   # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs
-  # are served, each with the limits of cloud.keyDefaults (rateLimit
+  # (and the monitoringKeyIds) are served, each with the limits of cloud.keyDefaults (rateLimit
   # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
   # they hold per gateway replica: N replicas admit up to N times the rate.
   # keyDefaults: {} sets no per-key limit (only gateway.protection applies);
@@ -231,6 +231,8 @@ gateway:
     # Optional pinned https:// URL polled every 30s for live model pricing
     # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
     # Empty disables live pricing updates and serves only the pinned defaults.
+    # Admin key source only: the poll uses the admin client and its token,
+    # so the chart refuses it with gateway.keySource cloud.
     pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:

@@ -37,7 +37,9 @@ Terms:
    Control Protocol) peer address, `X-Forwarded-For`, `X-Real-IP`, and
    `Forwarded`.
 3. No HTTP header leaves the cluster. This includes `Authorization`, the
-   caller `x-request-id`, and `User-Agent`.
+   caller `x-request-id`, and `User-Agent`. The one exception: with
+   `gateway.keySource: cloud`, the caller's API key goes to Confidential
+   Cloud as the bearer of the key check (section 3.4).
 4. A gateway log record names an API key only by its pseudonym. Section 3
    gives the reason that metrics keep the key record ID.
 
@@ -302,8 +304,9 @@ names and these labels.
   checked against the image's public roots.
 - **Data out**: the caller's API key, only of the inference-key form (also
   one Cloud then refuses or places in another org), as the bearer token. Reason: key validation; Confidential Cloud owns the key set.
-  At most one check per new key per answer time (60 s), plus retries while
-  Cloud gives no answer. No prompt, usage or client address leaves.
+  One check for each request whose key has no kept answer (concurrent
+  requests with one new key each make their own); an answer is kept a
+  minute. No prompt, usage or client address leaves.
 - **Data in**: `keyId` (Cloud's opaque key record ID, which becomes the key ID
   in logs and metrics like an admin record ID), `orgId`, `expiresAt`; any
   other field is ignored, not stored, logged or sent on.
@@ -315,7 +318,8 @@ names and these labels.
   error is a `*url.Error` carrying the client path and query; only its fixed
   `error_class` leaves, never the text).
 - Prompts, completions, tool calls, and model output.
-- HTTP headers, API keys, and the caller `x-request-id`.
+- HTTP headers, API keys (except the key check of section 3.4), and the
+  caller `x-request-id`.
 - Client IP addresses and forwarding headers.
 - Kubernetes pod addresses of clients. The collector and the agent add no
   Kubernetes attributes from the API and keep no OTLP client metadata.
