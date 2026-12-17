@@ -119,8 +119,16 @@ Cloud (3.4). The maintenance gateway has no exit.
   Metrics go to exactly one destination per render; dual delivery or a
   runtime fallback to the relay is a non-goal, and going back is a new
   render. The deployment provisions and rotates the client certificate in
-  the same Secret as `loki-password`. A refused certificate shows as the
-  collector's export warnings in its logs and a gap at the receiver. The
+  the same Secret as `loki-password`. The endpoint's server certificate must
+  match `serverName`, and a new endpoint address needs a new render, since
+  the address is the exit. A deploy in ingest mode is accepted when the
+  collector's `otelcol_exporter_sent_metric_points` for
+  `prometheusremotewrite` rises and `otelcol_exporter_send_failed_metric_points`
+  does not; when sends fail, the collector's export warnings tell a refused
+  client certificate (TLS alert), a server name mismatch and an unreachable
+  address apart. The receiver's operator owns its accepted names: it accepts
+  a new name before the framework release that sends it, and the release
+  notes list added names. The
   collector checks the endpoint's server certificate against the image's
   system roots, as for the relay.
 
