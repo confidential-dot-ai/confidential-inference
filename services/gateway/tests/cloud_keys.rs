@@ -1,6 +1,6 @@
 //! Keys answered by a local HTTPS Confidential Cloud: live, refused, out of
-//! credits, kept, kept while Cloud gives no answer, and never past a key's
-//! expiry.
+//! credits, kept, kept while Cloud gives no answer, never past a key's
+//! expiry, and the newer of two answers in flight at once.
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -28,10 +28,12 @@ fn key(c: char) -> String {
 }
 
 /// A whoami: each listed key gets its listed status and body, any other
-/// `401`. While `down`, every request gets `503`.
+/// `401`. While `down`, every request gets `503`. A key in `delayed` gets
+/// its next answer, as it stands when asked, only after the delay.
 #[derive(Default)]
 struct Cloud {
     answers: Mutex<HashMap<String, (StatusCode, String)>>,
+    delayed: Mutex<HashMap<String, Duration>>,
     down: AtomicBool,
     served: AtomicUsize,
 }
@@ -78,6 +80,14 @@ async fn start_cloud(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(bearer)
                 .cloned();
+            let delay = cloud
+                .delayed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(bearer);
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
             match answer {
                 Some((status, body)) => (status, body).into_response(),
                 None => StatusCode::UNAUTHORIZED.into_response(),
@@ -198,6 +208,63 @@ async fn a_live_key_outlasts_an_outage_but_not_the_stale_time_or_its_expiry()
     assert_eq!(keys.check(&expiring).await, KeyCheck::Unavailable);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(keys.check(&live).await, KeyCheck::Unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_key_answered_live_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let expired = key('a');
+    let past = time::OffsetDateTime::now_utc() - time::Duration::seconds(1);
+    let past = past.format(&time::format_description::well_known::Rfc3339)?;
+    cloud.answer(
+        &expired,
+        StatusCode::OK,
+        &format!(r#"{{"keyId":"ik-expired","orgId":"org-1","expiresAt":"{past}"}}"#),
+    );
+    let (keys, _) = keys(
+        cloud.clone(),
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+    )
+    .await?;
+    assert_eq!(keys.check(&expired).await, KeyCheck::Refused);
+    // The refusal is kept like any other.
+    assert_eq!(keys.check(&expired).await, KeyCheck::Refused);
+    assert_eq!(cloud.served(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_earlier_live_answer_never_replaces_a_later_refusal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let broke = key('a');
+    cloud.answer(&broke, StatusCode::OK, LIVE);
+    cloud
+        .delayed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(broke.clone(), Duration::from_millis(400));
+    let (keys, _) = keys(
+        cloud.clone(),
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+    )
+    .await?;
+    let keys = Arc::new(keys);
+    // Asked while live; its 200 arrives only after a later check's 402.
+    let earlier = tokio::spawn({
+        let (keys, broke) = (keys.clone(), broke.clone());
+        async move { keys.check(&broke).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cloud.answer(&broke, StatusCode::PAYMENT_REQUIRED, "");
+    assert_eq!(keys.check(&broke).await, KeyCheck::OutOfCredits);
+    assert_eq!(earlier.await?, KeyCheck::OutOfCredits);
+    // The kept answer is the later one.
+    assert_eq!(keys.check(&broke).await, KeyCheck::OutOfCredits);
+    assert_eq!(cloud.served(), 2);
     Ok(())
 }
 

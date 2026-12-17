@@ -1,7 +1,8 @@
 //! Usage reported to a local HTTPS Confidential Cloud that, like the real
 //! one, takes any TLS client certificate and records usage only from a bound
 //! key: the reporter certificate, the events, refusals, a split report, an
-//! unbound key and a full spool.
+//! unbound key, a malformed answer, a full spool and a client that goes away
+//! mid-stream.
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -21,15 +22,14 @@ use axum::{
     routing::post,
 };
 use confidential_gateway::{
-    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, KeyCheck,
+    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, KeyCheck, gateway_router,
     metrics::{GatewayMetrics, MetricsSource},
     protection::ProtectionConfig,
     reporter::ReporterKey,
-    reporter_key_router, router_with_usage,
     usage::{MAX_PENDING_EVENTS, Model, Outcome, Recorder},
     usage_client::{self, USAGE_PATH, UsageClient},
 };
-use futures_util::future::BoxFuture;
+use futures_util::{StreamExt, future::BoxFuture};
 use rustls::{
     DigitallySignedStruct, DistinguishedName, SignatureScheme,
     client::danger::HandshakeSignatureValid,
@@ -131,11 +131,22 @@ struct Cloud {
     unbound: AtomicBool,
     max_report: AtomicUsize,
     presented: Arc<Mutex<Vec<u8>>>,
+    /// While set, every report is answered `200` with this body and nothing
+    /// is recorded.
+    malformed: Mutex<Option<Value>>,
 }
 
 async fn usage(State(cloud): State<Arc<Cloud>>, Json(body): Json<Value>) -> impl IntoResponse {
     if cloud.unbound.load(Ordering::SeqCst) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(answer) = cloud
+        .malformed
+        .lock()
+        .unwrap_or_else(|_| unreachable!())
+        .clone()
+    {
+        return Json(answer).into_response();
     }
     let requests = body["requests"].as_array().cloned().unwrap_or_default();
     let max = cloud.max_report.load(Ordering::SeqCst);
@@ -194,7 +205,15 @@ async fn start_upstream() -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let address = listener.local_addr()?;
     tokio::spawn(async move {
         let app = Router::new().route("/v1/chat/completions", post(|Json(payload): Json<Value>| async move {
-            if payload["stream"] == true {
+            if payload["stream"] == true && payload["messages"][0]["content"] == "slow" {
+                // Output, then the usage frame only after a pause.
+                let body = async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"model\":\"model-a\",\"choices\":[{\"delta\":{\"content\":\"private-output\"}}]}\n\n"));
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    yield Ok(Bytes::from_static(b"data: {\"model\":\"model-a\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n"));
+                };
+                ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(body)).into_response()
+            } else if payload["stream"] == true {
                 assert_eq!(payload["stream_options"]["include_usage"], true);
                 let text = "data: {\"model\":\"model-a\",\"choices\":[{\"delta\":{\"content\":\"private-output\"}}]}\n\ndata: {\"model\":\"model-a\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n";
                 ([(header::CONTENT_TYPE, "text/event-stream")], Body::from(Bytes::from_static(text.as_bytes()))).into_response()
@@ -223,7 +242,7 @@ async fn gateway(
     metrics: &Arc<GatewayMetrics>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let upstream = start_upstream().await?;
-    Ok(router_with_usage(
+    Ok(gateway_router(
         GatewayConfig {
             catalog_model_ids: vec!["model-a".into()],
             inference_model_ids: vec!["model-a".into()],
@@ -239,6 +258,11 @@ async fn gateway(
         metrics.clone(),
         reqwest::Client::new(),
         Some(recorder.clone()),
+        Some(
+            ReporterKey::from_secret(&SECRET)?
+                .public_key_pem()
+                .to_owned(),
+        ),
     ))
 }
 
@@ -411,6 +435,41 @@ async fn refusals_are_counted_and_a_refused_report_is_split_down_to_its_bad_requ
 }
 
 #[tokio::test]
+async fn a_malformed_answer_keeps_the_report_for_another_try()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let client = start_cloud(cloud.clone())?;
+    let metrics = Arc::new(GatewayMetrics::new("staging"));
+    let recorder = recorder(MAX_PENDING_EVENTS, &metrics);
+    add(&recorder, "ik-a")?;
+    for answer in [
+        json!({}),
+        json!({"refused": null}),
+        json!({"refused": [{"id": "not-in-the-report", "reason": "unknown_key"}]}),
+    ] {
+        *cloud.malformed.lock().unwrap_or_else(|_| unreachable!()) = Some(answer.clone());
+        assert_eq!(
+            recorder.send_pending(&client).await,
+            Err("invalid_answer"),
+            "{answer}"
+        );
+        assert_eq!(recorder.pending(), 1, "{answer}");
+    }
+    *cloud.malformed.lock().unwrap_or_else(|_| unreachable!()) = None;
+    recorder.send_pending(&client).await?;
+    assert_eq!(recorder.pending(), 0);
+    assert_eq!(
+        cloud
+            .recorded
+            .lock()
+            .unwrap_or_else(|_| unreachable!())
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_full_spool_stops_serving_and_nothing_served_is_dropped()
 -> Result<(), Box<dyn std::error::Error>> {
     // Nothing listens at the usage address, as when Cloud is unreachable.
@@ -451,15 +510,71 @@ async fn an_org_out_of_credits_gets_insufficient_quota_and_the_key_is_served()
     assert_eq!(recorder.pending(), 0);
 
     let key = ReporterKey::from_secret(&SECRET)?;
-    let response = reporter_key_router(key.public_key_pem().to_owned())
-        .oneshot(
+    let get = |uri: String| {
+        app.clone().oneshot(
             Request::builder()
-                .uri("/usage-reporter-key")
-                .body(Body::empty())?,
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap_or_default(),
         )
-        .await?;
+    };
+    let response = get("/usage-reporter-key".into()).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 4096).await?;
     assert_eq!(body, key.public_key_pem().as_bytes());
+    // Behind the public protections, like every other route.
+    let long = "a".repeat(4096);
+    for path in ["/health", "/usage-reporter-key"] {
+        let response = get(format!("{path}?{long}")).await?;
+        assert_eq!(response.status(), StatusCode::URI_TOO_LONG, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stream_whose_client_goes_away_is_still_recorded()
+-> Result<(), Box<dyn std::error::Error>> {
+    let metrics = Arc::new(GatewayMetrics::new("staging"));
+    let recorder = recorder(MAX_PENDING_EVENTS, &metrics);
+    let app = gateway(&recorder, &metrics).await?;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/chat/completions")
+                .method("POST")
+                .header("authorization", "Bearer live")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model":"model-a","messages":[{"role":"user","content":"slow"}],"stream":true})
+                        .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    // The client reads the output, then goes away before the usage frame.
+    let mut body = response.into_body().into_data_stream();
+    loop {
+        let frame = body.next().await.ok_or("the stream ended")??;
+        if frame.windows(14).any(|window| window == b"private-output") {
+            break;
+        }
+    }
+    drop(body);
+    for _ in 0..100 {
+        if recorder.pending() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, events) = recorder.batch(10).ok_or("no usage was recorded")?;
+    assert_eq!(
+        (
+            events.len(),
+            events[0].input_tokens,
+            events[0].cached_input_tokens,
+            events[0].output_tokens
+        ),
+        (1, 6, 4, 5)
+    );
     Ok(())
 }

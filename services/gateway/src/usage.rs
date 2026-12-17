@@ -10,6 +10,11 @@
 //! Confidential Cloud answered its report; it records each id once, so a
 //! report may be sent again after any failure.
 //!
+//! A response runs to its end even when its client goes away, so the event
+//! holds what the model generated: the usage comes in the response's last
+//! frame. Only a request whose client leaves before the gateway answers can
+//! end unrecorded, and then the model's work ends with it.
+//!
 //! The spool never drops a request it served. Its capacity counts the
 //! requests in flight as well as those waiting, and a request that finds it
 //! full is answered `503 usage_backlog_full` before it reaches a model. So

@@ -45,9 +45,11 @@ pub struct Refusal {
     pub reason: String,
 }
 
+/// Confidential Cloud's answer to a report. `refused` is always present: an
+/// answer without it, or one that refuses a request not in the report, is
+/// no answer, and the report is sent again.
 #[derive(Deserialize)]
 struct Answer {
-    #[serde(default)]
     refused: Vec<Refusal>,
 }
 
@@ -156,6 +158,13 @@ impl UsageClient {
             .map_err(SendError::Retry)?;
         let answer: Answer =
             serde_json::from_slice(&body).map_err(|_| SendError::Retry("invalid_answer"))?;
+        if !answer
+            .refused
+            .iter()
+            .all(|refusal| events.iter().any(|event| event.id == refusal.id))
+        {
+            return Err(SendError::Retry("invalid_answer"));
+        }
         Ok(answer.refused)
     }
 }

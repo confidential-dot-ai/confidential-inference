@@ -21,6 +21,10 @@
 //!   and never falls back to an earlier live answer.
 //! - Live and refused answers are kept apart, so keys that are refused,
 //!   however many, never push a live key out.
+//! - Of two checks of one key in flight at once, the answer to the one asked
+//!   last is kept, however they arrive: an earlier `200` never replaces a
+//!   later `402` or `401`.
+//! - A `200` whose expiry has passed is a refusal.
 
 use std::{
     collections::HashMap,
@@ -99,7 +103,24 @@ impl Live {
 
 enum Answer {
     Live(Live),
-    Refused(Refusal),
+    /// And when it was asked.
+    Refused(Refusal, Instant),
+}
+
+/// The answers kept, by the key's SHA-256. Each holds when it was asked.
+#[derive(Default)]
+struct Kept {
+    live: HashMap<[u8; 32], Live>,
+    refused: HashMap<[u8; 32], (Instant, Refusal)>,
+}
+
+impl Kept {
+    /// When the newest answer kept for `digest` was asked.
+    fn asked(&self, digest: &[u8; 32]) -> Option<Instant> {
+        let live = self.live.get(digest).map(|answer| answer.asked);
+        let refused = self.refused.get(digest).map(|(asked, _)| *asked);
+        live.max(refused)
+    }
 }
 
 /// Why a key is not served.
@@ -130,8 +151,7 @@ struct Whoami {
 pub struct CloudKeys {
     http: reqwest::Client,
     whoami_url: url::Url,
-    live: Mutex<HashMap<[u8; 32], Live>>,
-    refused: Mutex<HashMap<[u8; 32], (Instant, Refusal)>>,
+    kept: Mutex<Kept>,
     slots: Semaphore,
     answer_ttl: Duration,
     stale_ttl: Duration,
@@ -181,8 +201,7 @@ impl CloudKeys {
                 .build()
                 .map_err(|_| "the Confidential Cloud client failed to build")?,
             whoami_url,
-            live: Mutex::new(HashMap::new()),
-            refused: Mutex::new(HashMap::new()),
+            kept: Mutex::new(Kept::default()),
             slots: Semaphore::new(MAX_IN_FLIGHT),
             answer_ttl: config.answer_ttl,
             stale_ttl: config.stale_ttl,
@@ -204,23 +223,29 @@ impl CloudKeys {
             return refusal.check();
         }
         let answer = match self.slots.acquire().await {
-            Ok(_slot) => self.ask(bearer).await,
+            Ok(_slot) => self.ask(bearer, Instant::now()).await,
             Err(_) => None,
         };
         match answer {
             Some(Answer::Live(live)) => {
                 self.metrics.record_cloud_key_check("live");
                 let key_id = live.key_id.clone();
-                self.keep_live(digest, live);
-                KeyCheck::Live(key_id)
+                if self.keep_live(digest, live) {
+                    KeyCheck::Live(key_id)
+                } else {
+                    self.newer(&digest)
+                }
             }
-            Some(Answer::Refused(refusal)) => {
+            Some(Answer::Refused(refusal, asked)) => {
                 self.metrics.record_cloud_key_check(match refusal {
                     Refusal::NotLive => "refused",
                     Refusal::OutOfCredits => "out_of_credits",
                 });
-                self.keep_refusal(digest, refusal);
-                refusal.check()
+                if self.keep_refusal(digest, refusal, asked) {
+                    refusal.check()
+                } else {
+                    self.newer(&digest)
+                }
             }
             None => {
                 if let Some(key_id) = self.kept_live(&digest, self.stale_ttl) {
@@ -234,10 +259,19 @@ impl CloudKeys {
         }
     }
 
-    /// Ask Confidential Cloud whose `bearer` is. `None` is no answer: a
-    /// transport error, a status other than `200`, `401`, `402` or `429`, or a
-    /// `200` that is not a whoami.
-    async fn ask(&self, bearer: &str) -> Option<Answer> {
+    /// The answer to a check asked after this one, which arrived first.
+    fn newer(&self, digest: &[u8; 32]) -> KeyCheck {
+        if let Some(refusal) = self.kept_refusal(digest) {
+            return refusal.check();
+        }
+        self.kept_live(digest, self.answer_ttl)
+            .map_or(KeyCheck::Refused, KeyCheck::Live)
+    }
+
+    /// Ask Confidential Cloud whose `bearer` is, at `asked`. `None` is no
+    /// answer: a transport error, a status other than `200`, `401`, `402` or
+    /// `429`, or a `200` that is not a whoami.
+    async fn ask(&self, bearer: &str, asked: Instant) -> Option<Answer> {
         let mut response = self
             .http
             .get(self.whoami_url.clone())
@@ -248,10 +282,10 @@ impl CloudKeys {
         match response.status() {
             reqwest::StatusCode::OK => {}
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                return Some(Answer::Refused(Refusal::NotLive));
+                return Some(Answer::Refused(Refusal::NotLive, asked));
             }
             reqwest::StatusCode::PAYMENT_REQUIRED => {
-                return Some(Answer::Refused(Refusal::OutOfCredits));
+                return Some(Answer::Refused(Refusal::OutOfCredits, asked));
             }
             _ => return None,
         }
@@ -273,56 +307,73 @@ impl CloudKeys {
             )),
             None => None,
         };
+        if expires_at.is_some_and(|at| at <= SystemTime::now()) {
+            return Some(Answer::Refused(Refusal::NotLive, asked));
+        }
         Some(Answer::Live(Live {
             key_id: whoami.key_id,
-            asked: Instant::now(),
+            asked,
             expires_at,
         }))
     }
 
+    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn kept_live(&self, digest: &[u8; 32], age: Duration) -> Option<String> {
-        let live = self.live.lock().ok()?;
-        live.get(digest)
+        self.kept()
+            .live
+            .get(digest)
             .filter(|answer| answer.usable_for(age))
             .map(|answer| answer.key_id.clone())
     }
 
     fn kept_refusal(&self, digest: &[u8; 32]) -> Option<Refusal> {
-        self.refused
-            .lock()
-            .ok()
-            .and_then(|refused| refused.get(digest).copied())
-            .filter(|(at, _)| at.elapsed() < self.answer_ttl)
-            .map(|(_, refusal)| refusal)
+        self.kept()
+            .refused
+            .get(digest)
+            .filter(|(asked, _)| asked.elapsed() < self.answer_ttl)
+            .map(|(_, refusal)| *refusal)
     }
 
-    fn keep_live(&self, digest: [u8; 32], answer: Live) {
-        if let Ok(mut refused) = self.refused.lock() {
-            refused.remove(&digest);
+    /// Keep `answer` unless an answer asked later is kept. `false`: it was
+    /// not kept.
+    fn keep_live(&self, digest: [u8; 32], answer: Live) -> bool {
+        let mut kept = self.kept();
+        if kept
+            .asked(&digest)
+            .is_some_and(|asked| asked > answer.asked)
+        {
+            return false;
         }
-        let Ok(mut live) = self.live.lock() else {
-            return;
-        };
-        if live.len() >= MAX_LIVE {
-            live.retain(|_, answer| answer.usable_for(self.stale_ttl));
-            if live.len() >= MAX_LIVE {
-                live.clear();
+        kept.refused.remove(&digest);
+        if kept.live.len() >= MAX_LIVE {
+            kept.live
+                .retain(|_, answer| answer.usable_for(self.stale_ttl));
+            if kept.live.len() >= MAX_LIVE {
+                kept.live.clear();
             }
         }
-        live.insert(digest, answer);
+        kept.live.insert(digest, answer);
+        true
     }
 
-    fn keep_refusal(&self, digest: [u8; 32], refusal: Refusal) {
-        if let Ok(mut live) = self.live.lock() {
-            live.remove(&digest);
+    /// Keep `refusal`, asked at `asked`, unless an answer asked later is
+    /// kept. `false`: it was not kept.
+    fn keep_refusal(&self, digest: [u8; 32], refusal: Refusal, asked: Instant) -> bool {
+        let mut kept = self.kept();
+        if kept.asked(&digest).is_some_and(|newest| newest > asked) {
+            return false;
         }
-        let Ok(mut refused) = self.refused.lock() else {
-            return;
-        };
-        if refused.len() >= MAX_REFUSED {
-            refused.clear();
+        kept.live.remove(&digest);
+        if kept.refused.len() >= MAX_REFUSED {
+            kept.refused.clear();
         }
-        refused.insert(digest, (Instant::now(), refusal));
+        kept.refused.insert(digest, (asked, refusal));
+        true
     }
 }
 

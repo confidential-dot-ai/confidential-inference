@@ -229,6 +229,22 @@ pub fn router_with_usage(
     http: reqwest::Client,
     usage: Option<Arc<usage::Recorder>>,
 ) -> Router {
+    gateway_router(config, keys, audit, metrics, http, usage, None)
+}
+
+/// The public routes. With `reporter_public_key_pem`, also
+/// `/usage-reporter-key`, the reporter public key, which an operator reads
+/// through the attested channel and binds in Confidential Cloud. Every
+/// route is behind the same public protections.
+pub fn gateway_router(
+    config: GatewayConfig,
+    keys: Arc<dyn ApiKeyVerifier>,
+    audit: Arc<dyn AuditSink>,
+    metrics: Arc<GatewayMetrics>,
+    http: reqwest::Client,
+    usage: Option<Arc<usage::Recorder>>,
+    reporter_public_key_pem: Option<String>,
+) -> Router {
     let protection = Arc::new(ProtectionState::new(config.protection.clone()));
     let limits =
         middleware::from_fn_with_state(protection.clone(), protection::enforce_public_limits);
@@ -253,7 +269,17 @@ pub fn router_with_usage(
         usage,
         routing_keys,
     });
-    Router::new()
+    let mut routes = Router::new();
+    if let Some(pem) = reporter_public_key_pem {
+        routes = routes.route(
+            "/usage-reporter-key",
+            get(move || {
+                let pem = pem.clone();
+                async move { ([(header::CONTENT_TYPE, "application/x-pem-file")], pem) }
+            }),
+        );
+    }
+    routes
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/models", get(models))
@@ -651,7 +677,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             let held = (permits, active_request, router_request);
             let mut response = Response::builder()
                 .status(StatusCode::OK)
-                .body(Body::from_stream(early_stream(
+                .body(outlive_client(early_stream(
                     send,
                     body_reservation,
                     relay,
@@ -800,7 +826,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     );
     let mut response = Response::builder()
         .status(status)
-        .body(Body::from_stream(stream))
+        .body(outlive_client(stream))
         .unwrap_or_else(|_| Response::new(Body::empty()));
     if let Some(value) = content_type {
         response.headers_mut().insert(header::CONTENT_TYPE, value);
@@ -846,6 +872,32 @@ struct Relay {
     first_token_timeout: Duration,
     idle_timeout: Duration,
     keep_alive: Duration,
+}
+
+/// A response body that outlives its client. The relay runs in its own
+/// task to its end, so a client that goes away after output began still
+/// leaves an event for what the model generated: the usage comes in the
+/// stream's last frame. Once the client is gone, the rest is read and
+/// dropped, and the request holds its capacity until the model is done.
+fn outlive_client<S>(stream: S) -> Body
+where
+    S: futures_util::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + 'static,
+{
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        let mut stream = std::pin::pin!(stream);
+        let mut client = Some(sender);
+        while let Some(item) = stream.next().await {
+            if let Some(sender) = &client
+                && sender.send(item).await.is_err()
+            {
+                client = None;
+            }
+        }
+    });
+    Body::from_stream(futures_util::stream::poll_fn(move |context| {
+        receiver.poll_recv(context)
+    }))
 }
 
 /// The client's body of a router response: the converted chunks, SSE
@@ -1152,18 +1204,6 @@ fn out_of_credits(state: &AppState) -> Response<Body> {
         .into_response();
     response.extensions_mut().insert(code);
     response
-}
-
-/// The reporter public key, which an operator reads through the attested
-/// channel and binds in Confidential Cloud.
-pub fn reporter_key_router(public_key_pem: String) -> Router {
-    Router::new().route(
-        "/usage-reporter-key",
-        get(move || {
-            let pem = public_key_pem.clone();
-            async move { ([(header::CONTENT_TYPE, "application/x-pem-file")], pem) }
-        }),
-    )
 }
 
 fn client_error(status: StatusCode, code: &'static str) -> Response<Body> {

@@ -54,14 +54,14 @@ GATEWAY_SENT = [
     '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0002","route":"/v1/chat/completions","status":400}',
     '{"event":"gateway_request_completed","key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0003",'
     '"route":"/v1/responses","status":200}',
-    '{"event":"the key snapshot pull failed","level":"warn"}',
+    '{"event":"usage delivery delayed","level":"warn"}',
 ]
 GATEWAY_KEPT = [
     '{"event":"gateway_request_completed"%s,"key_ref":"kp_0123456789abcdef01234567",'
     '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0002","route":"/v1/chat/completions","status":400}' % IDENTITY,
     '{"event":"gateway_request_completed"%s,"key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0003",'
     '"route":"/v1/responses","status":200}' % IDENTITY,
-    '{"event":"the key snapshot pull failed"%s,"level":"warn"}' % IDENTITY,
+    '{"event":"usage delivery delayed"%s,"level":"warn"}' % IDENTITY,
 ]
 # Gateway bodies that are not reviewed records. The collector drops them, or
 # drops the fields that are not reviewed.

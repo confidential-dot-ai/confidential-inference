@@ -807,6 +807,7 @@ def main() -> None:
     check_long_request_limits(production)
     check_provider_feed()
     check_gateway_concurrency_caps()
+    check_gateway_metric_labels()
     check_flashinfer_disable_jit(production)
     check_cold_path_warmup(production)
     check_worker_probes(production)
@@ -1348,6 +1349,17 @@ def check_provider_feed() -> None:
     assert "pricingUsdPerMillionTokens" in render_values(values, success=False)
     values["gateway"]["providerFeed"] = {**feed, "supportedParameters": {"top_k": {"type": "integer", "min": 1.5}}}
     assert "min" in render_values(values, success=False)
+
+
+def check_gateway_metric_labels() -> None:
+    """Every label of a gateway metric may leave the collector, so no gateway
+    series loses a label it is told apart by."""
+    source = (ROOT / "services/gateway/src/metrics.rs").read_text()
+    used = {label for labels in re.findall(r'&\[((?:"[a-z_]+"(?:, )?)+)\]', source)
+            for label in re.findall(r'"([a-z_]+)"', labels)}
+    assert "result" in used, used
+    allowed = yaml.safe_load((CHART / "values.yaml").read_text())["telemetry"]["labels"]["gateway"]
+    assert used <= set(allowed), used - set(allowed)
 
 
 def check_gateway_concurrency_caps() -> None:

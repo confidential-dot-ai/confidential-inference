@@ -16,11 +16,10 @@ use confidential_gateway::{
     GatewayConfig, TracingAuditSink,
     cloud_keys::{self, CloudKeys},
     cloud_prices::{self, CloudPrices},
-    log_privacy,
+    gateway_router, log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
     reporter::ReporterKey,
-    reporter_key_router, router_with_usage,
     settings::GatewaySettings,
     usage_client::{self, UsageClient},
 };
@@ -272,7 +271,7 @@ async fn main() -> Result<()> {
             settings.provider_feed(Arc::new(prices)).map(Arc::new)
         }
     };
-    let public = router_with_usage(
+    let public = gateway_router(
         GatewayConfig {
             catalog_model_ids,
             inference_model_ids,
@@ -288,8 +287,8 @@ async fn main() -> Result<()> {
         metrics.clone(),
         http,
         usage.as_ref().map(|(recorder, _)| recorder.clone()),
-    )
-    .merge(reporter_key_router(reporter.public_key_pem().to_owned()));
+        Some(reporter.public_key_pem().to_owned()),
+    );
     let app = with_instance_header(public, args.gateway_instance_id.as_deref())?;
 
     let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen)
