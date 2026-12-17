@@ -22,7 +22,8 @@ Terms:
   agent and the collector both apply it.
 - **Relay**: the host `telemetry.relay.serverName`, at the fixed address
   `telemetry.relay.address`. The collector sends all telemetry to this host
-  over TLS (Transport Layer Security).
+  over TLS (Transport Layer Security), except metrics when
+  `telemetry.metrics.ingest` is set: those go to that endpoint (section 3.1).
 - **Pseudonym**: a keyed hash (HMAC-SHA256, Hash-based Message
   Authentication Code with SHA-256) of an identifier. Only a holder of the key
   can link the pseudonym to the identifier.
@@ -95,12 +96,24 @@ Cloud (3.4). The maintenance gateway has no exit.
 ### 3.1 Metrics to the relay (Prometheus remote write)
 
 - **Sender**: the collector, `prometheusremotewrite` exporter.
-- **Destination**: `https://<relay>/prometheus/dataCollectionRules/<DCR>/streams/Microsoft-PrometheusMetrics/api/v1/write`.
+- **Destination** (without `telemetry.metrics.ingest`): `https://<relay>/prometheus/dataCollectionRules/<DCR>/streams/Microsoft-PrometheusMetrics/api/v1/write`.
   DCR is the Azure Monitor Data Collection Rule. The relay passes the samples
   to Azure Monitor managed Prometheus.
-- **Authentication**: Microsoft Entra OAuth 2.0 client credentials, through
-  the relay.
-- **Interval**: one sample for each series each 15 s (`scrapeInterval`).
+- **Authentication** (without `telemetry.metrics.ingest`): Microsoft Entra
+  OAuth 2.0 client credentials, through the relay.
+- **With `telemetry.metrics.ingest`**: the destination is instead
+  `https://<telemetry.metrics.ingest.serverName>/api/v1/write`, a Prometheus
+  remote-write endpoint at its own fixed address (a second exit) that
+  authenticates the collector by client certificate (Secret keys
+  `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Logs still go to the relay.
+  What leaves the cluster is the same in both modes: `telemetry.labels` and
+  the table below bind the collector. The receiver may keep fewer series
+  or labels, and its store, retention and per-key views are the receiver's,
+  not those of section 5, which covers the relay path. The collector's
+  argument differs only in the exporter's endpoint and `tls` block and the
+  absence of `oauth2client`; the external labels are the same. The
+  collector checks the endpoint's server certificate against the image's
+  system roots, as for the relay.
 
 | Field | Example | Reason |
 |---|---|---|
@@ -365,7 +378,10 @@ events keep millisecond time for billing.
   must give its reason.
 - A new metric name must be documented in §3.1. If it has no recording rule
   (an alert queries the raw counter), say so there; otherwise add it to
-  `docs/observability-metrics.yaml`.
+  `docs/observability-metrics.yaml`. A receiver of
+  `telemetry.metrics.ingest` may keep only a list of names; a new or renamed
+  name must be added to that list too. After a deploy, check that the
+  series shows at the receiver.
 - Do not log a request, a response, a header, an error from `serde_json` on
   request data, or a value with `{:?}` that holds request data.
 
