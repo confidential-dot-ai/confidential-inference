@@ -681,9 +681,10 @@ router:
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
 # OpenTelemetry Collector and the only workload with an exit. It scrapes the
 # gateway, the router and the workers over the mesh, receives the node log
-# agents' records and SGLang traces over OTLP, and sends everything to one
-# relay. The relay address is the collector's allowlist egress (C8s #1047),
-# so it is public in the served allowlist. With telemetry on, the chart also
+# agents' records and SGLang traces over OTLP, and sends logs, and metrics
+# unless metrics.ingest names their own endpoint, to one relay. The relay
+# address, and metrics.ingest.address when set, are the collector's
+# allowlist egress (C8s #1047), so they are public in the served allowlist. With telemetry on, the chart also
 # runs the node log agent (templates/node-log-agent.yaml) on every node: it
 # reads the container output under /var/log/pods, keeps only the reviewed
 # records of templates/_log-policy.tpl, and sends them to the collector over

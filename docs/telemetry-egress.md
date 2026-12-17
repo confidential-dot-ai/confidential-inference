@@ -111,7 +111,16 @@ Cloud (3.4). The maintenance gateway has no exit.
   or labels, and its store, retention and per-key views are the receiver's,
   not those of section 5, which covers the relay path. The collector's
   argument differs only in the exporter's endpoint and `tls` block and the
-  absence of `oauth2client`; the external labels are the same. The
+  absence of `oauth2client`; the external labels are the same. Recording
+  rules and alerts that read the workspace see none of these series unless
+  the receiver keeps them, so the receiver's accepted names are part of the
+  deploy contract: a release that adds a name needs the receiver to accept
+  it first, and the deployment's own checks confirm the series arrive.
+  Metrics go to exactly one destination per render; dual delivery or a
+  runtime fallback to the relay is a non-goal, and going back is a new
+  render. The deployment provisions and rotates the client certificate in
+  the same Secret as `loki-password`. A refused certificate shows as the
+  collector's export warnings in its logs and a gap at the receiver. The
   collector checks the endpoint's server certificate against the image's
   system roots, as for the relay.
 
