@@ -13,11 +13,6 @@
       "maxContextTokens": 1048576,
       "maxOutputTokens": 65536,
       "name": "Example Model",
-      "pricingUsdPerMillionTokens": {
-        "cachedPrompt": "0.07",
-        "completion": "0.28",
-        "prompt": "0.14"
-      },
       "quantization": "fp8"
     }
   ],

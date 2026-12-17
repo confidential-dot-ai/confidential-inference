@@ -1,10 +1,10 @@
 //! The provider models feed: settings to V2 documents, and its route.
 //!
 //! `tests/api/provider-feed/settings.json` is what the chart renders, and
-//! `document.json` the feed this gateway must write for it.
+//! `document.json` the feed this gateway must write for it at [`PRICES`].
 //! `tests/api/test_provider_feed.py` checks that document against the V2
 //! schema.
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, to_bytes},
@@ -12,13 +12,13 @@ use axum::{
 };
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
-    admin_client::{self, AdminClient},
     metrics::GatewayMetrics,
     protection::ProtectionConfig,
-    provider_feed::{LiveProviderFeed, PricingFeedResponse},
+    provider_feed::{Feed, PriceList, Prices, Pricing},
     router,
     settings::GatewaySettings,
 };
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -32,6 +32,38 @@ impl ApiKeyVerifier for Keys {
 struct Audit;
 impl AuditSink for Audit {
     fn record(&self, _: AuditEvent) {}
+}
+
+/// The prices `document.json` states, per million tokens.
+const PRICES: (&str, &str, &str) = ("0.14", "0.07", "0.28");
+
+/// A fixed price list; `None` gives no prices.
+struct Fixed(Option<Arc<Prices>>);
+impl PriceList for Fixed {
+    fn prices(&self) -> BoxFuture<'_, Option<Arc<Prices>>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+fn priced(models: &[(&str, (&str, &str, &str))]) -> Arc<dyn PriceList> {
+    let prices: Prices = models
+        .iter()
+        .map(|(id, (prompt, cached_prompt, completion))| {
+            let pricing = Pricing {
+                prompt: (*prompt).to_owned(),
+                cached_prompt: (*cached_prompt).to_owned(),
+                completion: (*completion).to_owned(),
+            };
+            ((*id).to_owned(), pricing)
+        })
+        .collect::<HashMap<_, _>>();
+    Arc::new(Fixed(Some(Arc::new(prices))))
+}
+
+fn feed(prices: Arc<dyn PriceList>) -> Result<Feed, Box<dyn std::error::Error>> {
+    let settings = settings(&fixture("settings.json")?)?;
+    settings.validate()?;
+    Ok(settings.provider_feed(prices).ok_or("no feed")?)
 }
 
 fn fixture(name: &str) -> Result<Value, Box<dyn std::error::Error>> {
@@ -67,29 +99,64 @@ fn settings(feed: &Value) -> Result<GatewaySettings, serde_json::Error> {
     }))
 }
 
-#[test]
-fn the_feed_is_the_expected_v2_document() -> Result<(), Box<dyn std::error::Error>> {
-    let settings = settings(&fixture("settings.json")?)?;
-    settings.validate()?;
-    let document = settings.provider_feed_document().ok_or("no feed")?;
-    assert_eq!(document, fixture("document.json")?);
+#[tokio::test]
+async fn the_feed_is_the_expected_v2_document() -> Result<(), Box<dyn std::error::Error>> {
+    let feed = feed(priced(&[("example/model", PRICES)]))?;
+    assert_eq!(feed.document().await, Some(fixture("document.json")?));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_feed_states_only_the_prices_billed() -> Result<(), Box<dyn std::error::Error>> {
+    let expected = fixture("document.json")?;
+    let pricing = |document: &Value| {
+        (
+            document["data"][0]["input_modalities"][0]["pricing"].clone(),
+            document["data"][0]["output_modalities"][0]["pricing"].clone(),
+        )
+    };
+    // A changed price shows as it is billed.
+    let document = feed(priced(&[("example/model", ("0.30", "0.003", "1.20"))]))?
+        .document()
+        .await
+        .ok_or("no document")?;
+    assert_eq!(
+        pricing(&document),
+        (
+            json!([
+                {"type": "prompt", "unit": "token", "cost_usd": "0.0000003"},
+                {"type": "cached_prompt", "unit": "token", "cost_usd": "0.000000003"},
+            ]),
+            json!([{"type": "completion", "unit": "token", "cost_usd": "0.0000012"}]),
+        )
+    );
+    // A cached prompt that is not billed is left out, not stated at zero.
+    let document = feed(priced(&[("example/model", ("0.14", "0.00", "0.28"))]))?
+        .document()
+        .await
+        .ok_or("no document")?;
+    let mut uncached = pricing(&expected);
+    uncached.0 = json!([uncached.0[0]]);
+    assert_eq!(pricing(&document), uncached);
+    // A model with no price, or a prompt or completion it cannot state, is
+    // not listed.
+    for prices in [
+        priced(&[("other/model", PRICES)]),
+        priced(&[("example/model", ("0", "0.07", "0.28"))]),
+        priced(&[("example/model", ("0.14", "0.07", "1e-7"))]),
+    ] {
+        assert_eq!(feed(prices)?.document().await, Some(json!({"data": []})));
+    }
+    // No prices: no feed.
+    assert_eq!(feed(Arc::new(Fixed(None)))?.document().await, None);
     Ok(())
 }
 
 #[test]
 fn an_invalid_feed_refuses_the_settings() -> Result<(), Box<dyn std::error::Error>> {
-    let cases: [(&str, Value); 11] = [
+    let cases: [(&str, Value); 8] = [
         ("/models/0/id", json!("not-served")),
         ("/models/0/quantization", json!("fp7")),
-        ("/models/0/pricingUsdPerMillionTokens/prompt", json!("0")),
-        (
-            "/models/0/pricingUsdPerMillionTokens/completion",
-            json!("1e-7"),
-        ),
-        (
-            "/models/0/pricingUsdPerMillionTokens/cachedPrompt",
-            json!("0.0"),
-        ),
         ("/models/0/maxOutputTokens", json!(2_000_000)),
         ("/models/0/datacenters/0/countryCode", json!("usa")),
         (
@@ -120,18 +187,17 @@ fn an_invalid_feed_refuses_the_settings() -> Result<(), Box<dyn std::error::Erro
         let refused = settings(&feed).map_or(true, |settings| settings.validate().is_err());
         assert!(refused, "{pointer}");
     }
-    // An unknown key is a typo, not an extension.
-    let mut unknown = feed;
-    unknown["models"][0]["owned_by"] = json!("us");
-    assert!(settings(&unknown).is_err());
+    // An unknown key is a typo, not an extension. Prices are no longer set
+    // in the deployment.
+    for key in ["owned_by", "pricingUsdPerMillionTokens"] {
+        let mut unknown = feed.clone();
+        unknown["models"][0][key] = json!({"prompt": "0.14", "completion": "0.28"});
+        assert!(settings(&unknown).is_err(), "{key}");
+    }
     Ok(())
 }
 
-fn app(provider_feed: Option<Value>) -> axum::Router {
-    app_with_live_feed(provider_feed.map(|doc| Arc::new(LiveProviderFeed::from_document(doc))))
-}
-
-fn app_with_live_feed(provider_feed: Option<Arc<LiveProviderFeed>>) -> axum::Router {
+fn app(provider_feed: Option<Feed>) -> axum::Router {
     router(
         GatewayConfig {
             catalog_model_ids: vec!["example/model".to_owned()],
@@ -141,7 +207,7 @@ fn app_with_live_feed(provider_feed: Option<Arc<LiveProviderFeed>>) -> axum::Rou
             upstream_timeout: Duration::from_secs(2),
             protection: ProtectionConfig::default(),
             supported_parameters: Vec::new(),
-            provider_feed,
+            provider_feed: provider_feed.map(Arc::new),
         },
         Arc::new(Keys),
         Arc::new(Audit),
@@ -164,129 +230,20 @@ async fn get(
 
 #[tokio::test]
 async fn the_route_serves_the_feed_without_a_key() -> Result<(), Box<dyn std::error::Error>> {
-    let document = fixture("document.json")?;
-    let (status, body) = get(app(Some(document.clone())), "/v1/provider/models").await?;
+    let served = || feed(priced(&[("example/model", PRICES)]));
+    let (status, body) = get(app(Some(served()?)), "/v1/provider/models").await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, document);
+    assert_eq!(body, fixture("document.json")?);
     // /v1/models keeps its OpenAI shape.
-    let (status, body) = get(app(Some(document)), "/v1/models").await?;
+    let (status, body) = get(app(Some(served()?)), "/v1/models").await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"][0]["object"], "model");
     let (status, _) = get(app(None), "/v1/provider/models").await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // Without prices the router keeps its last copy.
+    let unpriced = feed(Arc::new(Fixed(None)))?;
+    let (status, body) = get(app(Some(unpriced)), "/v1/provider/models").await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "prices_unavailable");
     Ok(())
-}
-
-#[tokio::test]
-async fn live_pricing_updates_feed_and_rejects_invalid_payloads()
--> Result<(), Box<dyn std::error::Error>> {
-    let settings = settings(&fixture("settings.json")?)?;
-    settings.validate()?;
-    let live = Arc::new(settings.live_provider_feed().ok_or("no feed")?);
-    let initial = live.document();
-    assert_eq!(initial, fixture("document.json")?);
-
-    // Valid Cloud-shaped pricing update for known model + unknown model (ignored).
-    let update: PricingFeedResponse = serde_json::from_value(json!({
-        "items": [
-            {
-                "id": "example/model",
-                "name": "Ignored Display Name",
-                "price": {
-                    "currency": "USD",
-                    "inputPerMillionTokens": "0.25",
-                    "cachedInputPerMillionTokens": "0.006",
-                    "outputPerMillionTokens": "1.05",
-                    "startsOn": "2026-12-16"
-                }
-            },
-            {
-                "id": "other/not-served",
-                "price": {
-                    "currency": "USD",
-                    "inputPerMillionTokens": "9.99",
-                    "outputPerMillionTokens": "19.99"
-                }
-            }
-        ]
-    }))?;
-    assert_eq!(live.apply_pricing(&update), Ok(1));
-
-    let (status, body) = get(
-        app_with_live_feed(Some(live.clone())),
-        "/v1/provider/models",
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK);
-    // Only the served model appears; V2 shape and display name stay pinned.
-    assert_eq!(body["data"].as_array().map(Vec::len), Some(1));
-    assert_eq!(body["data"][0]["id"], "example/model");
-    assert_eq!(body["data"][0]["name"], initial["data"][0]["name"]);
-    assert_eq!(
-        body["data"][0]["input_modalities"][0]["pricing"],
-        json!([
-            {"type": "prompt", "unit": "token", "cost_usd": "0.00000025"},
-            {"type": "cached_prompt", "unit": "token", "cost_usd": "0.000000006"}
-        ])
-    );
-    assert_eq!(
-        body["data"][0]["output_modalities"][0]["pricing"],
-        json!([
-            {"type": "completion", "unit": "token", "cost_usd": "0.00000105"}
-        ])
-    );
-
-    // Invalid payloads are rejected wholesale and preserve the last valid prices.
-    let before_bad = live.document();
-    for bad in [
-        // Negative price
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "-0.1", "outputPerMillionTokens": "1.0"}}]}),
-        // Zero input price
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0", "outputPerMillionTokens": "1.0"}}]}),
-        // More than 6 decimal places
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.1234567", "outputPerMillionTokens": "1.0"}}]}),
-        // Out of range (> $1,000,000 / 1M)
-        json!({"items": [{"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "1000000.01", "outputPerMillionTokens": "1.0"}}]}),
-        // Unsupported currency
-        json!({"items": [{"id": "example/model", "price": {"currency": "EUR", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}}]}),
-        // Duplicate model ID
-        json!({"items": [
-            {"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}},
-            {"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.50", "outputPerMillionTokens": "2.0"}}
-        ]}),
-        // Unknown field (rejected by deny_unknown_fields)
-        json!({"items": [{"id": "example/model", "injected": true, "price": {"currency": "USD", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}}]}),
-    ] {
-        let rejected = serde_json::from_value::<PricingFeedResponse>(bad)
-            .map_or(true, |parsed| live.apply_pricing(&parsed).is_err());
-        assert!(rejected);
-        assert_eq!(live.document(), before_bad);
-    }
-
-    // Missing served model falls back to pinned deploy defaults.
-    let empty: PricingFeedResponse = serde_json::from_value(json!({"items": []}))?;
-    assert_eq!(live.apply_pricing(&empty), Ok(0));
-    assert_eq!(live.document(), initial);
-    Ok(())
-}
-
-#[test]
-fn pricing_url_requires_plain_https() {
-    let base = |pricing_url: &str| admin_client::Config {
-        endpoint: "https://admin.example.com/api/usage/ingest".into(),
-        token: "a".repeat(40),
-        pricing_url: Some(pricing_url.into()),
-        tls_ca_pem: None,
-        connect_address: None,
-        models: std::collections::BTreeMap::new(),
-    };
-    assert!(AdminClient::new(&base("https://admin.example.com/api/gateway/pricing")).is_ok());
-    assert!(AdminClient::new(&base("http://admin.example.com/api/gateway/pricing")).is_err());
-    assert!(
-        AdminClient::new(&base(
-            "https://user:pass@admin.example.com/api/gateway/pricing"
-        ))
-        .is_err()
-    );
-    assert!(AdminClient::new(&base("https://admin.example.com/api/gateway/pricing?x=1")).is_err());
 }

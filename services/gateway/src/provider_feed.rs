@@ -6,15 +6,20 @@
 //! level rejects the whole document. So it has its own route, and
 //! `/v1/models` keeps its `OpenAI` shape.
 //!
-//! The chart builds the feed from the deployment (`gateway.providerFeed` in
-//! `GATEWAY_RUNTIME_CONFIG`). The gateway checks it at startup and writes
-//! the documents once. A deployment without a feed answers 404.
+//! The chart builds the models, their limits and parameters from the
+//! deployment (`gateway.providerFeed` in `GATEWAY_RUNTIME_CONFIG`), and the
+//! gateway checks them at startup. Their prices are the ones Confidential
+//! Cloud bills (`crate::cloud_prices`), read when the feed is asked for, so
+//! the feed never states a price billing does not charge. A model with no
+//! price is left out. A deployment without a feed answers 404, and one whose
+//! prices cannot be read answers 503, which leaves the router its last copy.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::RwLock,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 
+use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
 
@@ -50,24 +55,58 @@ pub struct FeedModel {
     /// limit on the path (`docs/request-body-limit.md`).
     pub max_context_tokens: u64,
     pub max_output_tokens: u64,
-    pub pricing_usd_per_million_tokens: Pricing,
     #[serde(default)]
     pub datacenters: Vec<Datacenter>,
     /// `false` hides the endpoint at the router.
     pub is_ready: bool,
 }
 
-/// Prices in US dollars per million tokens, as decimal strings. The feed
-/// states them per token.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// A model's price in US dollars per million tokens, as decimal strings.
+/// The feed states it per token.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pricing {
     pub prompt: String,
-    #[serde(default)]
-    pub cached_prompt: Option<String>,
+    pub cached_prompt: String,
     pub completion: String,
-    #[serde(default)]
-    pub internal_reasoning: Option<String>,
+}
+
+/// The prices in effect, by model ID.
+pub type Prices = HashMap<String, Pricing>;
+
+/// Where the feed's prices come from.
+pub trait PriceList: Send + Sync + 'static {
+    /// The prices in effect, or `None` when none can be had.
+    fn prices(&self) -> BoxFuture<'_, Option<Arc<Prices>>>;
+}
+
+/// The feed of a running gateway: the deployment's models, priced when
+/// asked for.
+pub struct Feed {
+    models: ProviderFeed,
+    enabled: BTreeSet<String>,
+    prices: Arc<dyn PriceList>,
+}
+
+impl Feed {
+    /// `enabled` names the parameters the deployment supports unconstrained.
+    #[must_use]
+    pub fn new(
+        models: ProviderFeed,
+        enabled: BTreeSet<String>,
+        prices: Arc<dyn PriceList>,
+    ) -> Self {
+        Self {
+            models,
+            enabled,
+            prices,
+        }
+    }
+
+    /// The feed body, or `None` when the prices cannot be read.
+    pub async fn document(&self) -> Option<Value> {
+        let prices = self.prices.prices().await?;
+        Some(self.models.document(&self.enabled, &prices))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -246,33 +285,6 @@ impl ProviderFeed {
                     "providerFeed: {id} needs 1 <= maxOutputTokens <= maxContextTokens"
                 ));
             }
-            let pricing = &model.pricing_usd_per_million_tokens;
-            for (name, price, paid) in [
-                ("prompt", Some(&pricing.prompt), true),
-                ("completion", Some(&pricing.completion), true),
-                ("cachedPrompt", pricing.cached_prompt.as_ref(), false),
-                (
-                    "internalReasoning",
-                    pricing.internal_reasoning.as_ref(),
-                    false,
-                ),
-            ] {
-                let Some(price) = price else { continue };
-                // Unbilled kinds stay out of the feed rather than at zero.
-                match per_token(price) {
-                    Some(value) if !value.chars().all(|c| c == '0' || c == '.') => {}
-                    Some(_) if !paid => {
-                        return Err(format!(
-                            "providerFeed: {id} {name} is zero; leave it out instead"
-                        ));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "providerFeed: {id} {name} must be a positive decimal string"
-                        ));
-                    }
-                }
-            }
             if model.datacenters.len() > 32
                 || !model.datacenters.iter().all(|datacenter| {
                     datacenter.country_code.len() == 2
@@ -302,33 +314,39 @@ impl ProviderFeed {
         Ok(())
     }
 
-    /// The feed body. `enabled` names the parameters the deployment supports
-    /// unconstrained.
+    /// The feed body: each model with a price in `prices`. `enabled` names
+    /// the parameters the deployment supports unconstrained.
     #[must_use]
-    pub fn document(&self, enabled: &BTreeSet<&str>) -> Value {
+    pub fn document(&self, enabled: &BTreeSet<String>, prices: &Prices) -> Value {
         let data: Vec<Value> = self
             .models
             .iter()
-            .map(|model| self.model_document(model, enabled))
+            .filter_map(|model| self.model_document(model, enabled, prices.get(&model.id)?))
             .collect();
         json!({ "data": data })
     }
 
-    fn model_document(&self, model: &FeedModel, enabled: &BTreeSet<&str>) -> Value {
-        let pricing = &model.pricing_usd_per_million_tokens;
-        let price = |kind: &str, value: &String| json!({"type": kind, "unit": "token", "cost_usd": per_token(value).unwrap_or_default()});
-        let mut input_pricing = vec![price("prompt", &pricing.prompt)];
-        if let Some(value) = &pricing.cached_prompt {
-            input_pricing.push(price("cached_prompt", value));
+    /// `None` for a price the feed cannot state: a prompt or completion price
+    /// that is not a positive decimal. A cached prompt price of zero, or one
+    /// that is not a decimal, is left out, as a kind that is not billed.
+    fn model_document(
+        &self,
+        model: &FeedModel,
+        enabled: &BTreeSet<String>,
+        pricing: &Pricing,
+    ) -> Option<Value> {
+        let positive = |value: &str| per_token(value).filter(|value| value.as_str() != "0");
+        let price =
+            |kind: &str, cost: String| json!({"type": kind, "unit": "token", "cost_usd": cost});
+        let mut input_pricing = vec![price("prompt", positive(&pricing.prompt)?)];
+        if let Some(cost) = positive(&pricing.cached_prompt) {
+            input_pricing.push(price("cached_prompt", cost));
         }
-        let mut output_pricing = vec![price("completion", &pricing.completion)];
-        if let Some(value) = &pricing.internal_reasoning {
-            output_pricing.push(price("internal_reasoning", value));
-        }
+        let output_pricing = vec![price("completion", positive(&pricing.completion)?)];
         let mut parameters: Map<String, Value> = self
             .supported_parameters
             .iter()
-            .filter(|(name, _)| enabled.contains(name.as_str()))
+            .filter(|(name, _)| enabled.contains(*name))
             .map(|(name, descriptor)| (name.clone(), descriptor.document()))
             .collect();
         parameters.insert(
@@ -380,191 +398,8 @@ impl ProviderFeed {
                 })
                 .collect();
         }
-        document
+        Some(document)
     }
-}
-
-/// Maximum number of model entries accepted from `GATEWAY_PRICING_URL`.
-const MAX_PRICING_ITEMS: usize = 256;
-/// Sanity ceiling: $1,000,000 per million tokens ($1/token).
-const MAX_PRICE_USD_PER_MILLION: u64 = 1_000_000;
-
-/// Cloud-compatible response shape for `GATEWAY_PRICING_URL`
-/// (`GET /v1/inference-models` / `GET /api/gateway/pricing`).
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PricingFeedResponse {
-    pub items: Vec<PricingFeedItem>,
-}
-
-/// One model pricing entry from `GATEWAY_PRICING_URL`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PricingFeedItem {
-    pub id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    pub price: TokenPrice,
-    #[serde(default)]
-    pub next_price: Option<TokenPrice>,
-}
-
-/// Per-million-token USD prices, matching Confidential Cloud's `TokenPrice`.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TokenPrice {
-    pub currency: String,
-    pub input_per_million_tokens: String,
-    #[serde(default)]
-    pub cached_input_per_million_tokens: Option<String>,
-    pub output_per_million_tokens: String,
-    #[serde(default)]
-    pub starts_on: Option<String>,
-}
-
-/// Live-updatable provider models feed.
-///
-/// The served model list, V2 schema, capabilities, limits, and fallback prices
-/// stay pinned from deploy settings; only per-model prices may be refreshed
-/// from `GATEWAY_PRICING_URL`.
-pub struct LiveProviderFeed {
-    base_feed: Option<ProviderFeed>,
-    enabled_parameters: BTreeSet<String>,
-    current_document: RwLock<Value>,
-}
-
-impl LiveProviderFeed {
-    /// Build a live feed from validated deploy settings.
-    #[must_use]
-    pub fn new(base_feed: ProviderFeed, enabled_parameters: BTreeSet<String>) -> Self {
-        let enabled_refs: BTreeSet<&str> = enabled_parameters.iter().map(String::as_str).collect();
-        let initial = base_feed.document(&enabled_refs);
-        Self {
-            base_feed: Some(base_feed),
-            enabled_parameters,
-            current_document: RwLock::new(initial),
-        }
-    }
-
-    /// Wrap a pre-rendered document (used by route tests).
-    #[must_use]
-    pub fn from_document(document: Value) -> Self {
-        Self {
-            base_feed: None,
-            enabled_parameters: BTreeSet::new(),
-            current_document: RwLock::new(document),
-        }
-    }
-
-    /// Return the current rendered V2 `GET /v1/provider/models` JSON body.
-    #[must_use]
-    pub fn document(&self) -> Value {
-        self.current_document
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Validate a pricing payload wholesale and atomically update the rendered
-    /// `/v1/provider/models` document for known served models.
-    ///
-    /// Unknown model IDs in `response` are ignored. Served models missing from
-    /// `response` retain their pinned default prices. Any validation error
-    /// rejects the entire payload and leaves the current document untouched.
-    ///
-    /// # Errors
-    ///
-    /// Returns a short static reason code if validation fails.
-    pub fn apply_pricing(&self, response: &PricingFeedResponse) -> Result<usize, &'static str> {
-        let Some(base_feed) = &self.base_feed else {
-            return Ok(0);
-        };
-        if response.items.len() > MAX_PRICING_ITEMS {
-            return Err("too_many_items");
-        }
-        let mut overrides: BTreeMap<&str, (&str, Option<&str>, &str)> = BTreeMap::new();
-        for item in &response.items {
-            if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
-                return Err("invalid_model_id");
-            }
-            let (input, cached_input, output) = validate_token_price(&item.price)?;
-            if let Some(next) = &item.next_price {
-                validate_token_price(next)?;
-            }
-            if overrides
-                .insert(item.id.as_str(), (input, cached_input, output))
-                .is_some()
-            {
-                return Err("duplicate_model_id");
-            }
-        }
-
-        let mut updated = base_feed.clone();
-        let mut matched = 0usize;
-        for model in &mut updated.models {
-            if let Some(&(input, cached_input, output)) = overrides.get(model.id.as_str()) {
-                model.pricing_usd_per_million_tokens.prompt = input.to_owned();
-                model.pricing_usd_per_million_tokens.cached_prompt =
-                    cached_input.map(str::to_owned);
-                model.pricing_usd_per_million_tokens.completion = output.to_owned();
-                matched += 1;
-            }
-        }
-
-        let enabled_refs: BTreeSet<&str> =
-            self.enabled_parameters.iter().map(String::as_str).collect();
-        let next_document = updated.document(&enabled_refs);
-        *self
-            .current_document
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
-        Ok(matched)
-    }
-}
-
-fn validate_token_price(price: &TokenPrice) -> Result<(&str, Option<&str>, &str), &'static str> {
-    if price.currency != "USD" {
-        return Err("unsupported_currency");
-    }
-    validate_live_price(&price.input_per_million_tokens, true)?;
-    validate_live_price(&price.output_per_million_tokens, true)?;
-    let cached = match price.cached_input_per_million_tokens.as_deref() {
-        None => None,
-        Some(value) => {
-            let is_zero = validate_live_price(value, false)?;
-            if is_zero { None } else { Some(value) }
-        }
-    };
-    Ok((
-        price.input_per_million_tokens.as_str(),
-        cached,
-        price.output_per_million_tokens.as_str(),
-    ))
-}
-
-/// Validate a live USD-per-million-tokens decimal string: plain non-negative
-/// decimal (`^\d+(\.\d{1,6})?$`), at most `MAX_PRICE_USD_PER_MILLION`.
-/// Returns `Ok(true)` when the parsed value is zero.
-fn validate_live_price(value: &str, require_positive: bool) -> Result<bool, &'static str> {
-    let Some(scaled) = per_token(value) else {
-        return Err("invalid_price");
-    };
-    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
-    if fraction.len() > 6 {
-        return Err("invalid_price");
-    }
-    let whole_num: u64 = whole.parse().map_err(|_| "invalid_price")?;
-    let fraction_nonzero = fraction.bytes().any(|b| b != b'0');
-    if whole_num > MAX_PRICE_USD_PER_MILLION
-        || (whole_num == MAX_PRICE_USD_PER_MILLION && fraction_nonzero)
-    {
-        return Err("price_out_of_range");
-    }
-    let is_zero = scaled.chars().all(|c| c == '0' || c == '.');
-    if require_positive && is_zero {
-        return Err("invalid_price");
-    }
-    Ok(is_zero)
 }
 
 /// A price per million tokens as a price per token: the same decimal

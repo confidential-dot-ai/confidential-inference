@@ -23,12 +23,26 @@ The signed release manifest binds it by digest (`chart.archiveSha256`). It
 has no values files: each environment keeps its own
 ([release/README.md](../../release/README.md)).
 
-The gateway uses one internal HTTP service behind the C8s router. Public inference
-requests and signed admin requests use that same entry path. The gateway reads
-its API-key pepper and its admin client configuration from C8s
-application-secret memory. It keeps no state on disk: it pulls the API keys
-from the admin (`gateway.admin` is its egress), is Ready only once it holds
-them, and sends usage events back to the admin (`gateway.usage.enabled`).
+The gateway uses one internal HTTP service behind the C8s router. It keeps
+no state on disk and holds no API key. It asks Confidential Cloud whose each
+inference key is (`GET /inference/whoami` at `gateway.cloud.origin`, the key
+as the bearer) and keeps each answer for a minute. With
+`gateway.usage.enabled`, it reports the tokens of each request to
+Confidential Cloud's `gateway.usage.origin` under a TLS client certificate,
+and reads the prices of its provider models feed there with the same
+certificate (`GET /inference/models`).
+`gateway.cloud.address` and `gateway.usage.address` are its pinned exits on
+TCP 443, so each origin must have a fixed address, and its TLS certificate
+must chain to a CA in the image.
+
+The gateway's one C8s application secret is a value CDS generates on its
+first ask (the allowlist policy grants the path for write). The gateway
+derives its usage reporter key and its log pseudonyms from it, and serves the
+reporter public key at `/usage-reporter-key`. An operator reads that key
+through the attested channel and binds it in Confidential Cloud; until then
+Confidential Cloud refuses the reports, and the gateway stops serving once
+it holds as much unreported usage as it may. A CDS restart generates a new
+value, so the key of a pod started after it must be bound too.
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -46,8 +60,8 @@ The chart has no operator-key values. Clients pin the reviewed policy and
 route digest instead.
 
 The gateway's settings are one environment variable, `GATEWAY_RUNTIME_CONFIG`,
-so the exact allowlist pins them. The gateway mounts only the admin signer
-certificate and the admin API key hashes, which differ per deployment.
+so the exact allowlist pins them. The gateway mounts no Secret and no
+ConfigMap.
 
 The chart does not own public addresses, DNS, secret-manager paths, machine
 names, or resource sizes. Keep those values in the operator repository.
@@ -110,7 +124,7 @@ To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
 1. Render the allowlist with `gateway.slot: b` and add the entry `gateway-b`.
    Keep the serving entry. Wait for the node delay (90 s).
 2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
-   Wait until `gateway-b` is Ready (it has its key snapshot).
+   Wait until `gateway-b` is Ready.
 3. Move the route: `c8s routes add --host <host> --path / --workload gateway-b
    --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
    To roll back, move the route back to the serving Deployment.
@@ -139,8 +153,12 @@ has one item for them: `{"name": "inference-worker", "controller":
 The scheduler places a worker that downloads its model
 (`inference.model.download`): on a node with free GPUs and, when it is set,
 with the labels of `scheduling.inferenceNodeSelector`. A worker that reads a
-C8s model volume runs only on the nodes of `scheduling.inferenceNodeNames`
-(or on `scheduling.inferenceNodeName`), because the volume is node-local.
+C8s model volume runs only on nodes that hold it, because the volume is
+node-local: the nodes of `scheduling.inferenceNodeNames` or, when that list
+is empty, the nodes with the labels of `scheduling.inferenceNodeSelector`,
+or else `scheduling.inferenceNodeName`. Node names change when a node is
+replaced and need a new render; labels that every node with the volume
+carries, for example the labels of one node pool, do not.
 Every worker uses the first name of `inference.model.volumeNames`.
 
 The router finds the workers with Kubernetes service discovery. It watches
@@ -360,9 +378,10 @@ scheduling:
   `confidential.ai/c8s-volume-dir: /mnt/c8s-data/models`. C8s opens the volume
   at `/mnt/c8s-data/models/persistent` once the pod's main container runs:
   read-only erofs under dm-verity.
-- The pod is pinned to `scheduling.inferenceNodeNames` (or
-  `scheduling.inferenceNodeName`); `scheduling.inferenceNodeSelector` is not
-  used, because the disk is on one node.
+- The pod is pinned to `scheduling.inferenceNodeNames`. With that list
+  empty it runs on the nodes with the labels of
+  `scheduling.inferenceNodeSelector`, each of which must hold the disk, or
+  else on `scheduling.inferenceNodeName`.
 - The model gate is `wait-for-model` without `--plain-cache`: it waits for the
   dm-verity mount (`c8s-verity-<pod>-persistent`), probes that it refuses
   writes, then checks the revision metadata
@@ -522,19 +541,23 @@ The gateway admits at most `gateway.protection.inferenceConcurrency`
 inference requests, holds up to `gateway.protection.inferenceQueue` more for
 `queueTimeoutSeconds`, and answers the rest with 429 `inference_capacity` at
 once. The chart default is 48 with no queue.
-`perKeyConcurrency` (128 by default) still bounds one API key. A key row of
-the admin snapshot may set its own `concurrency` in its place
-(`api/README.md`).
+`perKeyConcurrency` (128 by default) still bounds one API key.
 
 ## Provider models feed
 
 With `gateway.providerFeed.models` set, the gateway publishes those models,
 their limits and their prices on `GET /v1/provider/models` as V2 model
 documents, to anyone and without an API key, like `/v1/models`. Without
-models the route answers 404. `isReady` is the operator's statement in the
-values, not a live readiness check: publish a model with `isReady: false`
-until its workers are rolled out and serve traffic. The values comment of
-`gateway.providerFeed` lists the fields.
+models the route answers 404. The prices are the ones Confidential Cloud
+bills. The gateway reads them at `gateway.usage.origin` with its usage
+reporter's certificate, when the feed is asked for and at most once a
+minute, so a feed needs `gateway.usage.enabled`. It lists only the models
+Confidential Cloud has a price for. While Confidential Cloud gives no
+prices, the gateway keeps the last ones for ten minutes, then answers 503.
+`isReady` is the operator's statement in the values, not a live readiness
+check: publish a model with `isReady: false` until its workers are rolled
+out and serve traffic. The values comment of `gateway.providerFeed` lists
+the fields.
 
 ## Long requests
 

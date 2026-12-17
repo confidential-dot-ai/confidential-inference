@@ -86,8 +86,8 @@ output against the worker log policy.
 
 ## 3. Destinations
 
-The collector has two exporters and no others. The gateway has one more
-exit, to the admin service. The maintenance gateway has no exit.
+The collector has two exporters and no others. The gateway has its own
+exits, to Confidential Cloud. The maintenance gateway has no exit.
 
 ### 3.1 Metrics to the relay (Prometheus remote write)
 
@@ -108,7 +108,7 @@ exit, to the admin service. The maintenance gateway has no exit.
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
 | `key_id` | `key_fa83...` | The opaque record ID of an API key (no name, no email). The admin console shows each customer the metrics of its own keys, and the deploy checks read one key's counter. See the open item below. |
-| `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`). |
+| `status`, `reason`, `result`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`); `result` is a key check's (`kept`, `live`, `refused`, `out_of_credits`, `stale`, `unavailable`). |
 | Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
 | Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
@@ -156,7 +156,7 @@ keeps no structured metadata, so the identity is in the body too.
 Gateway bodies. The log policy lets only these leave:
 
 - One of the fixed messages of the log policy, as `{"event": "<message>",
-  "level": "info"}`, for example `the key snapshot pull failed`.
+  "level": "info"}`, for example `usage delivery delayed`.
 - The audit record, one for each request:
 
   ```json
@@ -170,7 +170,7 @@ Gateway bodies. The log policy lets only these leave:
 | `route` | One of four fixed routes. Error rates for each route. |
 | `status` | The HTTP status code that the caller got. |
 | `request_id` | A UUID (Universally Unique Identifier) that the gateway makes for each request. The caller gets it in `x-ci-request-id`. A customer can give it to support, and support can find the record. It is never the caller's own `x-request-id`. |
-| `key_ref` | The pseudonym of the API key record: `kp_` and the first 96 bits of HMAC-SHA256. The key is derived from the API key pepper, a secret of each environment that only the gateway and the admin hold. It lets support find the requests of one key. A log reader without the pepper cannot find the key. `null` for routes without a key. |
+| `key_ref` | The pseudonym of the API key record: `kp_` and the first 96 bits of HMAC-SHA256. The key is derived from the gateway's CDS secret, which only attested gateway pods hold. It lets support find the requests of one key, through a gateway that computes the pseudonym. A log reader without the secret cannot find the key. `null` for routes without a key. |
 
 Router bodies: the fixed events of confidential-sglang
 `confidential/router/README.md` with the
@@ -260,26 +260,33 @@ The agents send `node_log_agent.records{source, kept, node}` and their own
 `otelcol_process_*` and export counters. The collector keeps only these
 names and these labels.
 
-### 3.3 Usage events and key snapshots to the admin service
+### 3.3 Key checks and usage reports to Confidential Cloud
 
 - **Sender**: the gateway, directly. It is not telemetry, but it leaves the
   cluster, so it is listed here.
-- **Destination**: `GATEWAY_ADMIN_ENDPOINT` (`gateway.admin.url`), over TLS
-  with a bearer token from the Trust Authority secret
-  `product-usage`.
-- **Data in**: the API key snapshot (key record IDs and peppered key hashes).
-- **Data out** (only with `gateway.usage.enabled`): one event for each
-  inference request.
+- **Destinations**: `GATEWAY_CLOUD_ORIGIN` (`gateway.cloud.origin`) and
+  `GATEWAY_USAGE_ORIGIN` (`gateway.usage.origin`), each over TLS to a pinned
+  address that is also an allowlist exit.
+- **Key checks**: `GET /inference/whoami` with the key a request presents as
+  its bearer token, and nothing else. Only a string of an inference key's
+  form is sent. Confidential Cloud answers the key's record ID, whether its
+  org may be served, and when the key expires.
+- **Prices** (only with a provider models feed): `GET /inference/models`
+  at the usage origin, with the usage reports' client certificate and
+  nothing else, at most once a minute and only when the feed is asked for.
+  Confidential Cloud answers each model's price in effect.
+- **Usage reports** (only with `gateway.usage.enabled`):
+  `POST /inference/usage`, with a TLS client certificate that carries the
+  gateway's reporter key. One entry for each request that used tokens:
 
 | Field | Reason |
 |---|---|
-| `request_id` | A new random UUID for each event. The admin stores each event once. |
-| `key_id` | Billing for each API key. |
-| `requested_model` | Billing for each model. |
-| `outcome` | `completed`, `failed`, `cancelled`, or `interrupted`. Billing and support. |
-| `input_tokens`, `output_tokens`, `cached_input_tokens`, `reasoning_tokens`, `final_usage` | Billing. |
-| `ended_at_ms` | Billing period. Millisecond time is needed to order and bill the events. |
-| `producer_instance` | A random name for each gateway process. Deduplication. |
+| `id` | A new random UUID for each request. Confidential Cloud records each id once, so a report can be sent again. |
+| `key` | The key's record ID, as whoami answered it. Billing for each key and org. |
+| `model` | The requested model. Its price. |
+| `location` | `gateway.usage.location`, the region the gateway serves. Its price. |
+| `startedAt`, `finishedAt` | The billing hour. RFC 3339 times. |
+| `inputTokens`, `cachedInputTokens`, `outputTokens` | Billing. Uncached input, cached input and output; the three never overlap. |
 
 ## 4. What does not leave
 
@@ -305,7 +312,6 @@ private repository `confidential-inference-internal` on 2026-11-13:
 | Loki on the admin VM | 7 days (`retention_period: 168h`) | `admin/infra/azure-vm/loki/loki.yaml` |
 | Prometheus on the admin VM | 90 days | `admin/observability/scripts/start-prometheus-receiver.sh` |
 | Azure Monitor managed Prometheus | Not set in the repositories. The Azure default is 18 months. | Azure documentation |
-| Admin usage events | Not known | Admin database |
 
 The relay configuration that maps `/otlp/v1/logs` and `/prometheus/...` to
 these stores is not in either repository. Thus we cannot confirm from the

@@ -72,11 +72,11 @@
       "get": {
         "operationId": "getReady",
         "tags": ["health"],
-        "summary": "Report whether the gateway holds a key snapshot",
-        "description": "The gateway reports 503 until it has applied its first key snapshot from the admin, then 200. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
+        "summary": "Report that the gateway serves",
+        "description": "The gateway answers 200 once it listens. It does not call the inference upstream or Confidential Cloud: neither controls gateway readiness (services/gateway/src/lib.rs, `ready`).",
         "responses": {
           "200": {
-            "description": "The gateway holds a key snapshot.",
+            "description": "The gateway serves.",
             "content": {
               "application/json": {
                 "schema": {
@@ -88,18 +88,22 @@
                 "example": {"status": "ready"}
               }
             }
-          },
-          "503": {
-            "description": "The gateway holds no key snapshot yet (`status: key_registry_not_ready`).",
+          }
+        }
+      }
+    },
+    "/usage-reporter-key": {
+      "get": {
+        "operationId": "getUsageReporterKey",
+        "tags": ["health"],
+        "summary": "Serve the gateway's usage reporter public key",
+        "description": "The Ed25519 public key in the gateway's TLS client certificate for usage reports to Confidential Cloud, derived from the gateway's CDS secret (services/gateway/src/reporter.rs). An operator reads it through the attested channel and binds it in Confidential Cloud. Every replica of one gateway entry serves the same key.",
+        "responses": {
+          "200": {
+            "description": "The public key.",
             "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": ["status"],
-                  "properties": {"status": {"const": "key_registry_not_ready"}}
-                },
-                "example": {"status": "key_registry_not_ready"}
+              "application/x-pem-file": {
+                "schema": {"type": "string", "pattern": "^-----BEGIN PUBLIC KEY-----"}
               }
             }
           }
@@ -135,7 +139,7 @@
         "operationId": "listProviderFeedModels",
         "tags": ["models"],
         "summary": "The provider models feed",
-        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets them (chart value gateway.providerFeed). The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
+        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets all but the prices (chart value gateway.providerFeed). The prices are the ones Confidential Cloud bills, read from it with the usage reporter's certificate at most once a minute; a model it has no price for is not listed. The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
         "responses": {
           "200": {
             "description": "The feed.",
@@ -149,7 +153,16 @@
               }
             }
           },
-          "404": {"description": "The deployment has no feed."}
+          "404": {"description": "The deployment has no feed."},
+          "503": {
+            "description": "Confidential Cloud gave no prices in the last ten minutes (`prices_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/GatewayError"},
+                "examples": {"pricesUnavailable": {"value": {"error": {"code": "prices_unavailable", "message": "Service Unavailable"}}}}
+              }
+            }
+          }
         }
       }
     },
@@ -1157,10 +1170,10 @@
         }
       },
       "InferenceCapacity": {
-        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
+        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because the key's org is out of prepaid inference credits (`insufficient_quota`, until an owner of the org buys more; the gateway keeps Confidential Cloud's answer for up to a minute). The gateway refuses before it forwards the request. The status for `insufficient_quota` is 429 with that code, as OpenAI-compatible clients expect an exhausted quota.",
         "headers": {
           "Retry-After": {
-            "description": "The number of seconds to wait before a retry: `1` for capacity, the time until the next request is allowed for `rate_limit_exceeded`, and the time until the budget window ends for `insufficient_quota`.",
+            "description": "The number of seconds to wait before a retry: `1` for capacity. Not sent with `insufficient_quota`.",
             "schema": {"type": "string", "pattern": "^[1-9][0-9]*$"}
           }
         },
@@ -1171,8 +1184,7 @@
               "inferenceCapacity": {"value": {"error": {"code": "inference_capacity", "message": "Too Many Requests"}}},
               "requestCapacity": {"value": {"error": {"code": "request_capacity", "message": "Too Many Requests"}}},
               "usageCapacity": {"value": {"error": {"code": "usage_capacity", "message": "Too Many Requests"}}},
-              "rateLimitExceeded": {"value": {"error": {"code": "rate_limit_exceeded", "message": "The API key sent too many requests. Wait, then try again."}}},
-              "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "The API key used its token budget for this period."}}}
+              "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "Your org is out of inference credits. An owner of the org buys more in Billing."}}}
             }
           }
         }
@@ -1187,7 +1199,7 @@
         }
       },
       "InferenceUnavailable": {
-        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). A gateway that has not yet applied its first key snapshot from the admin answers `key_registry_not_ready` without `Retry-After`.",
+        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). Without `Retry-After`: Confidential Cloud did not answer the key check and the gateway holds no recent answer for the key (`key_check_unavailable`), or the gateway holds as much unreported usage as it may (`usage_backlog_full`).",
         "headers": {
           "Retry-After": {
             "description": "The number of seconds to wait before a retry. Sent with `inference_unavailable`; absent for `key_registry_not_ready`.",
@@ -1200,7 +1212,8 @@
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "examples": {
               "inferenceUnavailable": {"value": {"error": {"code": "inference_unavailable", "message": "Inference is temporarily unavailable."}}},
-              "keyRegistryNotReady": {"value": {"error": {"code": "key_registry_not_ready", "message": "Service Unavailable"}}}
+              "keyCheckUnavailable": {"value": {"error": {"code": "key_check_unavailable", "message": "Service Unavailable"}}},
+              "usageBacklogFull": {"value": {"error": {"code": "usage_backlog_full", "message": "Service Unavailable"}}}
             }
           }
         }

@@ -278,6 +278,10 @@ spec:
                   - key: kubernetes.io/hostname
                     operator: In
                     values: {{ include "confidential-inference.inferenceNodeNames" . }}
+      {{- else if .Values.scheduling.inferenceNodeSelector }}
+      # As a worker's: every node with these labels holds the volume.
+      nodeSelector:
+        {{- toYaml .Values.scheduling.inferenceNodeSelector | nindent 8 }}
       {{- else }}
       nodeSelector:
         kubernetes.io/hostname: {{ .Values.scheduling.inferenceNodeName | quote }}

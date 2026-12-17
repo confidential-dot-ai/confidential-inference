@@ -17,7 +17,7 @@ use confidential_gateway::{
     metrics::{GatewayMetrics, MetricsSource},
     protection::ProtectionConfig,
     request_body, router, router_with_usage,
-    usage::{MAX_PENDING_EVENTS, Model, Outcome, Recorder},
+    usage::{MAX_PENDING_EVENTS, Model, Recorder},
 };
 use tower::ServiceExt as _;
 
@@ -591,13 +591,9 @@ async fn a_slow_refusal_after_the_early_200_is_not_billed() {
     let (status, text) = finish(app, request("a", CHAT, None)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(text.is_ok_and(|text| text.contains("invalid_request")));
-    let (_, events) = recorder
-        .batch(MAX_PENDING_EVENTS)
-        .unwrap_or_else(|| unreachable!());
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].outcome, Outcome::Failed);
-    assert_eq!(events[0].input_tokens, None);
-    assert_eq!(events[0].output_tokens, None);
+    // A request that used no tokens gives its place back: nothing is reported.
+    assert!(recorder.batch(MAX_PENDING_EVENTS).is_none());
+    assert_eq!(recorder.pending(), 0);
 }
 
 #[tokio::test]

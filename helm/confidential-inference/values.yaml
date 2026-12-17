@@ -17,12 +17,16 @@ scheduling:
   gatewayNodeName: gateway-node
   inferenceNodeName: inference-node
   # The nodes that hold a C8s model volume. The workers run only on these
-  # nodes; an empty list places every worker on inferenceNodeName. Not used
-  # with inference.model.download, where the scheduler places the workers.
+  # nodes. With an empty list they run on the nodes of inferenceNodeSelector
+  # or, when that is empty too, on inferenceNodeName. Not used with
+  # inference.model.download, where the scheduler places the workers.
   inferenceNodeNames: []
-  # With inference.model.download: the node labels a worker node must have,
-  # for example {inference.confidential.ai/role: gpu}. Empty: any node with
-  # a free GPU (inference.gpusPerReplica).
+  # The node labels a worker node must have, for example
+  # {inference.confidential.ai/role: gpu}. With inference.model.download,
+  # empty means any node with a free GPU (inference.gpusPerReplica). With a
+  # C8s model volume the labels apply only while inferenceNodeNames is
+  # empty, and every node that has them must hold the volume: a node that
+  # replaces another then takes its worker without a new render.
   inferenceNodeSelector: {}
   # The router node. Empty uses inferenceNodeName.
   routerNodeName: ""
@@ -142,20 +146,19 @@ gateway:
     public: 9443
     metrics: 9090
   c8sSecrets:
-    apiKeyPepper:
-      name: GATEWAY_API_KEY_PEPPER
-      sourcePath: /confidential-inference/gateway/api-key-pepper
-    # The admin client configuration (JSON: endpoint, token, optional
-    # tls_ca_pem, connect_address, models). The gateway pulls its API keys
-    # from the admin and sends usage events there. services/gateway/src/admin_client.rs.
-    adminConfig:
-      name: product-usage
-      sourcePath: /confidential-inference/gateway/product-usage
-  # The admin: the gateway pulls its keys from the url's origin and sends
-  # usage events to the url. The address is the gateway's one exit (C8s
-  # #1047, public in the served allowlist), TCP 443. Both are allowlist input.
-  admin:
-    url: https://admin.example.invalid/api/usage/ingest
+    # One value CDS generates on the gateway's first ask (the policy grants
+    # the path for write) and releases only to the gateway's attested entry.
+    # The usage reporter key and the log pseudonyms are derived from it.
+    # services/gateway/src/reporter.rs.
+    gateway:
+      name: gateway
+      sourcePath: /confidential-inference/gateway/secret
+  # Confidential Cloud's API, which keeps the inference keys: the gateway
+  # checks each key a request presents at the origin's /inference/whoami.
+  # The address is pinned and is one of the gateway's allowlist exits (C8s
+  # #1047), TCP 443. Both are allowlist input.
+  cloud:
+    origin: https://api.example.invalid
     address: 192.0.2.10
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
@@ -168,13 +171,13 @@ gateway:
   # documents for a model router that resells this endpoint
   # (services/gateway/src/provider_feed.rs). The route is public, with no
   # API key, like /v1/models: everything listed here is published. No
-  # models: no feed (404).
+  # models: no feed (404). Prices are not set here: the gateway reads the
+  # ones Confidential Cloud bills at gateway.usage.origin, with its usage
+  # reporter's certificate, when the feed is asked for, and lists only the
+  # models it has a price for. So a feed needs gateway.usage.enabled.
   # Each model:
   #   id                          a served model ID (the client's `model`)
   #   name                        the display name
-  #   pricingUsdPerMillionTokens  {prompt, completion, optional cachedPrompt
-  #                               and internalReasoning}: quoted decimal
-  #                               strings; the feed states them per token
   #   maxOutputTokens             the largest completion, at most
   #                               maxContextTokens
   #   isReady                     false hides the endpoint at the router.
@@ -202,10 +205,6 @@ gateway:
   # and writes max_tokens from maxOutputTokens.
   providerFeed:
     models: []
-    # Optional pinned https:// URL polled every 30s for live model pricing
-    # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
-    # Empty disables live pricing updates and serves only the pinned defaults.
-    pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
       temperature: {type: range, min: 0, max: 2}
@@ -227,10 +226,21 @@ gateway:
       reasoning: {type: boolean}
       include_reasoning: {type: boolean}
   usage:
-    # Send one usage event per request to the admin.
+    # Report each request's tokens to Confidential Cloud, which prices and
+    # bills them. A gateway with usage on stops serving while it cannot
+    # report (services/gateway/src/usage.rs).
     enabled: false
+    # Confidential Cloud's usage origin and its pinned address, an exit like
+    # cloud.address. The gateway's TLS client certificate carries its
+    # reporter key, served at /usage-reporter-key, which an operator binds
+    # in Confidential Cloud.
+    origin: https://usage.example.invalid
+    address: 192.0.2.11
+    # Where this gateway serves, as Confidential Cloud names the region.
+    location: ""
     # The requested models usage is recorded for, each with its backend
     # model: {"<requested>": {"served_model": ..., "model_revision": ...}}.
+    # Confidential Cloud refuses usage of a model it does not price.
     models: {}
   protection:
     maximumHeaders: 64
@@ -296,14 +306,6 @@ gateway:
     # Add only a trusted front door that appends $remote_addr to X-Forwarded-For (and overwrites X-Real-IP).
     trustedProxyCidrs:
       - 10.52.0.0/16
-  secrets:
-    adminSigner:
-      secretName: gateway-admin-mtls
-      certificateKey: client.crt
-    # The SHA-256 hex of each accepted admin API key, one per line, at most
-    # two, under the Secret key `sha256`.
-    adminApiKey:
-      secretName: gateway-admin-api-key
 
 inference:
   enabled: true
@@ -693,7 +695,7 @@ telemetry:
   commonLabels: [__name__, job, instance, component, replica, le, quantile]
   labels:
     # env is the gateway registry's constant label.
-    gateway: [env, model, key_id, status, reason, event, router, cache_status, type, api]
+    gateway: [env, model, key_id, status, reason, result, event, router, cache_status, type, api]
     # sgl-model-gateway (router 0.3.2) observability/metrics.rs.
     router: [attempt, backend_type, branch, connection_mode, endpoint, error_code, error_type, from, method, model,
              operation, outcome, path, policy, reason, result, router_type, source, stage, status_code, storage_type,
