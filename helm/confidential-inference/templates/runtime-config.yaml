@@ -29,6 +29,9 @@
 {{- end }}
 {{- with .Values.gateway.providerFeed }}
 {{- if .models }}
+{{- if not $.Values.gateway.usage.enabled }}
+{{- fail "gateway.providerFeed needs gateway.usage.enabled: the gateway reads the feed's prices with its usage reporter's certificate" }}
+{{- end }}
 {{- if not .frontDoorMaxRequestBodyBytes }}
 {{- fail "gateway.providerFeed: set frontDoorMaxRequestBodyBytes, the C8s front door's request body limit of the worker launch (docs/request-body-limit.md)" }}
 {{- end }}

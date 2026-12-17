@@ -15,6 +15,7 @@ use clap::Parser;
 use confidential_gateway::{
     GatewayConfig, TracingAuditSink,
     cloud_keys::{self, CloudKeys},
+    cloud_prices::{self, CloudPrices},
     log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
@@ -200,12 +201,14 @@ async fn main() -> Result<()> {
     let mut catalog_model_ids = vec![args.model.clone()];
     let mut inference_model_ids = vec![args.model.clone()];
     let mut supported_parameters = Vec::new();
-    let mut provider_feed = None;
+    let mut feed_settings = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
         apply_settings(&mut args, &settings).context("load gateway settings")?;
-        provider_feed = settings.provider_feed_document();
+        if settings.provider_feed.is_some() {
+            feed_settings = Some(settings.clone());
+        }
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         supported_parameters = settings.supported_parameters;
@@ -255,6 +258,19 @@ async fn main() -> Result<()> {
         Some((recorder, client))
     } else {
         None
+    };
+    // The feed's prices are read with the usage reporter's certificate.
+    let provider_feed = match (feed_settings, &usage) {
+        (None, _) => None,
+        (Some(_), None) => bail!("a provider models feed needs GATEWAY_USAGE_ENABLED"),
+        (Some(settings), Some((_, client))) => {
+            let prices = CloudPrices::new(
+                client.clone(),
+                cloud_prices::ANSWER_TTL,
+                cloud_prices::STALE_TTL,
+            );
+            settings.provider_feed(Arc::new(prices)).map(Arc::new)
+        }
     };
     let public = router_with_usage(
         GatewayConfig {

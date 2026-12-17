@@ -1,12 +1,14 @@
-//! The gateway's client to Confidential Cloud's usage reporters' path.
+//! The gateway's client to Confidential Cloud's usage reporters' paths.
 //!
 //! It posts the requests the gateway served to `POST <origin>/inference/usage`
-//! (Confidential Cloud's docs/inference-billing.md, "Usage reporters"), with
-//! the reporter key's certificate as its TLS client certificate
-//! ([`crate::reporter`]). Confidential Cloud records each request once, by
-//! its id, so a report may be sent again after any failure. The origin's host
-//! is the TLS name the gateway checks against the image's public roots;
-//! `tls_ca_pem` and `connect_address` are for tests against a local server.
+//! (Confidential Cloud's docs/inference-billing.md, "Usage reporters"), and
+//! reads the prices billed at `GET <origin>/inference/models`
+//! ([`crate::cloud_prices`]), with the reporter key's certificate as its TLS
+//! client certificate ([`crate::reporter`]). Confidential Cloud records each
+//! request once, by its id, so a report may be sent again after any failure.
+//! The origin's host is the TLS name the gateway checks against the image's
+//! public roots; `tls_ca_pem` and `connect_address` are for tests against a
+//! local server.
 
 use std::{net::IpAddr, time::Duration};
 
@@ -17,6 +19,8 @@ use crate::usage::Event;
 
 /// The path Confidential Cloud takes usage reports at.
 pub const USAGE_PATH: &str = "/inference/usage";
+/// The path Confidential Cloud lists its models and their prices at.
+pub const MODELS_PATH: &str = "/inference/models";
 /// The most requests Confidential Cloud takes in one report.
 pub const MAX_REPORT_REQUESTS: usize = 1_000;
 const MAX_ANSWER_BYTES: usize = 1 << 20;
@@ -61,6 +65,7 @@ pub enum SendError {
 pub struct UsageClient {
     http: reqwest::Client,
     usage_url: url::Url,
+    models_url: url::Url,
 }
 
 impl UsageClient {
@@ -85,6 +90,8 @@ impl UsageClient {
         }
         let mut usage_url = origin.clone();
         usage_url.set_path(USAGE_PATH);
+        let mut models_url = origin.clone();
+        models_url.set_path(MODELS_PATH);
         let identity = reqwest::Identity::from_pem(config.identity_pem.as_bytes())
             .map_err(|_| "the reporter identity is invalid")?;
         let mut builder = reqwest::Client::builder()
@@ -108,7 +115,19 @@ impl UsageClient {
                 .build()
                 .map_err(|_| "the usage client failed to build")?,
             usage_url,
+            models_url,
         })
+    }
+
+    /// The body of Confidential Cloud's model list, or `None` for no
+    /// answer: a transport error, a status other than `200`, or a body over
+    /// 1 MiB.
+    pub async fn models(&self) -> Option<Vec<u8>> {
+        let response = self.http.get(self.models_url.clone()).send().await.ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        bounded_body(response, MAX_ANSWER_BYTES).await.ok()
     }
 
     /// Report `events`, at most [`MAX_REPORT_REQUESTS`]. On success, every

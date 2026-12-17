@@ -28,7 +28,9 @@ no state on disk and holds no API key. It asks Confidential Cloud whose each
 inference key is (`GET /inference/whoami` at `gateway.cloud.origin`, the key
 as the bearer) and keeps each answer for a minute. With
 `gateway.usage.enabled`, it reports the tokens of each request to
-Confidential Cloud's `gateway.usage.origin` under a TLS client certificate.
+Confidential Cloud's `gateway.usage.origin` under a TLS client certificate,
+and reads the prices of its provider models feed there with the same
+certificate (`GET /inference/models`).
 `gateway.cloud.address` and `gateway.usage.address` are its pinned exits on
 TCP 443, so each origin must have a fixed address, and its TLS certificate
 must chain to a CA in the image.
@@ -546,10 +548,16 @@ once. The chart default is 48 with no queue.
 With `gateway.providerFeed.models` set, the gateway publishes those models,
 their limits and their prices on `GET /v1/provider/models` as V2 model
 documents, to anyone and without an API key, like `/v1/models`. Without
-models the route answers 404. `isReady` is the operator's statement in the
-values, not a live readiness check: publish a model with `isReady: false`
-until its workers are rolled out and serve traffic. The values comment of
-`gateway.providerFeed` lists the fields.
+models the route answers 404. The prices are the ones Confidential Cloud
+bills. The gateway reads them at `gateway.usage.origin` with its usage
+reporter's certificate, when the feed is asked for and at most once a
+minute, so a feed needs `gateway.usage.enabled`. It lists only the models
+Confidential Cloud has a price for. While Confidential Cloud gives no
+prices, the gateway keeps the last ones for ten minutes, then answers 503.
+`isReady` is the operator's statement in the values, not a live readiness
+check: publish a model with `isReady: false` until its workers are rolled
+out and serve traffic. The values comment of `gateway.providerFeed` lists
+the fields.
 
 ## Long requests
 

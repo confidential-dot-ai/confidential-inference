@@ -182,10 +182,13 @@ impl GatewaySettings {
         Ok(())
     }
 
-    /// The provider feed body, keeping only parameters enabled by
-    /// `supportedParameters`. `None` without a feed.
+    /// The provider feed, priced from `prices`, keeping only parameters
+    /// enabled by `supportedParameters`. `None` without a feed.
     #[must_use]
-    pub fn provider_feed_document(&self) -> Option<serde_json::Value> {
+    pub fn provider_feed(
+        &self,
+        prices: std::sync::Arc<dyn crate::provider_feed::PriceList>,
+    ) -> Option<crate::provider_feed::Feed> {
         let defaults;
         let active: &[SupportedParameter] = if self.supported_parameters.is_empty() {
             defaults = default_supported_parameters();
@@ -205,8 +208,9 @@ impl GatewaySettings {
         if enabled.contains("response_format") {
             enabled.insert("structured_outputs");
         }
+        let enabled = enabled.into_iter().map(str::to_owned).collect();
         self.provider_feed
-            .as_ref()
-            .map(|feed| feed.document(&enabled))
+            .clone()
+            .map(|models| crate::provider_feed::Feed::new(models, enabled, prices))
     }
 }

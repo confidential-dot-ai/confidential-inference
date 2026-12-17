@@ -1309,9 +1309,13 @@ def check_provider_feed() -> None:
     rendered = Gateway(render("-f", str(feed_fixtures / "values.yaml"))).settings["providerFeed"]
     assert rendered == json.loads((feed_fixtures / "settings.json").read_text()), rendered
     model = {"id": "example/model", "name": "Example", "maxOutputTokens": 4096, "isReady": True,
-             "quantization": "fp8", "pricingUsdPerMillionTokens": {"prompt": "0.14", "completion": "0.28"}}
+             "quantization": "fp8"}
     feed = {"frontDoorMaxRequestBodyBytes": 1048576, "models": [model]}
-    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": feed}}
+    # The gateway reads the feed's prices with its usage reporter's certificate.
+    usage = {"enabled": True, "location": "us-west-1"}
+    assert "gateway.usage.enabled" in render_values(
+        {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": feed}}, success=False)
+    values = {"inference": {"contextLength": 131072}, "gateway": {"usage": usage, "providerFeed": feed}}
     [rendered] = Gateway(render_values(values)).settings["providerFeed"]["models"]
     assert rendered == {**model, "huggingFaceId": "example/model", "maxContextTokens": 131072}, rendered
     # Explicit values win.
@@ -1320,13 +1324,13 @@ def check_provider_feed() -> None:
     assert Gateway(render_values(values)).settings["providerFeed"]["models"] == [explicit]
     # No context to take.
     assert "set maxContextTokens" in render_values(
-        {"inference": {"mode": "simulator", "contextLength": 0}, "gateway": {"providerFeed": feed}}, success=False)
+        {"inference": {"mode": "simulator", "contextLength": 0}, "gateway": {"usage": usage, "providerFeed": feed}}, success=False)
     # The front door's limit must be stated.
-    values = {"inference": {"contextLength": 131072}, "gateway": {"providerFeed": {"models": [model]}}}
+    values = {"inference": {"contextLength": 131072}, "gateway": {"usage": usage, "providerFeed": {"models": [model]}}}
     assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
     # 1M tokens fit neither the 2 MiB gateway default nor the 1 MiB front door default.
     big_gateway = {"maximumBodyBytes": 33554432, "bodyMemoryBytes": 4294967296}
-    values = {"inference": {"contextLength": 1048576}, "gateway": {"providerFeed": feed}}
+    values = {"inference": {"contextLength": 1048576}, "gateway": {"usage": usage, "providerFeed": feed}}
     assert "maximumBodyBytes" in render_values(values, success=False)
     values["gateway"]["protection"] = big_gateway
     assert "frontDoorMaxRequestBodyBytes" in render_values(values, success=False)
@@ -1336,11 +1340,12 @@ def check_provider_feed() -> None:
     values["gateway"]["providerFeed"] = {**feed, "frontDoorMaxRequestBodyBytes": 34603008,
                                          "models": [{**model, "maxContextTokens": 65536, "maxOutputTokens": 100000}]}
     assert "maxOutputTokens" in render_values(values, success=False)
-    # A price must be a quoted decimal string, and an integer bound an integer.
+    # Prices come from Confidential Cloud, not the values, and an integer
+    # bound must be an integer.
     values["gateway"]["providerFeed"] = {**feed, "models": [
-        {**model, "pricingUsdPerMillionTokens": {"prompt": 0.14, "completion": "0.28"}}]}
+        {**model, "pricingUsdPerMillionTokens": {"prompt": "0.14", "completion": "0.28"}}]}
     values["inference"]["contextLength"] = 131072
-    assert "prompt" in render_values(values, success=False)
+    assert "pricingUsdPerMillionTokens" in render_values(values, success=False)
     values["gateway"]["providerFeed"] = {**feed, "supportedParameters": {"top_k": {"type": "integer", "min": 1.5}}}
     assert "min" in render_values(values, success=False)
 

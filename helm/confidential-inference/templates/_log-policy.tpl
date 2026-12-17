@@ -42,6 +42,7 @@ gatewayMessages:
   - "the reporter key is not bound in Confidential Cloud; bind the key the gateway serves"
   - "usage delivery delayed"
   - "usage events were not reported before shutdown"
+  - "the provider models feed got no prices from Confidential Cloud"
 auditRecord: '^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|chat/completions|completions|responses)","status":[1-5][0-9][0-9][}]$'
 auditFields:
   request_id: {string: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}

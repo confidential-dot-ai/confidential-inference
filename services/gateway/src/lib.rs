@@ -26,6 +26,7 @@ use tower_http::{
 use uuid::Uuid;
 
 pub mod cloud_keys;
+pub mod cloud_prices;
 mod inference_api;
 pub mod log_privacy;
 mod messages;
@@ -132,9 +133,9 @@ pub struct GatewayConfig {
     /// (`GATEWAY_RUNTIME_CONFIG` `supportedParameters`). Empty uses
     /// `settings::DEFAULT_SUPPORTED_PARAMETER_NAMES`.
     pub supported_parameters: Vec<settings::SupportedParameter>,
-    /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
+    /// The feed of `GET /v1/provider/models` (`crate::provider_feed`).
     /// `None`: the route answers 404.
-    pub provider_feed: Option<Value>,
+    pub provider_feed: Option<Arc<provider_feed::Feed>>,
 }
 
 #[derive(Clone)]
@@ -348,13 +349,17 @@ async fn provider_models(State(state): State<Arc<AppState>>, headers: HeaderMap)
     let Some(feed) = &state.config.provider_feed else {
         return client_error(StatusCode::NOT_FOUND, "not_found");
     };
+    let document = feed.document().await;
     state.audit.record(AuditEvent {
         request_id: request_id_from(&headers),
         route: "/v1/provider/models",
-        status: 200,
+        status: if document.is_some() { 200 } else { 503 },
         key_id: None,
     });
-    (StatusCode::OK, Json(feed.clone())).into_response()
+    match document {
+        Some(document) => (StatusCode::OK, Json(document)).into_response(),
+        None => client_error(StatusCode::SERVICE_UNAVAILABLE, "prices_unavailable"),
+    }
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {

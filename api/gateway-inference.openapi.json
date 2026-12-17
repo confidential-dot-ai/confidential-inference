@@ -139,7 +139,7 @@
         "operationId": "listProviderFeedModels",
         "tags": ["models"],
         "summary": "The provider models feed",
-        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets them (chart value gateway.providerFeed). The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
+        "description": "Strict V2 model documents for a model router that resells this endpoint: per model its ID, Hugging Face ID, quantization, context and output limits, per-token prices as decimal strings, supported parameters and datacenters. The deployment sets all but the prices (chart value gateway.providerFeed). The prices are the ones Confidential Cloud bills, read from it with the usage reporter's certificate at most once a minute; a model it has no price for is not listed. The V2 schema rejects unknown keys, so the feed has its own route and /v1/models keeps its shape. Requires no bearer token.",
         "responses": {
           "200": {
             "description": "The feed.",
@@ -153,7 +153,16 @@
               }
             }
           },
-          "404": {"description": "The deployment has no feed."}
+          "404": {"description": "The deployment has no feed."},
+          "503": {
+            "description": "Confidential Cloud gave no prices in the last ten minutes (`prices_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/GatewayError"},
+                "examples": {"pricesUnavailable": {"value": {"error": {"code": "prices_unavailable", "message": "Service Unavailable"}}}}
+              }
+            }
+          }
         }
       }
     },

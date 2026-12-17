@@ -271,6 +271,10 @@ names and these labels.
   its bearer token, and nothing else. Only a string of an inference key's
   form is sent. Confidential Cloud answers the key's record ID, whether its
   org may be served, and when the key expires.
+- **Prices** (only with a provider models feed): `GET /inference/models`
+  at the usage origin, with the usage reports' client certificate and
+  nothing else, at most once a minute and only when the feed is asked for.
+  Confidential Cloud answers each model's price in effect.
 - **Usage reports** (only with `gateway.usage.enabled`):
   `POST /inference/usage`, with a TLS client certificate that carries the
   gateway's reporter key. One entry for each request that used tokens:
