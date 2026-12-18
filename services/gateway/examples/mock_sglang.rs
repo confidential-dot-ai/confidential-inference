@@ -233,13 +233,29 @@ fn validate_completion_request(object: &Map<String, Value>) -> Result<(), String
     Ok(())
 }
 
-fn include_usage(object: &Map<String, Value>) -> bool {
+fn stream_option(object: &Map<String, Value>, name: &str) -> bool {
     object
         .get("stream_options")
         .and_then(Value::as_object)
-        .and_then(|opts| opts.get("include_usage"))
+        .and_then(|opts| opts.get(name))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn include_usage(object: &Map<String, Value>) -> bool {
+    stream_option(object, "include_usage")
+}
+
+/// `stream_options.continuous_usage_stats`: as the worker, the usage so far
+/// in each content chunk, the final aggregate still at the end.
+fn continuous_usage(object: &Map<String, Value>) -> Option<Value> {
+    stream_option(object, "continuous_usage_stats").then(|| {
+        json!({
+            "prompt_tokens": 16,
+            "completion_tokens": 1,
+            "total_tokens": 17
+        })
+    })
 }
 
 fn sse_response(chunks: Vec<String>) -> Response<Body> {
@@ -263,7 +279,28 @@ async fn health() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
 
-fn chat_sse_response(id: &str, model: &str, reply: &str, with_usage: bool) -> Response<Body> {
+fn chat_sse_response(
+    id: &str,
+    model: &str,
+    reply: &str,
+    with_usage: bool,
+    continuous: Option<Value>,
+) -> Response<Body> {
+    let mut content = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": 1_700_000_000_u64,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": { "content": reply },
+            "finish_reason": null
+        }]
+    });
+    // A chat chunk has a `usage` member only with continuous usage.
+    if let Some(usage) = continuous {
+        content["usage"] = usage;
+    }
     let mut chunks = vec![
         format!(
             "data: {}\n\n",
@@ -279,20 +316,7 @@ fn chat_sse_response(id: &str, model: &str, reply: &str, with_usage: bool) -> Re
                 }]
             })
         ),
-        format!(
-            "data: {}\n\n",
-            json!({
-                "id": id,
-                "object": "chat.completion.chunk",
-                "created": 1_700_000_000_u64,
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": { "content": reply },
-                    "finish_reason": null
-                }]
-            })
-        ),
+        format!("data: {content}\n\n"),
         format!(
             "data: {}\n\n",
             json!({
@@ -352,7 +376,13 @@ async fn chat_completions(
         .unwrap_or(false);
 
     if streaming {
-        return chat_sse_response(&id, model, reply, include_usage(object));
+        return chat_sse_response(
+            &id,
+            model,
+            reply,
+            include_usage(object),
+            continuous_usage(object),
+        );
     }
 
     (
@@ -401,6 +431,9 @@ async fn completions(State(state): State<MockState>, Json(payload): Json<Value>)
         .unwrap_or(false);
 
     if streaming {
+        // A text completion chunk always has `usage`: null without
+        // continuous usage.
+        let usage = continuous_usage(object).unwrap_or(Value::Null);
         let mut chunks = vec![
             format!(
                 "data: {}\n\n",
@@ -413,7 +446,8 @@ async fn completions(State(state): State<MockState>, Json(payload): Json<Value>)
                         "index": 0,
                         "text": reply,
                         "finish_reason": null
-                    }]
+                    }],
+                    "usage": usage
                 })
             ),
             format!(
@@ -427,7 +461,8 @@ async fn completions(State(state): State<MockState>, Json(payload): Json<Value>)
                         "index": 0,
                         "text": "",
                         "finish_reason": "stop"
-                    }]
+                    }],
+                    "usage": usage
                 })
             ),
         ];
@@ -579,6 +614,50 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(sse.contains("\"text\":\"PONG\""));
         assert!(sse.contains("data: [DONE]"));
+    }
+
+    /// The `data:` payloads of an SSE body, without `[DONE]`.
+    fn frames(sse: &str) -> Vec<Value> {
+        sse.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn continuous_usage_stats_put_usage_in_each_content_chunk() {
+        for (route, input) in [
+            ("/v1/chat/completions", "messages"),
+            ("/v1/completions", "prompt"),
+        ] {
+            let mut body = json!({"model": "test-model", "stream": true});
+            body[input] = if input == "prompt" {
+                json!("ping")
+            } else {
+                json!([{"role": "user", "content": "ping"}])
+            };
+            let (_, sse) = send_post(route, &body).await;
+            for frame in frames(&sse) {
+                assert!(frame["usage"].is_null(), "{route}: {frame}");
+            }
+
+            body["stream_options"] = json!({"include_usage": true, "continuous_usage_stats": true});
+            let (status, sse) = send_post(route, &body).await;
+            assert_eq!(status, StatusCode::OK);
+            let frames = frames(&sse);
+            let content = frames
+                .iter()
+                .find(|frame| {
+                    let choice = &frame["choices"][0];
+                    choice["delta"]["content"] == "PONG" || choice["text"] == "PONG"
+                })
+                .unwrap_or_else(|| panic!("{route}: no content chunk: {sse}"));
+            assert_eq!(content["usage"]["completion_tokens"], 1, "{route}");
+            let last = frames.last().unwrap_or_else(|| unreachable!());
+            assert_eq!(last["choices"], json!([]), "{route}");
+            assert_eq!(last["usage"]["total_tokens"], 17, "{route}");
+        }
     }
 
     #[tokio::test]

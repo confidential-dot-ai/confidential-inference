@@ -87,6 +87,8 @@ pub struct Recorder {
     capacity: usize,
     metrics: Arc<GatewayMetrics>,
     queue: Mutex<Queue>,
+    /// The `RequestUsage` records not yet dropped.
+    open: tokio::sync::watch::Sender<usize>,
 }
 
 #[must_use]
@@ -117,6 +119,7 @@ impl Recorder {
                 events: VecDeque::new(),
                 next_sequence: 0,
             }),
+            open: tokio::sync::watch::Sender::new(0),
         })
     }
 
@@ -126,6 +129,7 @@ impl Recorder {
     #[must_use]
     pub fn reserve(self: &Arc<Self>, key_id: &str, requested_model: &str) -> Option<RequestUsage> {
         let model = self.models.get(requested_model)?.clone();
+        self.open.send_modify(|open| *open += 1);
         Some(RequestUsage {
             recorder: self.clone(),
             key_id: key_id.to_owned(),
@@ -136,6 +140,13 @@ impl Recorder {
             ended_at: None,
             charge: None,
         })
+    }
+
+    /// Wait until every started usage record has queued its event, including
+    /// those of streams still read after their client closed them.
+    pub async fn records_closed(&self) {
+        // `self` owns the sender, so the wait cannot fail.
+        let _ = self.open.subscribe().wait_for(|open| *open == 0).await;
     }
 
     fn push(&self, event: Event) {
@@ -315,6 +326,7 @@ impl Drop for RequestUsage {
             ended_at_ms: self.ended_at.unwrap_or_else(now_ms),
             producer_instance: self.recorder.producer_instance.clone(),
         });
+        self.recorder.open.send_modify(|open| *open -= 1);
     }
 }
 
