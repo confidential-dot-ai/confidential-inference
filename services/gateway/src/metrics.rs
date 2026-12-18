@@ -12,6 +12,8 @@ use prometheus::{
     IntGaugeVec, Opts, Registry, TextEncoder, core::Collector,
 };
 
+use crate::log_privacy::KeyPseudonyms;
+
 const HISTOGRAM_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
@@ -32,11 +34,14 @@ pub trait MetricsSource: Send + Sync + 'static {
 
 /// The complete in-process gateway metric registry.
 ///
-/// `key_id` values are accepted only from [`crate::ApiKeyVerifier`], which
-/// returns stable opaque control-plane record IDs. Callers must use rejection
-/// metrics for unauthenticated requests instead of inventing a key label.
+/// `key_id` values are accepted only from [`crate::ApiKeyVerifier`] and
+/// pseudonymized through [`KeyPseudonyms::pseudonym`] before entering
+/// Prometheus, so raw key record IDs never leave in metrics. Callers must use
+/// rejection metrics for unauthenticated requests instead of inventing a key
+/// label.
 pub struct GatewayMetrics {
     registry: Registry,
+    pseudonyms: KeyPseudonyms,
     requests: IntCounterVec,
     rejections: IntCounterVec,
     stream_errors: IntCounterVec,
@@ -113,11 +118,22 @@ fn observe(histogram: &Histogram, value: f64) {
 }
 
 impl GatewayMetrics {
-    /// The process validates this as a DNS-label environment name.
+    /// Build a metric registry using a fixed default pseudonym key (for tests).
+    /// Production callers should use [`Self::with_key_pseudonyms`] with the
+    /// pepper-derived [`KeyPseudonyms`] shared with audit logs.
+    #[must_use]
+    pub fn new(environment: impl Into<String>) -> Self {
+        Self::with_key_pseudonyms(environment, KeyPseudonyms::from_pepper(&[0; 32]))
+    }
+
+    /// Build a metric registry that pseudonymizes every `key_id` label with
+    /// `pseudonyms` before exporting to Prometheus.
+    ///
+    /// The process validates `environment` as a DNS-label environment name
     /// before it builds the registry.
     #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn new(environment: impl Into<String>) -> Self {
+    pub fn with_key_pseudonyms(environment: impl Into<String>, pseudonyms: KeyPseudonyms) -> Self {
         let registry = registry_with_env(environment.into());
         let r = &registry;
         let configured = gauge(
@@ -314,6 +330,18 @@ impl GatewayMetrics {
                 &["status"],
             ),
             registry,
+            pseudonyms,
+        }
+    }
+
+    /// The pseudonymized `key_id` label value that Prometheus exports for a
+    /// non-empty key record ID, or empty for unauthenticated rejections.
+    #[must_use]
+    pub fn key_pseudonym(&self, key_id: &str) -> String {
+        if key_id.is_empty() {
+            String::new()
+        } else {
+            self.pseudonyms.pseudonym(key_id)
         }
     }
 
@@ -321,8 +349,9 @@ impl GatewayMetrics {
     /// is known. Authentication failures use [`Self::record_rejection`], so a
     /// fake `key_id` can never enter Prometheus.
     pub fn record_request(&self, model: &str, key_id: &str, status: u16) {
+        let key = self.key_pseudonym(key_id);
         self.requests
-            .with_label_values(&[model, key_id, &status.to_string()])
+            .with_label_values(&[model, &key, &status.to_string()])
             .inc();
     }
 
@@ -333,7 +362,8 @@ impl GatewayMetrics {
 
     /// Record a rejection for an already known opaque key record ID.
     pub fn record_key_rejection(&self, reason: &'static str, key_id: &str) {
-        self.rejections.with_label_values(&[reason, key_id]).inc();
+        let key = self.key_pseudonym(key_id);
+        self.rejections.with_label_values(&[reason, &key]).inc();
     }
 
     /// Count one stream that failed after its 200 response was sent, by
@@ -382,7 +412,8 @@ impl GatewayMetrics {
 
     /// Observe first generated output delivery, not connection setup.
     pub fn observe_time_to_first_token(&self, model: &str, key_id: &str, seconds: f64) {
-        observe(&self.ttft.with_label_values(&[model, key_id]), seconds);
+        let key = self.key_pseudonym(key_id);
+        observe(&self.ttft.with_label_values(&[model, &key]), seconds);
     }
 
     /// Record caller-visible TTFT after the upstream reports whether it reused
@@ -394,27 +425,30 @@ impl GatewayMetrics {
         cached: bool,
         seconds: f64,
     ) {
+        let key = self.key_pseudonym(key_id);
         let cache_status = if cached { "cached" } else { "cold" };
         observe(
             &self
                 .cache_classified_ttft
-                .with_label_values(&[model, key_id, cache_status]),
+                .with_label_values(&[model, &key, cache_status]),
             seconds,
         );
     }
 
     /// Observe time between generated output deliveries.
     pub fn observe_time_per_output_token(&self, model: &str, key_id: &str, seconds: f64) {
+        let key = self.key_pseudonym(key_id);
         observe(
-            &self.output_token_time.with_label_values(&[model, key_id]),
+            &self.output_token_time.with_label_values(&[model, &key]),
             seconds,
         );
     }
 
     /// Observe one completed streaming request's output-token rate.
     pub fn observe_tokens_per_second(&self, model: &str, key_id: &str, rate: f64) {
+        let key = self.key_pseudonym(key_id);
         observe(
-            &self.tokens_per_second.with_label_values(&[model, key_id]),
+            &self.tokens_per_second.with_label_values(&[model, &key]),
             rate,
         );
     }
@@ -427,8 +461,9 @@ impl GatewayMetrics {
         token_type: &'static str,
         amount: u64,
     ) {
+        let key = self.key_pseudonym(key_id);
         self.token_usage
-            .with_label_values(&[model, key_id, token_type])
+            .with_label_values(&[model, &key, token_type])
             .inc_by(amount);
         let histogram = match token_type {
             "input" => &self.input_tokens_per_request,
@@ -436,15 +471,16 @@ impl GatewayMetrics {
             _ => return,
         };
         observe(
-            &histogram.with_label_values(&[model, key_id]),
+            &histogram.with_label_values(&[model, &key]),
             u32::try_from(amount).map_or(f64::from(u32::MAX), f64::from),
         );
     }
 
     /// Record cached input tokens only when the upstream reports that number.
     pub fn add_cache_read_input_tokens(&self, model: &str, key_id: &str, amount: u64) {
+        let key = self.key_pseudonym(key_id);
         self.cache_read_tokens
-            .with_label_values(&[model, key_id])
+            .with_label_values(&[model, &key])
             .inc_by(amount);
     }
 
@@ -654,14 +690,22 @@ mod tests {
         ] {
             assert!(rendered.contains(name), "missing {name}");
         }
+        let key_1 = metrics.key_pseudonym("key_opaque_01");
+        let key_2 = metrics.key_pseudonym("key_opaque_02");
+        assert!(key_1.starts_with("kp_"));
+        assert!(key_2.starts_with("kp_"));
+        assert_ne!(key_1, key_2);
         assert!(rendered.contains("env=\"staging\""));
-        assert!(rendered.contains("key_id=\"key_opaque_01\""));
+        assert!(rendered.contains(&format!("key_id=\"{key_1}\"")));
         assert!(rendered.contains("cache_status=\"cached\""));
         assert!(rendered.contains("cache_status=\"cold\""));
-        assert!(rendered.contains("key_id=\"key_opaque_02\",reason=\"revoked_api_key\""));
-        assert!(rendered.contains(
-            "gateway_requests{key_id=\"key_opaque_01\",model=\"deepseek\",status=\"200\",env=\"staging\"} 1\n"
-        ));
+        assert!(rendered.contains("key_id=\"\",reason=\"invalid_api_key\""));
+        assert!(rendered.contains(&format!("key_id=\"{key_2}\",reason=\"revoked_api_key\"")));
+        assert!(rendered.contains(&format!(
+            "gateway_requests{{key_id=\"{key_1}\",model=\"deepseek\",status=\"200\",env=\"staging\"}} 1\n"
+        )));
+        assert!(!rendered.contains("key_opaque_01"));
+        assert!(!rendered.contains("key_opaque_02"));
         assert!(rendered.contains(
             "gateway_stream_errors{api=\"chat_completions\",reason=\"upstream_error\",env=\"staging\"} 1\n"
         ));

@@ -1667,7 +1667,9 @@ mod tests {
         facts.finish(&metrics, "deepseek", "key_safe_1");
         let rendered = metrics.render_prometheus();
         assert!(rendered.contains("gen_ai_client_token_usage"));
-        assert!(rendered.contains("key_id=\"key_safe_1\""));
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key_safe_1"));
+        assert!(rendered.contains(&key_label));
+        assert!(!rendered.contains("key_safe_1"));
         assert!(rendered.contains("type=\"input\""));
         assert!(rendered.contains("type=\"output\""));
         assert!(rendered.contains("gen_ai_usage_cache_read_input_tokens"));

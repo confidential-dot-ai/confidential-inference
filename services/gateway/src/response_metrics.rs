@@ -142,6 +142,8 @@ mod tests {
         response.finish_observed(&mut observe).unwrap();
         facts.finish(&metrics, "public", "key");
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
+        assert!(!text.contains("key_id=\"key\""));
         assert_eq!(
             sample(&text, "gen_ai_client_token_usage{", "type=\"input\""),
             10
@@ -151,27 +153,19 @@ mod tests {
             2
         );
         assert_eq!(
-            sample(
-                &text,
-                "gateway_input_tokens_per_request_count{",
-                "key_id=\"key\""
-            ),
+            sample(&text, "gateway_input_tokens_per_request_count{", &key_label),
             1
         );
         assert_eq!(
             sample(
                 &text,
                 "gen_ai_server_time_to_first_token_count{",
-                "key_id=\"key\""
+                &key_label
             ),
             1
         );
         assert_eq!(
-            sample(
-                &text,
-                "gen_ai_usage_cache_read_input_tokens{",
-                "key_id=\"key\""
-            ),
+            sample(&text, "gen_ai_usage_cache_read_input_tokens{", &key_label),
             4
         );
         assert!(!text.contains("private"));
@@ -222,16 +216,13 @@ mod tests {
             .unwrap();
         facts.finish(&metrics, "public", "key");
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
         assert_eq!(
             sample(&text, "gen_ai_client_token_usage{", "type=\"input\""),
             10
         );
         assert_eq!(
-            sample(
-                &text,
-                "gen_ai_usage_cache_read_input_tokens{",
-                "key_id=\"key\""
-            ),
+            sample(&text, "gen_ai_usage_cache_read_input_tokens{", &key_label),
             0
         );
     }
@@ -257,11 +248,12 @@ mod tests {
         facts.finish(&metrics, "public", "key");
         assert_eq!(response.observation().reasoning, Some(4));
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
         assert_eq!(
             sample(
                 &text,
                 "gen_ai_server_time_to_first_token_count{",
-                "key_id=\"key\""
+                &key_label
             ),
             1
         );

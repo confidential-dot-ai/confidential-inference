@@ -238,9 +238,12 @@ async fn main() -> Result<()> {
     tracing::info!("gateway configuration validated");
 
     let secret_wait = Duration::from_secs(args.secret_wait_seconds);
-    let metrics = Arc::new(GatewayMetrics::new(args.environment.clone()));
     let pepper = wait_for_bounded_file(&args.api_key_pepper_file, 4_096, secret_wait)?;
     let key_pseudonyms = log_privacy::KeyPseudonyms::from_pepper(&pepper);
+    let metrics = Arc::new(GatewayMetrics::with_key_pseudonyms(
+        args.environment.clone(),
+        key_pseudonyms.clone(),
+    ));
     let keys = Arc::new(
         KeyStore::new(pepper, &args.environment)
             .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
@@ -331,6 +334,8 @@ async fn main() -> Result<()> {
     );
     let app = with_instance_header(app, args.gateway_instance_id.as_deref())?;
 
+    // Scraped over the attested mesh by telemetry-collector; the gateway-ingress
+    // NetworkPolicy restricts this port to telemetry-collector pods only.
     let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen)
         .await
         .context("bind the private metrics listener")?;
