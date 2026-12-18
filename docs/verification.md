@@ -339,12 +339,14 @@ HTTPS does not enforce these client pins.
 ## Verify from a Worker
 
 Browsers, Node services, and Cloudflare Workers cannot inspect custom X.509
-extensions on a raw TLS socket. Instead of TEErminator, use
-[`@confidential.ai/c8s-verify`](https://github.com/confidential-dot-ai/c8s-verify-js)
-(`c8s-verify-js`), which verifies the C8s router over `attest-pq` and seals
-application traffic through a post-quantum over-encrypted tunnel (X-Wing:
-X25519 + ML-KEM-768, with AES-256-GCM record framing). Do not rely on
-`attestLB()` behind a certificate-blind `fetch()` in a Worker: without
+extensions on a raw TLS socket. Instead of TEErminator, use a pinned, reviewed
+release of [`@confidential.ai/c8s-verify`](https://github.com/confidential-dot-ai/c8s-verify-js)
+(`c8s-verify-js`, compatible with the C8s `attest-pq` v2 record layer — pin the
+exact version and lockfile `integrity` / commit before use, as it is the
+client-side verification trust anchor), which verifies the C8s router over
+`attest-pq` and seals application traffic through a post-quantum over-encrypted
+tunnel (X-Wing: X25519 + ML-KEM-768, with AES-256-GCM record framing). Do not
+rely on `attestLB()` behind a certificate-blind `fetch()` in a Worker: without
 peer-certificate pinning, traffic goes over plain Web PKI.
 
 ### Mapping verification pins to `c8s-verify-js`
@@ -370,15 +372,19 @@ verification on every request. Two multi-Worker patterns split verification
 from request forwarding:
 
 - **Router-key mode (primary multi-Worker pattern):** an out-of-band verifier
-  attests the router with all pins above and writes a **public** record to KV
-  carrying the router's attested X-Wing public encapsulation key together with
-  the pinned route and router digests. Each Worker reads that public KV record
-  and performs a fresh per-request X-Wing encapsulation directly to the router.
-  Because KV holds no symmetric session secret, a KV read or one compromised
-  Worker cannot decrypt another Worker's requests, and each request gets a
-  fresh encapsulation. Always pin both route and router digests on every
-  request and enforce a client-side expiry of at most 1 hour (`<= 1 h`) on the
-  cached router-key record.
+  trusted by the client attests the router with all pins above and writes a
+  **public** record to KV carrying the router's attested X-Wing public
+  encapsulation key together with the router's route and allowlist digests.
+  Each Worker reads that public KV record, checks the record's digests against
+  **client-side out-of-band pins** (from your reviewed route manifest and
+  release — never trust expected digests read from KV itself, and reject any
+  record whose digests differ), and performs a fresh per-request X-Wing
+  encapsulation directly to the router. Because KV holds no symmetric session
+  secret, a KV read or one compromised Worker cannot decrypt another Worker's
+  requests, and each request gets a fresh encapsulation. Always pin both route
+  and router digests on every request and enforce a client-side expiry of at
+  most 1 hour (`<= 1 h`) on the cached router-key record, re-fetching and
+  re-validating before sending further requests once expired.
 - **Shared session mode (`@confidential.ai/c8s-verify/holder`):** an
   out-of-band verifier calls `client.connect({ shareable: true })` and writes
   the exported session record (`session.share()`) to KV, and Workers send
@@ -394,13 +400,16 @@ from request forwarding:
   models feed's `maxContextTokens` (`/v1/provider/models`) is sized for the
   plain HTTPS body limit ([request-body-limit.md](request-body-limit.md)), not
   for the 8 MiB tunnel cap.
-- **Published mode trusts the operator key:** `createPublishedClient({
-  taImages, operatorKeys, tdxCollateral })` verifies the router's published
-  Trust Authority chain and derives the node image, allowlist, and routes from
-  it. In published mode, route and policy trust rests on the operator key that
-  signed the chain. To enforce your own pins independently of the operator key
-  and guarantee TEE-only routing to a specific reviewed gateway, use
-  `createPinnedClient` and pin `routeDigests` alongside the other pins above.
+- **Published mode trusts the operator key (outside the pinned-client
+  procedure):** `createPublishedClient({ taImages, operatorKeys, tdxCollateral
+  })` verifies the router's published Trust Authority chain and derives the
+  node image, allowlist, and routes from it without pinning the deployment mesh
+  CA or independent routes. It therefore rests on trusting the operator key
+  that signed the chain and does not satisfy the operator-key-free Confidential
+  Cloud pinned-client procedure above. To enforce your own pins independently of
+  the operator key and guarantee TEE-only routing to a specific reviewed
+  gateway, use `createPinnedClient` and pin `routeDigests` and `meshCaPem`
+  alongside the other pins above.
 
 ## What TEErminator checks
 

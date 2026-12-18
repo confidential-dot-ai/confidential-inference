@@ -17,15 +17,19 @@ to the inference engine. When it can identify a conversation from the opening
 text, the gateway derives its own opaque `X-SMG-Routing-Key` (an HMAC under a
 secret drawn at gateway start) and ignores any caller-supplied routing header,
 so the router cannot recover the API key or prompt text from it. That header
-is read only by the PD router of the 4x B300 pair layout (`dsv41-b300-4x-ced`);
-the aggregated `sglang-router` (`cache_aware`) and the other recipes do not
-use it.
+is read by any PD router whose launch plan sets `--prefill-policy manual` (in
+the pinned release, `dsv41-b300-4x-ced`, `dsv41-b200-1m`, `dsv41-b300-1m`, and
+`dsv41-b300-1m-ced`); the aggregated `sglang-router` (`cache_aware`) and plans
+without `--prefill-policy manual` do not use it.
 
 The gateway sets a per-API-key cache salt on every inference request, refined
-by `prompt_cache_key` (Messages: `metadata.user_id`) when supplied. The worker
+by `prompt_cache_key` (Chat Completions, Completions, and Responses) or
+`metadata.user_id` (Messages) when supplied as a non-empty string of at most
+256 bytes; empty, non-string, or longer values are ignored and silently fall
+back to the API key's shared salt. The worker
 keys its prefix cache by the salt, so prefix-cache isolation is per API key,
 and per `prompt_cache_key` (`metadata.user_id` on Messages) when the caller
-sets it. End users sharing one API key without supplying that field (for
+sets a valid bounded identifier. End users sharing one API key without supplying that field (for
 example, customers behind a reseller or model router) share one cache
 namespace and can confirm each other's prompt prefixes from `cached_tokens` or
 response timing. Responses report cache hits:
@@ -243,9 +247,10 @@ are the measured worker's admission and runtime controls.
 ## Request media
 
 The gateway rejects non-text content parts (images, audio, video and files) and
-non-text output modalities with HTTP `400` (`unsupported_modality`, or
-`unsupported_messages_content` for other unsupported Messages content blocks)
-across `/v1/chat/completions`, `/v1/messages` and `/v1/responses` before
+non-text output modalities with HTTP `400` (`unsupported_modality`,
+`unsupported_messages_content` for other unsupported Messages content blocks,
+or `unsupported_responses_content` for other unsupported Responses content
+blocks) across `/v1/chat/completions`, `/v1/messages` and `/v1/responses` before
 requests reach the inference router or workers. As defense-in-depth, the worker
 also accepts request images, audio and video only as inline data and refuses
 media URLs, `file://` URLs and paths before any network or file access; Pillow
