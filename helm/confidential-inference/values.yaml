@@ -327,14 +327,12 @@ inference:
   layout: worker
   # The GPUs of one replica: of its worker pod, or of its pair pod.
   gpusPerReplica: 0
-  # Required when GPUs are enabled. This policy is copied into the release
-  # bundle and checked by the c8s NVIDIA verifier.
+  # Descriptive only. Nothing verifies it; the GPU models a node accepts are in
+  # the worker launch file (nvidiaGPUModels).
   gpuArchitectures: []
-  # Number of attested NVIDIA devices the release bundle expects in one
-  # worker's GPU evidence. Several worker pods can share one node's GPUs:
-  # the device plugin allocates gpusPerReplica to a pod, but driver-level
-  # evidence enumerates every device visible in the CVM. 0 means the
-  # evidence must show exactly gpusPerReplica devices.
+  # Descriptive only. Nothing verifies it; the GPU models a node accepts are in
+  # the worker launch file (nvidiaGPUModels). Kept for schema compatibility with
+  # existing recipes and deployment values.
   attestedGpuCount: 0
   # The C8s allowlist entry of every worker pod (the confidential.ai/cw
   # annotation). One StatefulSet runs inference.replicas pods, and all of
@@ -626,7 +624,7 @@ router:
 
 
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
-# OpenTelemetry Collector and the only workload with an exit. It scrapes the
+# OpenTelemetry Collector and the only workload with a telemetry exit. It scrapes the
 # gateway, the router and the workers over the mesh, receives the node log
 # agents' records and SGLang traces over OTLP, and sends everything to one
 # relay. The relay address is the collector's allowlist egress (C8s #1047),
@@ -695,8 +693,9 @@ telemetry:
     # env is the gateway registry's constant label.
     gateway: [env, model, key_id, status, reason, event, router, cache_status, type, api]
     # sgl-model-gateway (router 0.3.2) observability/metrics.rs.
-    router: [attempt, backend_type, branch, connection_mode, endpoint, error_code, error_type, from, method, model,
-             operation, outcome, path, policy, reason, result, router_type, source, stage, status_code, storage_type,
+    # path and endpoint are excluded so request targets never leave in metric labels.
+    router: [attempt, backend_type, branch, connection_mode, error_code, error_type, from, method, model,
+             operation, outcome, policy, reason, result, router_type, source, stage, status_code, storage_type,
              streaming, to, token_type, worker, worker_type]
     # SGLang v0.5.18 observability/metrics_collector.py, without the custom
     # header labels (--tokenizer-metrics-custom-labels-header is not set).
@@ -725,6 +724,7 @@ telemetry:
     - gen_ai.latency.time_in_model_decode
     - gen_ai.latency.time_in_model_inference
 
+# Disabled by default; optional host-metrics DaemonSet for cluster debugging only.
 nodeExporter:
   enabled: false
   port: 9100
