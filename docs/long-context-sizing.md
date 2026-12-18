@@ -29,7 +29,9 @@ A request goes through these components in this order.
 
 The C8s sealed tunnel (`/tunnel` on the front door) is a different path. It
 accepts at most 8 MiB for each request record (`MaxTunnelRecordBytes`) and
-buffers at most 32 MiB of each response. A client that uses the tunnel
+streams responses frame by frame (up to 64 KiB ciphertext per frame, with no
+total response size buffer; earlier releases up to C8s v0.137.4 buffered at
+most 32 MiB of each response). A client that uses the tunnel
 cannot send a 1M-token request. The open C8s issue
 [confidential-dot-ai/confidential-kubernetes#1777](https://github.com/confidential-dot-ai/confidential-kubernetes/issues/1777)
 covers the front-door body limit.
