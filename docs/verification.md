@@ -392,12 +392,12 @@ every GPU and a way to know which GPU serves its request. The node makes that
 check once, at boot, where the GPU and the confidential VM that drives it are
 both present, and the worker image measurement covers the gate. A client does
 not attest each worker: it reaches that measurement through the Trust
-Authority, which certifies only the node images its operator-signed chain
-names.
+Authority, which certifies only the node images in its current
+operator-signed node set.
 
-The gate runs once per boot and calls the NVIDIA Remote Attestation Service
-from inside the node, so a GPU worker needs egress to that service when it
-starts. C8s documents the checks and their limits in
+The gate runs once per boot. Its attestation service calls the NVIDIA Remote
+Attestation Service from inside the node, so a GPU worker needs egress to
+that service when it starts. C8s documents the checks and their limits in
 [GPU attestation](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/main/docs/gpu-attestation.md).
 
 ## Configuration negative tests
