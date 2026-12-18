@@ -25,21 +25,28 @@ Terms:
   over TLS (Transport Layer Security).
 - **Pseudonym**: a keyed hash (HMAC-SHA256, Hash-based Message
   Authentication Code with SHA-256) of an identifier. Only a holder of the key
-  can link the pseudonym to the identifier.
+  can link the pseudonym to the identifier from the pseudonym alone; usage
+  events sent to the admin service carry the raw `key_id` for billing (§3.3).
 - **GDPR**: the EU General Data Protection Regulation.
 
 ## 1. Rules
 
-1. No request body or response body leaves the cluster. This includes
-   prompts, completions, tool arguments, error texts that quote a request,
-   and panic messages.
-2. No client address leaves the cluster. This includes the TCP (Transmission
+1. No request body, response body, path parameters, or query leaves the cluster
+   (subject to the remaining gaps in section 8). This includes prompts,
+   completions, tool arguments, error texts that quote a request, and panic
+   messages.
+2. No client address leaves the cluster (subject to the pattern-based scrubbing
+   limits and remaining gaps in section 8). This includes the TCP (Transmission
    Control Protocol) peer address, `X-Forwarded-For`, `X-Real-IP`, and
    `Forwarded`.
-3. No HTTP header leaves the cluster. This includes `Authorization`, the
-   caller `x-request-id`, and `User-Agent`.
-4. A gateway log record names an API key only by its pseudonym. Section 3
-   gives the reason that metrics keep the key record ID.
+3. No HTTP header leaves the cluster (subject to section 8). This includes
+   `Authorization`, the caller `x-request-id`, and `User-Agent`.
+4. Gateway audit log records and Prometheus metrics name an API key only by its
+   pseudonym (`kp_...`). Usage events sent to the admin service carry the raw
+   `key_id` for billing (section 3.3).
+5. No log record, metric label, trace attribute, or usage event holds a
+   request's path parameters, query, header value, or body; a `c8s` message
+   leaves only if it is on the reviewed list (`c8sMessages`).
 
 Under GDPR, a key record ID, a pseudonym, a timestamp, and an IP address are
 personal data, also without content. Thus each field below has a reason.
@@ -48,7 +55,8 @@ personal data, also without content. Thus each field below has a reason.
 
 Each container writes JSON events to its standard output. The node log
 agent keeps only the records of the log policy and drops the rest. The
-collector is a second gate. It does not trust the agents or the senders.
+collector is a second gate. It does not trust the agents or the senders,
+except for the forged records of section 8.
 
 The SGLang workers and the SGLang router do not write their own output.
 Each runs under a supervisor that keeps the output in memory, never on
@@ -65,29 +73,33 @@ output against the worker log policy.
 | Gateway | The panic hook logs the code location. It does not log the panic message. | `log_privacy::install_panic_hook` |
 | Gateway | The gateway does not read, log, or forward the body of a non-success upstream answer. The caller gets the status code and a fixed error body. | `lib.rs`, `upstream_error` |
 | Gateway | An invalid request gets a fixed error code. The error does not quote the request. | `lib.rs`, `client_error` |
-| Gateway | The audit record holds a key pseudonym, not the key record ID. | `TracingAuditSink`, `KeyPseudonyms` |
+| Gateway | Audit records and Prometheus metrics hold a key pseudonym (`kp_...`), not the raw key record ID. | `TracingAuditSink`, `GatewayMetrics`, `KeyPseudonyms` |
 | Gateway | The client address is used in memory for rate limits only. No log, metric, or event holds it. | `protection.rs` |
 | Maintenance gateway | The same HTTP library filter and panic hook. It sends no telemetry. | `services/maintenance-gateway/src/main.rs` |
 | Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | confidential-sglang `confidential/helpers/wait_for_model.py`, `confidential/tests/helpers/test_server_output.py`; `tests/images/engine-contract` |
 | Router | The launcher keeps the router's output in memory and writes only the reviewed events. | confidential-sglang `confidential/router/private_router.py`, `confidential/tests/router/test_private_router.py` |
-| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend`, `error_class` and `status`); `msg` is instead bounded by the next row (token and address replacement and the 256-character cut). A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
-| Node log agent | In a message of a text source, replaces Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses, and cuts it to 256 characters. | `transform/classify` |
+| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Anchors the slog text parser to `^time=\S+ level=[A-Z]+ msg=`. Keeps a record only when the log policy lists its source and event (for `c8s`, its level and a message on `c8sMessages`; for `telemetry-collector` and `node-log-agent`, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend`, `error_class` and `status`); collector and agent `msg` values are bounded by the next row (pattern-based token, header and address replacement and the 256-character cut). A statement that fails is skipped without a log line (`error_mode: silent`); a record leaves only with a listed event or message. | `templates/node-log-agent.yaml`, `transform/classify` |
+| Node log agent | In a message of a text source, applies pattern-based replacement for Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses (including compressed forms such as `::1`, `::ffff:...` and `2001:db8::`), and cuts it to 256 characters. | `transform/classify` |
 | Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. | `count` connector |
 | Collector | Takes logs and agent metrics only on the OTLP/HTTP port, and traces only on the OTLP/gRPC port, which it opens only with `telemetry.traces.enabled`. A sender on the trace port reaches no log or metric pipeline. | receivers `otlp/agents` and `otlp/traces` |
 | Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. A `service.name` that is no log source becomes `unlisted`. A namespace that the agents read no source from is removed, and so is a pod or container that is no Kubernetes name. | `transform/logs` |
 | Collector | Clears every field of a record outside its time and body: severity, trace and span IDs, flags, event name, scope name and version, and schema URLs. | `transform/logs` |
-| Collector | Replaces a body that is not a JSON object of a listed source with a listed event (or a text source's message), removes the fields that the log policy does not list for that source, and removes a listed field that fails its pattern. If a statement fails, the body is replaced. | `transform/logs` |
+| Collector | Replaces a body that is not a JSON object of a listed source with a listed event (for `c8s`, a message on `c8sMessages`; for `telemetry-collector` and `node-log-agent`, a `msg` up to 256 characters), removes the fields that the log policy does not list for that source, and removes a listed field that fails its pattern. A statement that fails is skipped without a log line (`error_mode: silent`); a record leaves only with a listed event or message. | `transform/logs` |
 | Collector | Removes a `level` that is no level code and a `node` that is no Kubernetes name. Sets `service` in every body from `service.name`, and `namespace`, `pod` and `container` from the checked `k8s.namespace.name`, `k8s.pod.name` and `k8s.container.name`. A `node` stays the name that the sender wrote. Adds `environment`, `deployment` and `framework_release`. | `transform/logs` |
-| Collector | Replaces Bearer tokens and IPv4 and IPv6 addresses in all log bodies. | `transform/logs` |
-| Collector | Cuts log times to whole seconds. | `transform/logs` |
-| Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`). | `telemetry.labels` in `values.yaml` |
-| Collector | Sends spans only as span metrics. Span attributes and span event attributes are removed first. | `transform/traces` |
+| Collector | Applies pattern-based replacement for Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` header values, and IPv4 and IPv6 addresses (including `::1`, `::ffff:...` and `2001:db8::`) in all log bodies. | `transform/logs` |
+| Collector | Cuts log record times (`log.time` and `log.observed_time`) to whole seconds. Router `timestamp` and pair `*_ns` fields keep their precision. | `transform/logs` |
+| Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`; router `path` and `endpoint` labels are excluded). | `telemetry.labels` in `values.yaml` |
+| Collector | Sends spans only as span metrics. Span attributes are cut to `telemetry.spanAttributes` and span event attributes are removed; span metrics carry no span attribute (`dimensions: []`). | `transform/traces` |
 | Tests | Run the real agent and collector with the rendered configuration on log files with a canary marker, a client address, a user agent and a Bearer token, and check the output. | `tests/telemetry/test_node_log_agent.py`, `tests/telemetry/test_collector.py`, `tests/helm/test_render.py` |
 
 ## 3. Destinations
 
-The collector has two exporters and no others. The gateway has one more
-exit, to the admin service. The maintenance gateway has no exit.
+The collector has two exporters and no others (it is the only workload with a
+telemetry exit). The gateway also has exits to the admin service (key
+snapshots, usage events, and, when `gateway.providerFeed.pricingUrl` is set,
+the pricing poll), to `attestationReceipts.evidenceEgressCidrs` on TCP 443 when
+configured, and to the C8s front door on TCP 443. The maintenance gateway has
+no application exit; like every pod it reaches DNS and the Trust Authority.
 
 ### 3.1 Metrics to the relay (Prometheus remote write)
 
@@ -107,14 +119,11 @@ exit, to the admin service. The maintenance gateway has no exit.
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
-| `key_id` | `key_fa83...` | The opaque record ID of an API key (no name, no email). The admin console shows each customer the metrics of its own keys, and the deploy checks read one key's counter. See the open item below. |
-| `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`). |
+| `key_id` | `kp_0123...` | The keyed pseudonym of the API key record (`kp_` + the first 96 bits / 24 hex digits of `HMAC-SHA256(HMAC-SHA256(pepper, "confidential.ai/gateway-log-key-pseudonym/v1"), key_id)`, matching `key_ref` in audit logs). The raw key record ID does not leave in metrics. Only a holder of the API key pepper can link the pseudonym back to a key record; dashboards and admin queries filtering by `key_id` must compute this pseudonym rather than matching raw key record IDs. |
+| `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`, `key_revoked`). |
 | Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
-| Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. They hold no client address and no request data. |
+| Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. On router scrapes, `path` and `endpoint` are restricted by `metric_relabel_configs` to fixed inference and health routes before `labelkeep` so arbitrary request targets never leave while distinct fixed routes do not collide. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
-
-Open item: `key_id` is kept as is. To use a pseudonym in metrics, the admin
-console must compute the same pseudonym for the keys of a customer.
 
 ### 3.2 Logs to the relay (OTLP/HTTP)
 
@@ -167,7 +176,7 @@ Gateway bodies. The log policy lets only these leave:
 | Audit field | Reason |
 |---|---|
 | `event` | Fixed text. |
-| `route` | One of four fixed routes. Error rates for each route. |
+| `route` | One of six fixed routes (`/v1/models`, `/v1/provider/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`). Error rates for each route. |
 | `status` | The HTTP status code that the caller got. |
 | `request_id` | A UUID (Universally Unique Identifier) that the gateway makes for each request. The caller gets it in `x-ci-request-id`. A customer can give it to support, and support can find the record. It is never the caller's own `x-request-id`. |
 | `key_ref` | The pseudonym of the API key record: `kp_` and the first 96 bits of HMAC-SHA256. The key is derived from the API key pepper, a secret of each environment that only the gateway and the admin hold. It lets support find the requests of one key. A log reader without the pepper cannot find the key. `null` for routes without a key. |
@@ -221,9 +230,13 @@ Left out on purpose: `count` and `bytes` (an NCCL collective's tensor size, a
 KV transfer's size) and `input_tokens` / `output_tokens` (a batch's token
 totals). With one request in a batch, each gives that request's length.
 
-C8s, collector and agent bodies: `level` and `msg`. These components do not
-read request content. The agent replaces tokens, header values and addresses
-in `msg` and cuts it to 256 characters.
+C8s, collector and agent bodies: `level` and `msg`. These components write no
+request content in `msg`. For `c8s`, the slog text parser is anchored to
+`^time=\S+ level=[A-Z]+ msg=` and only messages on the reviewed allowlist
+(`c8sMessages` in `templates/_log-policy.tpl`) leave. For `telemetry-collector`
+and `node-log-agent`, the agent and collector apply pattern-based replacement
+for tokens, header values and IPv4/IPv6 addresses in `msg` and cut it to 256
+characters.
 
 The c8s source also carries the router's backend-failure diagnostic fields
 (confidential-kubernetes#2115), so the cause of a 502 `backend unavailable` is
@@ -241,27 +254,27 @@ parsed in the agent for classification only and never leaves:
   `backend=[ip]:443` (still attributable by port and `error_class`); a DNS-name
   upstream (e.g. `agent.c8s.svc:8443`) is unaffected.
 - `error_class`: a fixed code (`connection_refused`, `connection_reset`,
-  `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, else
-  `unknown`). The router's error is a net/http `*url.Error` that embeds the
-  outbound URL, i.e. the client's path AND query, so the raw error is
-  client-controlled and never leaves. The node agent matches the error text to
-  a code and ships only the code; the matched text never reaches the body.
-  Classification is best-effort: the patterns are substring matches on the raw
-  error text (which can embed client path/query bytes), so an ambiguous error
-  resolves to the first matching code in the order listed in `errorClasses`
-  (`templates/_log-policy.tpl`).
+  `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, `canceled`,
+  else `unknown`). The router's raw error text can carry client-controlled
+  strings (such as an invalid method, header name, or outbound URL), so the raw
+  error never leaves. When a C8s component emits `error_class` directly, the
+  node agent and collector check it against the fixed enum; when a component
+  emits a raw `error` string, the node agent matches the text to a code and
+  ships only the code; the matched text never reaches the body. Classification
+  is best-effort: the patterns are substring matches on the raw error text, so
+  an ambiguous error resolves to the first matching code in the order listed in
+  `errorClasses` (`templates/_log-policy.tpl`).
 
-The c8s source also carries `status` on the front door's access log line,
-`{"level":"info","msg":"front door response","status":502}`
-(confidential-kubernetes#2318): the router's nginx writes one per response
-with status 429 or 5xx and names nothing of the request, in batches about once
-a minute. The line exists from C8s v0.143.0, the release that
-`release/spec.yaml` pins, which includes #2318. `status` is
-kept only on that message, by the node agent and again by the collector, and
-only as an unquoted JSON number; a quoted status is dropped. Operators can
-count the front door's 429, 502, 503 and 504 responses from it. Other
-refusals, such as a 400, a 413 or a failed TLS handshake, have no line. nginx's error log is not JSON
-and does not leave.
+The c8s source also carries integer `status` codes (100–599) on reviewed lines — including
+the front door's access log line `{"level":"info","msg":"front door
+response","status":502}` (confidential-kubernetes#2318, included from the
+pinned C8s v0.143.0 release) and router/proxy error and request lines. The node
+agent parses `^[1-5][0-9][0-9]$` text tokens to integers, and both the node
+agent and the collector reject non-integers, fractional numbers, and values
+outside 100–599. Operators can count front-door 429/5xx responses
+and router HTTP status codes without exposing client paths, queries, or hosts.
+nginx's error log is not JSON, does not match the anchored slog prefix
+`^time=\S+ level=[A-Z]+ msg=`, and is dropped by the `c8sMessages` allowlist.
 
 Left out on purpose: the request path, the Host header (a client controls
 both) and the raw error string.
@@ -272,16 +285,24 @@ The agents send `node_log_agent.records{source, kept, node}` and their own
 `otelcol_process_*` and export counters. The collector keeps only these
 names and these labels.
 
-### 3.3 Usage events and key snapshots to the admin service
+### 3.3 Usage events, key snapshots, and pricing polls to the admin service
 
 - **Sender**: the gateway, directly. It is not telemetry, but it leaves the
   cluster, so it is listed here.
-- **Destination**: `GATEWAY_ADMIN_ENDPOINT` (`gateway.admin.url`), over TLS
-  with a bearer token from the Trust Authority secret
-  `product-usage`.
-- **Data in**: the API key snapshot (key record IDs and peppered key hashes).
+- **Destination**: `GATEWAY_ADMIN_ENDPOINT` (`gateway.admin.url`, an external
+  admin service endpoint outside the TEE unless deployed in-TEE), over TLS
+  with a bearer token from the Trust Authority secret `product-usage`. When
+  `gateway.providerFeed.pricingUrl` (`GATEWAY_PRICING_URL`) is set, the gateway
+  also polls that endpoint for live model pricing.
+- **Data in**: the API key snapshot (key record IDs and key hashes — HMAC under
+  the pepper, or plain SHA-256 rows) and, when enabled, the pricing feed.
 - **Data out** (only with `gateway.usage.enabled`): one event for each
-  inference request.
+  authenticated inference request that passes validation (model, parameter, and
+  usage-config checks) and reserves a usage slot, whatever the outcome
+  (including `inference_capacity` rejections and connection failures before
+  reaching the router), best effort: a full queue or a restart drops events.
+  Note: the admin chooses each `key_id` in the key snapshot; the gateway does
+  not check its form.
 
 | Field | Reason |
 |---|---|
@@ -295,10 +316,13 @@ names and these labels.
 
 ## 4. What does not leave
 
-- Request bodies, response bodies, and error texts (the router's transport
-  error is a `*url.Error` carrying the client path and query; only its fixed
-  `error_class` leaves, never the text).
-- Prompts, completions, tool calls, and model output.
+- Request bodies, response bodies, and error texts (the router's raw transport
+  error can carry client-controlled strings; only its fixed `error_class`
+  leaves, never the text).
+- Prompts, completions, tool calls, and model output. (The `user` request
+  parameter, when in the upstream parameter allowlist, is forwarded only inside
+  the TEE to the inference engine and does not leave in logs, metrics, traces,
+  or usage events.)
 - HTTP headers, API keys, and the caller `x-request-id`.
 - Client IP addresses and forwarding headers.
 - Kubernetes pod addresses of clients. The collector and the agent add no
@@ -317,7 +341,7 @@ private repository `confidential-inference-internal` on 2026-11-13:
 | Loki on the admin VM | 7 days (`retention_period: 168h`) | `admin/infra/azure-vm/loki/loki.yaml` |
 | Prometheus on the admin VM | 90 days | `admin/observability/scripts/start-prometheus-receiver.sh` |
 | Azure Monitor managed Prometheus | Not set in the repositories. The Azure default is 18 months. | Azure documentation |
-| Admin usage events | Not known | Admin database |
+| Admin usage events | Not set in this repository; retained in the admin database outside the TEE | Admin database |
 
 The relay configuration that maps `/otlp/v1/logs` and `/prometheus/...` to
 these stores is not in either repository. Thus we cannot confirm from the
@@ -359,13 +383,21 @@ events keep millisecond time for billing.
   Loki. Follow-up: a journal reader for these units.
 - kube-system pods (Cilium, CoreDNS, kube-proxy): dropped and counted as
   `unlisted`.
-- A forged text record. A sender that reaches the collector's OTLP/HTTP port
-  can name itself a text source (`c8s`, `telemetry-collector`,
-  `node-log-agent`) and send 256 characters of free text as `msg`, or a pod,
-  container or node name of its choice. A NetworkPolicy admits only the node
-  log agents to that port, and the Kubernetes control plane, which is outside
-  the TEE, holds that policy. Follow-up: an exact list of the messages of the
-  text sources.
+- A forged text record. `c8s` records are now restricted to the reviewed
+  `c8sMessages` allowlist at both the node log agent and the collector. A
+  sender that reaches the collector's OTLP/HTTP port can still name itself
+  `telemetry-collector` or `node-log-agent` and send 256 characters of free
+  text as `msg` (subject to pattern-based scrubbing), or a pod, container or
+  node name of its choice. A NetworkPolicy admits only the node log agents to
+  that port, and the Kubernetes control plane, which is outside the TEE, holds
+  that policy. Follow-up: an exact list of the messages of the remaining text
+  sources.
+- Telemetry relay credentials (`telemetry.secretName`, holding
+  `entra-client-secret` and `loki-password`): mounted from a Kubernetes Secret
+  rather than a Trust Authority `confidential.ai/c8s-secrets` mount, so the
+  Kubernetes control plane can read those credentials and write to the
+  telemetry stores. Follow-up: deliver relay credentials through
+  `confidential.ai/c8s-secrets`.
 - A forged agent metric. The same sender can post a `node_log_agent.records`
   or `otelcol_process_*` metric with free text in the `source`, `kept`,
   `receiver` or `exporter` label, or in the rest of an `otelcol_process_*`

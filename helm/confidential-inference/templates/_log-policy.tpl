@@ -18,11 +18,14 @@ container name from the log file path (no Kubernetes API access):
 - text sources (c8s, telemetry-collector, node-log-agent): the level and the
   message of a JSON or slog text line, with Bearer tokens, addresses and user
   agents replaced and the message cut to 256 characters. These components
-  never read request content. The c8s source additionally keeps the router's
+  write no request content in `msg`. For `c8s`, the slog text parser is
+  anchored (`^time=\S+ level=[A-Z]+ msg=`) and only the reviewed messages in
+  c8sMessages leave; the c8s source additionally keeps the router's
   backend (the upstream host[:port], pattern-checked by c8sTextFields) and
-  error_class (a fixed code derived from the raw error via errorClasses; the
-  raw error text never leaves), and the status of the front door's
-  `front door response` line — see errorClasses and c8sTextFields below.
+  error_class (a fixed code either emitted by c8s or derived from the raw error
+  via errorClasses; the raw error text never leaves), and the integer HTTP
+  status of reviewed router, proxy, and front-door lines — see errorClasses,
+  c8sTextFields and c8sMessages below.
 
 Every other record, and every other field, is dropped and counted
 (node_log_agent.records{kept="false"}).
@@ -48,10 +51,10 @@ gatewayMessages:
   - "the admin refused a usage event; dropped it"
   - "usage delivery delayed"
   - "usage events were not delivered before shutdown"
-auditRecord: '^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|chat/completions|completions|responses)","status":[1-5][0-9][0-9][}]$'
+auditRecord: '^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|provider/models|chat/completions|completions|responses|messages)","status":[1-5][0-9][0-9][}]$'
 auditFields:
   request_id: {string: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
-  route: {string: '^/v1/(models|chat/completions|completions|responses)$'}
+  route: {string: '^/v1/(models|provider/models|chat/completions|completions|responses|messages)$'}
   status: {int: true}
   key_ref: {string: '^kp_[0-9a-f]{24}$'}
 structured:
@@ -199,16 +202,15 @@ structured:
 # - backend: the matched route's upstream address (route.Backend.Address, from
 #   the route manifest or agent discovery). A client cannot set it, and the
 #   host[:port] pattern drops anything with a path, query, space or quote.
-# - error_class: a fixed code. The router's error is a net/http *url.Error that
-#   embeds the outbound URL (the client's path AND query), so the raw error is
-#   client-controlled and must NOT leave. The node agent instead matches the
-#   error text to one of these codes and ships only the code; the matched text
-#   never reaches the body.
-# - status: the HTTP status of a front-door refusal or failure (429, 5xx),
-#   from the router nginx's access log line `{"level":"info","msg":"front
-#   door response","status":<code>}`, which names nothing of the request.
-#   Kept only on that message and only as a JSON number, by the node agent
-#   and again by the collector.
+# - error_class: a fixed code. The router's raw error text can carry
+#   client-controlled strings (such as an invalid method, header name, or
+#   outbound URL), so the raw error must NOT leave. The node agent instead
+#   matches the error text to one of these codes and ships only the code; the
+#   matched text never reaches the body.
+# - status: the HTTP status code on reviewed c8s lines (such as the router
+#   nginx's `{"level":"info","msg":"front door response","status":<code>}` and
+#   router/proxy error or request lines). Kept only as an integer by the node
+#   agent and again by the collector; any non-integer value is dropped.
 # Left out on purpose: the request path and the Host header (a client controls
 # both) and the raw error string.
 errorClasses:
@@ -229,10 +231,133 @@ errorClasses:
   - {code: eof, pattern: '\bEOF\b'}
   - {code: protocol, pattern: 'switched protocols'}
   - {code: response_too_large, pattern: 'response exceeds'}
+  - {code: canceled, pattern: 'context cancel(?:ed|led)|cancel(?:ed|led)'}
 c8sTextFields:
   backend: {string: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$'}
-  status: {int: true}
-  error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|unknown)$'}
+  status: {int: true, min: 100, max: 599}
+  error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|canceled|unknown)$'}
+# Reviewed fixed messages of the c8s source (ta-attest, router nginx,
+# allowlist-proxy, acme, c8s-cert, c8s-secret, c8s-volume, c8s-mesh). A c8s
+# record leaves only when its `msg` is on this list.
+c8sMessages:
+  - "front door response"
+  - "backend request failed"
+  - "backend request failed: cancelled"
+  - "backend request failed: credential"
+  - "backend request failed: dial"
+  - "backend request failed: exchange"
+  - "backend request failed: handshake"
+  - "backend request failed: idle"
+  - "backend request refused"
+  - "bound request refused"
+  - "backend forward failed"
+  - "backend response body failed"
+  - "backend response head cannot be sealed"
+  - "LB browser-facing endpoints listening"
+  - "Trust Authority endpoint resolved"
+  - "agent discovery"
+  - "agent discovery off: not running in a Kubernetes cluster"
+  - "attest-lb binding unavailable"
+  - "attest-lb serving leaf rejected"
+  - "evidence provider failed"
+  - "mesh identity binding unavailable"
+  - "readiness gate withholding traffic"
+  - "relay failed"
+  - "relay listener listening"
+  - "relay owner is not a replica of this router"
+  - "relay peer did not give its tag"
+  - "relay peer is not a replica of this router"
+  - "relay peer lookup failed; keeping the previous peer set"
+  - "relay peer lookup names more addresses than are queried"
+  - "relay peer unreachable"
+  - "route manifest applied"
+  - "route manifest operator keys from file"
+  - "route manifest operator keys from the launch configuration"
+  - "route manifest operator keys loaded"
+  - "route manifest poll failed; keeping the applied manifest"
+  - "route manifest staged until its notBefore"
+  - "router credential unavailable"
+  - "router credential unreadable; refusing the handshake"
+  - "router digest differs from the attested mesh leaf's; refusing the handshake"
+  - "router stamp damaged"
+  - "routing listener listening"
+  - "session id collision"
+  - "tunnel budget"
+  - "tunnel request refused"
+  - "tunnel response error"
+  - "tunnel refusal not sent"
+  - "start tunnel response"
+  - "request"
+  - "http server panic"
+  - "http server accept error"
+  - "reverse proxy error"
+  - "reverse proxy copy error"
+  - "starting get-cert"
+  - "P-256 key generated"
+  - "CSR created"
+  - "certificate obtained"
+  - "certificate request failed, retrying"
+  - "certificate request failed, still nothing published"
+  - "certificate renewal failed, retrying"
+  - "initial certificate request failed, will keep retrying"
+  - "initial Pod credential request failed; renewal will retry"
+  - "credential generation published"
+  - "credential generation withdrawn"
+  - "credential volume validated"
+  - "adopted the published generation"
+  - "allowlist policy check failed"
+  - "mesh CA check failed"
+  - "pod bound to the Trust Authority CA key"
+  - "published generation is no longer usable, withdrawing it"
+  - "the published generation cannot be read, withdrawing it"
+  - "the Trust Authority refused to renew the published generation, withdrawing it"
+  - "the Trust Authority renewed the bound mesh CA certificate, renewing now"
+  - "the Trust Authority serves a newer allowlist policy than the leaf names, renewing"
+  - "the Trust Authority serves different allowlist bytes at the version the stamp names, renewing"
+  - "the Trust Authority's clock is back in sync with this node's"
+  - "the Trust Authority's clock is off this node's; check the time sync of both"
+  - "entering renewal loop"
+  - "watching the Trust Authority for changes"
+  - "shutting down cert renewer"
+  - "workload instance asserted"
+  - "discovery metadata written"
+  - "secrets written"
+  - "volumes opened"
+  - "volumes released"
+  - "volumes not released; the node reaper will collect them"
+  - "starting the pod mesh endpoint"
+  - "credential generation adopted"
+  - "credential generation withdrawn; refusing new connections"
+  - "published credential generation rejected"
+  - "reading the published generation failed"
+  - "armTLS dial failed"
+  - "peer authentication failed"
+  - "local delivery failed"
+  - "a forwarded probe failed"
+  - "building a forwarded probe failed"
+  - "refusing a captured connection"
+  - "refusing a captured connection: no original destination"
+  - "refusing a captured connection: no usable credentials"
+  - "refusing a mesh connection"
+  - "refusing a mesh connection: no original destination"
+  - "refusing a mesh connection: no usable credentials"
+  - "refusing to deliver: the credentials went away during the handshake"
+  - "refusing to forward: the credentials went away during the handshake"
+  - "drain timeout exceeded, closing with connections in flight"
+  - "reporting unready"
+  - "router allowlist proxy listening"
+  - "router allowlist proxy verifying Trust Authority"
+  - "allowlist proxy request failed"
+  - "acme sidecar running"
+  - "certificate issued"
+  - "certificate issuance failed"
+  - "bootstrap certificate failed"
+  - "wrote self-signed bootstrap certificate"
+  - "no ACME domain: standing by while nginx serves the mesh leaf"
+  - "no configured hostname reaches this router's public HTTP challenge path"
+  - "applied route manifest not read; keeping the current certificate names"
+  - "more names reach this router than one certificate holds"
+  - "shutting down"
 textSources: [c8s, telemetry-collector, node-log-agent]
 # The containers C8s injects into a member pod (C8s pkg/workloadclaims at the
 # pinned release). The front door's namespace (c8s.frontDoorNamespace) and
@@ -278,7 +403,14 @@ is the source condition. */ -}}
 {{- $value := printf "%s[%s]" $path (toJson $name) }}
 {{- if $rule.int }}
 - {{ printf "delete_key(%s, %s) where %s and %s != nil and not IsInt(%s) and not IsDouble(%s)" $path (toJson $name) $when $value $value $value | toJson }}
+- {{ printf "delete_key(%s, %s) where %s and IsDouble(%s) and Double(Int(%s)) != %s" $path (toJson $name) $when $value $value $value | toJson }}
 - {{ printf "set(%s, Int(%s)) where %s and IsDouble(%s)" $value $value $when $value | toJson }}
+{{- if hasKey $rule "min" }}
+- {{ printf "delete_key(%s, %s) where %s and IsInt(%s) and %s < %d" $path (toJson $name) $when $value $value (int $rule.min) | toJson }}
+{{- end }}
+{{- if hasKey $rule "max" }}
+- {{ printf "delete_key(%s, %s) where %s and IsInt(%s) and %s > %d" $path (toJson $name) $when $value $value (int $rule.max) | toJson }}
+{{- end }}
 {{- else }}
 - {{ printf "delete_key(%s, %s) where %s and %s != nil and not IsString(%s)" $path (toJson $name) $when $value $value | toJson }}
 - {{ printf "delete_key(%s, %s) where %s and IsString(%s) and not IsMatch(%s, %s)" $path (toJson $name) $when $value $value (toJson $rule.string) | toJson }}
@@ -302,7 +434,9 @@ the body. */ -}}
 {{- $ec := printf "%s[\"error_class\"]" $out -}}
 {{- $err := printf "%s[\"error\"]" $rec -}}
 - {{ printf "set(%s[\"backend\"], %s[\"backend\"]) where %s and IsString(%s[\"backend\"]) and %s[\"backend\"] != \"\"" $out $rec $when $rec $rec | toJson }}
-- {{ printf "set(%s[\"status\"], %s[\"status\"]) where %s and %s[\"msg\"] == \"front door response\" and %s[\"status\"] != nil" $out $rec $when $rec $rec | toJson }}
+- {{ printf "set(%s[\"status\"], %s[\"status\"]) where %s and (IsInt(%s[\"status\"]) or IsDouble(%s[\"status\"]))" $out $rec $when $rec $rec | toJson }}
+- {{ printf "set(%s[\"status\"], Int(%s[\"status\"])) where %s and IsString(%s[\"status\"]) and IsMatch(%s[\"status\"], \"^[1-5][0-9][0-9]$\")" $out $rec $when $rec $rec | toJson }}
+- {{ printf "set(%s, %s[\"error_class\"]) where %s and IsString(%s[\"error_class\"]) and %s[\"error_class\"] != \"\"" $ec $rec $when $rec $rec | toJson }}
 {{- range $entry := $p.errorClasses }}
 - {{ printf "set(%s, %s) where %s and %s == nil and IsString(%s) and IsMatch(%s, %s)" $ec (toJson $entry.code) $when $ec $err $err (toJson (printf "(?i)%s" $entry.pattern)) | toJson }}
 {{- end }}

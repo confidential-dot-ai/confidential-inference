@@ -80,8 +80,8 @@ error.
 | `replica.layout` | `worker` or `pair` (above) | `inference.layout` |
 | `replica.plan` | `pair` only: the launch plan the engine image bakes, `/opt/sglang/layouts/<plan>.json` | `inference.pair` |
 | `replica.gpus` | The GPUs of one replica: of its worker (its tensor parallel size), 1 to 8, or of its pair pod (the plan's prefill and decode GPUs together), 2 to 8 | `inference.gpusPerReplica` |
-| `replica.gpuArchitectures` | `HOPPER`, `BLACKWELL`: the GPU evidence policy | `inference.gpuArchitectures` |
-| `replica.attestedGpuCount` | Optional. The devices one replica pod's GPU evidence shows. Default: `gpus` | `inference.attestedGpuCount` |
+| `replica.gpuArchitectures` | `HOPPER`, `BLACKWELL`: required and validated by chart templates, `values.schema.json`, and `scripts/recipe-values.py` when GPUs are enabled, but no longer rendered as a runtime pod annotation (runtime GPU models are enforced by `nvidiaGPUModels` in the worker launch file) | `inference.gpuArchitectures` |
+| `replica.attestedGpuCount` | Optional. Descriptive only. Nothing verifies it; the GPU models a node accepts are in the worker launch file (`nvidiaGPUModels`). Default: `gpus` | `inference.attestedGpuCount` |
 | `model.repository` | The Hugging Face repository | `inference.model.name` |
 | `model.revision` | The full commit of the model revision | `inference.model.revision` |
 | `model.manifest` | `model-manifest.json` | `inference.model.download.manifest` |

@@ -153,6 +153,14 @@ spec:
             # the rest of the environment. The secret holds only the token.
             - name: GATEWAY_ADMIN_ENDPOINT
               value: {{ .Values.gateway.admin.url | quote }}
+            {{- if .Values.gateway.admin.keySnapshotMaxAgeSeconds }}
+            - name: GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS
+              value: {{ printf "%.0f" (float64 .Values.gateway.admin.keySnapshotMaxAgeSeconds) | quote }}
+            {{- end }}
+            {{- if .Values.gateway.admin.caPem }}
+            - name: GATEWAY_ADMIN_CA_PEM
+              value: {{ .Values.gateway.admin.caPem | quote }}
+            {{- end }}
             {{- if .Values.gateway.providerFeed.pricingUrl }}
             - name: GATEWAY_PRICING_URL
               value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}

@@ -157,6 +157,12 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+    # Maximum age in seconds of a pulled key snapshot before inference
+    # answers 503 key_registry_stale (60 to 86400; the gateway default is 300).
+    # keySnapshotMaxAgeSeconds: 300
+    # Optional PEM-encoded CA certificate pinning the admin HTTPS endpoint.
+    # Empty uses the image's default public roots.
+    caPem: ""
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
@@ -327,14 +333,14 @@ inference:
   layout: worker
   # The GPUs of one replica: of its worker pod, or of its pair pod.
   gpusPerReplica: 0
-  # Required when GPUs are enabled. This policy is copied into the release
-  # bundle and checked by the c8s NVIDIA verifier.
+  # Required and validated by chart templates, values.schema.json, and
+  # scripts/recipe-values.py when gpusPerReplica > 0 (or layout: pair), but no
+  # longer emitted as a runtime pod annotation. Runtime GPU models a node
+  # accepts are enforced by the worker launch file (nvidiaGPUModels).
   gpuArchitectures: []
-  # Number of attested NVIDIA devices the release bundle expects in one
-  # worker's GPU evidence. Several worker pods can share one node's GPUs:
-  # the device plugin allocates gpusPerReplica to a pod, but driver-level
-  # evidence enumerates every device visible in the CVM. 0 means the
-  # evidence must show exactly gpusPerReplica devices.
+  # Descriptive only (no longer emitted as a runtime pod annotation; runtime
+  # GPU models are enforced by nvidiaGPUModels in the worker launch file).
+  # Kept for schema compatibility with existing recipes and deployment values.
   attestedGpuCount: 0
   # The C8s allowlist entry of every worker pod (the confidential.ai/cw
   # annotation). One StatefulSet runs inference.replicas pods, and all of
@@ -626,7 +632,7 @@ router:
 
 
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
-# OpenTelemetry Collector and the only workload with an exit. It scrapes the
+# OpenTelemetry Collector and the only workload with a telemetry exit. It scrapes the
 # gateway, the router and the workers over the mesh, receives the node log
 # agents' records and SGLang traces over OTLP, and sends everything to one
 # relay. The relay address is the collector's allowlist egress (C8s #1047),
@@ -695,6 +701,9 @@ telemetry:
     # env is the gateway registry's constant label.
     gateway: [env, model, key_id, status, reason, event, router, cache_status, type, api]
     # sgl-model-gateway (router 0.3.2) observability/metrics.rs.
+    # path and endpoint are restricted to fixed inference/health routes by
+    # metric_relabel_configs before labelkeep so arbitrary request targets never
+    # leave while distinct fixed routes do not collide.
     router: [attempt, backend_type, branch, connection_mode, endpoint, error_code, error_type, from, method, model,
              operation, outcome, path, policy, reason, result, router_type, source, stage, status_code, storage_type,
              streaming, to, token_type, worker, worker_type]
@@ -725,6 +734,7 @@ telemetry:
     - gen_ai.latency.time_in_model_decode
     - gen_ai.latency.time_in_model_inference
 
+# Disabled by default; optional host-metrics DaemonSet for cluster debugging only.
 nodeExporter:
   enabled: false
   port: 9100
