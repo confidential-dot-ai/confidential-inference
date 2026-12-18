@@ -28,7 +28,7 @@ The gateway keeps events in an in-memory queue of at most 100,000 events. When t
 
 Every five seconds the gateway sends the queue in batches of at most 500 events, one batch at a time: `POST <endpoint>` with `Authorization: Bearer <token>` and the body `{"events":[...]}`. Any 2xx response delivers the batch. On any other result the events stay queued, and the delay doubles up to 60 seconds. Redirects are disabled. TLS verifies the receiver. On shutdown, after the HTTP drain, the gateway sends the remaining events for up to 20 seconds.
 
-Delivery is at least once. A batch may arrive more than once after a timeout or a lost response. The admin stores each `request_id` once, so a repeated event is not counted again. Events still queued when a gateway process ends without a flush are lost.
+Delivery is best effort: the gateway emits one event for each authenticated inference request that passes validation (model, parameter, and usage-config checks) and reserves a usage slot, whatever the outcome — including `inference_capacity` rejections and upstream connection failures that never reach the router. A full queue or a restart before flush drops events. When delivered, a batch may arrive more than once after a timeout or a lost response; the admin stores each `request_id` once, so a repeated event is not counted again.
 
 ## Receiver
 
@@ -44,7 +44,7 @@ The admin computes totals from the stored events by minute of `ended_at_ms`, pro
 
 ## Configuration
 
-The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `endpoint` (the HTTPS ingest URL), `token`, optional `tls_ca_pem` (when set, the only trusted CA), optional `connect_address`, and `models` (each requested model with its served model and model revision). The origin of `endpoint` also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
+The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `token`. The ingest endpoint (`GATEWAY_ADMIN_ENDPOINT`) and approved usage models (`GATEWAY_USAGE_MODELS`) are pinned environment variables, and the gateway trusts system public roots for the admin host. The origin of the admin endpoint also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The token secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
 
 The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`.
 

@@ -273,8 +273,13 @@ async fn a_json_response_is_translated_rewritten_and_accounted() {
     assert!(!text.contains("private-"));
 
     let rendered = gateway.metrics.render_prometheus();
+    let key_label = format!(
+        "key_id=\"{}\"",
+        gateway.metrics.key_pseudonym("key_record_1")
+    );
     assert!(rendered.contains("gen_ai_client_token_usage"), "{rendered}");
-    assert!(rendered.contains("key_id=\"key_record_1\""), "{rendered}");
+    assert!(rendered.contains(&key_label), "{rendered}");
+    assert!(!rendered.contains("key_record_1"), "{rendered}");
     assert!(
         rendered.contains("gen_ai_usage_cache_read_input_tokens"),
         "{rendered}"
@@ -456,8 +461,10 @@ async fn the_body_limit_and_model_check_apply() {
             .is_empty()
     );
     let rendered = gateway.metrics.render_prometheus();
-    assert!(
-        rendered.contains("key_id=\"key_record_1\",reason=\"model_not_found\""),
-        "{rendered}"
+    let key_label = format!(
+        "key_id=\"{}\",reason=\"model_not_found\"",
+        gateway.metrics.key_pseudonym("key_record_1")
     );
+    assert!(rendered.contains(&key_label), "{rendered}");
+    assert!(!rendered.contains("key_record_1"), "{rendered}");
 }

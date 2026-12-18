@@ -384,6 +384,8 @@ spec:
 ---
 {{- end }}
 {{- end }}
+# kube-state-metrics reaches the Kubernetes API server (outside pod CIDRs)
+# on TCP 443 and kubeStateMetrics.kubeApiPort.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
