@@ -208,6 +208,15 @@ FILES = {
         j(time="t", level="WARN", msg=f"upstream {CLIENT} slow; Authorization: Bearer {TOKEN}", path=f"/{MARK}"),
         f'{CLIENT} - - [16/Nov/2026:10:00:00 +0000] "POST /v1/chat/completions?q={MARK} HTTP/1.1" 200 5 "-" "{AGENT}"',
     ],
+    # The front door nginx: its access log line (a 429 or 5xx, the status
+    # alone) leaves with the status; an added field and its error log do not.
+    (f"c8s-router_c8s-router-5f6-ta_{UID}7", "nginx"): [
+        j(level="info", msg="front door response", status=502),
+        j(level="info", msg="front door response", status=429, uri=f"/{MARK}"),
+        j(level="info", msg="front door response", status=f"x {MARK}"),
+        (f'2026/11/16 10:00:00 [error] 29#29: *7 limiting requests, excess: 40.5 by zone "allowlist_read_per_client", '
+         f'client: {CLIENT}, server: _, request: "GET /allowlist?q={MARK} HTTP/1.1", host: "{MARK}.example.com"'),
+    ],
     (f"{NAMESPACE}_telemetry-collector-5b7-abc12_{UID}5", "otelcol"): [
         j(level="warn", ts=1.0, caller="x.go:1", msg="Exporting failed. Will retry the request after interval.",
           error=f"Post {MARK}"),
@@ -289,7 +298,10 @@ EXPECTED = {
              "backend": "agent.c8s.svc:8443", "error_class": "timeout"},
             # truncated unclosed quoted path: no backend/error_class, marker dropped.
             {"msg": "backend request failed", "level": "warn"},
-            {"msg": "certificate obtained", "level": "info"}],
+            {"msg": "certificate obtained", "level": "info"},
+            {"msg": "front door response", "level": "info", "status": 502},
+            {"msg": "front door response", "level": "info", "status": 429},
+            {"msg": "front door response", "level": "info"}],
     "telemetry-collector": [{"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"}],
 }
 IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "framework_release": "v0.0.0",

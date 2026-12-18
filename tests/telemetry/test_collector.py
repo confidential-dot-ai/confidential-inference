@@ -97,6 +97,12 @@ OTHER_BODIES = [
     # marker) is dropped by the collector's second c8sTextFields check.
     ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
              '"backend":"agent.c8s.svc:8443/x?q=%s","error_class":"timeout"}' % SECRET}),
+    # The front door's access log line keeps its status as a number; a status
+    # that is no number goes.
+    ("c8s", {"stringValue": '{"msg":"front door response","level":"info","status":502}'}),
+    ("c8s", {"stringValue": '{"msg":"front door response","level":"info","status":"%s"}' % SECRET}),
+    # A sender that names a status on another message keeps the message only.
+    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn","status":502}'}),
 ]
 AGENT_NAMES = [{"key": f"k8s.{key}.name", "value": {"stringValue": value}} for key, value in
                (("namespace", "default"), ("pod", "node-log-agent-abc12"), ("container", "otelcol"))]
@@ -341,6 +347,9 @@ class CollectorTests(unittest.TestCase):
                                                      '"backend":"agent.c8s.svc:8443"}'),
                                                  c8s('{"msg":"backend request failed","level":"warn",'
                                                      '"error_class":"timeout"}'),
+                                                 c8s('{"msg":"front door response","level":"info","status":502}'),
+                                                 c8s('{"msg":"front door response","level":"info"}'),
+                                                 c8s('{"msg":"backend request failed","level":"warn"}'),
                                                  c8s('{"msg":"ok"}')])
         self.assertEqual(parsed(bodies["sglang-router"]), [kept("sglang-router", ROUTER_RECORD), kept(
             "sglang-router", '{"event":"worker_request_failed","role":"router"}')])
