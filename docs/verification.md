@@ -390,7 +390,10 @@ worker and replaces workers over time, while a client talks to one front
 door. A client that verified GPU reports itself would need a fresh report for
 every GPU and a way to know which GPU serves its request. The node makes that
 check once, at boot, where the GPU and the confidential VM that drives it are
-both present, and the node measurements carry the result.
+both present, and the worker image measurement covers the gate. A client does
+not attest each worker: it reaches that measurement through the Trust
+Authority, which certifies only the node images its operator-signed chain
+names.
 
 The gate runs once per boot and calls the NVIDIA Remote Attestation Service
 from inside the node, so a GPU worker needs egress to that service when it
