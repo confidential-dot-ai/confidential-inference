@@ -57,10 +57,10 @@ version. The tag must point to a commit on `main`. After publication, the
 tag must never move or be deleted. Earlier releases also used `-staging` and
 `-transition` tags; the tools still read them as base releases.
 The runtime release selection changes after the enforced policy changes.
-The gateway reports a release only when its policy matches the evidence in
-that response. Clients still verify the release and its build evidence.
+Clients still verify the release and its build evidence.
 
-C8s, TEEriminator, and other release dependencies are exact release inputs.
+C8s and other release dependencies are exact release inputs. TEErminator is
+pinned by version in `docs/verification.md`.
 A production release can pin a C8s beta version. It must bind the exact
 source commit, node image, measurements, and core image digests. The normal
 release verification checks still apply. A

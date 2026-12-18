@@ -14,8 +14,10 @@ environment with `scripts/render-allowlist.py`. See the terms in
 [README.md](../README.md#terms).
 
 The repository holds no digest of an image that it builds. The release build
-takes each one from signed evidence, so a release needs no commit that pins
-image digests. The release commit is the image source commit.
+takes each one from the publication evidence and base release manifest, so a
+release needs no commit that pins image digests. The release commit is the
+image source commit, or the nearest earlier `main` commit with the same build
+inputs.
 
 ## Files
 
@@ -28,7 +30,7 @@ image digests. The release commit is the image source commit.
 | `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
-| `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit. `check-c8s-protocol-lockstep.py` compares them with the source lock |
+| `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit |
 | `inputs/c8s-component-sets/<commit>.json` | `bump-c8s.py` | The component set file of a pinned C8s commit: the bytes of the `component-set-tdx.json` asset of its release. The release manifest binds its SHA-256 as `c8s.componentSet.sha256` |
 | `trust/` | A person | The release-signing policy and the Sigstore trusted root |
 
@@ -53,7 +55,9 @@ sign a manifest that names an image a client cannot pull. To run the same
 check on a downloaded release: `python3 scripts/check-public-images.py
 release-bundle.json`.
 
-The build takes the image digests from two signed sources:
+The build takes the image digests from two sources — the publication artifact
+of a `release-images` run on `main`, and the signed manifest of its base
+release:
 
 1. The image publication evidence. The workflow takes the artifact
    `release-image-publication-<commit>` of the nearest main commit at or
