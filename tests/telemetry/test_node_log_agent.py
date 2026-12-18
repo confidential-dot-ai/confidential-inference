@@ -216,6 +216,19 @@ FILES = {
          f'host=agent.c8s.svc path=/v1/chat/completions '
          f'backend=agent.c8s.svc:8443 error='
          + sq(f'dial tcp {CLIENT}:8443: connect: connection refused')),
+        # Legacy raw context-canceled error classifies to canceled.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=/v1/chat/completions '
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'Post "https://agent.c8s.svc:8443/v1/chat/completions": context canceled')),
+        # Pre-classified router error/request lines keep integer status, backend, and error_class.
+        ('time=2026-11-16T10:00:00Z level=WARN msg="backend forward failed" '
+         'status=502 backend=agent.c8s.svc:8443 stage=exchange error_class=canceled'),
+        ('time=2026-11-16T10:00:00Z level=WARN msg="tunnel response error" '
+         'status=502 code=routes_stale stage=forward error_class=timeout'),
+        ('time=2026-11-16T10:00:00Z level=INFO msg=request route=unmatched status=404 duration=1.2ms'),
+        ('time=2026-11-16T10:00:00Z level=WARN msg="allowlist proxy request failed" '
+         'status=502 error_class=connection_refused'),
         # Unanchored slog-like text inside a Go default-logger request line:
         # anchored ^time=\S+ parser and c8sMessages allowlist both drop it.
         f'2026/11/16 10:00:00 INFO request method=GET path="/.well-known/c8s/level=INFO msg={TOKEN}" status=404',
@@ -328,6 +341,15 @@ EXPECTED = {
             {"msg": "backend request failed", "level": "warn"},
             {"msg": "backend request failed: dial", "level": "warn",
              "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "canceled"},
+            {"msg": "backend forward failed", "level": "warn",
+             "status": 502, "backend": "agent.c8s.svc:8443", "error_class": "canceled"},
+            {"msg": "tunnel response error", "level": "warn",
+             "status": 502, "error_class": "timeout"},
+            {"msg": "request", "level": "info", "status": 404},
+            {"msg": "allowlist proxy request failed", "level": "warn",
+             "status": 502, "error_class": "connection_refused"},
             {"msg": "certificate obtained", "level": "info"},
             {"msg": "front door response", "level": "info", "status": 502},
             {"msg": "front door response", "level": "info", "status": 429},

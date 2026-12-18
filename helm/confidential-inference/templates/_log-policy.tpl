@@ -22,9 +22,10 @@ container name from the log file path (no Kubernetes API access):
   anchored (`^time=\S+ level=[A-Z]+ msg=`) and only the reviewed messages in
   c8sMessages leave; the c8s source additionally keeps the router's
   backend (the upstream host[:port], pattern-checked by c8sTextFields) and
-  error_class (a fixed code derived from the raw error via errorClasses; the
-  raw error text never leaves), and the status of the front door's
-  `front door response` line — see errorClasses, c8sTextFields and c8sMessages below.
+  error_class (a fixed code either emitted by c8s or derived from the raw error
+  via errorClasses; the raw error text never leaves), and the integer HTTP
+  status of reviewed router, proxy, and front-door lines — see errorClasses,
+  c8sTextFields and c8sMessages below.
 
 Every other record, and every other field, is dropped and counted
 (node_log_agent.records{kept="false"}).
@@ -206,11 +207,10 @@ structured:
 #   outbound URL), so the raw error must NOT leave. The node agent instead
 #   matches the error text to one of these codes and ships only the code; the
 #   matched text never reaches the body.
-# - status: the HTTP status of a front-door refusal or failure (429, 5xx),
-#   from the router nginx's access log line `{"level":"info","msg":"front
-#   door response","status":<code>}`, which names nothing of the request.
-#   Kept only on that message and only as a JSON number, by the node agent
-#   and again by the collector.
+# - status: the HTTP status code on reviewed c8s lines (such as the router
+#   nginx's `{"level":"info","msg":"front door response","status":<code>}` and
+#   router/proxy error or request lines). Kept only as an integer by the node
+#   agent and again by the collector; any non-integer value is dropped.
 # Left out on purpose: the request path and the Host header (a client controls
 # both) and the raw error string.
 errorClasses:
@@ -231,10 +231,11 @@ errorClasses:
   - {code: eof, pattern: '\bEOF\b'}
   - {code: protocol, pattern: 'switched protocols'}
   - {code: response_too_large, pattern: 'response exceeds'}
+  - {code: canceled, pattern: 'context cancel(?:ed|led)|cancel(?:ed|led)'}
 c8sTextFields:
   backend: {string: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$'}
   status: {int: true}
-  error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|unknown)$'}
+  error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|canceled|unknown)$'}
 # Reviewed fixed messages of the c8s source (ta-attest, router nginx,
 # allowlist-proxy, acme, c8s-cert, c8s-secret, c8s-volume, c8s-mesh). A c8s
 # record leaves only when its `msg` is on this list.
@@ -282,7 +283,15 @@ c8sMessages:
   - "routing listener listening"
   - "session id collision"
   - "tunnel budget"
+  - "tunnel request refused"
+  - "tunnel response error"
   - "tunnel refusal not sent"
+  - "start tunnel response"
+  - "request"
+  - "http server panic"
+  - "http server accept error"
+  - "reverse proxy error"
+  - "reverse proxy copy error"
   - "starting get-cert"
   - "P-256 key generated"
   - "CSR created"
@@ -418,7 +427,9 @@ the body. */ -}}
 {{- $ec := printf "%s[\"error_class\"]" $out -}}
 {{- $err := printf "%s[\"error\"]" $rec -}}
 - {{ printf "set(%s[\"backend\"], %s[\"backend\"]) where %s and IsString(%s[\"backend\"]) and %s[\"backend\"] != \"\"" $out $rec $when $rec $rec | toJson }}
-- {{ printf "set(%s[\"status\"], %s[\"status\"]) where %s and %s[\"msg\"] == \"front door response\" and %s[\"status\"] != nil" $out $rec $when $rec $rec | toJson }}
+- {{ printf "set(%s[\"status\"], %s[\"status\"]) where %s and (IsInt(%s[\"status\"]) or IsDouble(%s[\"status\"]))" $out $rec $when $rec $rec | toJson }}
+- {{ printf "set(%s[\"status\"], Int(%s[\"status\"])) where %s and IsString(%s[\"status\"]) and IsMatch(%s[\"status\"], \"^[1-5][0-9][0-9]$\")" $out $rec $when $rec $rec | toJson }}
+- {{ printf "set(%s, %s[\"error_class\"]) where %s and IsString(%s[\"error_class\"]) and %s[\"error_class\"] != \"\"" $ec $rec $when $rec $rec | toJson }}
 {{- range $entry := $p.errorClasses }}
 - {{ printf "set(%s, %s) where %s and %s == nil and IsString(%s) and IsMatch(%s, %s)" $ec (toJson $entry.code) $when $ec $err $err (toJson (printf "(?i)%s" $entry.pattern)) | toJson }}
 {{- end }}

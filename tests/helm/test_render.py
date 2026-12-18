@@ -602,7 +602,7 @@ def check_node_log_agent() -> None:
                   if 'set(log.cache["out"]["error_class"]' in s and "IsMatch" in s]
     codes = [re.search(r'"error_class"\], "([a-z_]+)"', s).group(1) for s in error_sets]
     assert codes == ["connection_refused", "connection_reset", "timeout", "dns",
-                     "tls", "eof", "protocol", "response_too_large"], codes
+                     "tls", "eof", "protocol", "response_too_large", "canceled"], codes
     for statement in error_sets:
         pattern = re.search(r'IsMatch\(log\.cache\["r"\]\["error"\], (".*")\)\s*$', statement)
         re.compile(json.loads(pattern.group(1)))  # raises on an invalid RE2 pattern

@@ -235,8 +235,6 @@ processors:
       {{- range $p.c8sMessages }}{{ $c8sEvents = append $c8sEvents (printf "%s[\"msg\"] == %s" $b (toJson .)) }}{{ end }}
       - {{ printf "set(log.cache[\"keep\"], true) where %s and IsString(%s[\"msg\"]) and (%s)" $when $b (join " or " $c8sEvents) | toJson }}
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" $when "fields" $p.c8sTextFields) | nindent 6 }}
-      {{- /* As the node agent: status only on the front door's line. */}}
-      - {{ printf "delete_key(%s, \"status\") where %s and %s[\"msg\"] != \"front door response\"" $b $when $b | toJson }}
       {{- else }}
       - {{ printf "set(log.cache[\"keep\"], true) where %s and IsString(%s[\"msg\"]) and Len(%s[\"msg\"]) <= 256" $when $b $b | toJson }}
       {{- end }}

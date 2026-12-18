@@ -254,26 +254,25 @@ parsed in the agent for classification only and never leaves:
   `backend=[ip]:443` (still attributable by port and `error_class`); a DNS-name
   upstream (e.g. `agent.c8s.svc:8443`) is unaffected.
 - `error_class`: a fixed code (`connection_refused`, `connection_reset`,
-  `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, else
-  `unknown`). The router's raw error text can carry client-controlled strings
-  (such as an invalid method, header name, or outbound URL), so the raw error
-  never leaves. The node agent matches the error text to a code and ships only
-  the code; the matched text never reaches the body. Classification is
-  best-effort: the patterns are substring matches on the raw error text, so an
-  ambiguous error resolves to the first matching code in the order listed in
+  `timeout`, `dns`, `tls`, `eof`, `protocol`, `response_too_large`, `canceled`,
+  else `unknown`). The router's raw error text can carry client-controlled
+  strings (such as an invalid method, header name, or outbound URL), so the raw
+  error never leaves. When a C8s component emits `error_class` directly, the
+  node agent and collector check it against the fixed enum; when a component
+  emits a raw `error` string, the node agent matches the text to a code and
+  ships only the code; the matched text never reaches the body. Classification
+  is best-effort: the patterns are substring matches on the raw error text, so
+  an ambiguous error resolves to the first matching code in the order listed in
   `errorClasses` (`templates/_log-policy.tpl`).
 
-The c8s source also carries `status` on the front door's access log line,
-`{"level":"info","msg":"front door response","status":502}`
-(confidential-kubernetes#2318): the router's nginx writes one per response
-with status 429 or 5xx and names nothing of the request, in batches about once
-a minute. The line exists from C8s v0.143.0, the release that
-`release/spec.yaml` pins, which includes #2318. `status` is
-kept only on that message, by the node agent and again by the collector, and
-only as an unquoted JSON number; a quoted status is dropped. Operators can
-count the front door's 429, 502, 503 and 504 responses from it. Other
-refusals, such as a 400, a 413 or a failed TLS handshake, have no line. nginx's
-error log is not JSON, does not match the anchored slog prefix
+The c8s source also carries integer `status` codes on reviewed lines — including
+the front door's access log line `{"level":"info","msg":"front door
+response","status":502}` (confidential-kubernetes#2318, included from the
+pinned C8s v0.143.0 release) and router/proxy error and request lines. `status`
+is checked as an integer by both the node agent and the collector; any
+non-integer value is dropped. Operators can count front-door 429/5xx responses
+and router HTTP status codes without exposing client paths, queries, or hosts.
+nginx's error log is not JSON, does not match the anchored slog prefix
 `^time=\S+ level=[A-Z]+ msg=`, and is dropped by the `c8sMessages` allowlist.
 
 Left out on purpose: the request path, the Host header (a client controls

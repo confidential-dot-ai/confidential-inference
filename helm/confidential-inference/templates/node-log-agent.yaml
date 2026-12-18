@@ -85,7 +85,7 @@ receivers:
         # containerd line split) cannot fall back to the unquoted branch and
         # leak client bytes. The trailing groups are optional, so every other
         # c8s slog line still parses as level+msg.
-        regex: '^time=\S+ level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|[^\s"]+)(?: host=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: path=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: backend=(?P<backend>[^\s"]+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|[^\s"]+))?'
+        regex: '^time=\S+ level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|[^\s"]+)(?: host=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: path=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: route=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: status=(?P<status>[1-5][0-9][0-9]))?(?: code=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: backend=(?P<backend>[^\s"]+))?(?: stage=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: error_class=(?P<error_class>[a-z_]+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|[^\s"]+))?'
         parse_to: attributes.record
         on_error: send_quiet
   # The agent's own otelcol_* metrics, from its loopback listener.
