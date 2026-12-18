@@ -15,9 +15,9 @@
 //! (`crate::key_limits`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -32,6 +32,7 @@ use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
 
 use crate::{
     ApiKeyVerifier,
@@ -48,6 +49,13 @@ const MINIMUM_PEPPER_BYTES: usize = 32;
 const PEPPER_FINGERPRINT_CONTEXT: &[u8] = b"confidential.ai/gateway-pepper-fingerprint/v1";
 /// How many characters of a pepper fingerprint an error detail prints.
 const FINGERPRINT_PREFIX_CHARACTERS: usize = 12;
+/// Default maximum age in seconds of a pulled key snapshot before inference
+/// answers 503 `key_registry_stale`.
+pub const DEFAULT_SNAPSHOT_MAX_AGE_SECONDS: u64 = 300;
+/// Lower bound for `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`.
+pub const MIN_SNAPSHOT_MAX_AGE_SECONDS: u64 = 60;
+/// Upper bound for `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`.
+pub const MAX_SNAPSHOT_MAX_AGE_SECONDS: u64 = 86_400;
 
 struct CachedKey {
     id: String,
@@ -59,7 +67,12 @@ struct CachedKey {
 struct Snapshot {
     revision: i64,
     applied_at_unix: i64,
+    /// Monotonic time of the last confirmed admin pull (or of the initial
+    /// snapshot before a pull completes). Pushes carry this value forward so
+    /// only a successful pull refreshes snapshot freshness.
+    pulled_at: tokio::time::Instant,
     keys: Vec<CachedKey>,
+    active_key_ids: HashSet<String>,
     pepper_mismatch_count: i64,
 }
 
@@ -68,8 +81,10 @@ pub struct KeyStore {
     pepper: Vec<u8>,
     pepper_fingerprint: String,
     environment: String,
+    max_age: Duration,
     metrics: Option<Arc<GatewayMetrics>>,
     snapshot: RwLock<Option<Snapshot>>,
+    snapshot_version: watch::Sender<u64>,
     limits: KeyLimits,
 }
 
@@ -104,8 +119,10 @@ impl KeyStore {
             pepper_fingerprint: pepper_fingerprint(&pepper),
             pepper,
             environment: environment.to_owned(),
+            max_age: Duration::from_secs(DEFAULT_SNAPSHOT_MAX_AGE_SECONDS),
             metrics: None,
             snapshot: RwLock::new(None),
+            snapshot_version: watch::Sender::new(0),
             limits: KeyLimits::new(),
         })
     }
@@ -116,18 +133,69 @@ impl KeyStore {
         self
     }
 
+    /// Set the maximum monotonic age allowed since the last confirmed pull
+    /// before inference refuses requests with 503 `key_registry_stale`.
+    #[must_use]
+    pub fn with_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age = max_age;
+        self
+    }
+
     /// The revision this gateway holds, if any snapshot was applied.
     #[must_use]
     pub fn cached_revision(&self) -> Option<i64> {
         self.read().as_ref().map(|snapshot| snapshot.revision)
     }
 
-    /// Seconds since the last applied or acknowledged snapshot.
+    /// Monotonic seconds since the last confirmed pull (or initial snapshot).
     #[must_use]
     pub fn stale_seconds(&self) -> Option<i64> {
+        self.read().as_ref().map(|snapshot| {
+            i64::try_from(snapshot.pulled_at.elapsed().as_secs()).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// Mark the currently held snapshot as freshly confirmed by a pull from
+    /// the admin service. Called by [`crate::admin_client::sync_keys_once`]
+    /// only when [`Self::apply`] succeeds.
+    pub fn confirm_pull(&self) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = guard.as_mut() {
+            snapshot.pulled_at = tokio::time::Instant::now();
+            snapshot.applied_at_unix = unix_time();
+        }
+        drop(guard);
+        if let Some(metrics) = &self.metrics {
+            metrics.set_key_registry_stale_seconds(0.0);
+        }
+    }
+
+    /// True when a snapshot is held and its monotonic age since the last
+    /// confirmed pull exceeds `max_age`.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
         self.read()
             .as_ref()
-            .map(|snapshot| (unix_time() - snapshot.applied_at_unix).max(0))
+            .is_some_and(|snapshot| snapshot.pulled_at.elapsed() > self.max_age)
+    }
+
+    /// True when `key_id` is currently active (present and not revoked) in the
+    /// held snapshot.
+    #[must_use]
+    pub fn is_key_active(&self, key_id: &str) -> bool {
+        self.read()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.active_key_ids.contains(key_id))
+    }
+
+    /// Subscribe to notifications emitted whenever a new snapshot replaces the
+    /// key set.
+    #[must_use]
+    pub fn subscribe_key_updates(&self) -> watch::Receiver<u64> {
+        self.snapshot_version.subscribe()
     }
 
     /// Apply one snapshot, pulled or pushed, after the contract check, the
@@ -135,7 +203,7 @@ impl KeyStore {
     ///
     /// A strictly higher revision replaces the whole cache. The revision
     /// the gateway already holds is an acknowledgement and changes nothing.
-    /// A lower revision is refused.
+    /// A lower revision or excessive forward jump is refused.
     ///
     /// # Errors
     ///
@@ -146,7 +214,10 @@ impl KeyStore {
             match &result {
                 Ok(_) => {
                     metrics.set_key_registry_revision(push.revision);
-                    metrics.set_key_registry_stale_seconds(0.0);
+                    if let Some(seconds) = self.stale_seconds() {
+                        #[allow(clippy::cast_precision_loss)]
+                        metrics.set_key_registry_stale_seconds(seconds as f64);
+                    }
                 }
                 Err(error) => metrics.record_key_registry_push_rejection(error.code()),
             }
@@ -164,11 +235,18 @@ impl KeyStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cached = guard.as_ref().map(|snapshot| snapshot.revision);
         match revision_decision(cached, push.revision) {
-            RevisionDecision::Refuse => Err(SnapshotError::StaleRevision),
+            RevisionDecision::Refuse => {
+                if cached.is_some_and(|current| push.revision < current) {
+                    Err(SnapshotError::StaleRevision)
+                } else {
+                    Err(SnapshotError::Invalid)
+                }
+            }
             RevisionDecision::AlreadyHeld => {
                 if let Some(snapshot) = guard.as_mut() {
                     snapshot.applied_at_unix = unix_time();
                 }
+                drop(guard);
                 if let Some(usage) = &usage {
                     self.limits.apply_usage(usage);
                 }
@@ -181,7 +259,10 @@ impl KeyStore {
                 })
             }
             RevisionDecision::Apply => {
-                let (snapshot, policies) = self.parse(push)?;
+                let (mut snapshot, policies) = self.parse(push)?;
+                if let Some(previous) = guard.as_ref() {
+                    snapshot.pulled_at = previous.pulled_at;
+                }
                 let accepted = i64::try_from(snapshot.keys.len()).unwrap_or(i64::MAX);
                 let skipped = snapshot.pepper_mismatch_count;
                 if let Some(metrics) = &self.metrics {
@@ -189,10 +270,13 @@ impl KeyStore {
                         .set_key_registry_pepper_mismatch_rows(u64::try_from(skipped).unwrap_or(0));
                 }
                 *guard = Some(snapshot);
+                drop(guard);
                 self.limits.replace_policies(policies);
                 if let Some(usage) = &usage {
                     self.limits.apply_usage(usage);
                 }
+                self.snapshot_version
+                    .send_modify(|version| *version = version.wrapping_add(1));
                 tracing::info!(
                     revision = push.revision,
                     accepted,
@@ -218,6 +302,7 @@ impl KeyStore {
         push: &SnapshotPush,
     ) -> Result<(Snapshot, HashMap<String, KeyPolicy>), SnapshotError> {
         let mut keys = Vec::with_capacity(push.keys.len());
+        let mut active_key_ids = HashSet::with_capacity(push.keys.len());
         let mut policies = HashMap::new();
         let mut pepper_mismatch_count = 0;
         for key in &push.keys {
@@ -256,6 +341,7 @@ impl KeyStore {
             }
             if key.revoked_at.is_none() {
                 policies.insert(key.id.clone(), policy);
+                active_key_ids.insert(key.id.clone());
             }
             keys.push(CachedKey {
                 id: key.id.clone(),
@@ -268,7 +354,9 @@ impl KeyStore {
             Snapshot {
                 revision: push.revision,
                 applied_at_unix: unix_time(),
+                pulled_at: tokio::time::Instant::now(),
                 keys,
+                active_key_ids,
                 pepper_mismatch_count,
             },
             policies,
@@ -348,7 +436,9 @@ impl KeyStore {
         SourceStatus {
             cached_revision: snapshot.map(|snapshot| snapshot.revision),
             last_success_unix: snapshot.map(|snapshot| snapshot.applied_at_unix),
-            stale_seconds: snapshot.map(|snapshot| (unix_time() - snapshot.applied_at_unix).max(0)),
+            stale_seconds: snapshot.map(|snapshot| {
+                i64::try_from(snapshot.pulled_at.elapsed().as_secs()).unwrap_or(i64::MAX)
+            }),
             row_count: snapshot.map_or(0, |snapshot| snapshot.keys.len()),
             pepper_mismatch_count: snapshot.map_or(0, |snapshot| snapshot.pepper_mismatch_count),
             pepper_fingerprint: self.pepper_fingerprint.clone(),
@@ -373,6 +463,18 @@ impl ApiKeyVerifier for KeyStore {
 
     fn is_ready(&self) -> bool {
         self.cached_revision().is_some()
+    }
+
+    fn is_stale(&self) -> bool {
+        KeyStore::is_stale(self)
+    }
+
+    fn subscribe_key_updates(&self) -> Option<watch::Receiver<u64>> {
+        Some(KeyStore::subscribe_key_updates(self))
+    }
+
+    fn is_key_active(&self, key_id: &str) -> bool {
+        KeyStore::is_key_active(self, key_id)
     }
 
     fn admit(&self, key_id: &str) -> Result<(), LimitRejection> {
