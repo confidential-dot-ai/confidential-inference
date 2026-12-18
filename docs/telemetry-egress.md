@@ -255,8 +255,8 @@ The c8s source also carries `status` on the front door's access log line,
 `{"level":"info","msg":"front door response","status":502}`
 (confidential-kubernetes#2318): the router's nginx writes one per response
 with status 429 or 5xx and names nothing of the request, in batches about once
-a minute. The line exists only once the pinned C8s release includes #2318;
-the C8s that `release/spec.yaml` pins today (v0.142.0) does not. `status` is
+a minute. The line exists from C8s v0.143.0, the release that
+`release/spec.yaml` pins, which includes #2318. `status` is
 kept only on that message, by the node agent and again by the collector, and
 only as an unquoted JSON number; a quoted status is dropped. Operators can
 count the front door's 429, 502, 503 and 504 responses from it. Other
