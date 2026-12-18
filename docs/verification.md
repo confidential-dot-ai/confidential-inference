@@ -384,7 +384,8 @@ not return those reports. TEErminator does not claim to be a separate NVIDIA
 verifier. The serving workers must remain inside that measured enforcement
 boundary.
 
-GPU evidence stays in the node by design. A deployment runs several GPUs per
+GPU evidence stays in the node by design, so that verifying a deployment does
+not grow with its number of GPUs. A deployment runs several GPUs per
 worker and replaces workers over time, while a client talks to one front
 door. A client that verified GPU reports itself would need a fresh report for
 every GPU and a way to know which GPU serves its request. The node makes that
