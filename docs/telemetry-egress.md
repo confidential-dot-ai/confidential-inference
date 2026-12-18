@@ -70,7 +70,7 @@ output against the worker log policy.
 | Maintenance gateway | The same HTTP library filter and panic hook. It sends no telemetry. | `services/maintenance-gateway/src/main.rs` |
 | Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | confidential-sglang `confidential/helpers/wait_for_model.py`, `confidential/tests/helpers/test_server_output.py`; `tests/images/engine-contract` |
 | Router | The launcher keeps the router's output in memory and writes only the reviewed events. | confidential-sglang `confidential/router/private_router.py`, `confidential/tests/router/test_private_router.py` |
-| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend` and `error_class`); `msg` is instead bounded by the next row (token and address replacement and the 256-character cut). A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
+| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Keeps a record only when the log policy lists its source and event (or, for a C8s or collector source, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend`, `error_class` and `status`); `msg` is instead bounded by the next row (token and address replacement and the 256-character cut). A statement that fails does not log (`error_mode: silent`) and the record is dropped. | `templates/node-log-agent.yaml`, `transform/classify` |
 | Node log agent | In a message of a text source, replaces Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses, and cuts it to 256 characters. | `transform/classify` |
 | Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. | `count` connector |
 | Collector | Takes logs and agent metrics only on the OTLP/HTTP port, and traces only on the OTLP/gRPC port, which it opens only with `telemetry.traces.enabled`. A sender on the trace port reaches no log or metric pipeline. | receivers `otlp/agents` and `otlp/traces` |
@@ -250,6 +250,18 @@ parsed in the agent for classification only and never leaves:
   error text (which can embed client path/query bytes), so an ambiguous error
   resolves to the first matching code in the order listed in `errorClasses`
   (`templates/_log-policy.tpl`).
+
+The c8s source also carries `status` on the front door's access log line,
+`{"level":"info","msg":"front door response","status":502}`
+(confidential-kubernetes#2318): the router's nginx writes one per response
+with status 429 or 5xx and names nothing of the request, in batches about once
+a minute. The line exists only once the pinned C8s release includes #2318;
+the C8s that `release/spec.yaml` pins today (v0.142.0) does not. `status` is
+kept only on that message, by the node agent and again by the collector, and
+only as an unquoted JSON number; a quoted status is dropped. Operators can
+count the front door's 429, 502, 503 and 504 responses from it. Other
+refusals, such as a 400, a 413 or a failed TLS handshake, have no line. nginx's error log is not JSON
+and does not leave.
 
 Left out on purpose: the request path, the Host header (a client controls
 both) and the raw error string.
