@@ -1,7 +1,7 @@
 # Qwen3.5-0.8B, one worker on one B200. recipes/README.md describes the fields.
 # The worker argv matches confidential-sglang recipes/qwen35-0.8b
-# (container/serve.sh on branch recipe-qwen35-0.8b): every flag there is one
-# the chart sets, so extraArgs is empty.
+# (container/serve.sh on branch recipe-qwen35-0.8b), whose flags are all ones
+# the chart sets, plus the default chat template kwargs in extraArgs.
 schema: confidential.ai/recipe/v2
 name: qwen35-0.8b-1xb200
 description: Qwen3.5-0.8B on the confidential-sglang engine; each replica is one worker on one B200; cache-aware routing between replicas.
@@ -37,7 +37,12 @@ worker:
   moeRunnerBackend: auto
   speculativeAlgorithm: ""
   maxRunningRequests: 0
-  extraArgs: []
+  # The model's chat template thinks only when enable_thinking is true, but the
+  # qwen3 reasoning parser reads every answer as reasoning unless the request
+  # sets enable_thinking to false: without this default, a request that does
+  # not ask for reasoning gets its whole answer in reasoning_content and an
+  # empty content. A request that sets enable_thinking keeps its own value.
+  extraArgs: ['--default-chat-template-kwargs={"enable_thinking":false}']
 routing:
   kind: sglang-router
   policy: cache_aware
