@@ -1,0 +1,113 @@
+{
+  "schema": "confidential-inference.c8s-attestation-protocol-manifest/v1",
+  "commit": "97fa5cf932fb6ce7e8b65045321b2a21905e07be",
+  "attestationProtocol": "c8s/attest-pq/v1+xwing",
+  "capturedFrom": {
+    "cdsattestRoutes": "internal/cmds/taattest/server.go",
+    "bundleTypes": "pkg/types/verify.go",
+    "cdsAllowlistRoutes": "internal/cmds/ta/routes.go",
+    "allowlistDocument": "pkg/allowlist/allowlist.go"
+  },
+  "cdsattestRoutes": [
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/attest-pq"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-pq",
+      "note": "always 400 invalid_request (client-first POST only)"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-lb"
+    },
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/tunnel"
+    }
+  ],
+  "retiredRoutes": [
+    {
+      "method": "PUT",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    },
+    {
+      "method": "DELETE",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    }
+  ],
+  "attestPqRequest": {
+    "method": "POST",
+    "bodyFields": [
+      "nonce",
+      "xwing_ek",
+      "follow_digests"
+    ]
+  },
+  "attestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode",
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest",
+    "session_idle_ttl",
+    "session_max_age",
+    "follow_digests"
+  ],
+  "identityProofFields": [
+    "algorithm",
+    "leaf_sha256",
+    "mesh_ca_sha256",
+    "signature"
+  ],
+  "cdsRoutes": [
+    {
+      "method": "GET",
+      "path": "/allowlist"
+    },
+    {
+      "method": "PUT",
+      "path": "/allowlist"
+    },
+    {
+      "method": "GET",
+      "path": "/ca"
+    },
+    {
+      "method": "GET",
+      "path": "/operator-keys"
+    },
+    {
+      "method": "GET",
+      "path": "/measurements"
+    },
+    {
+      "method": "GET",
+      "path": "/ha/chain",
+      "note": "a replica of a set: the signed policy log that nodes follow"
+    },
+    {
+      "method": "POST",
+      "path": "/ha/entries",
+      "note": "a replica of a set: allowlist and route writes as chain entries; PUT /allowlist answers 409"
+    }
+  ],
+  "allowlistDocumentTopLevelFields": [
+    "schema",
+    "workloads",
+    "components"
+  ],
+  "capturedFromNote": "Read from the C8s v0.142.0 source (97fa5cf9). Against 360bf3f1 (v0.137.4), the attest-pq tunnel adopts the v2 streaming record layer with sealed refusals and replica relay; AttestPQRequest adds optional follow_digests and AttestationBundle adds optional session_idle_ttl, session_max_age and follow_digests (pkg/types/verify.go, pkg/types/error_codes.go, internal/cmds/taattest/server.go). pkg/allowlist/allowlist.go removes the unused Workload.HostIndependent method; the allowlist document top-level fields and TA routes (internal/cmds/ta/routes.go) are unchanged."
+}
