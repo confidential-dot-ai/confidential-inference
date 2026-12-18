@@ -46,49 +46,6 @@ const HTTP_TARGETS: &[&str] = &[
     "rustls",
 ];
 
-/// Client-supplied text (header values, paths, queries, or body-derived
-/// strings) that must never be formatted into logs, metrics, or serialized
-/// events.
-///
-/// Intentionally implements neither [`std::fmt::Debug`], [`std::fmt::Display`],
-/// nor [`serde::Serialize`], so logging or serializing it fails to compile.
-/// Callers must opt in explicitly via [`Self::expose`] only at sinks allowed
-/// to handle client text.
-#[derive(Clone, Eq, PartialEq)]
-pub struct ClientText(String);
-
-impl ClientText {
-    /// Wrap a client-supplied string so it cannot be logged or serialized.
-    #[must_use]
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    /// Borrow the inner text at an explicit non-telemetry boundary.
-    #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
-    /// Unwrap the inner text at an explicit non-telemetry boundary.
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
-    }
-}
-
-impl From<String> for ClientText {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for ClientText {
-    fn from(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-}
-
 /// Keyed pseudonyms for key record IDs in log records and metrics.
 ///
 /// The key comes from the API key pepper, the per-environment secret that the
@@ -205,15 +162,6 @@ mod tests {
         assert!(!value.contains("fa83e9"));
         assert_eq!(value.len(), 3 + 2 * PSEUDONYM_BYTES);
         assert!(value.starts_with("kp_"));
-    }
-
-    #[test]
-    fn client_text_round_trips_explicitly() {
-        let value = ClientText::new("client-value");
-        assert_eq!(value.expose(), "client-value");
-        assert_eq!(value.clone().into_inner(), "client-value");
-        assert!(ClientText::from("client-value") == value);
-        assert!(ClientText::from("client-value".to_owned()) == value);
     }
 
     #[test]

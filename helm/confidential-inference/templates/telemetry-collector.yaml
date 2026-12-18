@@ -64,6 +64,10 @@ receivers:
           relabel_configs:
             - {target_label: component, replacement: sglang-router}
           metric_relabel_configs:
+            - {source_labels: [path], regex: "^(|/(v1/(chat/completions|completions|responses|messages|models|embeddings|rerank)|generate|health|health_generate|liveness|readiness|metrics|workers|get_model_info|get_server_info|flush_cache)|chat|completions|responses|messages|models|embeddings|rerank|generate|health|health_generate|liveness|readiness|metrics|workers|other)$", target_label: __tmp_path_ok, replacement: "1"}
+            - {source_labels: [__tmp_path_ok], action: keep, regex: "1"}
+            - {source_labels: [endpoint], regex: "^(|/(v1/(chat/completions|completions|responses|messages|models|embeddings|rerank)|generate|health|health_generate|liveness|readiness|metrics|workers|get_model_info|get_server_info|flush_cache)|chat|completions|responses|messages|models|embeddings|rerank|generate|health|health_generate|liveness|readiness|metrics|workers|other)$", target_label: __tmp_endpoint_ok, replacement: "1"}
+            - {source_labels: [__tmp_endpoint_ok], action: keep, regex: "1"}
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
         {{- $p := .Values.inference.pair }}
@@ -97,6 +101,10 @@ receivers:
           relabel_configs:
             - {target_label: component, replacement: pd-router}
           metric_relabel_configs:
+            - {source_labels: [path], regex: "^(|/(v1/(chat/completions|completions|responses|messages|models|embeddings|rerank)|generate|health|health_generate|liveness|readiness|metrics|workers|get_model_info|get_server_info|flush_cache)|chat|completions|responses|messages|models|embeddings|rerank|generate|health|health_generate|liveness|readiness|metrics|workers|other)$", target_label: __tmp_path_ok, replacement: "1"}
+            - {source_labels: [__tmp_path_ok], action: keep, regex: "1"}
+            - {source_labels: [endpoint], regex: "^(|/(v1/(chat/completions|completions|responses|messages|models|embeddings|rerank)|generate|health|health_generate|liveness|readiness|metrics|workers|get_model_info|get_server_info|flush_cache)|chat|completions|responses|messages|models|embeddings|rerank|generate|health|health_generate|liveness|readiness|metrics|workers|other)$", target_label: __tmp_endpoint_ok, replacement: "1"}
+            - {source_labels: [__tmp_endpoint_ok], action: keep, regex: "1"}
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- else if .Values.inference.enabled }}
         {{- range $index := until (int .Values.inference.replicas) }}

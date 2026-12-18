@@ -8,6 +8,9 @@ service:
 # Add only an outer proxy which overwrites X-Forwarded-For with one address.
 trustedProxyCidrs: [10.52.0.0/16]
 # The C8s front-door pod allowed to reach maintenance-gateway on port 9443.
+# Must match the deployed C8s release and the main chart's c8s.frontDoor*
+# values: c8s-router / router for C8s v0.66.0+, or c8s-system / tls-lb for
+# pre-v0.66.0 releases.
 c8s:
   frontDoorNamespace: c8s-router
   frontDoorPodLabelName: router

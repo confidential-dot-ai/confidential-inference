@@ -4,7 +4,10 @@
 //! It has no API that can receive a prompt, completion, header, or plaintext
 //! API key.  The public metric interface is `metrics-contract.md`.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 use axum::{Router, response::IntoResponse, routing::get};
 use prometheus::{
@@ -42,6 +45,7 @@ pub trait MetricsSource: Send + Sync + 'static {
 pub struct GatewayMetrics {
     registry: Registry,
     pseudonyms: KeyPseudonyms,
+    pseudonym_cache: RwLock<HashMap<String, Arc<str>>>,
     requests: IntCounterVec,
     rejections: IntCounterVec,
     stream_errors: IntCounterVec,
@@ -331,6 +335,7 @@ impl GatewayMetrics {
             ),
             registry,
             pseudonyms,
+            pseudonym_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -341,15 +346,35 @@ impl GatewayMetrics {
         if key_id.is_empty() {
             String::new()
         } else {
-            self.pseudonyms.pseudonym(key_id)
+            self.key_pseudonym_cached(key_id).to_string()
         }
+    }
+
+    fn key_pseudonym_cached(&self, key_id: &str) -> Arc<str> {
+        const MAX_CACHED_KEYS: usize = 10_000;
+        if key_id.is_empty() {
+            return Arc::from("");
+        }
+        if let Ok(cache) = self.pseudonym_cache.read()
+            && let Some(cached) = cache.get(key_id)
+        {
+            return Arc::clone(cached);
+        }
+        let computed: Arc<str> = Arc::from(self.pseudonyms.pseudonym(key_id));
+        if let Ok(mut cache) = self.pseudonym_cache.write() {
+            if cache.len() >= MAX_CACHED_KEYS {
+                cache.clear();
+            }
+            cache.insert(key_id.to_owned(), Arc::clone(&computed));
+        }
+        computed
     }
 
     /// Every authenticated inference request is counted once, after a status
     /// is known. Authentication failures use [`Self::record_rejection`], so a
     /// fake `key_id` can never enter Prometheus.
     pub fn record_request(&self, model: &str, key_id: &str, status: u16) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         self.requests
             .with_label_values(&[model, &key, &status.to_string()])
             .inc();
@@ -362,7 +387,7 @@ impl GatewayMetrics {
 
     /// Record a rejection for an already known opaque key record ID.
     pub fn record_key_rejection(&self, reason: &'static str, key_id: &str) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         self.rejections.with_label_values(&[reason, &key]).inc();
     }
 
@@ -412,7 +437,7 @@ impl GatewayMetrics {
 
     /// Observe first generated output delivery, not connection setup.
     pub fn observe_time_to_first_token(&self, model: &str, key_id: &str, seconds: f64) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         observe(&self.ttft.with_label_values(&[model, &key]), seconds);
     }
 
@@ -425,7 +450,7 @@ impl GatewayMetrics {
         cached: bool,
         seconds: f64,
     ) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         let cache_status = if cached { "cached" } else { "cold" };
         observe(
             &self
@@ -437,7 +462,7 @@ impl GatewayMetrics {
 
     /// Observe time between generated output deliveries.
     pub fn observe_time_per_output_token(&self, model: &str, key_id: &str, seconds: f64) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         observe(
             &self.output_token_time.with_label_values(&[model, &key]),
             seconds,
@@ -446,7 +471,7 @@ impl GatewayMetrics {
 
     /// Observe one completed streaming request's output-token rate.
     pub fn observe_tokens_per_second(&self, model: &str, key_id: &str, rate: f64) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         observe(
             &self.tokens_per_second.with_label_values(&[model, &key]),
             rate,
@@ -461,7 +486,7 @@ impl GatewayMetrics {
         token_type: &'static str,
         amount: u64,
     ) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         self.token_usage
             .with_label_values(&[model, &key, token_type])
             .inc_by(amount);
@@ -478,7 +503,7 @@ impl GatewayMetrics {
 
     /// Record cached input tokens only when the upstream reports that number.
     pub fn add_cache_read_input_tokens(&self, model: &str, key_id: &str, amount: u64) {
-        let key = self.key_pseudonym(key_id);
+        let key = self.key_pseudonym_cached(key_id);
         self.cache_read_tokens
             .with_label_values(&[model, &key])
             .inc_by(amount);

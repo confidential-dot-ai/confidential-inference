@@ -700,8 +700,14 @@ def check_telemetry_collector() -> None:
     named = collector_config(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab"))
     assert named["exporters"]["prometheusremotewrite"]["external_labels"]["deployment_name"] == "staging-0123456789ab"
     for job in jobs:
-        (keep,) = job["metric_relabel_configs"]
-        assert keep["action"] == "labelkeep"
+        relabels = job["metric_relabel_configs"]
+        if job["job_name"] in ("sglang-router", "pd-router"):
+            assert len(relabels) == 5 and relabels[-1]["action"] == "labelkeep"
+            assert relabels[0]["source_labels"] == ["path"] and relabels[2]["source_labels"] == ["endpoint"]
+            keep = relabels[-1]
+        else:
+            (keep,) = relabels
+            assert keep["action"] == "labelkeep"
         assert "__name__" in keep["regex"] and "prompt" not in keep["regex"]
     targets = [target for job in jobs[:-1] for static in job.get("static_configs", []) for target in static["targets"]]
     targets += [name for job in jobs for sd in job.get("dns_sd_configs", []) for name in sd["names"]]

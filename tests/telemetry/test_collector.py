@@ -128,6 +128,8 @@ METRICS = (
     "# TYPE gateway_requests counter\n"
     'gateway_requests{model="m",key_id="kp_0123456789abcdef01234567",status="200",prompt="%s"} 3\n' % SECRET
     + "# TYPE sgl_router_requests_total counter\n"
+    'sgl_router_requests_total{model="m",path="/v1/chat/completions",endpoint="chat",status_code="200"} 2\n'
+    'sgl_router_requests_total{model="m",path="/v1/completions",endpoint="completions",status_code="200"} 3\n'
     'sgl_router_requests_total{model="m",path="/v1/%s",endpoint="/v1/%s",status_code="200"} 1\n' % (SECRET, SECRET)
     + "# TYPE kube_pod_owner gauge\n"
     'kube_pod_owner{namespace="n",pod="p",uid="%s",owner_kind="ReplicaSet",owner_name="r",owner_is_controller="true"} 1\n' % SECRET
@@ -303,6 +305,9 @@ class CollectorTests(unittest.TestCase):
                     self.assertFalse(ipv6 in text, f"{name} carries {ipv6}")
             self.check_logs(outputs["logs.json"])
             for name, expected in (("metrics.json", "gateway_requests"), ("metrics.json", '"key_id"'),
+                                   ("metrics.json", "sgl_router_requests_total"),
+                                   ("metrics.json", "/v1/chat/completions"),
+                                   ("metrics.json", "/v1/completions"),
                                    ("metrics.json", '"owner_kind"'),
                                    ("metrics.json", "otelcol_receiver_accepted_metric_points"),
                                    ("metrics.json", '"otel.signal"'),

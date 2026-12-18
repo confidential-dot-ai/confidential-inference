@@ -119,10 +119,10 @@ no application exit; like every pod it reaches DNS and the Trust Authority.
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
-| `key_id` | `kp_0123...` | The keyed pseudonym of the API key record (`KeyPseudonyms::pseudonym`, the same `kp_` + 24 hex digits as `key_ref` in audit logs). The raw key record ID does not leave in metrics. Only a holder of the API key pepper can link the pseudonym back to a key record. |
+| `key_id` | `kp_0123...` | The keyed pseudonym of the API key record (`kp_` + the first 96 bits / 24 hex digits of `HMAC-SHA256(HMAC-SHA256(pepper, "confidential.ai/gateway-log-key-pseudonym/v1"), key_id)`, matching `key_ref` in audit logs). The raw key record ID does not leave in metrics. Only a holder of the API key pepper can link the pseudonym back to a key record; dashboards and admin queries filtering by `key_id` must compute this pseudonym rather than matching raw key record IDs. |
 | `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`). |
 | Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
-| Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. Request target labels (`path`, `endpoint`) are excluded. They hold no client address and no request data. |
+| Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. On router scrapes, `path` and `endpoint` are restricted by `metric_relabel_configs` to fixed inference and health routes before `labelkeep` so arbitrary request targets never leave while distinct fixed routes do not collide. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
 
 ### 3.2 Logs to the relay (OTLP/HTTP)
@@ -265,12 +265,13 @@ parsed in the agent for classification only and never leaves:
   an ambiguous error resolves to the first matching code in the order listed in
   `errorClasses` (`templates/_log-policy.tpl`).
 
-The c8s source also carries integer `status` codes on reviewed lines — including
+The c8s source also carries integer `status` codes (100–599) on reviewed lines — including
 the front door's access log line `{"level":"info","msg":"front door
 response","status":502}` (confidential-kubernetes#2318, included from the
-pinned C8s v0.143.0 release) and router/proxy error and request lines. `status`
-is checked as an integer by both the node agent and the collector; any
-non-integer value is dropped. Operators can count front-door 429/5xx responses
+pinned C8s v0.143.0 release) and router/proxy error and request lines. The node
+agent parses `^[1-5][0-9][0-9]$` text tokens to integers, and both the node
+agent and the collector reject non-integers, fractional numbers, and values
+outside 100–599. Operators can count front-door 429/5xx responses
 and router HTTP status codes without exposing client paths, queries, or hosts.
 nginx's error log is not JSON, does not match the anchored slog prefix
 `^time=\S+ level=[A-Z]+ msg=`, and is dropped by the `c8sMessages` allowlist.
@@ -295,8 +296,11 @@ names and these labels.
   also polls that endpoint for live model pricing.
 - **Data in**: the API key snapshot (key record IDs and key hashes — HMAC under
   the pepper, or plain SHA-256 rows) and, when enabled, the pricing feed.
-- **Data out** (only with `gateway.usage.enabled`): one event for each request
-  that reached the router, best effort: a full queue or a restart drops events.
+- **Data out** (only with `gateway.usage.enabled`): one event for each
+  authenticated inference request that passes validation (model, parameter, and
+  usage-config checks) and reserves a usage slot, whatever the outcome
+  (including `inference_capacity` rejections and connection failures before
+  reaching the router), best effort: a full queue or a restart drops events.
   Note: the admin chooses each `key_id` in the key snapshot; the gateway does
   not check its form.
 

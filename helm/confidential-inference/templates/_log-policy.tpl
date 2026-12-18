@@ -234,7 +234,7 @@ errorClasses:
   - {code: canceled, pattern: 'context cancel(?:ed|led)|cancel(?:ed|led)'}
 c8sTextFields:
   backend: {string: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$'}
-  status: {int: true}
+  status: {int: true, min: 100, max: 599}
   error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|canceled|unknown)$'}
 # Reviewed fixed messages of the c8s source (ta-attest, router nginx,
 # allowlist-proxy, acme, c8s-cert, c8s-secret, c8s-volume, c8s-mesh). A c8s
@@ -403,7 +403,14 @@ is the source condition. */ -}}
 {{- $value := printf "%s[%s]" $path (toJson $name) }}
 {{- if $rule.int }}
 - {{ printf "delete_key(%s, %s) where %s and %s != nil and not IsInt(%s) and not IsDouble(%s)" $path (toJson $name) $when $value $value $value | toJson }}
+- {{ printf "delete_key(%s, %s) where %s and IsDouble(%s) and Double(Int(%s)) != %s" $path (toJson $name) $when $value $value $value | toJson }}
 - {{ printf "set(%s, Int(%s)) where %s and IsDouble(%s)" $value $value $when $value | toJson }}
+{{- if hasKey $rule "min" }}
+- {{ printf "delete_key(%s, %s) where %s and IsInt(%s) and %s < %d" $path (toJson $name) $when $value $value (int $rule.min) | toJson }}
+{{- end }}
+{{- if hasKey $rule "max" }}
+- {{ printf "delete_key(%s, %s) where %s and IsInt(%s) and %s > %d" $path (toJson $name) $when $value $value (int $rule.max) | toJson }}
+{{- end }}
 {{- else }}
 - {{ printf "delete_key(%s, %s) where %s and %s != nil and not IsString(%s)" $path (toJson $name) $when $value $value | toJson }}
 - {{ printf "delete_key(%s, %s) where %s and IsString(%s) and not IsMatch(%s, %s)" $path (toJson $name) $when $value $value (toJson $rule.string) | toJson }}
