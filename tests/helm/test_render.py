@@ -989,6 +989,18 @@ def main() -> None:
     blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
     assert blocks == ["203.0.113.7/32"], blocks
     assert "GATEWAY_USAGE_ENABLED" not in Gateway(render("--namespace", "inference")).env
+    assert "GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS" not in admin.env
+    assert "GATEWAY_ADMIN_CA_PEM" not in admin.env
+    with_admin_opts = Gateway(render(
+        "--namespace", "inference",
+        "--set", "gateway.admin.keySnapshotMaxAgeSeconds=180",
+        "--set-string", "gateway.admin.caPem=-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+    ))
+    assert with_admin_opts.env["GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS"] == "180"
+    assert "BEGIN CERTIFICATE" in with_admin_opts.env["GATEWAY_ADMIN_CA_PEM"]
+    for bad_age in ("59", "86401"):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE,
+             "--set", f"gateway.admin.keySnapshotMaxAgeSeconds={bad_age}", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE,
          "--set", "gateway.admin.url=http://relay.example.com/x", success=False)
     helm(

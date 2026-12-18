@@ -72,6 +72,18 @@ struct Args {
     /// (`GET /v1/inference-models` / `GET /api/gateway/pricing` JSON shape).
     #[arg(long, env = "GATEWAY_PRICING_URL", default_value = "")]
     pricing_url: String,
+    /// Optional PEM-encoded CA certificate (or bundle) pinning the admin HTTPS
+    /// endpoint. When unset or empty, the client trusts the default public roots.
+    #[arg(long, env = "GATEWAY_ADMIN_CA_PEM")]
+    admin_ca_pem: Option<String>,
+    /// Maximum monotonic age in seconds of a pulled key snapshot before
+    /// inference routes answer 503 `key_registry_stale`.
+    #[arg(
+        long,
+        env = "GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS",
+        default_value_t = confidential_gateway::api_keys::DEFAULT_SNAPSHOT_MAX_AGE_SECONDS
+    )]
+    key_snapshot_max_age_seconds: u64,
     #[arg(long, env = "GATEWAY_USAGE_MODELS", default_value = "{}")]
     usage_models: String,
     #[arg(long, env = "GATEWAY_USAGE_ENABLED", default_value_t = false)]
@@ -247,6 +259,7 @@ async fn main() -> Result<()> {
     let keys = Arc::new(
         KeyStore::new(pepper, &args.environment)
             .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
+            .with_max_age(Duration::from_secs(args.key_snapshot_max_age_seconds))
             .with_metrics(metrics.clone()),
     );
     let secret: AdminSecret = serde_json::from_slice(&wait_for_bounded_file(
@@ -255,14 +268,7 @@ async fn main() -> Result<()> {
         secret_wait,
     )?)
     .context("invalid admin client secret")?;
-    let admin_config = admin_client::Config {
-        endpoint: args.admin_endpoint.clone(),
-        token: secret.token,
-        pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
-        tls_ca_pem: None,
-        connect_address: None,
-        models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
-    };
+    let admin_config = build_admin_config(&args, secret.token)?;
     let admin = Arc::new(AdminClient::new(&admin_config).map_err(anyhow::Error::msg)?);
     tokio::spawn(admin_client::sync_keys(
         admin.clone(),
@@ -444,6 +450,22 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn build_admin_config(args: &Args, token: String) -> Result<admin_client::Config> {
+    let tls_ca_pem = args
+        .admin_ca_pem
+        .as_deref()
+        .filter(|pem| !pem.is_empty())
+        .map(str::to_owned);
+    Ok(admin_client::Config {
+        endpoint: args.admin_endpoint.clone(),
+        token,
+        pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
+        tls_ca_pem,
+        connect_address: None,
+        models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
+    })
+}
+
 fn protection_config(args: &Args) -> ProtectionConfig {
     ProtectionConfig {
         maximum_headers: args.maximum_headers,
@@ -584,6 +606,12 @@ fn validate_args(args: &Args) -> Result<()> {
     }
     if !(1..=600).contains(&args.secret_wait_seconds) {
         bail!("GATEWAY_SECRET_WAIT_SECONDS is outside the safe range");
+    }
+    if !(confidential_gateway::api_keys::MIN_SNAPSHOT_MAX_AGE_SECONDS
+        ..=confidential_gateway::api_keys::MAX_SNAPSHOT_MAX_AGE_SECONDS)
+        .contains(&args.key_snapshot_max_age_seconds)
+    {
+        bail!("GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS is outside the safe range");
     }
     if args.model.is_empty() || args.model.len() > 256 {
         bail!("GATEWAY_MODEL must identify one configured model");
@@ -827,6 +855,9 @@ mod tests {
             admin_config_file: PathBuf::from("/run/c8s/secrets/product-usage"),
             admin_endpoint: "https://admin.example.com/api/usage/ingest".into(),
             pricing_url: String::new(),
+            admin_ca_pem: None,
+            key_snapshot_max_age_seconds:
+                confidential_gateway::api_keys::DEFAULT_SNAPSHOT_MAX_AGE_SECONDS,
             usage_models: "{}".into(),
             usage_enabled: false,
             router_namespace: None,
@@ -1010,6 +1041,56 @@ mod tests {
         let mut value = args();
         value.secret_wait_seconds = 0;
         assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn key_snapshot_max_age_is_bounded() {
+        let mut value = args();
+        assert_eq!(value.key_snapshot_max_age_seconds, 300);
+        assert!(validate_args(&value).is_ok());
+        value.key_snapshot_max_age_seconds = 60;
+        assert!(validate_args(&value).is_ok());
+        value.key_snapshot_max_age_seconds = 86_400;
+        assert!(validate_args(&value).is_ok());
+        value.key_snapshot_max_age_seconds = 59;
+        assert!(validate_args(&value).is_err());
+        value.key_snapshot_max_age_seconds = 86_401;
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn admin_ca_pem_pins_or_defaults_cleanly() -> Result<()> {
+        let token = "a".repeat(40);
+        let mut value = args();
+        // Unset -> None, preserves default public roots.
+        let config = build_admin_config(&value, token.clone())?;
+        assert!(config.tls_ca_pem.is_none());
+        assert!(AdminClient::new(&config).is_ok());
+
+        // Empty string -> None, preserves default public roots.
+        value.admin_ca_pem = Some(String::new());
+        let config = build_admin_config(&value, token.clone())?;
+        assert!(config.tls_ca_pem.is_none());
+        assert!(AdminClient::new(&config).is_ok());
+
+        // Valid PEM -> pinned in AdminClient.
+        let cert = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_owned()])?;
+        let pem = cert.cert.pem();
+        value.admin_ca_pem = Some(pem.clone());
+        let config = build_admin_config(&value, token.clone())?;
+        assert_eq!(config.tls_ca_pem.as_deref(), Some(pem.as_str()));
+        assert!(AdminClient::new(&config).is_ok());
+
+        // Non-empty invalid or whitespace PEM -> rejected (fails closed).
+        for bad in ["not-a-pem", "   "] {
+            value.admin_ca_pem = Some(bad.to_owned());
+            let config = build_admin_config(&value, token.clone())?;
+            assert!(
+                AdminClient::new(&config).is_err(),
+                "accepted invalid admin CA PEM: {bad:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

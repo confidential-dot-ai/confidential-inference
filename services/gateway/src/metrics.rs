@@ -273,7 +273,7 @@ impl GatewayMetrics {
                 r,
                 Gauge::new(
                     "gateway_key_registry_stale_seconds",
-                    "Seconds since the last applied or acknowledged key registry snapshot",
+                    "Seconds since the last confirmed key registry snapshot pull; inference answers 503 key_registry_stale once this exceeds GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS",
                 ),
             ),
             key_registry_push_rejections: counter(
@@ -509,8 +509,9 @@ impl GatewayMetrics {
             .inc_by(amount);
     }
 
-    /// Record how many seconds have passed since the last applied or
-    /// acknowledged key registry snapshot. The key pull loop sets it.
+    /// Record how many seconds have passed since the last confirmed key
+    /// registry snapshot pull (pushes do not reset it). Inference answers
+    /// 503 `key_registry_stale` once this exceeds `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`.
     pub fn set_key_registry_stale_seconds(&self, seconds: f64) {
         self.key_registry_stale_seconds.set(seconds);
     }

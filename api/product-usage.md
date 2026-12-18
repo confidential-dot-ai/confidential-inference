@@ -44,7 +44,7 @@ The admin computes totals from the stored events by minute of `ended_at_ms`, pro
 
 ## Configuration
 
-The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `token`. The ingest endpoint (`GATEWAY_ADMIN_ENDPOINT`) and approved usage models (`GATEWAY_USAGE_MODELS`) are pinned environment variables, and the gateway trusts system public roots for the admin host. The origin of the admin endpoint also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The token secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
+The Trust Authority secret `/confidential-inference/gateway/product-usage` supplies `token`. The ingest endpoint (`GATEWAY_ADMIN_ENDPOINT`) and approved usage models (`GATEWAY_USAGE_MODELS`) are pinned environment variables. The gateway trusts system public roots for the admin host unless `GATEWAY_ADMIN_CA_PEM` (`gateway.admin.caPem`) is set, in which case it trusts only that PEM bundle. The origin of the admin endpoint also serves the key snapshot the gateway pulls (see `gateway-admin.openapi.json`). The token secret is never a public ConfigMap or a Kubernetes Secret. No credential enters an event or an error log.
 
 The gateway reports `gateway_usage_events_pending`, `gateway_usage_events_dropped_total`, and `gateway_usage_send_failed_total{reason}`.
 
