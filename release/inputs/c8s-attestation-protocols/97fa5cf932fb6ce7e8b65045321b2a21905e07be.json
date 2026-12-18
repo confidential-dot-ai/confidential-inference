@@ -5,6 +5,8 @@
   "capturedFrom": {
     "cdsattestRoutes": "internal/cmds/taattest/server.go",
     "bundleTypes": "pkg/types/verify.go",
+    "errorCodes": "pkg/types/error_codes.go",
+    "replicaRelay": "internal/cmds/taattest/relay.go",
     "cdsAllowlistRoutes": "internal/cmds/ta/routes.go",
     "allowlistDocument": "pkg/allowlist/allowlist.go"
   },
@@ -45,6 +47,13 @@
       "nonce",
       "xwing_ek",
       "follow_digests"
+    ],
+    "requiredBodyFields": [
+      "nonce",
+      "xwing_ek"
+    ],
+    "optionalBodyFields": [
+      "follow_digests"
     ]
   },
   "attestationBundleFields": [
@@ -66,12 +75,131 @@
     "session_max_age",
     "follow_digests"
   ],
+  "requiredAttestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode"
+  ],
+  "optionalAttestationBundleFields": [
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest",
+    "session_idle_ttl",
+    "session_max_age",
+    "follow_digests"
+  ],
   "identityProofFields": [
     "algorithm",
     "leaf_sha256",
     "mesh_ca_sha256",
     "signature"
   ],
+  "tunnelRecordLayer": {
+    "version": "v2",
+    "breakingChangeFromV1": true,
+    "v1ClientHandling": "No negotiation or downgrade. Earlier v1 record-layer requests fail decryption in ServerSession.OpenRequest and receive plaintext HTTP 400 channel_error (\"decrypt failed\"); attest-pq clients must update to the matching v2 record layer (c8s-verify-js). Clients using GET /.well-known/c8s/attest-lb (including TEErminator --mode attest-lb) do not use the tunnel record layer.",
+    "responseFraming": "Streaming frames: frame 0 carries CBOR TunnelResponseHead (or final TunnelRefusal on refusal); subsequent frames stream body chunks.",
+    "requestOptionalFields": [
+      "expect_route",
+      "expect_router"
+    ],
+    "plaintextPreAuthErrors": [
+      {
+        "status": 400,
+        "code": "channel_error",
+        "when": "read failure or record decryption failure (including v1 clients)"
+      },
+      {
+        "status": 401,
+        "code": "channel_error",
+        "when": "unknown or expired over-encryption session"
+      },
+      {
+        "status": 413,
+        "code": "channel_error",
+        "when": "sealed tunnel record exceeds 8 MiB"
+      },
+      {
+        "status": 502,
+        "code": "relay_failed",
+        "when": "relayed replica lost connection to session owner after sending began"
+      },
+      {
+        "status": 503,
+        "code": "tunnel_busy",
+        "when": "tunnel budget exceeded or owning replica unreachable/unknown"
+      }
+    ],
+    "sealedRefusalHttpStatus": 200,
+    "sealedRefusalCodes": [
+      {
+        "status": 400,
+        "code": "channel_error",
+        "when": "strict CBOR request decode failure or expect_route/expect_router sent on a strict session"
+      },
+      {
+        "status": 401,
+        "code": "channel_error",
+        "when": "session disappeared before acceptance"
+      },
+      {
+        "status": 400,
+        "code": "request_replayed",
+        "when": "request ID already accepted by this session"
+      },
+      {
+        "status": 400,
+        "code": "request_expired",
+        "when": "request timestamp trails newest accepted timestamp beyond replay window"
+      },
+      {
+        "status": 400,
+        "code": "clock_skew",
+        "when": "request timestamp is more than 60 s ahead of router clock (refusal includes time)"
+      },
+      {
+        "status": 503,
+        "code": "tunnel_busy",
+        "when": "replay window full"
+      },
+      {
+        "status": 503,
+        "code": "route_digest_changed",
+        "when": "applied route manifest digest changed (refusal includes route_digest)"
+      },
+      {
+        "status": 503,
+        "code": "router_digest_changed",
+        "when": "router mesh leaf renewed under another allowlist digest (refusal includes ta_cert_pem)"
+      }
+    ]
+  },
+  "routerRelay": {
+    "port": 8803,
+    "peerService": "c8s-router-relay.c8s-router.svc:8803",
+    "direction": "router-replica-to-router-replica (single hop; owner never re-relays)",
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/relay/tag",
+        "note": "returns this replica's 4-byte session-ID owner tag"
+      },
+      {
+        "method": "POST",
+        "path": "/relay/tunnel",
+        "note": "forwards sealed tunnel record to owning replica with client X-Real-IP"
+      }
+    ],
+    "authorization": "Outbound ReplicaDialer connects over single-use armTLS mesh TLS verified against the cluster mesh CA and refuses any peer whose matched-workload leaf stamp differs from the router's own workload (relays nothing if own leaf lacks a workload stamp). Inbound TCP 8803 is mediated by armtls-mesh and restricted to router pods by NetworkPolicy (router.relayPolicy); missing/invalid X-Real-IP returns 400 invalid_request and unknown session returns 401 channel_error."
+  },
   "cdsRoutes": [
     {
       "method": "GET",
@@ -109,5 +237,5 @@
     "workloads",
     "components"
   ],
-  "capturedFromNote": "Read from the C8s v0.142.0 source (97fa5cf9). Against 360bf3f1 (v0.137.4), the attest-pq tunnel adopts the v2 streaming record layer with sealed refusals and replica relay; AttestPQRequest adds optional follow_digests and AttestationBundle adds optional session_idle_ttl, session_max_age and follow_digests (pkg/types/verify.go, pkg/types/error_codes.go, internal/cmds/taattest/server.go). pkg/allowlist/allowlist.go removes the unused Workload.HostIndependent method; the allowlist document top-level fields and TA routes (internal/cmds/ta/routes.go) are unchanged."
+  "capturedFromNote": "Read from the C8s v0.142.0 source (97fa5cf9). Against 360bf3f1 (v0.137.4), the attest-pq tunnel breaks wire compatibility by moving to the v2 streaming record layer with sealed refusals (HTTP 200 TunnelRefusal frames) and no v1 fallback (v1 clients get plaintext 400 channel_error); AttestPQRequest adds optional follow_digests and AttestationBundle adds optional session_idle_ttl, session_max_age and follow_digests (pkg/types/verify.go, pkg/types/error_codes.go, internal/cmds/taattest/server.go). ta-attest also adds the internal router replica relay listener on TCP 8803 (internal/cmds/taattest/relay.go, internal/routing/replica.go), recorded under routerRelay. pkg/allowlist/allowlist.go removes the unused Workload.HostIndependent method; the allowlist document top-level fields and TA routes (internal/cmds/ta/routes.go) are unchanged."
 }
