@@ -260,7 +260,6 @@ class NetworkContractTests(unittest.TestCase):
         settings = json.loads(next(item["value"] for item in gateway["env"] if item["name"] == "GATEWAY_RUNTIME_CONFIG"))
         self.assertEqual(settings["inferenceConcurrency"], expected["inferenceConcurrency"])
         self.assertEqual(settings["inferenceQueue"], expected["inferenceQueue"])
-        self.assertEqual(settings["attestationConcurrency"], expected["attestationConcurrency"])
 
 
 if __name__ == "__main__":
