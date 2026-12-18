@@ -833,7 +833,10 @@
           "stream": {"type": "boolean", "default": false},
           "stream_options": {
             "type": "object",
-            "properties": {"include_usage": {"type": "boolean"}}
+            "properties": {
+              "include_usage": {"type": "boolean"},
+              "continuous_usage_stats": {"type": "boolean", "description": "When true, each chunk also carries the cumulative `usage` of its choice so far."}
+            }
           },
           "tools": {"type": "array", "items": {"$ref": "#/components/schemas/Tool"}},
           "tool_choice": {
@@ -960,7 +963,7 @@
       },
       "ChatCompletionChunkStream": {
         "type": "string",
-        "description": "A `text/event-stream` body. Each event is `data: <ChatCompletionChunk JSON>\\n\\n`. The stream ends with a literal `data: [DONE]\\n\\n` event. When the request sets `stream_options.include_usage: true`, one final chunk carries an empty `choices` array and a populated `usage` object."
+        "description": "A `text/event-stream` body. Each event is `data: <ChatCompletionChunk JSON>\\n\\n`. The stream ends with a literal `data: [DONE]\\n\\n` event. When the request sets `stream_options.include_usage: true`, one final chunk carries an empty `choices` array and a populated `usage` object. When it sets `stream_options.continuous_usage_stats: true`, each content chunk also carries the cumulative `usage` of its choice."
       },
       "CompletionResponse": {
         "type": "object",

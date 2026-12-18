@@ -71,7 +71,9 @@ events in the current window at time `asOf`. This count includes all
 replicas and all earlier gateway processes, so it stays correct after a
 restart. The gateway pulls a snapshot every 30 s and applies a newer
 `asOf` also when the revision does not change. Between two pulls, each
-replica adds the tokens of the requests it finished itself. The budget is
+replica adds the tokens of the requests it finished itself. A stream that
+the client closes early adds the tokens the upstream reported up to that
+point. The budget is
 therefore a soft limit: the spend can go over the budget by the requests in
 flight and by the tokens other replicas used since the last pull. The
 spend needs usage events; without them the gateway does not enforce the
