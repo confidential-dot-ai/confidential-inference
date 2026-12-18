@@ -246,10 +246,10 @@ impl KeyStore {
                 if let Some(snapshot) = guard.as_mut() {
                     snapshot.applied_at_unix = unix_time();
                 }
-                drop(guard);
                 if let Some(usage) = &usage {
                     self.limits.apply_usage(usage);
                 }
+                drop(guard);
                 Ok(SnapshotPushResult {
                     revision: push.revision,
                     cached_revision: push.revision,
@@ -270,11 +270,11 @@ impl KeyStore {
                         .set_key_registry_pepper_mismatch_rows(u64::try_from(skipped).unwrap_or(0));
                 }
                 *guard = Some(snapshot);
-                drop(guard);
                 self.limits.replace_policies(policies);
                 if let Some(usage) = &usage {
                     self.limits.apply_usage(usage);
                 }
+                drop(guard);
                 self.snapshot_version
                     .send_modify(|version| *version = version.wrapping_add(1));
                 tracing::info!(

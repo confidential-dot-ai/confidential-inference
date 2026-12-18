@@ -176,9 +176,9 @@ impl SnapshotError {
 ///
 /// A strictly higher revision within [`MAX_REVISION_JUMP`] of the held
 /// revision is applied. An equal revision is an acknowledgement and changes
-/// nothing. A lower revision or an excessive forward jump is refused. A
-/// restarted gateway holds no revision, so its first snapshot may have any
-/// revision in `1..=MAX_REVISION_JUMP`.
+/// nothing. A lower revision or an excessive forward jump above a held
+/// revision is refused. A restarted gateway holds no revision, so its first
+/// snapshot may have any revision of at least 1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RevisionDecision {
     Apply,
@@ -188,11 +188,13 @@ pub enum RevisionDecision {
 
 #[must_use]
 pub fn revision_decision(cached_revision: Option<i64>, revision: i64) -> RevisionDecision {
-    if revision < 1 {
+    if revision < 1 || revision == i64::MAX {
         return RevisionDecision::Refuse;
     }
-    let cached = cached_revision.unwrap_or(0);
-    if cached_revision.is_some() && revision == cached {
+    let Some(cached) = cached_revision else {
+        return RevisionDecision::Apply;
+    };
+    if revision == cached {
         RevisionDecision::AlreadyHeld
     } else if revision > cached
         && revision
@@ -630,7 +632,7 @@ mod tests {
         );
         assert_eq!(
             revision_decision(None, MAX_REVISION_JUMP + 1),
-            RevisionDecision::Refuse
+            RevisionDecision::Apply
         );
         assert_eq!(revision_decision(None, i64::MAX), RevisionDecision::Refuse);
         assert_eq!(revision_decision(Some(4), 5), RevisionDecision::Apply);
