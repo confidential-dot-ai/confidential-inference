@@ -1034,15 +1034,16 @@ def main() -> None:
     )
     assert "publishNotReadyAddresses" not in router_service["spec"]
 
-    # The attested GPU count annotation defaults to the per-pod allocation and
-    # can be overridden when several workers share one node's GPUs.
+    # No rendered pod carries the removed GPU verifier annotations; GPU models
+    # are enforced by the node launch file (nvidiaGPUModels).
     worker = next(
         item for item in inference_documents
         if item["metadata"]["name"] == "inference-worker"
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     worker_annotations = worker["spec"]["template"]["metadata"]["annotations"]
-    assert worker_annotations["confidential.ai/attested-gpu-count"] == "4"
+    assert "confidential.ai/gpu-architectures" not in worker_annotations
+    assert "confidential.ai/attested-gpu-count" not in worker_annotations
     override_documents = [
         item for item in yaml.safe_load_all(
             helm(
@@ -1058,7 +1059,8 @@ def main() -> None:
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     override_annotations = override_worker["spec"]["template"]["metadata"]["annotations"]
-    assert override_annotations["confidential.ai/attested-gpu-count"] == "8"
+    assert "confidential.ai/gpu-architectures" not in override_annotations
+    assert "confidential.ai/attested-gpu-count" not in override_annotations
     router_network_policy = next(
         item for item in inference_documents
         if item["kind"] == "NetworkPolicy" and item["metadata"]["name"] == "router-paths"

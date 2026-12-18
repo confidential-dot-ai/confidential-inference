@@ -7,6 +7,10 @@ service:
   port: 443
 # Add only an outer proxy which overwrites X-Forwarded-For with one address.
 trustedProxyCidrs: [10.52.0.0/16]
+# The C8s front-door pod allowed to reach maintenance-gateway on port 9443.
+c8s:
+  frontDoorNamespace: c8s-router
+  frontDoorPodLabelName: router
 # The Trust Authority the injected credential client dials, on 8443 unless the Trust Authority VM was
 # started on another port. The Trust Authority address is a deployment value: set it here
 # as a /32. The default is a documentation address (RFC 5737) that reaches no

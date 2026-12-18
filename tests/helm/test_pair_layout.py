@@ -136,8 +136,8 @@ class PairLayoutTests(unittest.TestCase):
                          ("32", "400Gi"))
         annotations = template["metadata"]["annotations"]
         self.assertEqual(annotations["confidential.ai/cw"], "inference-pair")
-        self.assertEqual(annotations["confidential.ai/attested-gpu-count"], "4")
-        self.assertEqual(annotations["confidential.ai/gpu-architectures"], "BLACKWELL")
+        self.assertNotIn("confidential.ai/attested-gpu-count", annotations)
+        self.assertNotIn("confidential.ai/gpu-architectures", annotations)
         self.assertNotIn("confidential.ai/c8s-volumes", annotations)
         # The model download: one emptyDir and the manifest, no per-pair model disk.
         volumes = {volume["name"]: volume for volume in template["spec"]["volumes"]}
