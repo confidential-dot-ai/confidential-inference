@@ -157,6 +157,12 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+    # Maximum age in seconds of a pulled key snapshot before inference
+    # answers 503 key_registry_stale (60 to 86400; the gateway default is 300).
+    # keySnapshotMaxAgeSeconds: 300
+    # Optional PEM-encoded CA certificate pinning the admin HTTPS endpoint.
+    # Empty uses the image's default public roots.
+    caPem: ""
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
