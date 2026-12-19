@@ -87,6 +87,7 @@ error.
 | `model.manifest` | `model-manifest.json` | `inference.model.download.manifest` |
 | `model.manifestSha256` | The SHA-256 hex of `model-manifest.json` | first `expectedFileList` entry |
 | `model.checkFiles` | Model files that wait-for-model checks first, by their manifest SHA-256 | `expectedFileList` |
+| `model.verityRootHash` | Optional. The dm-verity root hash (64 lowercase hex) of the C8s model volume. With `mountVerification.check: root` the gate checks it instead of hashing every byte | `inference.model.mountVerification.verityRootHash` |
 | `model.contextLength` | `--context-length`, in tokens | `inference.contextLength` |
 | `worker.toolCallParser` | `--tool-call-parser` (`pair`: what the plan sets) | `inference.toolCallParser` |
 | `worker.reasoningParser` | `--reasoning-parser`, or empty (`pair`: what the plan sets) | `inference.reasoningParser` |
