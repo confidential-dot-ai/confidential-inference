@@ -162,6 +162,27 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+  # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
+  # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs
+  # (and the monitoringKeyIds) are served, each with the limits of cloud.keyDefaults (rateLimit
+  # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
+  # they hold per gateway replica: N replicas admit up to N times the rate.
+  # keyDefaults: {} sets no per-key limit (only gateway.protection applies);
+  # set at least rateLimit.requestsPerMinute for production.
+  # No admin and no usage events.
+  # cloud.address is the gateway's exit. All of it is allowlist input.
+  # With cloud, gateway.admin.* is not read, pinned or checked.
+  # With cloud, /ready is 200 at once: a Cloud outage or a wrong cloud.url or
+  # cloud.address shows only as 503 key_registry_not_ready on requests.
+  keySource: admin
+  cloud:
+    url: https://api.example.invalid
+    address: 192.0.2.10
+    allowedOrgs: []
+    # The operator's monitoring keys, by Cloud record ID (ik-...), served
+    # whatever their org; any other key of the operator's org is refused.
+    monitoringKeyIds: []
+    keyDefaults: {}
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
@@ -210,6 +231,8 @@ gateway:
     # Optional pinned https:// URL polled every 30s for live model pricing
     # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
     # Empty disables live pricing updates and serves only the pinned defaults.
+    # Admin key source only: the poll uses the admin client and its token,
+    # so the chart refuses it with gateway.keySource cloud.
     pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:

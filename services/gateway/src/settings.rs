@@ -110,6 +110,9 @@ pub struct GatewaySettings {
     /// The provider models feed (`crate::provider_feed`). Absent: none.
     #[serde(default)]
     pub provider_feed: Option<crate::provider_feed::ProviderFeed>,
+    /// Confidential Cloud keys (`crate::cloud_keys`). Absent: the admin's.
+    #[serde(default)]
+    pub cloud_keys: Option<crate::cloud_keys::Config>,
 }
 
 impl GatewaySettings {

@@ -25,10 +25,11 @@ has no values files: each environment keeps its own
 
 The gateway uses one internal HTTP service behind the C8s router. Public inference
 requests and signed admin requests use that same entry path. The gateway reads
-its API-key pepper and its admin client configuration from C8s
-application-secret memory. It keeps no state on disk: it pulls the API keys
-from the admin (`gateway.admin` is its egress), is Ready only once it holds
-them, and sends usage events back to the admin (`gateway.usage.enabled`).
+its API-key pepper (and, with `gateway.keySource: admin`, its admin client
+configuration) from C8s application-secret memory. It keeps no state on disk. With
+`gateway.keySource: admin` (the default), it pulls the API keys from the admin
+(`gateway.admin` is its egress), is Ready only once it holds them, and sends
+usage events back to the admin (`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -46,11 +47,102 @@ The chart has no operator-key values. Clients pin the reviewed policy and
 route digest instead.
 
 The gateway's settings are one environment variable, `GATEWAY_RUNTIME_CONFIG`,
-so the exact allowlist pins them. The gateway mounts only the admin signer
-certificate and the admin API key hashes, which differ per deployment.
+so the exact allowlist pins them. With `gateway.keySource: admin` the gateway
+mounts only the admin signer certificate and the admin API key hashes, which
+differ per deployment; with `cloud` it mounts neither.
 
 The chart does not own public addresses, DNS, secret-manager paths, machine
 names, or resource sizes. Keep those values in the operator repository.
+
+## Confidential Cloud keys (`gateway.keySource: cloud`)
+
+With `gateway.keySource: cloud`, Confidential Cloud keeps the keys instead
+(`services/gateway/src/cloud_keys.rs`). The gateway checks each new key at
+`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, plus
+the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
+each whoami answer means (`401 invalid_api_key`, `503
+key_registry_not_ready`) is in
+[api/README.md](../../api/README.md#confidential-cloud-whoami), the one
+reference for that contract.
+
+### What the chart renders
+
+- Cloud mode is selected only by `cloudKeys` in the pinned
+  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs, key defaults).
+  `gateway.admin.*` is then not read, pinned or checked, and no allowlist
+  input; switching back to `admin` checks it again.
+- `gateway.cloud.monitoringKeyIds` lists the operator's monitoring keys by
+  Cloud record ID (`ik-...`, up to 16). Such a key is served whatever its org,
+  with the same caching, expiry, revocation and `keyDefaults`; any other key
+  of the operator's org is refused. The list is in `cloudKeys`, so the
+  allowlist shows it. Its traffic carries its key ID in the per-key metrics
+  and logs like any key. A monitoring key is trusted by identity, not by org:
+  moving it to another org does not change its access; rotating it means
+  editing `monitoringKeyIds` and rolling.
+- `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
+  the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
+  must be Cloud's routable IPv4 address: the chart refuses the example url and
+  address and `0.0.0.0`. It must be a stable address that Cloud publishes for
+  the API origin (one that does not change without an operator action): a
+  moved address makes every new key `503` until the value is updated and the
+  gateway rolled (`docs/runbooks/cloud-key-source.md`).
+- `hostAliases` pins the origin's host to `gateway.cloud.address`; the
+  `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
+  TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
+  volumes (`hostname: gateway` and `enableServiceLinks: false` as in admin
+  mode). A verifier reads the mode from these.
+- The `confidential.ai/c8s-secrets` annotation releases only the pepper, the
+  secrets grant that C8s enforces.
+- The pod reads only the pepper secret. What leaves it: each new presented key
+  of the inference-key form (also one Cloud then refuses or places in another
+  org), as the bearer token of one whoami over TLS checked against the image's
+  public roots (the address is pinned, the certificate is not); no prompt and
+  no usage.
+
+### Limits
+
+- Every key gets `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`; no
+  token budget, which needs usage events), per gateway replica like the
+  admin's key limits. `keyDefaults.concurrency` replaces
+  `gateway.protection.perKeyConcurrency` when set.
+- With `keyDefaults: {}` (the default) a key has no request rate limit of its
+  own, only `gateway.protection`: one key from many addresses can use the
+  whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
+  production; leaving it out is an accepted risk only for trusted orgs.
+- A check holds the request's global and per-address permits for at most
+  10 s, so a Cloud outage or a spray of new keys is bounded by
+  `gateway.protection`. Each request with a key that has no kept answer makes
+  one check (concurrent requests with one new key each make their own).
+- Answers are kept a minute, up to 100,000; a full cache is cleared, and a
+  live answer from a check that started before the clear is no answer, since
+  the clear may have dropped a newer refusal of its key.
+- Every new string of the inference-key form costs one whoami call. Cloud
+  limits only refusals, by the gateway's address, so after a spray of unknown
+  keys it answers `429`; then new keys get `503` and kept live keys are
+  served only while their answer is under a minute old (an accepted risk).
+
+### Revocation
+
+A key revoked at Confidential Cloud is served for at most a minute, extended
+to up to ten minutes only while Cloud gives no answer for a reason other than
+a `429` (which a caller can cause), and never past the `expiresAt` that
+whoami returned. A key whose whoami gives no `expiresAt` (or `null`) has no
+expiry bound at the gateway: only those windows apply.
+
+### Operations
+
+`/ready` stays 200 in this mode. A Cloud outage or `429`, a wrong
+`gateway.cloud.address` or `url` host, or a TLS failure shows only as requests
+refused `503 key_registry_not_ready`; alert on
+`gateway_rejections{reason="key_registry_not_ready"}`, which is normally zero
+in this mode. A clear of the full answer cache gives a short burst of 503s in
+the same counter, indistinguishable from a brief outage (an accepted risk):
+give the alert a `for` duration of a few minutes. The cache is filled per
+presented key string, so a sustained spray of well-formed unknown keys can
+also cause clears, independent of Cloud's `429`. A key of a served org that gets `401 invalid_api_key` can mean
+the pinned `cloudKeys.allowedOrgs` does not list that org (the chart checks
+only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
+[cloud key source](../../docs/runbooks/cloud-key-source.md).
 
 ## Upgrade and rollback
 
