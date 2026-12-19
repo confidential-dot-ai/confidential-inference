@@ -123,6 +123,28 @@ Two entries with the same content are refused, so a slot must differ from the
 serving one in image or settings. Workload overrides of `Deployment/gateway`
 apply to every slot.
 
+## Gateway placement
+
+By default the gateway, the telemetry collector and the staging validation
+client share one node-name pin, `scheduling.gatewayNodeName`. With
+`scheduling.gatewayNodeSelector` set, the scheduler places each of the three
+on any node with those labels instead, for example a managed node pool's
+`cloud.confidential.ai/node-pool: gateway`, so they can move when the pool
+replaces a node. Nothing needs them on one node: they reach each other
+through Services, so the selector may spread them over the pool.
+`gatewayNodeName` stays required by the schema and is not used then.
+
+Every node the selector matches must be able to run the gateway: the C8s
+node image and mesh. Together the matched nodes need room for
+`gateway.replicas` gateway pods plus one surge pod during a roll (both
+gateway Deployments during a slot change), the telemetry collector and the
+staging validation client. A selector that
+matches no node leaves the pods Pending; after setting it, check that
+`kubectl get nodes -l <selector>` lists a node and that the pods are Ready.
+The router keeps its node-name pin (`scheduling.routerNodeName`, or
+`inferenceNodeName`): when the pool replaces that node, the router needs a
+values change.
+
 ## Workers and the router
 
 All worker pods are one C8s workload: the `confidential.ai/cw` annotation

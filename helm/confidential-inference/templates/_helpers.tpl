@@ -62,6 +62,19 @@ router-headless
 {{- end }}
 
 {{/*
+The node selector of the gateway, the telemetry collector and the staging
+validation client: the labels of scheduling.gatewayNodeSelector, or else the
+node scheduling.gatewayNodeName.
+*/}}
+{{- define "confidential-inference.gatewayNodeSelector" -}}
+{{- with .Values.scheduling.gatewayNodeSelector -}}
+{{- toYaml . -}}
+{{- else -}}
+kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
 The distinct inference nodes, as a JSON list.
 */}}
 {{- define "confidential-inference.inferenceNodeNames" -}}

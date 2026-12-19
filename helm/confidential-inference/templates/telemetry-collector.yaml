@@ -368,7 +368,7 @@ spec:
         confidential.ai/environment: {{ .Values.environment | quote }}
     spec:
       nodeSelector:
-        kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName | quote }}
+        {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
       # The relay address is also the allowlist exit; no DNS answer can move it.
       hostAliases:
         - ip: {{ $t.relay.address | quote }}
