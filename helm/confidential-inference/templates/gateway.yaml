@@ -79,7 +79,7 @@ spec:
         confidential.ai/c8s-secret-dir: /run/c8s/secrets
     spec:
       nodeSelector:
-        kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName | quote }}
+        {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
       # The admin address is also the gateway's allowlist exit (C8s #1047);
       # no DNS answer can move it.
       {{- $admin := urlParse (required "gateway.admin.url is required" .Values.gateway.admin.url) }}
