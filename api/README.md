@@ -27,8 +27,14 @@ the exact active bytes.
 - `product-usage.md`: per-request usage events the gateway sends to the admin.
 - `maintenance-gateway.openapi.json`: public responses during an outage.
 
-The gateway keeps no state on disk. The admin key registry is the only key
-store. A snapshot carries key hashes, never a plaintext API key or the
+The gateway keeps no state on disk. With `gateway.keySource: admin` (the
+default) the admin key registry is the only key store; with `cloud`,
+Confidential Cloud keeps the keys, there is no snapshot, and every key gets
+the chart's `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`, no
+`tokenBudget`); see the [chart README](../helm/confidential-inference/README.md).
+The rest of this section describes the admin mode.
+
+In admin mode a snapshot carries key hashes, never a plaintext API key or the
 pepper: each row is either an HMAC under the pepper, with the pepper's
 fingerprint, or the SHA-256 of a key drawn at random.
 
@@ -76,6 +82,17 @@ therefore a soft limit: the spend can go over the budget by the requests in
 flight and by the tokens other replicas used since the last pull. The
 spend needs usage events; without them the gateway does not enforce the
 budget.
+
+### Confidential Cloud whoami
+
+The pinned `cloudKeys` settings hold `origin`, `allowedOrgs`, `monitoringKeyIds` (always present, `[]` when none) and the key defaults. Parsing is strict: an unknown field in `cloudKeys` makes the gateway refuse to start (the chart's schema catches value typos at render time). In cloud mode the gateway relies on Confidential Cloud's `GET <cloudKeys.origin>/inference/whoami`, with the presented key (only a string of the `ci_` and 43 base64url characters form) as the bearer token and no other credential:
+
+- `200` with `{"keyId": "ik-...", "orgId": "org-...", "expiresAt": "<RFC 3339>" | null}`: a live key. `keyId` is Cloud's opaque record ID of the key, not derived from the key (1 to 128 of `[A-Za-z0-9_-]`; any other is no answer); the gateway uses it as the key ID for limits and log pseudonyms (cloud mode sends no usage events and sets no token budget). `orgId` must be in `allowedOrgs` (the chart checks the `org-[A-Za-z0-9_-]{1,64}` form), or `keyId` in `monitoringKeyIds` (then `orgId` may be absent); otherwise the key is refused. `expiresAt` bounds how long the answer is used (absent or `null`: no expiry bound, only the one-minute and ten-minute windows); one at or before the gateway's clock refuses the key (`401`), so clock skew shows as `401`, not `503`.
+- `401`, and `402` (a prepaid org out of credits): refused, `401 invalid_api_key`.
+- `5xx`, an answer over 4 KiB, a `200` that is not a whoami, whose `keyId` is empty or not of `[A-Za-z0-9_-]{1,128}`, or whose `expiresAt` is not RFC 3339, or no answer: no answer, `503 key_registry_not_ready`, not kept, unless a live answer is kept (up to ten minutes). Any other status (a `403`, a `404`, a redirect, which the gateway does not follow, or a `2xx` other than `200`) is no answer as well, so a wrong origin or path shows as `503 key_registry_not_ready`, not as a refusal. (An `orgId` outside `allowedOrgs` is a `401`, not a `503`.)
+- `429` (Cloud limits the gateway's address): no answer, and no kept answer older than a minute is used, since a caller can cause it.
+
+Fields of a `200` body other than these three are ignored: not stored, logged or sent on. Which Cloud environment a deployment trusts (`gateway.cloud.url` and `address`) is the deployment repository's choice.
 
 ## Maintenance
 

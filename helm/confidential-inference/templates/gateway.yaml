@@ -1,5 +1,12 @@
 {{- define "confidential-inference.source.gateway" -}}
 {{- $deployment := include "confidential-inference.gatewayDeployment" . }}
+{{- $cloudKeys := eq .Values.gateway.keySource "cloud" }}
+{{- if and $cloudKeys .Values.gateway.providerFeed.pricingUrl }}
+{{- fail "gateway.providerFeed.pricingUrl needs gateway.keySource admin: the pricing poll uses the admin client" }}
+{{- end }}
+{{- if and $cloudKeys .Values.gateway.usage.enabled }}
+{{- fail "gateway.usage.enabled needs gateway.keySource admin" }}
+{{- end }}
 {{- if le (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.endpointDrainSeconds)) }}
 {{- fail "gateway.terminationGracePeriodSeconds must exceed gateway.shutdownGraceSeconds plus gateway.endpointDrainSeconds" }}
 {{- end }}
@@ -75,20 +82,29 @@ spec:
         # directory. They never enter a Kubernetes Secret, ConfigMap, image,
         # or volume.
         {{- $secrets := .Values.gateway.c8sSecrets }}
+        {{- if $cloudKeys }}
+        confidential.ai/c8s-secrets: {{ printf "%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath | quote }}
+        {{- else }}
         confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath | quote }}
+        {{- end }}
         confidential.ai/c8s-secret-dir: /run/c8s/secrets
     spec:
       nodeSelector:
         {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
-      # The admin address is also the gateway's allowlist exit (C8s #1047);
-      # no DNS answer can move it.
-      {{- $admin := urlParse (required "gateway.admin.url is required" .Values.gateway.admin.url) }}
-      {{- if or (ne $admin.scheme "https") (contains ":" $admin.host) }}
-      {{- fail "gateway.admin.url must be https on the default port" }}
+      # The key source's address (the admin, or Confidential Cloud) is also
+      # the gateway's allowlist exit (C8s #1047); no DNS answer can move it.
+      {{- $source := ternary .Values.gateway.cloud .Values.gateway.admin $cloudKeys }}
+      {{- $sourceName := ternary "gateway.cloud" "gateway.admin" $cloudKeys }}
+      {{- $sourceURL := urlParse (required (printf "%s.url is required" $sourceName) $source.url) }}
+      {{- if or (ne $sourceURL.scheme "https") (contains ":" $sourceURL.host) }}
+      {{- fail (printf "%s.url must be https on the default port" $sourceName) }}
+      {{- end }}
+      {{- if and $cloudKeys (or (has $source.address (list "192.0.2.10" "0.0.0.0")) (hasSuffix ".invalid" $sourceURL.host)) }}
+      {{- fail "gateway.cloud.url and gateway.cloud.address must be set to Cloud's: the defaults are examples and 0.0.0.0 is no address" }}
       {{- end }}
       hostAliases:
-        - ip: {{ required "gateway.admin.address is required" .Values.gateway.admin.address | quote }}
-          hostnames: [{{ $admin.host | quote }}]
+        - ip: {{ required (printf "%s.address is required" $sourceName) $source.address | quote }}
+          hostnames: [{{ $sourceURL.host | quote }}]
       enableServiceLinks: false
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: gateway
@@ -147,6 +163,7 @@ spec:
             # The settings are environment, so the exact allowlist pins them.
             - name: GATEWAY_RUNTIME_CONFIG
               value: {{ include "confidential-inference.gatewaySettings" . | quote }}
+            {{- if not $cloudKeys }}
             - name: GATEWAY_ADMIN_CONFIG_FILE
               value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.adminConfig.name | quote }}
             # What the gateway sends and where: pinned in the allowlist with
@@ -163,12 +180,15 @@ spec:
             - name: GATEWAY_USAGE_MODELS
               value: {{ toJson .Values.gateway.usage.models | quote }}
             {{- end }}
+            {{- end }}
             - name: GATEWAY_API_KEY_PEPPER_FILE
               value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.apiKeyPepper.name | quote }}
+            {{- if not $cloudKeys }}
             - name: GATEWAY_ADMIN_SIGNER_CERTIFICATE_FILE
               value: /mnt/c8s-data/admin-auth/..data/client.crt
             - name: GATEWAY_ADMIN_API_KEY_HASHES_FILE
               value: /mnt/c8s-data/admin-api-key/..data/sha256
+            {{- end }}
             - name: DEPLOYMENT_ENVIRONMENT
               value: {{ .Values.environment | quote }}
           ports:
@@ -195,6 +215,7 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
           volumeMounts:
+            {{- if not $cloudKeys }}
             # Directory mounts, not subPath: the node image policy cannot
             # establish the storage of a kubelet subPath bind, so an exact
             # mount rule on one never admits. The files keep their paths.
@@ -204,11 +225,13 @@ spec:
             - name: admin-api-key
               mountPath: /mnt/c8s-data/admin-api-key
               readOnly: true
+            {{- end }}
             - name: run
               mountPath: /run/confidential-gateway
             - name: tmp
               mountPath: /tmp
       volumes:
+        {{- if not $cloudKeys }}
         - name: admin-auth
           secret:
             secretName: {{ .Values.gateway.secrets.adminSigner.secretName }}
@@ -224,6 +247,7 @@ spec:
             items:
               - key: sha256
                 path: sha256
+        {{- end }}
         - name: run
           emptyDir: {}
         - name: tmp

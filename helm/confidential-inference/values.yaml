@@ -71,6 +71,21 @@ c8s:
   # gateway.protection.firstTokenTimeoutSeconds below it, so the gateway's
   # own timeout comes first. Raise it only with the C8s value.
   frontDoorIdleTimeoutSeconds: 3600
+  # A LoadBalancer Service for the C8s front door, in its namespace. C8s on a
+  # managed cluster ships the router with only a ClusterIP Service, so the
+  # cluster's cloud load balancer needs this one to give it a public address.
+  # Off: the cluster already exposes the front door. C8s v0.143.0 labels the
+  # router pod app.kubernetes.io/name: router, app.kubernetes.io/instance: c8s
+  # in namespace c8s-router (README.md, C8s front door load balancer).
+  # externalTrafficPolicy: Cluster may hide the client's address behind a
+  # node's; Local keeps it (README.md).
+  # annotations: the Service's annotations, for example the cloud load
+  # balancer's idle timeout, which must exceed
+  # gateway.protection.nonStreamTimeoutSeconds (README.md).
+  frontDoorLoadBalancer:
+    enabled: false
+    externalTrafficPolicy: Cluster
+    annotations: {}
   # The Trust Authority the injected credential clients dial. It runs as its own VM
   # outside the cluster, on 8443 unless it was started on another port. The
   # Trust Authority address is a deployment value: set it here as a /32. The default is a
@@ -162,6 +177,27 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+  # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
+  # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs
+  # (and the monitoringKeyIds) are served, each with the limits of cloud.keyDefaults (rateLimit
+  # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
+  # they hold per gateway replica: N replicas admit up to N times the rate.
+  # keyDefaults: {} sets no per-key limit (only gateway.protection applies);
+  # set at least rateLimit.requestsPerMinute for production.
+  # No admin and no usage events.
+  # cloud.address is the gateway's exit. All of it is allowlist input.
+  # With cloud, gateway.admin.* is not read, pinned or checked.
+  # With cloud, /ready is 200 at once: a Cloud outage or a wrong cloud.url or
+  # cloud.address shows only as 503 key_registry_not_ready on requests.
+  keySource: admin
+  cloud:
+    url: https://api.example.invalid
+    address: 192.0.2.10
+    allowedOrgs: []
+    # The operator's monitoring keys, by Cloud record ID (ik-...), served
+    # whatever their org; any other key of the operator's org is refused.
+    monitoringKeyIds: []
+    keyDefaults: {}
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
@@ -210,6 +246,8 @@ gateway:
     # Optional pinned https:// URL polled every 30s for live model pricing
     # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
     # Empty disables live pricing updates and serves only the pinned defaults.
+    # Admin key source only: the poll uses the admin client and its token,
+    # so the chart refuses it with gateway.keySource cloud.
     pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:

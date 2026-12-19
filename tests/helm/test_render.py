@@ -79,6 +79,33 @@ def check_override_replaces_strategy() -> None:
     assert router["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def check_front_door_load_balancer() -> None:
+    """The chart's LoadBalancer for the C8s front door is off by default and selects the router pod when on."""
+    assert not any(item["kind"] == "Service" and (item["spec"].get("type") == "LoadBalancer"
+                   or item["metadata"].get("namespace") == "c8s-system") for item in render())
+    (default,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true")
+                  if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert default["metadata"]["namespace"] == "c8s-system"
+    assert default["spec"]["selector"] == {"app.kubernetes.io/name": "tls-lb", "app.kubernetes.io/instance": "c8s"}
+    (service,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
+                                          "--set", "c8s.frontDoorNamespace=c8s-router",
+                                          "--set", "c8s.frontDoorPodLabelName=router")
+                  if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert service["metadata"]["namespace"] == "c8s-router"
+    assert service["spec"]["selector"] == {"app.kubernetes.io/name": "router", "app.kubernetes.io/instance": "c8s"}
+    assert [(port["port"], port["targetPort"]) for port in service["spec"]["ports"]] == [(443, 8443), (80, 8080)]
+    assert service["spec"]["externalTrafficPolicy"] == "Cluster"
+    (local,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
+                                        "--set", "c8s.frontDoorLoadBalancer.externalTrafficPolicy=Local")
+                if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert local["spec"]["externalTrafficPolicy"] == "Local"
+    assert "annotations" not in local["metadata"]
+    (annotated,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true", "--set-json",
+                                            'c8s.frontDoorLoadBalancer.annotations={"example.com/idle-timeout": "3600"}')
+                    if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert annotated["metadata"]["annotations"] == {"example.com/idle-timeout": "3600"}
+
+
 def check_gateway_slot() -> None:
     """A slot names the gateway Deployment and its allowlist entry, and keeps overrides of Deployment/gateway."""
     with tempfile.TemporaryDirectory() as directory:
@@ -985,6 +1012,39 @@ def main() -> None:
     assert "GATEWAY_USAGE_ENABLED" not in Gateway(render("--namespace", "inference")).env
     helm("template", "example", str(CHART), *NEUTRAL_MODE,
          "--set", "gateway.admin.url=http://relay.example.com/x", success=False)
+    # Confidential Cloud keys: the orgs and default limits are settings (so
+    # allowlist input), Cloud's address is the one exit, only the pepper.
+    cloud_args = ("--namespace", "inference", "--set", "gateway.keySource=cloud",
+                  "--set", "gateway.cloud.url=https://api.example.com",
+                  "--set", "gateway.cloud.address=203.0.113.8",
+                  "--set", "gateway.cloud.allowedOrgs[0]=org-tenant",
+                  "--set", "gateway.cloud.keyDefaults.concurrency=8")
+    with_cloud = render(*cloud_args)
+    cloud = Gateway(with_cloud)
+    assert json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"] == {
+        "origin": "https://api.example.com", "allowedOrgs": ["org-tenant"], "monitoringKeyIds": [],
+        "concurrency": 8}
+    monitored = Gateway(render(*cloud_args, "--set", "gateway.cloud.monitoringKeyIds[0]=ik-monitor"))
+    assert json.loads(monitored.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]["monitoringKeyIds"] == ["ik-monitor"]
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args,
+         "--set", "gateway.cloud.monitoringKeyIds[0]=key-monitor", success=False)
+    assert not [name for name in cloud.env if name.startswith("GATEWAY_ADMIN_")], cloud.env
+    cloud_pod = cloud.deployment["spec"]["template"]["spec"]
+    assert cloud_pod["hostAliases"] == [{"ip": "203.0.113.8", "hostnames": ["api.example.com"]}]
+    assert not any(volume["name"].startswith("admin-") for volume in cloud_pod["volumes"])
+    assert cloud.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper")
+    egress = next(item for item in with_cloud if item["kind"] == "NetworkPolicy"
+                  and item["metadata"]["name"] == "gateway-to-router")["spec"]["egress"]
+    blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
+    assert blocks == ["203.0.113.8/32"], blocks
+    assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
+    # No org, a bad org ID, or usage events: refused.
+    for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
+                  ("--set", "gateway.providerFeed.pricingUrl=https://pricing.example.com/v1/inference-models"),
+                  ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
+                  ("--set", "gateway.usage.enabled=true")):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *extra, success=False)
     helm(
         "lint", str(CHART), *NEUTRAL_MODE, "--set-string",
         "images.gateway=example.invalid/gateway:latest", success=False,
@@ -1186,6 +1246,7 @@ def main() -> None:
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
     check_gateway_slot()
+    check_front_door_load_balancer()
     check_model_cache()
     check_model_download()
     check_model_download_scheme()

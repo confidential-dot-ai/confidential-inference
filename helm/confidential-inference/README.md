@@ -25,10 +25,11 @@ has no values files: each environment keeps its own
 
 The gateway uses one internal HTTP service behind the C8s router. Public inference
 requests and signed admin requests use that same entry path. The gateway reads
-its API-key pepper and its admin client configuration from C8s
-application-secret memory. It keeps no state on disk: it pulls the API keys
-from the admin (`gateway.admin` is its egress), is Ready only once it holds
-them, and sends usage events back to the admin (`gateway.usage.enabled`).
+its API-key pepper (and, with `gateway.keySource: admin`, its admin client
+configuration) from C8s application-secret memory. It keeps no state on disk. With
+`gateway.keySource: admin` (the default), it pulls the API keys from the admin
+(`gateway.admin` is its egress), is Ready only once it holds them, and sends
+usage events back to the admin (`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -46,11 +47,102 @@ The chart has no operator-key values. Clients pin the reviewed policy and
 route digest instead.
 
 The gateway's settings are one environment variable, `GATEWAY_RUNTIME_CONFIG`,
-so the exact allowlist pins them. The gateway mounts only the admin signer
-certificate and the admin API key hashes, which differ per deployment.
+so the exact allowlist pins them. With `gateway.keySource: admin` the gateway
+mounts only the admin signer certificate and the admin API key hashes, which
+differ per deployment; with `cloud` it mounts neither.
 
 The chart does not own public addresses, DNS, secret-manager paths, machine
 names, or resource sizes. Keep those values in the operator repository.
+
+## Confidential Cloud keys (`gateway.keySource: cloud`)
+
+With `gateway.keySource: cloud`, Confidential Cloud keeps the keys instead
+(`services/gateway/src/cloud_keys.rs`). The gateway checks each new key at
+`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, plus
+the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
+each whoami answer means (`401 invalid_api_key`, `503
+key_registry_not_ready`) is in
+[api/README.md](../../api/README.md#confidential-cloud-whoami), the one
+reference for that contract.
+
+### What the chart renders
+
+- Cloud mode is selected only by `cloudKeys` in the pinned
+  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs, key defaults).
+  `gateway.admin.*` is then not read, pinned or checked, and no allowlist
+  input; switching back to `admin` checks it again.
+- `gateway.cloud.monitoringKeyIds` lists the operator's monitoring keys by
+  Cloud record ID (`ik-...`, up to 16). Such a key is served whatever its org,
+  with the same caching, expiry, revocation and `keyDefaults`; any other key
+  of the operator's org is refused. The list is in `cloudKeys`, so the
+  allowlist shows it. Its traffic carries its key ID in the per-key metrics
+  and logs like any key. A monitoring key is trusted by identity, not by org:
+  moving it to another org does not change its access; rotating it means
+  editing `monitoringKeyIds` and rolling.
+- `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
+  the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
+  must be Cloud's routable IPv4 address: the chart refuses the example url and
+  address and `0.0.0.0`. It must be a stable address that Cloud publishes for
+  the API origin (one that does not change without an operator action): a
+  moved address makes every new key `503` until the value is updated and the
+  gateway rolled (`docs/runbooks/cloud-key-source.md`).
+- `hostAliases` pins the origin's host to `gateway.cloud.address`; the
+  `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
+  TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
+  volumes (`hostname: gateway` and `enableServiceLinks: false` as in admin
+  mode). A verifier reads the mode from these.
+- The `confidential.ai/c8s-secrets` annotation releases only the pepper, the
+  secrets grant that C8s enforces.
+- The pod reads only the pepper secret. What leaves it: each new presented key
+  of the inference-key form (also one Cloud then refuses or places in another
+  org), as the bearer token of one whoami over TLS checked against the image's
+  public roots (the address is pinned, the certificate is not); no prompt and
+  no usage.
+
+### Limits
+
+- Every key gets `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`; no
+  token budget, which needs usage events), per gateway replica like the
+  admin's key limits. `keyDefaults.concurrency` replaces
+  `gateway.protection.perKeyConcurrency` when set.
+- With `keyDefaults: {}` (the default) a key has no request rate limit of its
+  own, only `gateway.protection`: one key from many addresses can use the
+  whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
+  production; leaving it out is an accepted risk only for trusted orgs.
+- A check holds the request's global and per-address permits for at most
+  10 s, so a Cloud outage or a spray of new keys is bounded by
+  `gateway.protection`. Each request with a key that has no kept answer makes
+  one check (concurrent requests with one new key each make their own).
+- Answers are kept a minute, up to 100,000; a full cache is cleared, and a
+  live answer from a check that started before the clear is no answer, since
+  the clear may have dropped a newer refusal of its key.
+- Every new string of the inference-key form costs one whoami call. Cloud
+  limits only refusals, by the gateway's address, so after a spray of unknown
+  keys it answers `429`; then new keys get `503` and kept live keys are
+  served only while their answer is under a minute old (an accepted risk).
+
+### Revocation
+
+A key revoked at Confidential Cloud is served for at most a minute, extended
+to up to ten minutes only while Cloud gives no answer for a reason other than
+a `429` (which a caller can cause), and never past the `expiresAt` that
+whoami returned. A key whose whoami gives no `expiresAt` (or `null`) has no
+expiry bound at the gateway: only those windows apply.
+
+### Operations
+
+`/ready` stays 200 in this mode. A Cloud outage or `429`, a wrong
+`gateway.cloud.address` or `url` host, or a TLS failure shows only as requests
+refused `503 key_registry_not_ready`; alert on
+`gateway_rejections{reason="key_registry_not_ready"}`, which is normally zero
+in this mode. A clear of the full answer cache gives a short burst of 503s in
+the same counter, indistinguishable from a brief outage (an accepted risk):
+give the alert a `for` duration of a few minutes. The cache is filled per
+presented key string, so a sustained spray of well-formed unknown keys can
+also cause clears, independent of Cloud's `429`. A key of a served org that gets `401 invalid_api_key` can mean
+the pinned `cloudKeys.allowedOrgs` does not list that org (the chart checks
+only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
+[cloud key source](../../docs/runbooks/cloud-key-source.md).
 
 ## Upgrade and rollback
 
@@ -537,6 +629,56 @@ writable disk is dm-crypt with a per-boot key and no integrity, so the host
 could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
+
+## C8s front door load balancer
+
+`c8s.frontDoorLoadBalancer.enabled` renders a Service of type LoadBalancer,
+`<release>-front-door`, in `c8s.frontDoorNamespace`. It selects the front
+door pod by `app.kubernetes.io/name: <c8s.frontDoorPodLabelName>` and
+`app.kubernetes.io/instance: c8s`, and forwards TCP 443 to the router's TLS
+listener 8443 and TCP 80 to its ACME listener 8080, which serves only the
+HTTP challenge and no inference. On a managed cluster it stands in for the
+outer public Service of `docs/network-ports.yaml` (`managedPublicEntry`), with
+the router pod, not a guest host port, as its target: it forwards TCP unchanged
+and TLS still ends in the attested router. Use it where C8s runs the router
+with only a ClusterIP Service, as on a managed cluster (C8s v0.143.0, the
+pinned release: namespace `c8s-router`, name `router`), with
+`c8s.frontDoorNamespace` and `c8s.frontDoorPodLabelName` set for that pin
+(the chart's defaults are for older pins). C8s creates that namespace; the
+chart does not.
+Leave it off where the cluster already exposes the front door. The cluster's
+cloud controller assigns the address; DNS is outside the chart. After the
+install, the Service must have endpoints:
+`kubectl -n <namespace> get endpoints <release>-front-door`. The three
+selector constants (namespace, name label, `instance: c8s`) and the ports
+change together with the C8s pin; for a new pin, compare them with the
+router's own Service (`kubectl -n <namespace> get service -o wide`).
+
+The load balancer rewrites no headers and applies none of the router's
+limits, but a cloud TCP load balancer closes a connection that carries no
+bytes for its idle timeout (often a few minutes). A non-streaming request
+sends nothing until its answer is ready, so the idle timeout must exceed
+`gateway.protection.nonStreamTimeoutSeconds` (3500 s by default) for long
+non-streaming requests. Streams send a keep-alive every 15 s while they wait
+for headers (`streamHeaderWaitSeconds` above 0) and for tokens. Set the
+provider's idle timeout with `c8s.frontDoorLoadBalancer.annotations` (string
+values, for example `"3600"`). Where the provider caps it lower, the chart
+requires `nonStreamTimeoutSeconds` to be at least `firstTokenTimeoutSeconds`,
+so lower both under the cap (a shorter wait for a queued request's first
+token), or accept that long requests must stream. The router still
+ends TLS, applies the outer forwarder limits and writes `X-Forwarded-For` and
+`X-Real-IP` from the address it observes (`docs/network-ports.yaml`,
+`publicProtection`). `c8s.frontDoorLoadBalancer.externalTrafficPolicy` sets
+the Service's policy. With `Cluster` (the default) a node may source-NAT the
+connection: the router then sees a node's address, so its per-address limits
+(32 connections, 10 new connections a second) and the gateway's become one
+budget for all clients behind that node, and logs record the node. `Local`
+keeps the client's address; the cloud load balancer then sends traffic only
+to the node that runs the router pod. Check it once per cluster: send a
+request from a known address and check that the router sees that address,
+not a node's (for example in the router's access log). End to end, verify the assigned address with the deployment's
+hostname as a client does ([client verification](../../docs/verification.md)).
+With the load balancer on, the cloud's load balancer is the public edge.
 
 ## Gateway admission
 
