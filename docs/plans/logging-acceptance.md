@@ -85,9 +85,10 @@ Pass when the result is empty (0). Also search the metrics for the marker in
 any label value: export the label values of every series of the deployment
 (`cluster="<telemetry.deployment>"`) for the test hour from the metrics
 store, and search them for the marker. Pass when no label value holds it.
-With `telemetry.metrics.ingest`, the metrics store is the receiver's; the
-receiver keeps `cluster` (docs/telemetry-egress.md, section 3.1), so select
-the deployment's series there by the same `cluster="<telemetry.deployment>"`.
+With `telemetry.metrics.ingest`, the metrics store is the receiver's; select
+the deployment's series there by `deployment_name="<deployment>"`, the label
+the receiver binds to the deployment's certificate (docs/telemetry-egress.md,
+section 3.1).
 
 ### 3. No client address, user agent or token
 
