@@ -60,15 +60,15 @@ seed of the worker's reviewed launch file too: the launch file selects the Trust
 image and configuration that admit workers and issue their identities.
 
 The gateway's outbound TLS clients (admin, inference and, with
-`gateway.keySource: cloud`, the Confidential Cloud key check, built by the
-same `admin_client::https_client`) offer an
+`gateway.keySource: cloud`, the Confidential Cloud key check) offer an
 X25519MLKEM768 key share first; they still accept a peer without it. The
 rustls `aws-lc-rs` provider with the `prefer-post-quantum` feature gives them
 this order. The gateway and the maintenance gateway must not enable the rustls
 `ring` provider: it has no post-quantum group, and with both providers enabled
 rustls cannot pick a process default. The `ring` crate itself is allowed, for
-admin signatures. `services/gateway/tests/post_quantum_tls.rs` tests both
-clients. The `pr.yml` rustls step requires `aws-lc-rs` and no `ring` for both
+admin signatures. `services/gateway/tests/post_quantum_tls.rs` tests the
+admin and inference clients; the cloud key check uses the same process-wide
+provider. The `pr.yml` rustls step requires `aws-lc-rs` and no `ring` for both
 binaries, and `prefer-post-quantum` for the gateway. The feature names are
 those of rustls 0.23: recheck them when rustls changes. The maintenance
 gateway has no TLS of its own; the C8s TLS-LB terminates its connections.

@@ -1,8 +1,8 @@
 //! API keys that Confidential Cloud keeps (`gateway.keySource: cloud`).
 //!
 //! The gateway asks Confidential Cloud's `GET /inference/whoami`, with the
-//! key as the bearer token, whose a key is, and serves only the keys of
-//! `allowed_orgs`. The key store (`crate::api_keys`) holds no snapshot then;
+//! key as the bearer token, which key record and org the key belongs to, and
+//! serves only the keys of `allowed_orgs` (and of `monitoring_key_ids`). The key store (`crate::api_keys`) holds no snapshot then;
 //! its limits apply the chart's per-key default to every key.
 //!
 //! - Only a string of an inference key's form (`ci_` and 43 base64url
@@ -17,8 +17,11 @@
 //!   live key of an org that is not allowed, unless its record ID is one of
 //!   `monitoring_key_ids` (the operator's monitoring keys). A `429` is no answer, and the
 //!   stale answer is not used then, since a caller can cause it.
-//! - Of two checks of one key in flight, the later answer wins only if its
-//!   check started later, so an old `200` cannot undo a newer refusal.
+//! - Live answers of one key are ordered by when their check started. A
+//!   refusal takes effect when it is kept: only a `200` from a check that
+//!   started after that replaces it, so a `200` Cloud gave before a
+//!   revocation cannot restore the key (one from a check that began before
+//!   the refusal was kept is discarded).
 
 use std::{
     collections::HashMap,
@@ -221,12 +224,16 @@ impl CloudKeys {
         self.kept(digest, self.stale_ttl, true)
     }
 
-    /// Keep a completed check's answer and return the decision. A check that
-    /// started earlier than the kept answer of its key does not decide: the
-    /// newer answer does, so an old 200 cannot undo a newer refusal. A full
+    /// Keep a completed check's answer and return the decision. Live answers
+    /// are ordered by when their check started. A refusal counts from when it
+    /// is kept: only a 200 from a check that started after that replaces it,
+    /// so a 200 that Cloud gave before a revocation cannot undo it. A full
     /// cache is cleared, which may drop a refusal: a live answer from a check
     /// that started before the clear is no answer (503).
-    fn complete(&self, digest: [u8; 32], answer: Answer) -> Result<Option<String>, NoAnswer> {
+    fn complete(&self, digest: [u8; 32], mut answer: Answer) -> Result<Option<String>, NoAnswer> {
+        if answer.key.is_none() {
+            answer.asked = Instant::now();
+        }
         let mut answers = self.lock();
         let mut cleared_at = self
             .cleared_at
@@ -257,11 +264,13 @@ impl CloudKeys {
         live_only: bool,
     ) -> Result<Option<String>, NoAnswer> {
         let answers = self.lock();
+        // A kept live answer whose key has expired since is a refusal, also
+        // in the stale window: the key is known to be expired (401, not 503).
         answers
             .get(digest)
             .filter(|answer| answer.asked.elapsed() < age)
+            .filter(|answer| !live_only || answer.key.is_some())
             .map(live)
-            .filter(|key_id| !live_only || key_id.is_some())
             .ok_or(NoAnswer)
     }
 
@@ -357,6 +366,51 @@ mod tests {
             concurrency: None,
         };
         CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!())
+    }
+
+    #[test]
+    fn a_200_from_a_check_begun_before_a_refusal_was_kept_cannot_undo_it() {
+        let keys = keys();
+        let before = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap_or_else(Instant::now);
+        // The refused check began after the other one but its 401 came first.
+        let refusal = Answer {
+            asked: before + Duration::from_millis(1),
+            key: None,
+        };
+        assert_eq!(keys.complete([1; 32], refusal), Ok(None));
+        let delayed = Answer {
+            asked: before + Duration::from_millis(2),
+            key: Some(("ik-live".to_owned(), None)),
+        };
+        assert_eq!(keys.complete([1; 32], delayed), Ok(None));
+        std::thread::sleep(Duration::from_millis(5));
+        let later = Answer {
+            asked: Instant::now(),
+            key: Some(("ik-live".to_owned(), None)),
+        };
+        assert_eq!(keys.complete([1; 32], later), Ok(Some("ik-live".into())));
+    }
+
+    #[test]
+    fn an_expired_key_is_refused_in_the_stale_window() {
+        let keys = keys();
+        let asked = Instant::now()
+            .checked_sub(ANSWER_TTL + Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let expired = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        keys.lock().insert(
+            [1; 32],
+            Answer {
+                asked,
+                key: Some(("ik-live".to_owned(), Some(expired))),
+            },
+        );
+        assert_eq!(keys.stale(&[1; 32]), Ok(None));
+        assert_eq!(keys.stale(&[2; 32]), Err(NoAnswer));
     }
 
     fn fill(keys: &CloudKeys, asked: Instant, count: usize) {
