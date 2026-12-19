@@ -12,6 +12,11 @@ Terms:
 - **Collector**: the Deployment `telemetry-collector`, the only pod with an
   exit and the relay credentials.
 - **Log policy**: `helm/confidential-inference/templates/_log-policy.tpl`.
+- **Metrics store**: where every metric read below is made. Without
+  `telemetry.metrics.ingest` it is the relay's workspace, and series of the
+  deployment are selected by `cluster="<telemetry.deployment>"`; with it,
+  it is the receiver's store, and series are selected by
+  `deployment_name="<deployment>"` (docs/telemetry-egress.md, section 3.1).
 - **Marker**: a unique random string, for example
   `canary-<16 random hex digits>`. Make a new one for each run. Do not use
   it anywhere else.
@@ -83,12 +88,8 @@ count_over_time({k8s_cluster_name="<deployment>"} |= "<marker>" [1h])
 
 Pass when the result is empty (0). Also search the metrics for the marker in
 any label value: export the label values of every series of the deployment
-(`cluster="<telemetry.deployment>"`) for the test hour from the metrics
+(selected as in the term metrics store) for the test hour from the metrics
 store, and search them for the marker. Pass when no label value holds it.
-With `telemetry.metrics.ingest`, the metrics store is the receiver's; select
-the deployment's series there by `deployment_name="<deployment>"`, the label
-the receiver binds to the deployment's certificate (docs/telemetry-egress.md,
-section 3.1).
 
 ### 3. No client address, user agent or token
 
@@ -133,13 +134,15 @@ sum(count_over_time({k8s_cluster_name="<deployment>", service_name="gateway"} |=
 Pass when the count equals the number of requests sent (counting the
 requests of the load tool only; run nothing else during the test).
 
-Agent memory: in the metrics, read
+Agent memory: in the metrics store, read
 `otelcol_process_memory_rss{service_name="node-log-agent"}` (with the
-`node` label) for each agent over the 30 minutes. Pass when the value at the
+`node` label) for each agent over the 30 minutes. Fail when an agent has no
+such series. Pass when the value at the
 end is at most 20% above the value after 5 minutes, and below the agent's
 memory limit (`telemetry.nodeAgent.resources.memory`).
 
-Also read `node_log_agent_records{kept="false"}`: it must grow only for the
+Also read `node_log_agent_records{kept="false"}` there; fail when no agent
+has the series. It must grow only for the
 expected sources (`unlisted`, and the text lines of the workers' supervisor
 and fetch-model), not for `gateway` during the load.
 

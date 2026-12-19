@@ -10,7 +10,7 @@ collection:
     receiverUrl: https://metrics.example.invalid/api/v1/write
     tlsServerName: metrics.example.invalid
     tlsMinimumVersion: TLS1.3
-    clientIdentity: dedicated-environment-certificate
+    clientIdentity: dedicated-deployment-certificate
     sourceCidr: 192.0.2.1/32
     privateNetworkPolicyRequired: true
     inferenceFailurePolicy: fail-open

@@ -127,18 +127,19 @@ Cloud (3.4). The maintenance gateway has no exit.
   a release that adds a name needs the receiver to accept it first, and the
   deployment's own checks confirm the series arrive.
   The deploy contract also binds identity: each deployment has its own
-  client certificate, the receiver trusts it through the CA its operator
-  names, and the receiver accepts from a certificate only series whose
-  `deployment_name` (the chart value `deployment`, unique per deployment,
-  unlike `cluster`) is that certificate's deployment. Ingest mode thus
+  client certificate, which the receiver's operator issues under its CA
+  with the deployment name (the chart value `deployment`) as the subject
+  CN, and the receiver accepts from a certificate only series whose
+  `deployment_name` (unique per deployment, unlike `cluster`) is that CN. Ingest mode thus
   needs `deployment` (the render fails without it). The receiver does not
   bind `environment` or `cluster`: in ingest mode, dashboards, recording
   rules, alerts and the acceptance checks select a deployment by
   `deployment_name`, and `environment` and `cluster` are informational.
   Metrics go to exactly one destination per render; dual delivery or a
   runtime fallback to the relay is a non-goal, and going back is a new
-  render. The deployment provisions and rotates the client certificate in
-  the same Secret as `loki-password`. Both keys must be in the Secret before
+  render. The deployment's operator requests the client certificate from the
+  receiver's operator and installs and rotates it in the same Secret as
+  `loki-password`. Both keys must be in the Secret before
   the render is applied: the collector reads them at start, and a missing or
   malformed key stops the collector from starting, so logs stop too (the
   start error is on the collector's stderr). The collector does not reload
