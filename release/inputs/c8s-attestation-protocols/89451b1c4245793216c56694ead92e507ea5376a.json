@@ -284,7 +284,7 @@
     "workloads",
     "components"
   ],
-  "capturedFromNote": "Read from the C8s v0.143.0 source (89451b1c). Against 97fa5cf9 (v0.142.0), the change is additive: AttestPQRequest adds optional router_key and AttestationBundle adds optional router_key {key_id, xwing_ek, proof} (pkg/types/verify.go, C8s #2314). The tunnel accepts key requests sealed to the replica's router key by X-Wing encapsulation per request, named by the key ID in X-C8s-Session, with no session and both expect digests required (pkg/overenc/router_key.go, internal/cmds/taattest/router_key.go); replicas relay key requests to the owner like session requests (internal/cmds/taattest/relay.go). The session record layer, error codes (pkg/types/error_codes.go), tunnel framing (pkg/overenc/tunnel.go), relay routes, TA routes and allowlist document are unchanged, so v0.142.0 attest-pq clients keep working. C8s #2316 makes the tunnel limits configurable and raises the defaults (tunnelLimits). c8s v0.144.0 commit 680421d6940462fe391724cac4aefda20b2ee7e4 differs from commit 89451b1c4245793216c56694ead92e507ea5376a in internal/cmds/taattest/cmd.go, internal/cmds/taattest/router_key.go, internal/cmds/taattest/server.go, pkg/types/verify.go. It shares this manifest only after a person reviews that diff in the pull request that adds it and merges it.",
+  "capturedFromNote": "Read from the C8s v0.143.0 source (89451b1c). Against 97fa5cf9 (v0.142.0), the change is additive: AttestPQRequest adds optional router_key and AttestationBundle adds optional router_key {key_id, xwing_ek, proof} (pkg/types/verify.go, C8s #2314). The tunnel accepts key requests sealed to the replica's router key by X-Wing encapsulation per request, named by the key ID in X-C8s-Session, with no session and both expect digests required (pkg/overenc/router_key.go, internal/cmds/taattest/router_key.go); replicas relay key requests to the owner like session requests (internal/cmds/taattest/relay.go). The session record layer, error codes (pkg/types/error_codes.go), tunnel framing (pkg/overenc/tunnel.go), relay routes, TA routes and allowlist document are unchanged, so v0.142.0 attest-pq clients keep working. C8s #2316 makes the tunnel limits configurable and raises the defaults (tunnelLimits).",
   "tunnelLimits": {
     "maxConnectionsPerClient": 512,
     "maxConnectionsPerClientNote": "nginx limit_conn per client (IPv4 address or IPv6 /64) on the tunnel location, now from the signed launch file router.maxTunnelConnectionsPerClient (chart router.tunnel.maxConnectionsPerClient, 1 to 65535); was a fixed 64",
@@ -300,8 +300,5 @@
       "sessionBurst": 400
     },
     "note": "ta-attest flags --client-rate/--client-burst/--session-rate/--session-burst (chart router.tunnel.*). The session limiter now charges a request only after it authenticates. Limits over 429 answer too_many_requests; the router key's window caps clientRate*300+clientBurst at 2097152 and a session's caps sessionRate*120+sessionBurst at 524288."
-  },
-  "sharedWithCommits": [
-    "680421d6940462fe391724cac4aefda20b2ee7e4"
-  ]
+  }
 }

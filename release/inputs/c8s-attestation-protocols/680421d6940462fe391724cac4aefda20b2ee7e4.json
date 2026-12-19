@@ -1,0 +1,316 @@
+{
+  "schema": "confidential-inference.c8s-attestation-protocol-manifest/v1",
+  "commit": "680421d6940462fe391724cac4aefda20b2ee7e4",
+  "attestationProtocol": "c8s/attest-pq/v1+xwing",
+  "capturedFrom": {
+    "cdsattestRoutes": "internal/cmds/taattest/server.go",
+    "bundleTypes": "pkg/types/verify.go",
+    "errorCodes": "pkg/types/error_codes.go",
+    "tunnelFraming": "pkg/overenc/tunnel.go",
+    "routerKeySealing": "pkg/overenc/router_key.go",
+    "replicaRelay": "internal/cmds/taattest/relay.go",
+    "routerKeyRequests": "internal/cmds/taattest/router_key.go",
+    "replicaDialer": "internal/routing/replica.go",
+    "cdsAllowlistRoutes": "internal/cmds/ta/routes.go",
+    "allowlistDocument": "pkg/allowlist/allowlist.go",
+    "tunnelLimits": "internal/cmds/taattest/cmd.go",
+    "identityTranscript": "pkg/overenc/identity.go",
+    "identityBinding": "internal/cmds/taattest/identity.go",
+    "matchedWorkloadStamp": "pkg/armtls/matchedworkload.go"
+  },
+  "cdsattestRoutes": [
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/attest-pq"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-pq",
+      "note": "always 400 invalid_request (client-first POST only)"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-lb"
+    },
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/tunnel"
+    }
+  ],
+  "retiredRoutes": [
+    {
+      "method": "PUT",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    },
+    {
+      "method": "DELETE",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    }
+  ],
+  "attestPqRequest": {
+    "method": "POST",
+    "bodyFields": [
+      "nonce",
+      "xwing_ek",
+      "follow_digests",
+      "router_key"
+    ],
+    "requiredBodyFields": [
+      "nonce",
+      "xwing_ek"
+    ],
+    "optionalBodyFields": [
+      "follow_digests",
+      "router_key"
+    ]
+  },
+  "attestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode",
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest",
+    "session_idle_ttl",
+    "session_max_age",
+    "follow_digests",
+    "router_key"
+  ],
+  "requiredAttestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode"
+  ],
+  "optionalAttestationBundleFields": [
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest",
+    "session_idle_ttl",
+    "session_max_age",
+    "follow_digests",
+    "router_key"
+  ],
+  "identityProofFields": [
+    "algorithm",
+    "leaf_sha256",
+    "mesh_ca_sha256",
+    "signature"
+  ],
+  "routerKeyFields": [
+    "key_id",
+    "xwing_ek",
+    "proof"
+  ],
+  "routerKey": {
+    "request": "attest-pq body member router_key (JSON boolean; absent is false, null or any other type answers 400 invalid_request). The bundle carries router_key exactly when asked.",
+    "bundleRecord": "router_key {key_id (16 bytes), xwing_ek (1216 bytes), proof}, each unpadded base64url. When router_key is asked for, the handshake's identity transcript, and so report_data and identity_proof, also commits the key: SHA-384(... || LP(route_digest) || LP(\"c8s/router-key-commit/v1\") || LP(key_id) || LP(router_xwing_ek)) (overenc.RouterKeyTranscriptHash), on top of the key exchange, session id, nonce, mesh leaf, mesh CA and route digest. A handshake without router_key keeps the earlier transcript (overenc.IdentityTranscriptHash). proof is the mesh leaf's ECDSA signature (as identity_proof.signature) over SHA-384(LP(\"c8s/router-key/v1\") || LP(key_id) || LP(xwing_ek) || LP(transcript_hash)) of that transcript.",
+    "keyRequests": "POST /.well-known/c8s/tunnel with X-C8s-Session = key_id and body xwing_ct || request_id || be64(timestamp) || frame. Each request encapsulates anew; request secret and exporter derive by HKDF (info c8s-verify/v2/request-key and the exporter label) under salt key_id || xwing_ct. Responses use the same v2 streaming frames and sealed refusals as session requests. With --expected-workload set, a key request is refused before any sealed frame with plaintext 503 binding_unavailable while the mesh leaf's matched-workload stamp is absent, malformed or names another workload (tunnelRecordLayer.plaintextErrors).",
+    "keyRequestEnvelope": "the sealed TunnelRequest must name both expect_route and expect_router (no bound digests); otherwise sealed 400 channel_error",
+    "replay": "one replay window per replica key, keyed by the first 16 bytes of SHA-256(xwing_ct || request_id), bounded at min(8 x clients' share, 4194304) IDs; refusals as the session window (request_replayed, request_expired, clock_skew, tunnel_busy)",
+    "lifetime": "one key per ta-attest process, generated at start and erased when it stops; a key ID never equals a session ID. A replica that does not hold the key relays the request to its owner by the key ID's replica tag, as for a session.",
+    "metering": "key requests belong to no session: only the per-client limiter (client-rate/client-burst) meters them"
+  },
+  "tunnelRecordLayer": {
+    "version": "v2",
+    "breakingChangeFromV1": true,
+    "v1ClientHandling": "No negotiation or downgrade. Earlier v1 record-layer requests fail decryption in ServerSession.OpenRequest and receive plaintext HTTP 400 channel_error (\"decrypt failed\"); attest-pq clients must update to the matching v2 record layer (c8s-verify-js). Clients using GET /.well-known/c8s/attest-lb (including TEErminator --mode attest-lb) do not use the tunnel record layer.",
+    "maxRequestRecordBytes": 8388608,
+    "maxResponseFrameCiphertextBytes": 65536,
+    "maxResponseFramePlaintextBytes": 65520,
+    "totalResponseLimitBytes": null,
+    "responseFraming": "Streaming frames (32 KiB backend reads, max 64 KiB ciphertext / 65520 B plaintext per frame, no total 32 MiB response buffer): frame 0 carries CBOR TunnelResponseHead (must fit one frame) or final TunnelRefusal on refusal; subsequent frames stream body chunks until the final frame.",
+    "requestOptionalFields": [
+      "expect_route",
+      "expect_router"
+    ],
+    "plaintextErrors": [
+      {
+        "stage": "pre-auth",
+        "status": 400,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "read failure or record decryption failure (including v1 clients)"
+      },
+      {
+        "stage": "pre-auth",
+        "status": 401,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "unknown or expired over-encryption session (re-attest to open a new session)"
+      },
+      {
+        "stage": "pre-auth",
+        "status": 413,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "sealed tunnel record exceeds 8 MiB"
+      },
+      {
+        "stage": "pre-auth",
+        "status": 503,
+        "code": "binding_unavailable",
+        "retryable": "after_restamp",
+        "when": "key request (X-C8s-Session = key_id) while ta-attest runs with --expected-workload and the mesh leaf's matched-workload stamp is absent, malformed or names another workload; the body carries a public-safe reason, the names appear only in the router's log. Retry only once the leaf carries a matching stamp: it is a configuration or stamp fault, not load"
+      },
+      {
+        "stage": "pre-auth-or-relay-dial",
+        "status": 503,
+        "code": "tunnel_busy",
+        "retryable": true,
+        "when": "tunnel budget exceeded, or owning replica is unreachable or not yet known before sending began; back off and retry"
+      },
+      {
+        "stage": "relay-after-send",
+        "status": 502,
+        "code": "relay_failed",
+        "retryable": "idempotent_only",
+        "when": "relaying replica lost connection to session owner after sending began and before response head arrived; the request may have run — reseal and retry only if repeating it is safe"
+      }
+    ],
+    "sealedRefusalHttpStatus": 200,
+    "sealedRefusalCodes": [
+      {
+        "status": 400,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "strict CBOR request decode failure or expect_route/expect_router sent on a strict session"
+      },
+      {
+        "status": 401,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "session disappeared before acceptance (re-attest)"
+      },
+      {
+        "status": 400,
+        "code": "request_replayed",
+        "retryable": false,
+        "when": "request ID already accepted by this session"
+      },
+      {
+        "status": 400,
+        "code": "request_expired",
+        "retryable": false,
+        "when": "request timestamp trails newest accepted timestamp beyond replay window"
+      },
+      {
+        "status": 400,
+        "code": "clock_skew",
+        "retryable": "after_clock_sync",
+        "when": "request timestamp is more than 60 s ahead of router clock (refusal includes time)"
+      },
+      {
+        "status": 503,
+        "code": "tunnel_busy",
+        "retryable": true,
+        "when": "replay window full; back off and retry"
+      },
+      {
+        "status": 503,
+        "code": "route_digest_changed",
+        "retryable": "after_digest_update_or_reattest",
+        "when": "applied route manifest digest changed (refusal includes route_digest)"
+      },
+      {
+        "status": 503,
+        "code": "router_digest_changed",
+        "retryable": "after_digest_update_or_reattest",
+        "when": "router mesh leaf renewed under another allowlist digest (refusal includes ta_cert_pem)"
+      }
+    ]
+  },
+  "routerRelay": {
+    "bind": ":8803",
+    "port": 8803,
+    "scope": "pod-to-pod inside the cluster over armtls-mesh; no hostPort and no external/host firewall rule required (internal router-pod port, omitted from docs/network-ports.yaml like ta-attest 8800/8802)",
+    "peerService": "c8s-router-relay.c8s-router.svc:8803",
+    "direction": "router-replica-to-router-replica (single hop; owner never re-relays)",
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/relay/tag",
+        "note": "returns this replica's 4-byte session-ID owner tag"
+      },
+      {
+        "method": "POST",
+        "path": "/relay/tunnel",
+        "note": "forwards sealed tunnel record to owning replica with client X-Real-IP"
+      }
+    ],
+    "authorization": "Outbound ReplicaDialer connects over single-use armTLS mesh TLS verified against the cluster mesh CA and refuses any peer whose matched-workload leaf stamp differs from the router's own workload (relays nothing if own leaf lacks a workload stamp). Inbound TCP 8803 is mediated by armtls-mesh and restricted to router pods by NetworkPolicy (router.relayPolicy); missing/invalid X-Real-IP returns 400 invalid_request and unknown session returns 401 channel_error."
+  },
+  "cdsRoutes": [
+    {
+      "method": "GET",
+      "path": "/allowlist"
+    },
+    {
+      "method": "PUT",
+      "path": "/allowlist"
+    },
+    {
+      "method": "GET",
+      "path": "/ca"
+    },
+    {
+      "method": "GET",
+      "path": "/operator-keys"
+    },
+    {
+      "method": "GET",
+      "path": "/measurements"
+    },
+    {
+      "method": "GET",
+      "path": "/ha/chain",
+      "note": "a replica of a set: the signed policy log that nodes follow"
+    },
+    {
+      "method": "POST",
+      "path": "/ha/entries",
+      "note": "a replica of a set: allowlist and route writes as chain entries; PUT /allowlist answers 409"
+    }
+  ],
+  "allowlistDocumentTopLevelFields": [
+    "schema",
+    "workloads",
+    "components"
+  ],
+  "capturedFromNote": "Read from the C8s v0.144.0 source (680421d6). Against 89451b1c (v0.143.0): when an attest-pq request asks for router_key, the identity transcript (report_data and identity_proof) also commits the router key's key_id and encapsulation key (pkg/overenc/identity.go RouterKeyTranscriptHash, internal/cmds/taattest/identity.go bind, internal/cmds/taattest/server.go handleAttestPQ); a v0.143.0 client that asks for router_key computes the old transcript and fails closed, so it needs a client with the new rule (c8s-verify-js), while a handshake without router_key is unchanged. --expected-workload now also gates attest-pq, attest-lb and key requests with plaintext 503 binding_unavailable (expectedWorkloadGate). The mesh CA evidence route is published only with --publish-routes (routesOutOfScope). Field lists, session record layer, sealed refusals, tunnel framing, relay routes, TA routes, allowlist document and tunnel limits are unchanged. Rollout: roll the node image before volumed (an older node does not report v0.144.0's C8S-VERITY dm uuid as verified storage), and the router's ta-attest runs with --expected-workload, so its attest-pq and attest-lb answer binding_unavailable until its mesh leaf is stamped for that workload under the new allowlist.",
+  "tunnelLimits": {
+    "maxConnectionsPerClient": 512,
+    "maxConnectionsPerClientNote": "nginx limit_conn per client (IPv4 address or IPv6 /64) on the tunnel location, now from the signed launch file router.maxTunnelConnectionsPerClient (chart router.tunnel.maxConnectionsPerClient, 1 to 65535); was a fixed 64",
+    "clientRate": 2000,
+    "clientBurst": 4000,
+    "sessionRate": 2000,
+    "sessionBurst": 4000,
+    "previous": {
+      "maxConnectionsPerClient": 64,
+      "clientRate": 400,
+      "clientBurst": 800,
+      "sessionRate": 200,
+      "sessionBurst": 400
+    },
+    "note": "ta-attest flags --client-rate/--client-burst/--session-rate/--session-burst (chart router.tunnel.*). The session limiter now charges a request only after it authenticates. Limits over 429 answer too_many_requests; the router key's window caps clientRate*300+clientBurst at 2097152 and a session's caps sessionRate*120+sessionBurst at 524288."
+  },
+  "expectedWorkloadGate": "ta-attest --expected-workload=<name> (cloud chart: the router's workload) gates /readyz, attest-pq, attest-lb and router-key requests on the mesh leaf's matched-workload stamp naming exactly <name>. An absent, malformed or mismatched stamp makes /readyz not ready and answers attest-pq, attest-lb and key requests with plaintext HTTP 503 binding_unavailable and a public-safe reason. An empty flag keeps /readyz 200 and admits an unstamped leaf. Session tunnel requests are not gated here: their session was opened by a handshake that passed the gate.",
+  "routesOutOfScope": "The trust authority log routes ta-attest relays (mesh CA evidence and the chain) are outside this manifest. Since 680421d6 both answer 404 unless ta-attest runs with --publish-routes (v0.143.0 served the CA evidence path without it)."
+}
