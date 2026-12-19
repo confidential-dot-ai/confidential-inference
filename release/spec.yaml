@@ -3,37 +3,37 @@
 # (scripts/build-release-manifest.py) gives each repository image without a
 # digest its published digest. Deployment values do not set images.
 c8s:
-  release: v0.143.0
-  sourceCommit: 89451b1c4245793216c56694ead92e507ea5376a
+  release: v0.144.0
+  sourceCommit: 680421d6940462fe391724cac4aefda20b2ee7e4
   nodeImage:
     reference: ghcr.io/confidential-dot-ai/guests/worker
-    tag: v0.143.0-tdx-kubevirt
-    digest: sha256:742d1594d32076fdf7eb6df78c36e56bb39dccaf8125e550222dc0b4c1f3df12
+    tag: v0.144.0-tdx-kubevirt
+    digest: sha256:d47864fe5506b754f0286c313ff9bafbd4ca9730413951bb34b763d9203ad01e
   coreImages:
-  - ghcr.io/confidential-dot-ai/c8s-operator@sha256:849f0d3a797eee543fb5ac4e097708cad33e9a011ef5251981aac6a16a0a4f62
-  - ghcr.io/confidential-dot-ai/armtls-mesh@sha256:f466440ac55fb75c251b8a0fb9ad333d14f711f78eed8f0c5bdffa2078616cb3
-  - ghcr.io/confidential-dot-ai/nri-image-policy@sha256:d8b987b5d4411821c84d55ae62f237656d4e7475e97cd9654c9c7c0a5e3054cf
-  - ghcr.io/confidential-dot-ai/volumed@sha256:471460fc3cada835611d946fa7f1fbb345bd9ba4febc7f1bc2c3cd87d6b10b06
+  - ghcr.io/confidential-dot-ai/c8s-operator@sha256:917411dad33cb7719bb8d2c0d7a1363fd5c68653fe9fe37e7ef40072d2f164b0
+  - ghcr.io/confidential-dot-ai/armtls-mesh@sha256:edfad4008bb8edeaa1733f975fefaaa1d9debdd916d3752ff1fbd91f17a7ff1c
+  - ghcr.io/confidential-dot-ai/nri-image-policy@sha256:fa213ef474a123e93eff6e3d7a89143ba83d87617f0ea47f54513549e27b3c05
+  - ghcr.io/confidential-dot-ai/volumed@sha256:69536e3dccaed067245da05a3d3c2290b87356f0f07584272004e98799f2972a
   - nginx/nginx-unprivileged@sha256:2f4941bde3c236817a85477f838e0a327cca4f221a20d01bcd49d5b34153636f
   nodeManifestArtifact:
-    tag: v0.143.0-tdx
-    digest: sha256:3aac64891888baf418cb546d2613dbd81192468b2addba0555ad6bdd150dc9d4
-    manifestJson: sha256:8120ef866b2d9b776d329cdd1de984ee14282e519295e9ec08a84a67aaf3c1d0
+    tag: v0.144.0-tdx
+    digest: sha256:6b8a4fa3f227bb20be3afba97fc9ce9d434533d6774f6275a1b8d64064d8854a
+    manifestJson: sha256:2fc9fec22210a2f1a527f619f3bc809d614fadf73e19a506c270e5c4046b18e9
   taImage:
     reference: ghcr.io/confidential-dot-ai/guests/trust-authority
-    tag: v0.143.0-kubevirt
-    digest: sha256:9a291c7c949df5cccc17daa5319812778255e1b5cff264743a46a0cbe598ef95
+    tag: v0.144.0-kubevirt
+    digest: sha256:7b48696a8c8b7e7e92d444c50ff7de0231494a659d405e4c8c156bb3d883f18f
   taManifestArtifact:
-    tag: v0.143.0
-    digest: sha256:12f6c1fed551ad3395705c76978a51b376e1433890119e61426397af069b91f6
-    manifestJson: sha256:67e75e232b173e6be3f19d0b42eec45a849e4f1897911d42c55a847aab6755aa
+    tag: v0.144.0
+    digest: sha256:f1973363037d3d2232f8399d800331194ff4b3f7408c1edd6598fc242dc72545
+    manifestJson: sha256:1162d05d7fc4a34bf29aca92324cb32d0159eccec26f4c98b9d09d18bb3b641e
 images:
   rolloutClient: ghcr.io/confidential-dot-ai/confidential-inference/rollout-client
   gateway: ghcr.io/confidential-dot-ai/confidential-inference/gateway
   telemetryCollector: docker.io/otel/opentelemetry-collector-contrib@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
   nodeExporter: quay.io/prometheus/node-exporter@sha256:011e2d12c5bff759b90804bda642664775d7b4b127bf5148539bb82d3f590bb7
   kubeStateMetrics: registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b
-  c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:849f0d3a797eee543fb5ac4e097708cad33e9a011ef5251981aac6a16a0a4f62
+  c8sOperator: ghcr.io/confidential-dot-ai/c8s-operator@sha256:917411dad33cb7719bb8d2c0d7a1363fd5c68653fe9fe37e7ef40072d2f164b0
 # The engine and router images of confidential-dot-ai/confidential-sglang
 # (the engine holds no model: workers get it from a model server or a C8s
 # model volume), pinned like C8s: by the confidential-sglang release record, not by our own
