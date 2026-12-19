@@ -79,6 +79,33 @@ def check_override_replaces_strategy() -> None:
     assert router["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def check_front_door_load_balancer() -> None:
+    """The chart's LoadBalancer for the C8s front door is off by default and selects the router pod when on."""
+    assert not any(item["kind"] == "Service" and (item["spec"].get("type") == "LoadBalancer"
+                   or item["metadata"].get("namespace") == "c8s-system") for item in render())
+    (default,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true")
+                  if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert default["metadata"]["namespace"] == "c8s-system"
+    assert default["spec"]["selector"] == {"app.kubernetes.io/name": "tls-lb", "app.kubernetes.io/instance": "c8s"}
+    (service,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
+                                          "--set", "c8s.frontDoorNamespace=c8s-router",
+                                          "--set", "c8s.frontDoorPodLabelName=router")
+                  if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert service["metadata"]["namespace"] == "c8s-router"
+    assert service["spec"]["selector"] == {"app.kubernetes.io/name": "router", "app.kubernetes.io/instance": "c8s"}
+    assert [(port["port"], port["targetPort"]) for port in service["spec"]["ports"]] == [(443, 8443), (80, 8080)]
+    assert service["spec"]["externalTrafficPolicy"] == "Cluster"
+    (local,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
+                                        "--set", "c8s.frontDoorLoadBalancer.externalTrafficPolicy=Local")
+                if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert local["spec"]["externalTrafficPolicy"] == "Local"
+    assert "annotations" not in local["metadata"]
+    (annotated,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true", "--set-json",
+                                            'c8s.frontDoorLoadBalancer.annotations={"example.com/idle-timeout": "3600"}')
+                    if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert annotated["metadata"]["annotations"] == {"example.com/idle-timeout": "3600"}
+
+
 def check_gateway_slot() -> None:
     """A slot names the gateway Deployment and its allowlist entry, and keeps overrides of Deployment/gateway."""
     with tempfile.TemporaryDirectory() as directory:
@@ -1219,6 +1246,7 @@ def main() -> None:
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
     check_gateway_slot()
+    check_front_door_load_balancer()
     check_model_cache()
     check_model_download()
     check_model_download_scheme()

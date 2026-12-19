@@ -80,6 +80,22 @@ class NetworkContractTests(unittest.TestCase):
         api = self.port("control-plane-kubernetes-api")
         self.assertEqual((api["scope"], api["externalPort"], api["releases"]), ("control-plane", 6443, "c8s-v0.99.29"))
 
+    def test_the_managed_public_entry_matches_the_chart(self) -> None:
+        output = subprocess.run(
+            ["helm", "template", "example", str(CHART), *NEUTRAL_MODE,
+             "--set", "c8s.frontDoorLoadBalancer.enabled=true"],
+            cwd=ROOT, text=True, capture_output=True, check=True,
+        ).stdout
+        (service,) = [item for item in yaml.safe_load_all(output) if item and item["kind"] == "Service"
+                      and item["spec"].get("type") == "LoadBalancer"]
+        entry = self.contract["managedPublicEntry"]
+        self.assertEqual(
+            [{"port": port["port"], "targetPort": port["targetPort"]} for port in service["spec"]["ports"]],
+            entry["ports"],
+        )
+        self.assertEqual({port["port"] for port in entry["ports"]},
+                         set(self.contract["publicEntry"]["outerPublicServicePorts"]))
+
     def test_inner_chart_has_no_public_service(self) -> None:
         public = [
             item for item in self.documents

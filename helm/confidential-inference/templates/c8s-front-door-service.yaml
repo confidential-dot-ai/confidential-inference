@@ -1,0 +1,28 @@
+{{- if .Values.c8s.frontDoorLoadBalancer.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-front-door
+  namespace: {{ .Values.c8s.frontDoorNamespace }}
+  labels:
+    {{- include "confidential-inference.labels" . | nindent 4 }}
+  {{- with .Values.c8s.frontDoorLoadBalancer.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: {{ .Values.c8s.frontDoorLoadBalancer.externalTrafficPolicy }}
+  selector:
+    app.kubernetes.io/name: {{ .Values.c8s.frontDoorPodLabelName }}
+    app.kubernetes.io/instance: c8s
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+      protocol: TCP
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+{{- end }}

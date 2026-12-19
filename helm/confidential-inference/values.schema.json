@@ -62,7 +62,15 @@
       "type": "object",
       "properties": {
         "ta": {"allOf": [{"$ref": "#/definitions/taEgress"}], "required": ["port", "cidrs"]},
-        "frontDoorIdleTimeoutSeconds": {"type": "integer", "minimum": 60}
+        "frontDoorIdleTimeoutSeconds": {"type": "integer", "minimum": 60},
+        "frontDoorNamespace": {"$ref": "#/definitions/kubernetesName"},
+        "frontDoorPodLabelName": {"type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"},
+        "frontDoorLoadBalancer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"enabled": {"type": "boolean"}, "externalTrafficPolicy": {"enum": ["Cluster", "Local"]},
+                         "annotations": {"type": "object", "additionalProperties": {"type": "string"}}}
+        }
       }
     },
     "attestationReceipts": {
