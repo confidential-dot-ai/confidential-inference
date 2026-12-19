@@ -145,8 +145,7 @@
       "properties": {
         "repository": {"type": "string", "minLength": 1},
         "revision": {"$ref": "#/$defs/gitCommit"},
-        "byteManifestSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        "verityRootHash": {"description": "The dm-verity root hash of the C8s model volume, when the release pins it.", "type": "string", "pattern": "^[0-9a-f]{64}$"}
+        "byteManifestSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },
     "allowlist": {
