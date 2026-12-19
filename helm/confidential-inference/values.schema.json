@@ -570,11 +570,20 @@
         "metrics": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tenantId", "clientId", "dataCollectionRule"],
+          "required": ["tenantId", "clientId", "dataCollectionRule", "ingest"],
           "properties": {
             "tenantId": {"type": "string", "pattern": "^(|[0-9a-f-]{36})$"},
             "clientId": {"type": "string", "pattern": "^(|[0-9a-f-]{36})$"},
-            "dataCollectionRule": {"type": "string", "pattern": "^(|dcr-[0-9a-f]{32})$"}
+            "dataCollectionRule": {"type": "string", "pattern": "^(|dcr-[0-9a-f]{32})$"},
+            "ingest": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["serverName", "address"],
+              "properties": {
+                "serverName": {"anyOf": [{"const": ""}, {"type": "string", "format": "hostname"}]},
+                "address": {"anyOf": [{"const": ""}, {"type": "string", "format": "ipv4"}]}
+              }
+            }
           }
         },
         "logs": {

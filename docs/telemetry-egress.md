@@ -22,7 +22,8 @@ Terms:
   agent and the collector both apply it.
 - **Relay**: the host `telemetry.relay.serverName`, at the fixed address
   `telemetry.relay.address`. The collector sends all telemetry to this host
-  over TLS (Transport Layer Security).
+  over TLS (Transport Layer Security), except metrics when
+  `telemetry.metrics.ingest` is set: those go to that endpoint (section 3.1).
 - **Pseudonym**: a keyed hash (HMAC-SHA256, Hash-based Message
   Authentication Code with SHA-256) of an identifier. Only a holder of the key
   can link the pseudonym to the identifier.
@@ -95,18 +96,85 @@ Cloud (3.4). The maintenance gateway has no exit.
 ### 3.1 Metrics to the relay (Prometheus remote write)
 
 - **Sender**: the collector, `prometheusremotewrite` exporter.
-- **Destination**: `https://<relay>/prometheus/dataCollectionRules/<DCR>/streams/Microsoft-PrometheusMetrics/api/v1/write`.
+- **Destination** (without `telemetry.metrics.ingest`): `https://<relay>/prometheus/dataCollectionRules/<DCR>/streams/Microsoft-PrometheusMetrics/api/v1/write`.
   DCR is the Azure Monitor Data Collection Rule. The relay passes the samples
   to Azure Monitor managed Prometheus.
-- **Authentication**: Microsoft Entra OAuth 2.0 client credentials, through
-  the relay.
-- **Interval**: one sample for each series each 15 s (`scrapeInterval`).
+- **Authentication** (without `telemetry.metrics.ingest`): Microsoft Entra
+  OAuth 2.0 client credentials, through the relay.
+- **With `telemetry.metrics.ingest`**: the destination is instead
+  `https://<telemetry.metrics.ingest.serverName>/api/v1/write`, a Prometheus
+  remote-write endpoint at its own fixed address (a second exit) on port 443
+  (there is no port setting) that authenticates the collector by client
+  certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
+  host name must differ from the relay's. Logs still go to the relay.
+  What leaves the cluster is the same in both modes: `telemetry.labels` and
+  the table below bind the collector. The receiver must accept at least
+  the series the acceptance checks read (`gateway_requests`,
+  `node_log_agent_records` and `otelcol_process_memory_rss`;
+  docs/plans/logging-acceptance.md and this section); it may drop only
+  names that no check reads. On each series it keeps it keeps every label
+  of the table below, since the dashboards, per-key views and deploy
+  checks read them;
+  its store, retention and per-key views are the receiver's,
+  not those of the relay rows of section 5. The collector's
+  argument differs only in the exporter's endpoint and `tls` block and the
+  absence of `oauth2client`; the external labels are the same. The
+  receiver's store replaces the workspace: no series reach the workspace,
+  so its recording rules, alerts, dashboards and per-key views see nothing.
+  The deployment's operator points those at the receiver's store; this
+  repository ships none for it (a non-goal). The recording rules of
+  `docs/observability-metrics.yaml` are for the relay path and group by
+  `environment`; at the receiver, every recording rule, alert and deploy
+  check groups or selects by `deployment_name`, never by `environment` or
+  `cluster` alone. Separately, the receiver's
+  operator owns the accepted names, which are part of the deploy contract:
+  a release that adds a name needs the receiver to accept it first, and the
+  deployment's own checks confirm the series arrive.
+  The deploy contract also binds identity: each deployment has its own
+  client certificate, which the receiver's operator issues under its CA
+  with the deployment name (the chart value `deployment`) as the subject
+  CN, and the receiver accepts from a certificate only series whose
+  `deployment_name` (unique per deployment, unlike `cluster`) is that CN. Ingest mode thus
+  needs `deployment` (the render fails without it). The receiver does not
+  bind `environment` or `cluster`: in ingest mode, dashboards, recording
+  rules, alerts and the acceptance checks select a deployment by
+  `deployment_name`, and `environment` and `cluster` are informational.
+  Metrics go to exactly one destination per render; dual delivery or a
+  runtime fallback to the relay is a non-goal, and going back is a new
+  render. The deployment's operator requests the client certificate from the
+  receiver's operator and installs and rotates it in the same Secret as
+  `loki-password`. Both keys must be in the Secret before
+  the render is applied: the collector reads them at start, and a missing or
+  malformed key stops the collector from starting, so logs stop too (the
+  start error is on the collector's stderr). The collector does not reload
+  the files, so after a rotation restart it
+  (`kubectl rollout restart deployment/telemetry-collector`). The endpoint's
+  server certificate must
+  match `serverName`, and a new endpoint address needs a new render, since
+  the address is the exit. A deploy in ingest mode is accepted when the
+  collector's `otelcol_exporter_sent_metric_points` for
+  `prometheusremotewrite` rises, `otelcol_exporter_send_failed_metric_points`
+  does not, and the deployment's `gateway_requests` series at the receiver,
+  selected by `deployment_name`, carry the labels of the table below. Read
+  the two `otelcol_exporter_*` counters on the collector pod itself, at its
+  loopback metrics endpoint (`127.0.0.1:<telemetry.metricsPort>/metrics`,
+  through `kubectl port-forward`), not at the receiver: when sends fail,
+  they never reach it. When sends fail, the collector's export warnings tell a refused
+  client certificate (TLS alert), a server name mismatch and an unreachable
+  address apart. Read those causes on the collector pod's stderr
+  (`kubectl logs`): the node log agent keeps only the level and message of
+  collector records, so Loki shows the warning without its cause. The
+  receiver's operator owns its accepted names: it accepts a new name before
+  the framework release that sends it ships (section 7). The
+  collector checks the endpoint's server certificate against the image's
+  system roots, as for the relay.
 
 | Field | Example | Reason |
 |---|---|---|
 | Metric name | `gateway_requests` | The metric contract (`docs/observability-metrics.yaml`). |
 | Value and sample time | `3`, scrape time | Counts and latencies for operations and alerts. |
-| `environment`, `cluster`, `env` | `production` | Select the deployment. |
+| `environment`, `cluster`, `env` | `production` | Select the deployment (with `telemetry.metrics.ingest`, informational: select by `deployment_name`). |
+| `deployment_name` | `staging-0123456789ab` | The chart value `deployment`: selects one deployment when two share `telemetry.deployment`. |
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
@@ -329,7 +397,9 @@ names and these labels.
 
 ## 5. Retention
 
-The public repository does not set retention. These values come from the
+The public repository does not set retention. The table covers the relay
+path; with `telemetry.metrics.ingest`, the receiver's store takes the place of
+the two Prometheus rows. These values come from the
 private repository `confidential-inference-internal` on 2026-11-13:
 
 | Store | Retention | Source |
@@ -338,6 +408,7 @@ private repository `confidential-inference-internal` on 2026-11-13:
 | Prometheus on the admin VM | 90 days | `admin/observability/scripts/start-prometheus-receiver.sh` |
 | Azure Monitor managed Prometheus | Not set in the repositories. The Azure default is 18 months. | Azure documentation |
 | Admin usage events | Not known | Admin database |
+| The `telemetry.metrics.ingest` receiver's store | Not known; the receiver's operator sets it | The receiver |
 
 The relay configuration that maps `/otlp/v1/logs` and `/prometheus/...` to
 these stores is not in either repository. Thus we cannot confirm from the
@@ -359,13 +430,20 @@ events keep millisecond time for billing.
   all gateway fields.
 - A new worker or router event or field must be added to the log policy, to
   the writer's schema, and to this document.
-- Staging and production use the same log policy. The pipelines of two
-  deployments differ only in the identity labels (`tests/helm/test_render.py`).
+- Staging and production use the same log policy. The log pipelines of two
+  deployments differ only in the identity labels (`tests/helm/test_render.py`);
+  the metrics exporter also differs when one of them sets
+  `telemetry.metrics.ingest`.
 - A new metric label must be added to `telemetry.labels`, and this document
   must give its reason.
 - A new metric name must be documented in §3.1. If it has no recording rule
   (an alert queries the raw counter), say so there; otherwise add it to
-  `docs/observability-metrics.yaml`.
+  `docs/observability-metrics.yaml` (relay-path rules; the receiver's
+  copies group by `deployment_name`, §3.1). A receiver of
+  `telemetry.metrics.ingest` may keep only a list of names; the receiver's
+  operator adds a new or renamed name to that list before a framework release
+  that sends it ships, so the change that adds the name says so in its pull
+  request. After a deploy, check that the series shows at the receiver.
 - Do not log a request, a response, a header, an error from `serde_json` on
   request data, or a value with `{:?}` that holds request data.
 
