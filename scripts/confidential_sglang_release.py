@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pin the images that confidential-dot-ai/confidential-sglang publishes.
 
-confidential-sglang builds one SGLang engine image and one router image. Its
+confidential-sglang builds an SGLang engine image, a router image and, in
+newer records, a CPU engine image, engine-cpu. Its
 image workflow builds each image twice on clean runners, requires equal
 digests, pushes the image, and publishes a release record: the JSON asset
 `images-<12hex>.json` of the GitHub release `images-<12hex>`, where <12hex> is the
@@ -17,7 +18,7 @@ record instead, as it carries the C8s release for the C8s images:
 - release/inputs/confidential-sglang/<record>.json holds the record bytes.
   `pin` downloads them and writes the file and the line.
 - The release build (scripts/build-release-manifest.py) reads the file,
-  checks it, adds the two images to the release images by chart image key,
+  checks it, adds its images to the release images by chart image key,
   and binds the record and its SHA-256 in the signed manifest.
 
 The engine image bakes confidential-sglang's DeepSeek-V4.1 launch plans
@@ -64,7 +65,13 @@ RECORD = re.compile(r"images-[0-9a-f]{12}")
 PLACEHOLDER = "images-000000000000"
 IMAGE_PREFIX = "ghcr.io/confidential-dot-ai/confidential-sglang/"
 # Each record component and its chart image key (values.yaml `images`).
-CHART_KEYS = {"engine": "confidentialSglangEngine", "router": "confidentialSglangRouter"}
+# engine-cpu is optional for backward compatibility with older records that carry engine and router only.
+CHART_KEYS = {
+    "engine": "confidentialSglangEngine",
+    "engine-cpu": "confidentialSglangEngineCpu",
+    "router": "confidentialSglangRouter",
+}
+REQUIRED_COMPONENTS = ("engine", "router")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 MAX_RECORD_BYTES = 65536
@@ -134,9 +141,12 @@ def validate_record(record: Any, name: str) -> dict[str, Any]:
     require(run["workflow"] == f"{repository}/.github/workflows/images.yml@refs/heads/main",
             "record run.workflow is not its repository's images workflow on main")
     images = record["images"]
+    names = [entry.get("name") for entry in images] if isinstance(images, list) and all(isinstance(entry, dict) for entry in images) else []
     require(isinstance(images, list) and all(isinstance(entry, dict) for entry in images)
-            and [entry.get("name") for entry in images] == sorted(CHART_KEYS),
-            f"record images are exactly {sorted(CHART_KEYS)}, once each")
+            and all(isinstance(n, str) for n in names)
+            and names == sorted(names) and len(set(names)) == len(names)
+            and set(REQUIRED_COMPONENTS) <= set(names) <= set(CHART_KEYS),
+            f"record images must include {list(REQUIRED_COMPONENTS)} and only components from {sorted(CHART_KEYS)}, sorted")
     normalized: dict[str, dict[str, Any]] = {}
     for entry in images:
         require(set(entry) == {"name", "image", "digest", "builds", "reference", "tag"},
