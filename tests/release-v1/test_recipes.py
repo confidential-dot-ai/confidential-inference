@@ -205,6 +205,15 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("scheduling", values)
         # The qwen recipe lists no unsupported parameter: the gateway settings stay as they were.
         self.assertNotIn("gateway", values)
+        # No verity root hash: the gate keeps hashing every byte.
+        self.assertNotIn("verityRootHash", inference["model"]["mountVerification"])
+
+    def test_a_pinned_verity_root_hash_reaches_the_gate_values(self):
+        recipe = RV.load(QWEN)
+        recipe["model"]["verityRootHash"] = "c" * 64
+        verification = RV.values(recipe, release_images())["inference"]["model"]["mountVerification"]
+        self.assertEqual(verification["verityRootHash"], "c" * 64)
+        self.assertNotIn("check", verification)
 
     def test_the_values_render_the_worker_and_router_of_the_recipe(self):
         if shutil.which("helm") is None:
@@ -260,6 +269,7 @@ class RecipeTests(unittest.TestCase):
             (set_path("model", "manifestSha256", value="0" * 64), "differs from model.manifestSha256"),
             (set_path("model", "revision", value="1" * 40), "another revision"),
             (set_path("model", "checkFiles", value=["missing.json"]), "no SHA-256 for missing.json"),
+            (set_path("model", "verityRootHash", value="C" * 64), "model.verityRootHash"),
             (set_path("replica", "gpuArchitectures", value=["AMPERE"]), "gpuArchitectures"),
             (set_path("schema", value="confidential.ai/recipe/v1"), "recipe schema"),
             (set_path("replica", "workers", value=2), "replica.workers was removed"),

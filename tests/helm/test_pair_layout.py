@@ -616,6 +616,22 @@ class PairLayoutTests(unittest.TestCase):
         admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
         self.assertEqual(admission["refusals"](found), [])
 
+    def test_the_gate_checks_the_pinned_verity_root_only_with_check_root(self):
+        root = "c" * 64
+        pin = ("--set-string", f"inference.model.mountVerification.verityRootHash={root}")
+        gate = pair_config(documents(render(*VOLUME, *pin)))["modelGate"]
+        self.assertFalse([arg for arg in gate if arg.startswith("--expected-verity-root")])
+        gate = pair_config(documents(render(*VOLUME, *pin, "--set", "inference.model.mountVerification.check=root")))[
+            "modelGate"]
+        self.assertIn(f"--expected-verity-root={root}", gate[:gate.index("--")])
+        result = render(*VOLUME, "--set", "inference.model.mountVerification.check=root", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs verityRootHash", result.stderr)
+        # The environment turns the download on.
+        result = render(*pin, "--set", "inference.model.mountVerification.check=root", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not inference.model.download", result.stderr)
+
     def test_the_volume_consumer_allowlist_rules(self):
         """The allowlist generator gives the pair the volume's `data` mount rule and `secrets` grant,
         and one exit per seed address (C8s v0.101.9 docs/volumes.md "The mount policy")."""

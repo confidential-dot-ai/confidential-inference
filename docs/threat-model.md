@@ -120,7 +120,11 @@ inside the guest, and encrypted application volumes supplied through the Trust A
 The historical plain control-plane state disk is not a current production
 requirement. For a selected release, review its exact node image and storage
 implementation. Encryption alone does not imply authenticated disk contents;
-model integrity uses the release's verified model-volume checks.
+model integrity uses the release's verified model-volume checks. With the
+chart's `mountVerification.check: root`, wait-for-model does not hash every
+byte of the C8s model volume at each start: it checks that the volume's
+verity mapping has the release-pinned root hash, and every read is checked by
+dm-verity against that root hash.
 
 A deployment can instead download the model at each start
 (`inference.model.download`, in the chart README). The worker writes it to an

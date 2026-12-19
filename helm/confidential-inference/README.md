@@ -500,6 +500,16 @@ scheduling:
   every file against it, as it does after a download. The volume holds the
   manifest's files and the revision metadata file at its root, and nothing
   else: an extra file stops the pair. No byte is downloaded.
+- With `mountVerification.check: root` (default `bytes`), the gate gets
+  `--expected-verity-root=<mountVerification.verityRootHash>` (the recipe's
+  `model.verityRootHash`). It requires that the mount's device is a C8s
+  verity mapping whose dm UUID carries that root hash, then checks the
+  revision metadata, the file list and the sizes, but does not hash every
+  byte: every read is checked by dm-verity against the release-pinned root
+  hash, and a changed block fails as an I/O error at load. The argv is in
+  the allowlist entry, so the pin is attested. `root` with
+  `inference.model.download` or without a hash does not render. It needs an
+  engine image whose wait-for-model has `--expected-verity-root`.
 - The release allowlist (`scripts/render-allowlist.py`) gives the pair's
   entry a `data` mount rule at `/mnt/c8s-data/models/persistent` and a
   `secrets` grant for `/confidential-inference/volumes/persistent`, from the

@@ -162,6 +162,8 @@
                 "timeoutSeconds": {"type": "integer", "minimum": 30, "maximum": 3600},
                 "pollSeconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
                 "revisionMetadata": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$"},
+                "check": {"enum": ["bytes", "root"]},
+                "verityRootHash": {"type": "string", "pattern": "^([a-f0-9]{64})?$"},
                 "expectedFiles": {
                   "type": "object",
                   "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

@@ -404,6 +404,29 @@ def check_model_download_scheme() -> None:
         assert error in render_values(download_values(**download), success=False), name
 
 
+def check_model_verity_root() -> None:
+    """mountVerification.check root: wait-for-model checks the pinned verity root hash of the C8s volume."""
+    root = "c" * 64
+    model = ("--set", "inference.mode=model", "--set", "inference.gpusPerReplica=1",
+             "--set", "inference.gpuArchitectures={BLACKWELL}")
+
+    def gate(check: str) -> list[str]:
+        values = {"inference": {"replicas": 1, "model": {"mountVerification": {"check": check, "verityRootHash": root}}}}
+        (worker,) = [item for item in render_values(values, *model) if item["kind"] == "StatefulSet"]
+        return worker["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    assert not any(arg.startswith("--expected-verity-root") for arg in gate("bytes"))
+    args = gate("root")
+    assert f"--expected-verity-root={root}" in args[:args.index("--")], args
+    no_hash = {"inference": {"replicas": 1, "model": {"mountVerification": {"check": "root"}}}}
+    assert "needs verityRootHash" in render_values(no_hash, *model, success=False)
+    download = download_values()
+    download["inference"]["model"]["mountVerification"].update({"check": "root", "verityRootHash": root})
+    assert "not inference.model.download" in render_values(download, *model, success=False)
+    assert "check" in render_values({"inference": {"model": {"mountVerification": {"check": "none"}}}}, *model,
+                                    success=False)
+
+
 def check_front_door_namespace() -> None:
     # From c8s v0.66.0 the router runs in its own namespace, c8s-router.
     documents = [item for item in yaml.safe_load_all(helm('template', 'confidential-inference', str(CHART),
@@ -1286,6 +1309,7 @@ def main() -> None:
     check_model_download()
     check_model_download_scheme()
     check_model_download_sources()
+    check_model_verity_root()
     check_worker_placement()
     check_gateway_placement()
     check_router_exit_ranges()
