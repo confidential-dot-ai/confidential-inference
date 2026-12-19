@@ -784,6 +784,9 @@ def check_telemetry_collector() -> None:
          success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
          "--set", "telemetry.metrics.ingest.address=203.0.113.7", success=False)
+    # One host name for both exits would let /etc/hosts send either stream to either address.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=RELAY.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
     gateway = Gateway(documents)
     # The gateway writes its records to stdout; the node log agent ships them.
     assert not any(name.startswith("OTEL_") for name in gateway.env)

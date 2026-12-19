@@ -6,9 +6,10 @@ collection:
   environmentLabel: environment
   remoteWriteAuth:
     flow: public-mtls
-    receiverUrl: https://metrics.example.invalid:9443/api/v1/write
+    # The collector dials port 443 (telemetry.metrics.ingest has no port) and asks for TLS 1.3.
+    receiverUrl: https://metrics.example.invalid/api/v1/write
     tlsServerName: metrics.example.invalid
-    tlsMinimumVersion: TLS1.2
+    tlsMinimumVersion: TLS1.3
     clientIdentity: dedicated-environment-certificate
     sourceCidr: 192.0.2.1/32
     privateNetworkPolicyRequired: true

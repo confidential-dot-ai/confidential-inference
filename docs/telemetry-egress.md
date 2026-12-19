@@ -103,32 +103,47 @@ Cloud (3.4). The maintenance gateway has no exit.
   OAuth 2.0 client credentials, through the relay.
 - **With `telemetry.metrics.ingest`**: the destination is instead
   `https://<telemetry.metrics.ingest.serverName>/api/v1/write`, a Prometheus
-  remote-write endpoint at its own fixed address (a second exit) that
-  authenticates the collector by client certificate (Secret keys
-  `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Logs still go to the relay.
+  remote-write endpoint at its own fixed address (a second exit) on port 443
+  (there is no port setting) that authenticates the collector by client
+  certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
+  host name must differ from the relay's. Logs still go to the relay.
   What leaves the cluster is the same in both modes: `telemetry.labels` and
   the table below bind the collector. The receiver may keep fewer series
   or labels, and its store, retention and per-key views are the receiver's,
-  not those of section 5, which covers the relay path. The collector's
+  not those of the relay rows of section 5. The collector's
   argument differs only in the exporter's endpoint and `tls` block and the
   absence of `oauth2client`; the external labels are the same. Recording
   rules and alerts that read the workspace see none of these series unless
   the receiver keeps them, so the receiver's accepted names are part of the
   deploy contract: a release that adds a name needs the receiver to accept
   it first, and the deployment's own checks confirm the series arrive.
+  The deploy contract also binds identity: each deployment has its own
+  client certificate, the receiver trusts it through the CA its operator
+  names, and the receiver keeps the `cluster` label
+  (`telemetry.deployment`) and accepts from a certificate only series whose
+  `cluster` is that certificate's deployment. Without that binding, the
+  labels are only what the sender claims.
   Metrics go to exactly one destination per render; dual delivery or a
   runtime fallback to the relay is a non-goal, and going back is a new
   render. The deployment provisions and rotates the client certificate in
-  the same Secret as `loki-password`. The endpoint's server certificate must
+  the same Secret as `loki-password`. Both keys must be in the Secret before
+  the render is applied: the collector reads them at start, and a missing or
+  malformed key stops the collector from starting, so logs stop too (the
+  start error is on the collector's stderr). The collector does not reload
+  the files, so after a rotation restart it
+  (`kubectl rollout restart deployment/telemetry-collector`). The endpoint's
+  server certificate must
   match `serverName`, and a new endpoint address needs a new render, since
   the address is the exit. A deploy in ingest mode is accepted when the
   collector's `otelcol_exporter_sent_metric_points` for
   `prometheusremotewrite` rises and `otelcol_exporter_send_failed_metric_points`
   does not; when sends fail, the collector's export warnings tell a refused
   client certificate (TLS alert), a server name mismatch and an unreachable
-  address apart. The receiver's operator owns its accepted names: it accepts
-  a new name before the framework release that sends it, and the release
-  notes list added names. The
+  address apart. Read those causes on the collector pod's stderr
+  (`kubectl logs`): the node log agent keeps only the level and message of
+  collector records, so Loki shows the warning without its cause. The
+  receiver's operator owns its accepted names: it accepts a new name before
+  the framework release that sends it ships (section 7). The
   collector checks the endpoint's server certificate against the image's
   system roots, as for the relay.
 
@@ -359,7 +374,9 @@ names and these labels.
 
 ## 5. Retention
 
-The public repository does not set retention. These values come from the
+The public repository does not set retention. The table covers the relay
+path; with `telemetry.metrics.ingest`, the receiver's store takes the place of
+the two Prometheus rows. These values come from the
 private repository `confidential-inference-internal` on 2026-11-13:
 
 | Store | Retention | Source |
@@ -368,6 +385,7 @@ private repository `confidential-inference-internal` on 2026-11-13:
 | Prometheus on the admin VM | 90 days | `admin/observability/scripts/start-prometheus-receiver.sh` |
 | Azure Monitor managed Prometheus | Not set in the repositories. The Azure default is 18 months. | Azure documentation |
 | Admin usage events | Not known | Admin database |
+| The `telemetry.metrics.ingest` receiver's store | Not known; the receiver's operator sets it | The receiver |
 
 The relay configuration that maps `/otlp/v1/logs` and `/prometheus/...` to
 these stores is not in either repository. Thus we cannot confirm from the
@@ -389,16 +407,19 @@ events keep millisecond time for billing.
   all gateway fields.
 - A new worker or router event or field must be added to the log policy, to
   the writer's schema, and to this document.
-- Staging and production use the same log policy. The pipelines of two
-  deployments differ only in the identity labels (`tests/helm/test_render.py`).
+- Staging and production use the same log policy. The log pipelines of two
+  deployments differ only in the identity labels (`tests/helm/test_render.py`);
+  the metrics exporter also differs when one of them sets
+  `telemetry.metrics.ingest`.
 - A new metric label must be added to `telemetry.labels`, and this document
   must give its reason.
 - A new metric name must be documented in §3.1. If it has no recording rule
   (an alert queries the raw counter), say so there; otherwise add it to
   `docs/observability-metrics.yaml`. A receiver of
-  `telemetry.metrics.ingest` may keep only a list of names; a new or renamed
-  name must be added to that list too. After a deploy, check that the
-  series shows at the receiver.
+  `telemetry.metrics.ingest` may keep only a list of names; the receiver's
+  operator adds a new or renamed name to that list before a framework release
+  that sends it ships, so the change that adds the name says so in its pull
+  request. After a deploy, check that the series shows at the receiver.
 - Do not log a request, a response, a header, an error from `serde_json` on
   request data, or a value with `{:?}` that holds request data.
 
