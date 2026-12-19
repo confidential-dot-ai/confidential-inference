@@ -761,7 +761,8 @@ def check_telemetry_collector() -> None:
 
     # A client-certificate metrics endpoint: metrics go there with the client
     # certificate, logs still to the relay, and its address is a second exit.
-    ingest = render(*TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+    ingest_base = (*TELEMETRY[:8], "--set", "deployment=staging-0123456789ab")
+    ingest = render(*ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
                     "--set", "telemetry.metrics.ingest.address=203.0.113.9")
     config = collector_config(ingest)
     exporter = config["exporters"]["prometheusremotewrite"]
@@ -769,6 +770,8 @@ def check_telemetry_collector() -> None:
     assert exporter["tls"] == {"cert_file": "/mnt/c8s-data/telemetry-relay/ingest-tls.crt",
                                "key_file": "/mnt/c8s-data/telemetry-relay/ingest-tls.key", "min_version": "1.3"}
     assert "oauth2client" not in config["extensions"] and "oauth2client" not in config["service"]["extensions"]
+    # The receiver binds deployment_name to the certificate, so ingest mode needs `deployment`.
+    assert exporter["external_labels"]["deployment_name"] == "staging-0123456789ab"
     assert config["exporters"]["otlphttp/loki"]["logs_endpoint"] == "https://relay.example.com/otlp/v1/logs"
     pod = next(item for item in ingest if item["kind"] == "Deployment"
                and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]
@@ -782,10 +785,13 @@ def check_telemetry_collector() -> None:
          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.metrics.ingest.address=203.0.113.9",
          success=False)
-    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
          "--set", "telemetry.metrics.ingest.address=203.0.113.7", success=False)
     # One host name for both exits would let /etc/hosts send either stream to either address.
-    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=RELAY.example.com",
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=RELAY.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
+    # Without `deployment`, no series would carry deployment_name.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
          "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
     gateway = Gateway(documents)
     # The gateway writes its records to stdout; the node log agent ships them.

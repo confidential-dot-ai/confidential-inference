@@ -358,6 +358,7 @@ service:
 {{- $_ := required "telemetry.deployment is required" $t.deployment }}
 {{- if $t.metrics.ingest.serverName }}
 {{- $_ := required "telemetry.metrics.ingest.address is required" $t.metrics.ingest.address }}
+{{- $_ := required "deployment is required with telemetry.metrics.ingest: the receiver binds deployment_name to the certificate" .Values.deployment }}
 {{- if eq $t.metrics.ingest.address $t.relay.address }}{{ fail "telemetry.metrics.ingest.address must differ from telemetry.relay.address" }}{{ end }}
 {{- if eq (lower (trimSuffix "." $t.metrics.ingest.serverName)) (lower (trimSuffix "." $t.relay.serverName)) }}{{ fail "telemetry.metrics.ingest.serverName must differ from telemetry.relay.serverName" }}{{ end }}
 {{- else }}
