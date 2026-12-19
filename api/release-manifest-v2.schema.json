@@ -294,7 +294,7 @@
       }
     },
     "confidentialSglang": {
-      "description": "The confidential-sglang release record of the engine, router and (in records since images-9091fb8faf2c) engine-cpu images (scripts/confidential_sglang_release.py). The images are also in images, as confidentialSglangEngine, confidentialSglangRouter and confidentialSglangEngineCpu. Their build evidence is this record: two clean builds with equal digests, not this repository's image publication.",
+      "description": "The confidential-sglang release record of the engine and router images, and the engine-cpu image when the record has it (scripts/confidential_sglang_release.py). The images are also in images, as confidentialSglangEngine, confidentialSglangRouter and, when present, confidentialSglangEngineCpu. Their build evidence is this record: two clean builds with equal digests, not this repository's image publication.",
       "type": "object",
       "additionalProperties": false,
       "required": [

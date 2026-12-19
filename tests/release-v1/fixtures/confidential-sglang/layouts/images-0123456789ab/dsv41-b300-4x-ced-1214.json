@@ -119,6 +119,14 @@
     "SGLANG_PREFILL_ADMIT_COST_CURVE=1000:0.20,10000:0.34,30000:0.71,50000:1.06,100000:2.26,200000:4.30,300000:6.05,500000:11.4,750000:21.5,1000000:27.8",
     "--prefill-env",
     "SGLANG_REQ_WAITING_TIMEOUT=60",
+    "--prefill-env",
+    "SGLANG_DSV41_NON_BOS_EXPERT_GUARD=1",
+    "--decode-env",
+    "SGLANG_DSV41_NON_BOS_EXPERT_GUARD=1",
+    "--prefill-env",
+    "SGLANG_TOOL_STRICT_LEVEL=1",
+    "--decode-env",
+    "SGLANG_TOOL_STRICT_LEVEL=1",
     "--python",
     "/opt/dsv41/bin/python",
     "--install-root",
@@ -126,9 +134,9 @@
     "--kernel-cache-dir",
     "/tmp/dsv41/kernel-cache",
     "--source-revision",
-    "4d0672c5cc376936b1b4dd7cb163ca297e7588e9"
+    "0123456789abcdef0123456789abcdef01234567"
   ],
-  "layout": "dsv41-b300-4x-ced",
+  "layout": "dsv41-b300-4x-ced-1214",
   "paths": {
     "engram_holder": "/opt/sglang/recipes/deepseek-v41/launcher/hold_engram_cache.py",
     "install_root": "/opt/sglang",
@@ -183,7 +191,7 @@
       2,
       3
     ],
-    "revision": "4d0672c5cc376936b1b4dd7cb163ca297e7588e9",
+    "revision": "0123456789abcdef0123456789abcdef01234567",
     "router": {
       "command": [
         "/opt/dsv41/bin/python",
@@ -316,6 +324,7 @@
           "SGLANG_DSV41_ENGRAM_GATHER_THREADS": "8",
           "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "auto",
           "SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN": "1",
+          "SGLANG_DSV41_NON_BOS_EXPERT_GUARD": "1",
           "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0",
           "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
           "SGLANG_ENABLE_DSV41_ENGRAM_KV_PREFETCH": "0",
@@ -335,6 +344,7 @@
           "SGLANG_REQ_WAITING_TIMEOUT": "60",
           "SGLANG_RUST_SERVER": "0",
           "SGLANG_TIMEOUT_KEEP_ALIVE": "300",
+          "SGLANG_TOOL_STRICT_LEVEL": "1",
           "TORCHINDUCTOR_CACHE_DIR": "/tmp/dsv41/kernel-cache/inductor",
           "TORCH_EXTENSIONS_DIR": "/tmp/dsv41/kernel-cache/torch_extensions",
           "TRITON_CACHE_DIR": "/tmp/dsv41/kernel-cache/triton"
@@ -431,6 +441,7 @@
           "SGLANG_DSV41_ENGRAM_GATHER_THREADS": "8",
           "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "auto",
           "SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN": "1",
+          "SGLANG_DSV41_NON_BOS_EXPERT_GUARD": "1",
           "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0",
           "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
           "SGLANG_ENABLE_DSV41_ENGRAM_KV_PREFETCH": "0",
@@ -450,6 +461,7 @@
           "SGLANG_REQ_WAITING_TIMEOUT": "60",
           "SGLANG_RUST_SERVER": "0",
           "SGLANG_TIMEOUT_KEEP_ALIVE": "300",
+          "SGLANG_TOOL_STRICT_LEVEL": "1",
           "TORCHINDUCTOR_CACHE_DIR": "/tmp/dsv41/kernel-cache/inductor",
           "TORCH_EXTENSIONS_DIR": "/tmp/dsv41/kernel-cache/torch_extensions",
           "TRITON_CACHE_DIR": "/tmp/dsv41/kernel-cache/triton"
@@ -555,6 +567,7 @@
           "SGLANG_DSV41_ENGRAM_GATHER_THREADS": "8",
           "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "auto",
           "SGLANG_DSV41_ENGRAM_HOST_TABLE_PIN": "1",
+          "SGLANG_DSV41_NON_BOS_EXPERT_GUARD": "1",
           "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0",
           "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
           "SGLANG_ENABLE_DSV41_ENGRAM_KV_PREFETCH": "0",
@@ -568,6 +581,7 @@
           "SGLANG_RAGGED_VERIFY_MODE": "static",
           "SGLANG_RUST_SERVER": "0",
           "SGLANG_TIMEOUT_KEEP_ALIVE": "300",
+          "SGLANG_TOOL_STRICT_LEVEL": "1",
           "TORCHINDUCTOR_CACHE_DIR": "/tmp/dsv41/kernel-cache/inductor",
           "TORCH_EXTENSIONS_DIR": "/tmp/dsv41/kernel-cache/torch_extensions",
           "TRITON_CACHE_DIR": "/tmp/dsv41/kernel-cache/triton"
@@ -578,9 +592,9 @@
       }
     ]
   },
-  "revision": "4d0672c5cc376936b1b4dd7cb163ca297e7588e9",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
   "schema": "confidential-sglang/dsv41-layout/v1",
-  "source_env": "recipes/deepseek-v41/container/dsv41-b300-4x-ced.env",
+  "source_env": "recipes/deepseek-v41/container/dsv41-b300-4x-ced-1214.env",
   "target": {
     "gpu_count": 4,
     "gpu_models": [

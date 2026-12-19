@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Pin the images that confidential-dot-ai/confidential-sglang publishes.
 
-confidential-sglang builds an SGLang engine image, a router image and (since
-images-9091fb8faf2c) a CPU engine image, engine-cpu. Its
+confidential-sglang builds an SGLang engine image, a router image and, in
+newer records, a CPU engine image, engine-cpu. Its
 image workflow builds each image twice on clean runners, requires equal
 digests, pushes the image, and publishes a release record: the JSON asset
 `images-<12hex>.json` of the GitHub release `images-<12hex>`, where <12hex> is the

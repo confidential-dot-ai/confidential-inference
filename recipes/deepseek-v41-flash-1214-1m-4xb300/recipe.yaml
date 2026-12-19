@@ -1,30 +1,28 @@
 # DeepSeek-V4.1-Flash-1214 at 1,048,576 tokens on one 4x B300 per replica:
-# deepseek-v41-flash-1m-4xb300 with DeepSeek's 1214 weights. Same layout, plan
-# and flags: two TP1 CED encoder prefills and one TP2 DSpark decode, KV over
-# NVLink (that recipe's notes describe the plan).
+# deepseek-v41-flash-1m-4xb300's layout and flags with DeepSeek's 1214 weights:
+# two TP1 CED encoder prefills and one TP2 DSpark decode, KV over NVLink (that
+# recipe's notes describe the layout).
 #
 # 1214 is new weights on the 1017 architecture: its config.json is
 # byte-identical to 1017's (sha256 8be45ce0...), the routed experts are MXFP4
-# and the Engram tables FP8 as in 1017, so the engine runs it with no change.
+# and the Engram tables FP8 as in 1017, so the kernels and layout need no
+# change. What 1214 needs from the engine is the non-BOS expert guard against
+# short-prompt collapse (confidential-sglang #100, made safe by #103) and its
+# plan dsv41-b300-4x-ced-1214 (#102): dsv41-b300-4x-ced with the guard set on
+# explicitly and strict tool calls (SGLANG_TOOL_STRICT_LEVEL=1) on every worker.
+# The pinned record (release/spec.yaml confidentialSglang) carries all three.
 # The chat template differs only in tool results with content blocks and a
 # check for image placeholders in text; the prompt format is the same.
 #
 # The byte manifest pins the release commit 8108c1f4. The repository head
 # (1589ebaa) changes only README.md.
 #
-# The engine's 1214 non-BOS expert guard (confidential-sglang #100) is on in
-# this plan too: its auto mode turns it on when the basename of the model path
-# or of the served name has "1214", and the chart serves this recipe as
-# deepseek-ai/DeepSeek-V4.1-Flash-1214. Check it on the first boot. The plan is
-# the 1017 plan until a pinned record carries dsv41-b300-4x-ced-1214
-# (confidential-sglang #102), which sets the guard explicitly and adds strict
-# tool calls (SGLANG_TOOL_STRICT_LEVEL=1); then this recipe switches to it.
-#
-# Status: unqualified. Never booted. Before it serves traffic: plan
-# dsv41-b300-4x-ced-1214, the cluster-stress suite (confidential-sglang
-# recipes/deepseek-v41/loadtest/CLUSTER-STRESS.md) with 0 errors on that plan,
-# and a quality check against 1017 (GPQA, tau2) on the same harness. Boots on
-# the current plan are bring-up only.
+# Status: unqualified. Never booted. Before it serves traffic: the
+# cluster-stress suite (confidential-sglang
+# recipes/deepseek-v41/loadtest/CLUSTER-STRESS.md) with 0 errors, a short-prompt
+# check that the guard holds (no stray <tool_call>, # or <ds_safety> early in
+# the answer), and a quality check against 1017 (GPQA, tau2)
+# on the same harness.
 schema: confidential.ai/recipe/v2
 name: deepseek-v41-flash-1214-1m-4xb300
 description: DeepSeek-V4.1-Flash-1214 at 1M context; each replica is two TP1 CED encoder prefills and one TP2 decode (NVLink KV) on one 4x B300; cache-aware routing between replicas.
@@ -37,7 +35,7 @@ engine:
   flashinferDisableJit: false
 replica:
   layout: pair
-  plan: dsv41-b300-4x-ced
+  plan: dsv41-b300-4x-ced-1214
   gpus: 4
   gpuArchitectures: [BLACKWELL]
   # The pod's GPU evidence shows its four devices.

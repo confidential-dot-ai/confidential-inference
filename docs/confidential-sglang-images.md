@@ -47,8 +47,8 @@ is the first 12 hex digits of the source commit, with one asset,
 - The record holds exactly these fields; `sourceDateEpoch` is optional and,
   when present, is a positive integer. Records are at most 64 KiB.
 - `sourceCommit` is the commit the release name names.
-- `images` holds `engine` and `router`, and `engine-cpu` in records since
-  `images-9091fb8faf2c`, once each and sorted by name. Each
+- `images` holds `engine` and `router`, and may hold `engine-cpu`, once each
+  and sorted by name. Each
   `image` is that component's exact untagged name below
   `ghcr.io/confidential-dot-ai/confidential-sglang/`; its `reference` and
   `tag` must match its digest and source commit.
