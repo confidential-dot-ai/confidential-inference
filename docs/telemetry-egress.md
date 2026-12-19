@@ -108,9 +108,13 @@ Cloud (3.4). The maintenance gateway has no exit.
   certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
   host name must differ from the relay's. Logs still go to the relay.
   What leaves the cluster is the same in both modes: `telemetry.labels` and
-  the table below bind the collector. The receiver may keep fewer metric
-  names, but on each series it keeps it keeps every label of the table
-  below, since the dashboards, per-key views and deploy checks read them;
+  the table below bind the collector. The receiver must accept at least
+  the series the acceptance checks read (`gateway_requests`,
+  `node_log_agent_records` and `otelcol_process_memory_rss`;
+  docs/plans/logging-acceptance.md and this section); it may drop only
+  names that no check reads. On each series it keeps it keeps every label
+  of the table below, since the dashboards, per-key views and deploy
+  checks read them;
   its store, retention and per-key views are the receiver's,
   not those of the relay rows of section 5. The collector's
   argument differs only in the exporter's endpoint and `tls` block and the
