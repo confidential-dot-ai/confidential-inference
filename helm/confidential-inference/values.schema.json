@@ -43,6 +43,7 @@
       "properties": {
         "gateway": {"$ref": "#/definitions/image"},
         "confidentialSglangEngine": {"$ref": "#/definitions/image"},
+        "confidentialSglangEngineCpu": {"$ref": "#/definitions/image"},
         "confidentialSglangRouter": {"$ref": "#/definitions/image"},
         "rolloutClient": {"$ref": "#/definitions/image"},
         "telemetryCollector": {"$ref": "#/definitions/image"},

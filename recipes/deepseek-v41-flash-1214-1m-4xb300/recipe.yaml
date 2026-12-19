@@ -12,6 +12,11 @@
 # The byte manifest pins the release commit 8108c1f4. The repository head
 # (1589ebaa) changes only README.md.
 #
+# The plan is the 1017 plan for now. 1214 needs the non-BOS expert guard, and
+# under this chart only the 1214 plan turns it on (its auto mode looks for
+# "1214" in the model path and served name): switch to plan
+# dsv41-b300-4x-ced-1214 (confidential-sglang #102) once a pinned record carries it.
+#
 # Status: unqualified. Never booted. Qualify as deepseek-v41-flash-1m-4xb300:
 # the cluster-stress suite (confidential-sglang
 # recipes/deepseek-v41/loadtest/CLUSTER-STRESS.md) with 0 errors, plus a
