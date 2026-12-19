@@ -245,6 +245,26 @@ class PairLayoutTests(unittest.TestCase):
         self.assertEqual(pair["spec"]["template"]["spec"]["terminationGracePeriodSeconds"],
                          config["shutdownTimeoutSeconds"] + 15)
 
+    def test_pool_selectors_place_the_pairs_and_the_router_by_node_labels(self):
+        pair = named(self.two, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        router = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]
+        self.assertNotIn("nodeSelector", pair)
+        self.assertEqual(list(router["nodeSelector"]), ["kubernetes.io/hostname"])
+        gpu, cpu = {"cloud.confidential.ai/node-pool": "gpu"}, {"cloud.confidential.ai/node-pool": "cpu"}
+        found = documents(render("--set", "inference.replicas=2",
+                                 "--set-json", f"scheduling.inferencePoolSelector={json.dumps(gpu)}",
+                                 "--set-json", f"scheduling.routerNodeSelector={json.dumps(cpu)}"))
+        pair = named(found, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        self.assertEqual(pair["nodeSelector"], gpu)
+        self.assertNotIn("affinity", pair)
+        self.assertEqual(named(found, "Deployment", "sglang-router")["spec"]["template"]["spec"]["nodeSelector"], cpu)
+        # The pool selector replaces the volume's node pin and inferenceNodeSelector.
+        for extra in (VOLUME, ("--set-json", 'scheduling.inferenceNodeSelector={"role": "other"}')):
+            pair = named(documents(render(*extra, "--set-json", f"scheduling.inferencePoolSelector={json.dumps(gpu)}")),
+                         "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+            self.assertEqual(pair["nodeSelector"], gpu)
+            self.assertNotIn("affinity", pair)
+
     def test_the_cache_aware_router_routes_between_the_pd_routers(self):
         container = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(container["image"], ROUTER)

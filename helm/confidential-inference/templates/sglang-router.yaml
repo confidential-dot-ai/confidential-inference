@@ -133,7 +133,11 @@ spec:
         prometheus.io/port: {{ .Values.router.metricsPort | quote }}
     spec:
       nodeSelector:
+        {{- with .Values.scheduling.routerNodeSelector }}
+        {{- toYaml . | nindent 8 }}
+        {{- else }}
         kubernetes.io/hostname: {{ .Values.scheduling.routerNodeName | default .Values.scheduling.inferenceNodeName | quote }}
+        {{- end }}
       {{- include "confidential-inference.nodeLossTolerations" . | nindent 6 }}
       # The API server address is the router's allowlist exit (C8s #1047):
       # scripts/generate-release-allowlist.py makes each hostAliases address
