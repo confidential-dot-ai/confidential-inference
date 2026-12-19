@@ -108,8 +108,10 @@ Cloud (3.4). The maintenance gateway has no exit.
   certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
   host name must differ from the relay's. Logs still go to the relay.
   What leaves the cluster is the same in both modes: `telemetry.labels` and
-  the table below bind the collector. The receiver may keep fewer series
-  or labels, and its store, retention and per-key views are the receiver's,
+  the table below bind the collector. The receiver may keep fewer metric
+  names, but on each series it keeps it keeps every label of the table
+  below, since the dashboards, per-key views and deploy checks read them;
+  its store, retention and per-key views are the receiver's,
   not those of the relay rows of section 5. The collector's
   argument differs only in the exporter's endpoint and `tls` block and the
   absence of `oauth2client`; the external labels are the same. Recording
@@ -119,10 +121,10 @@ Cloud (3.4). The maintenance gateway has no exit.
   it first, and the deployment's own checks confirm the series arrive.
   The deploy contract also binds identity: each deployment has its own
   client certificate, the receiver trusts it through the CA its operator
-  names, and the receiver keeps the `cluster` label
-  (`telemetry.deployment`) and accepts from a certificate only series whose
-  `cluster` is that certificate's deployment. Without that binding, the
-  labels are only what the sender claims.
+  names, and the receiver accepts from a certificate only series whose
+  `deployment_name` (the chart value `deployment`, unique per deployment,
+  unlike `cluster`) is that certificate's deployment. Without that binding,
+  the labels are only what the sender claims.
   Metrics go to exactly one destination per render; dual delivery or a
   runtime fallback to the relay is a non-goal, and going back is a new
   render. The deployment provisions and rotates the client certificate in
@@ -136,8 +138,9 @@ Cloud (3.4). The maintenance gateway has no exit.
   match `serverName`, and a new endpoint address needs a new render, since
   the address is the exit. A deploy in ingest mode is accepted when the
   collector's `otelcol_exporter_sent_metric_points` for
-  `prometheusremotewrite` rises and `otelcol_exporter_send_failed_metric_points`
-  does not; when sends fail, the collector's export warnings tell a refused
+  `prometheusremotewrite` rises, `otelcol_exporter_send_failed_metric_points`
+  does not, and the deployment's `gateway_requests` series at the receiver,
+  selected by `deployment_name`, carry the labels of the table below; when sends fail, the collector's export warnings tell a refused
   client certificate (TLS alert), a server name mismatch and an unreachable
   address apart. Read those causes on the collector pod's stderr
   (`kubectl logs`): the node log agent keeps only the level and message of
@@ -152,6 +155,7 @@ Cloud (3.4). The maintenance gateway has no exit.
 | Metric name | `gateway_requests` | The metric contract (`docs/observability-metrics.yaml`). |
 | Value and sample time | `3`, scrape time | Counts and latencies for operations and alerts. |
 | `environment`, `cluster`, `env` | `production` | Select the deployment. |
+| `deployment_name` | `staging-0123456789ab` | The chart value `deployment`: selects one deployment when two share `telemetry.deployment`. |
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
