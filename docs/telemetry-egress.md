@@ -114,17 +114,23 @@ Cloud (3.4). The maintenance gateway has no exit.
   its store, retention and per-key views are the receiver's,
   not those of the relay rows of section 5. The collector's
   argument differs only in the exporter's endpoint and `tls` block and the
-  absence of `oauth2client`; the external labels are the same. Recording
-  rules and alerts that read the workspace see none of these series unless
-  the receiver keeps them, so the receiver's accepted names are part of the
-  deploy contract: a release that adds a name needs the receiver to accept
-  it first, and the deployment's own checks confirm the series arrive.
+  absence of `oauth2client`; the external labels are the same. The
+  receiver's store replaces the workspace: no series reach the workspace,
+  so its recording rules, alerts, dashboards and per-key views see nothing.
+  The deployment's operator points those at the receiver's store; this
+  repository ships none for it (a non-goal). Separately, the receiver's
+  operator owns the accepted names, which are part of the deploy contract:
+  a release that adds a name needs the receiver to accept it first, and the
+  deployment's own checks confirm the series arrive.
   The deploy contract also binds identity: each deployment has its own
   client certificate, the receiver trusts it through the CA its operator
   names, and the receiver accepts from a certificate only series whose
   `deployment_name` (the chart value `deployment`, unique per deployment,
-  unlike `cluster`) is that certificate's deployment. Without that binding,
-  the labels are only what the sender claims.
+  unlike `cluster`) is that certificate's deployment. Ingest mode thus
+  needs `deployment` (the render fails without it). The receiver does not
+  bind `environment` or `cluster`: in ingest mode, dashboards, recording
+  rules, alerts and the acceptance checks select a deployment by
+  `deployment_name`, and `environment` and `cluster` are informational.
   Metrics go to exactly one destination per render; dual delivery or a
   runtime fallback to the relay is a non-goal, and going back is a new
   render. The deployment provisions and rotates the client certificate in
@@ -154,7 +160,7 @@ Cloud (3.4). The maintenance gateway has no exit.
 |---|---|---|
 | Metric name | `gateway_requests` | The metric contract (`docs/observability-metrics.yaml`). |
 | Value and sample time | `3`, scrape time | Counts and latencies for operations and alerts. |
-| `environment`, `cluster`, `env` | `production` | Select the deployment. |
+| `environment`, `cluster`, `env` | `production` | Select the deployment (with `telemetry.metrics.ingest`, informational: select by `deployment_name`). |
 | `deployment_name` | `staging-0123456789ab` | The chart value `deployment`: selects one deployment when two share `telemetry.deployment`. |
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
