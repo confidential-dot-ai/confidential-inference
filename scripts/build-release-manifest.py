@@ -11,8 +11,8 @@ is, and a client verifies it. It lists:
   its node seed, and the source lock entry for that commit;
 - the node image digest and its TDX measurements;
 - the Trust Authority guest image digest and the SHA-256 of its manifest.json;
-- the confidential-sglang release record of the engine and router images,
-  and those two images by digest (scripts/confidential_sglang_release.py);
+- the confidential-sglang release record of the engine and router images
+  (and engine-cpu when the record has it), and those images by digest (scripts/confidential_sglang_release.py);
 - the recipes (recipes/), by SHA-256, and the recipes file that holds them.
 
 It holds no deployment value: no allowlist, no Helm values, no model, no

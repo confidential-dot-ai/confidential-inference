@@ -39,8 +39,9 @@ images:
 # model volume), pinned like C8s: by the confidential-sglang release record, not by our own
 # image publication. `record` names the record (images-<first 12 hex of its
 # source commit>); release/inputs/confidential-sglang/<record>.json holds its
-# bytes, and the release build adds both images as images.confidentialSglangEngine
-# and images.confidentialSglangRouter. Pin a record with
+# bytes, and the release build adds its images as images.confidentialSglangEngine,
+# images.confidentialSglangEngineCpu (when the record has engine-cpu) and
+# images.confidentialSglangRouter. Pin a record with
 # `scripts/confidential_sglang_release.py pin images-<12hex>`; it changes the
 # record line only (docs/confidential-sglang-images.md).
 # images-000000000000 is the PLACEHOLDER until confidential-sglang publishes

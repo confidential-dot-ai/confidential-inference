@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pin the images that confidential-dot-ai/confidential-sglang publishes.
 
-confidential-sglang builds one SGLang engine image and one router image. Its
+confidential-sglang builds an SGLang engine image, a router image and (since
+images-9091fb8faf2c) a CPU engine image, engine-cpu. Its
 image workflow builds each image twice on clean runners, requires equal
 digests, pushes the image, and publishes a release record: the JSON asset
 `images-<12hex>.json` of the GitHub release `images-<12hex>`, where <12hex> is the
@@ -17,7 +18,7 @@ record instead, as it carries the C8s release for the C8s images:
 - release/inputs/confidential-sglang/<record>.json holds the record bytes.
   `pin` downloads them and writes the file and the line.
 - The release build (scripts/build-release-manifest.py) reads the file,
-  checks it, adds the two images to the release images by chart image key,
+  checks it, adds its images to the release images by chart image key,
   and binds the record and its SHA-256 in the signed manifest.
 
 The engine image bakes confidential-sglang's DeepSeek-V4.1 launch plans

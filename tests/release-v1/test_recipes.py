@@ -92,6 +92,11 @@ class ConfidentialSglangPinTests(unittest.TestCase):
             "confidentialSglangRouter": "ghcr.io/confidential-dot-ai/confidential-sglang/router@sha256:" + "f" * 64,
         })
 
+    def test_a_record_without_engine_cpu_is_valid(self):
+        record = fixture_record()
+        record["images"] = [entry for entry in record["images"] if entry["name"] != "engine-cpu"]
+        self.assertEqual(sorted(CSR.validate_record(record, RECORD)["images"]), ["engine", "router"])
+
     def test_an_invalid_record_is_refused(self):
         def changed(edit):
             record = fixture_record()
