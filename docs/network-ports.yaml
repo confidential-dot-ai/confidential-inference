@@ -106,6 +106,19 @@ publicEntry:
   innerGatewayServiceType: ClusterIP
   liveProof: required
 
+# A managed cluster, where C8s runs its router with only a ClusterIP Service:
+# with c8s.frontDoorLoadBalancer.enabled, the chart's LoadBalancer Service in
+# c8s.frontDoorNamespace is the outer public Service, with the router pod as
+# its target.
+managedPublicEntry:
+  enabledBy: c8s.frontDoorLoadBalancer.enabled
+  outerPublicServiceType: LoadBalancer
+  target: c8s-router-pod
+  liveProof: required
+  ports:
+    - {port: 443, targetPort: 8443}
+    - {port: 80, targetPort: 8080}
+
 publicProtection:
   application:
     maximumHeaders: 64
@@ -142,6 +155,7 @@ rules:
   - The outer control Service must not receive a public address.
   - The outer public Service must forward TCP port 443 and ACME challenge port 80 to the CVM.
   - Port 80 must serve only the ACME HTTP challenge. It must not serve application traffic.
+  - On a managed cluster (managedPublicEntry), the chart's LoadBalancer Service forwards TCP 443 to the C8s router pod's TLS listener 8443 and port 80 to its ACME listener 8080; TLS still ends in the attested router.
   - The gateway pod must map CVM port 443 to pod port 9443.
   - The gateway serves one application port, 9443, inside the c8s per-pod mesh. It has no second TLS listener and no port 9444.
   - With gateway.keySource admin (the default), the gateway must pull the key snapshot and send usage events outbound through HTTPS to the admin origin.
