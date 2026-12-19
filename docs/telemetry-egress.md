@@ -118,7 +118,11 @@ Cloud (3.4). The maintenance gateway has no exit.
   receiver's store replaces the workspace: no series reach the workspace,
   so its recording rules, alerts, dashboards and per-key views see nothing.
   The deployment's operator points those at the receiver's store; this
-  repository ships none for it (a non-goal). Separately, the receiver's
+  repository ships none for it (a non-goal). The recording rules of
+  `docs/observability-metrics.yaml` are for the relay path and group by
+  `environment`; at the receiver, every recording rule, alert and deploy
+  check groups or selects by `deployment_name`, never by `environment` or
+  `cluster` alone. Separately, the receiver's
   operator owns the accepted names, which are part of the deploy contract:
   a release that adds a name needs the receiver to accept it first, and the
   deployment's own checks confirm the series arrive.
@@ -146,7 +150,11 @@ Cloud (3.4). The maintenance gateway has no exit.
   collector's `otelcol_exporter_sent_metric_points` for
   `prometheusremotewrite` rises, `otelcol_exporter_send_failed_metric_points`
   does not, and the deployment's `gateway_requests` series at the receiver,
-  selected by `deployment_name`, carry the labels of the table below; when sends fail, the collector's export warnings tell a refused
+  selected by `deployment_name`, carry the labels of the table below. Read
+  the two `otelcol_exporter_*` counters on the collector pod itself, at its
+  loopback metrics endpoint (`127.0.0.1:<telemetry.metricsPort>/metrics`,
+  through `kubectl port-forward`), not at the receiver: when sends fail,
+  they never reach it. When sends fail, the collector's export warnings tell a refused
   client certificate (TLS alert), a server name mismatch and an unreachable
   address apart. Read those causes on the collector pod's stderr
   (`kubectl logs`): the node log agent keeps only the level and message of
@@ -425,7 +433,8 @@ events keep millisecond time for billing.
   must give its reason.
 - A new metric name must be documented in §3.1. If it has no recording rule
   (an alert queries the raw counter), say so there; otherwise add it to
-  `docs/observability-metrics.yaml`. A receiver of
+  `docs/observability-metrics.yaml` (relay-path rules; the receiver's
+  copies group by `deployment_name`, §3.1). A receiver of
   `telemetry.metrics.ingest` may keep only a list of names; the receiver's
   operator adds a new or renamed name to that list before a framework release
   that sends it ships, so the change that adds the name says so in its pull
