@@ -681,9 +681,10 @@ router:
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
 # OpenTelemetry Collector and the only workload with an exit. It scrapes the
 # gateway, the router and the workers over the mesh, receives the node log
-# agents' records and SGLang traces over OTLP, and sends everything to one
-# relay. The relay address is the collector's allowlist egress (C8s #1047),
-# so it is public in the served allowlist. With telemetry on, the chart also
+# agents' records and SGLang traces over OTLP, and sends logs, and metrics
+# unless metrics.ingest names their own endpoint, to one relay. The relay
+# address, and metrics.ingest.address when set, are the collector's
+# allowlist egress (C8s #1047), so they are public in the served allowlist. With telemetry on, the chart also
 # runs the node log agent (templates/node-log-agent.yaml) on every node: it
 # reads the container output under /var/log/pods, keeps only the reviewed
 # records of templates/_log-policy.tpl, and sends them to the collector over
@@ -705,10 +706,20 @@ telemetry:
     clientId: ""
     # The DCR immutable id (dcr-...).
     dataCollectionRule: ""
+    # A Prometheus remote-write endpoint that authenticates the collector by
+    # client certificate, in place of the workspace above: its host name and
+    # its fixed IPv4 address, the collector's second exit, on 443 like the
+    # relay. The collector shows the certificate in the Secret keys
+    # ingest-tls.crt and ingest-tls.key and asks for TLS 1.3. The endpoint,
+    # not the collector, decides which series it keeps and where they go.
+    ingest:
+      serverName: ""
+      address: ""
   logs:
     # The Loki basic-auth user; the password is the Secret key loki-password.
     username: loki-push
-  # Keys entra-client-secret and loki-password.
+  # Keys entra-client-secret (or, with metrics.ingest, ingest-tls.crt and
+  # ingest-tls.key; entra-client-secret is then not read) and loki-password.
   secretName: telemetry-relay
   traces:
     # SGLang request spans (not the simulator); they leave only as

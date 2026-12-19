@@ -758,6 +758,41 @@ def check_telemetry_collector() -> None:
     assert {"ports": [{"protocol": "TCP", "port": 30809}]} in egress
     assert not next(item for item in with_ksm if item["kind"] == "Deployment"
                     and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]["hostAliases"][1:]
+
+    # A client-certificate metrics endpoint: metrics go there with the client
+    # certificate, logs still to the relay, and its address is a second exit.
+    ingest_base = (*TELEMETRY[:8], "--set", "deployment=staging-0123456789ab")
+    ingest = render(*ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+                    "--set", "telemetry.metrics.ingest.address=203.0.113.9")
+    config = collector_config(ingest)
+    exporter = config["exporters"]["prometheusremotewrite"]
+    assert exporter["endpoint"] == "https://e-test.ingest.example.com/api/v1/write" and "auth" not in exporter
+    assert exporter["tls"] == {"cert_file": "/mnt/c8s-data/telemetry-relay/ingest-tls.crt",
+                               "key_file": "/mnt/c8s-data/telemetry-relay/ingest-tls.key", "min_version": "1.3"}
+    assert "oauth2client" not in config["extensions"] and "oauth2client" not in config["service"]["extensions"]
+    # The receiver binds deployment_name to the certificate, so ingest mode needs `deployment`.
+    assert exporter["external_labels"]["deployment_name"] == "staging-0123456789ab"
+    assert config["exporters"]["otlphttp/loki"]["logs_endpoint"] == "https://relay.example.com/otlp/v1/logs"
+    pod = next(item for item in ingest if item["kind"] == "Deployment"
+               and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]
+    assert pod["hostAliases"] == [{"ip": "203.0.113.7", "hostnames": ["relay.example.com"]},
+                                  {"ip": "203.0.113.9", "hostnames": ["e-test.ingest.example.com"]}]
+    blocks = [peer["ipBlock"]["cidr"] for item in ingest if item["kind"] == "NetworkPolicy"
+              for rule in item["spec"].get("egress", []) if {"protocol": "TCP", "port": 8443} not in rule.get("ports", [])
+              for peer in rule.get("to", []) if "ipBlock" in peer]
+    assert {"203.0.113.7/32", "203.0.113.9/32"} <= set(blocks), blocks
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8],
+         "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com", success=False)
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.metrics.ingest.address=203.0.113.9",
+         success=False)
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.7", success=False)
+    # One host name for both exits would let /etc/hosts send either stream to either address.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=RELAY.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
+    # Without `deployment`, no series would carry deployment_name.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
     gateway = Gateway(documents)
     # The gateway writes its records to stdout; the node log agent ships them.
     assert not any(name.startswith("OTEL_") for name in gateway.env)
