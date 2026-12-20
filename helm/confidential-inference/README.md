@@ -667,7 +667,14 @@ undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
 door pod by `app.kubernetes.io/name: <c8s.frontDoorPodLabelName>` and
 `app.kubernetes.io/instance: c8s`, and forwards TCP 443 to the router's TLS
 listener 8443 and TCP 80 to its ACME listener 8080, which serves only the
-HTTP challenge and no inference. On a managed cluster it stands in for the
+HTTP challenge and no inference. The Service publishes the router pod while
+it is not ready (`publishNotReadyAddresses`): a router with public hostnames
+is ready only once it holds their ACME certificate, which it gets over port
+80 of this Service, so without it the challenge never reaches the router.
+This was checked live with `externalTrafficPolicy: Cluster`. It assumes one
+router pod: with more than one matching pod, a not-ready copy would also get
+port 443 traffic, a trade-off the chart accepts to keep the ACME listener
+reachable. On a managed cluster it stands in for the
 outer public Service of `docs/network-ports.yaml` (`managedPublicEntry`), with
 the router pod, not a guest host port, as its target: it forwards TCP unchanged
 and TLS still ends in the attested router. Use it where C8s runs the router
@@ -679,7 +686,13 @@ chart does not.
 Leave it off where the cluster already exposes the front door. The cluster's
 cloud controller assigns the address; DNS is outside the chart. After the
 install, the Service must have endpoints:
-`kubectl -n <namespace> get endpoints <release>-front-door`. The three
+`kubectl -n <namespace> get endpoints <release>-front-door`. That shows only
+that the selector still matches the router pod: with
+`publishNotReadyAddresses` the pod is an endpoint before it is ready. The
+front door works once the router pod is Ready
+(`kubectl -n <namespace> get pods -l app.kubernetes.io/instance=c8s`), which
+means it holds its certificate, and a TLS handshake to the assigned address
+with the deployment's hostname succeeds. The three
 selector constants (namespace, name label, `instance: c8s`) and the ports
 change together with the C8s pin; for a new pin, compare them with the
 router's own Service (`kubectl -n <namespace> get service -o wide`).

@@ -93,6 +93,7 @@ class NetworkContractTests(unittest.TestCase):
             [{"port": port["port"], "targetPort": port["targetPort"]} for port in service["spec"]["ports"]],
             entry["ports"],
         )
+        self.assertIs(service["spec"]["publishNotReadyAddresses"], entry["publishNotReadyAddresses"])
         self.assertEqual({port["port"] for port in entry["ports"]},
                          set(self.contract["publicEntry"]["outerPublicServicePorts"]))
 

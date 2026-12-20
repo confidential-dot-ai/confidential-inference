@@ -115,6 +115,9 @@ managedPublicEntry:
   outerPublicServiceType: LoadBalancer
   target: c8s-router-pod
   liveProof: required
+  # The router is ready only once it holds its ACME certificate, which it gets
+  # over port 80 of this Service, so the Service must publish it while not ready.
+  publishNotReadyAddresses: true
   ports:
     - {port: 443, targetPort: 8443}
     - {port: 80, targetPort: 8080}
@@ -156,6 +159,7 @@ rules:
   - The outer public Service must forward TCP port 443 and ACME challenge port 80 to the CVM.
   - Port 80 must serve only the ACME HTTP challenge. It must not serve application traffic.
   - On a managed cluster (managedPublicEntry), the chart's LoadBalancer Service forwards TCP 443 to the C8s router pod's TLS listener 8443 and port 80 to its ACME listener 8080; TLS still ends in the attested router.
+  - The managed public entry must publish the router pod while it is not ready (publishNotReadyAddresses), because the router gets its ACME certificate over port 80 of the same Service and is ready only after that.
   - The gateway pod must map CVM port 443 to pod port 9443.
   - The gateway serves one application port, 9443, inside the c8s per-pod mesh. It has no second TLS listener and no port 9444.
   - With gateway.keySource admin (the default), the gateway must pull the key snapshot and send usage events outbound through HTTPS to the admin origin.
