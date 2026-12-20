@@ -282,7 +282,7 @@ names and these fields:
 | `kernel` (`jit_compile`, with `duration_ms`) | A Triton kernel compiled after its worker was ready: the kernel's function name in code (an identifier) and the compile time. |
 | `file`, `host`, `attempt`, `error_class`, `http_status` (`model_fetch_*`, `model_check_failed`) | The model gate: which file of the pinned manifest failed (never a name read from disk; a segment is never `.` or `..`), from which model server host (an allowlist exit), on which attempt, a fixed error class and the HTTP status. |
 | `expected_size`, `got_size`, `expected_sha256`, `got_sha256` | A model file's size and SHA-256 that the manifest pins, and what the gate found. Model bytes, not request data. |
-| `files`, `size_bytes`, `downloaded`, `kept` (`model_fetch_*`, `model_verified`) | How many model files and bytes the gate fetched, kept and checked. |
+| `files`, `size_bytes`, `downloaded`, `kept` (`model_fetch_*`, `model_verified`, `model_prefetched`) | How many model files and bytes the gate fetched, kept, checked and, with a pinned dm-verity root, read into the page cache. |
 
 The events of the model gate, `worker_ready` and `jit_compile` come from
 confidential-sglang's `sglang-pair` (#31): it forwards the gate's
