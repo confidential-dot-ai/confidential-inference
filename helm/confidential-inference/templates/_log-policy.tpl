@@ -69,8 +69,10 @@ structured:
   inference-worker:
     # model_verified: the engine image's model gate (wait-for-model) once
     # every model file matches the manifest: a file count, the bytes, the time.
+    # model_prefetched: with a pinned dm-verity root, the gate then read every
+    # model file once into the page cache: the same three fields.
     events: [worker_ready, request_failed, gpu_oom, cuda_error, nccl_error, worker_error, worker_exit, jit_compile,
-             model_verified]
+             model_verified, model_prefetched]
     fields:
       model_revision: {string: '^[0-9a-f]{40}$'}
       gpus: {int: true}
@@ -94,7 +96,7 @@ structured:
       # The Triton kernels that compiled: their function names in code (file
       # stems of the Triton cache), at most 8, comma-joined; empty otherwise.
       kernels: {string: '^([A-Za-z_][A-Za-z0-9_]{0,63}(,[A-Za-z_][A-Za-z0-9_]{0,63}){0,7})?$'}
-      # model_verified: the model's total bytes (the recipe's manifest).
+      # model_verified, model_prefetched: the model's total bytes (the recipe's manifest).
       size_bytes: {int: true}
   # sglang-pair (inference.layout pair): the supervisor's error records,
   # confidential-sglang confidential/helpers/pair_supervisor.py EVENTS. The
@@ -117,7 +119,7 @@ structured:
              # Readiness and late compiles, and the model gate's own events
              # (confidential-sglang #31: fetch-model, wait-for-model).
              worker_ready, jit_compile, model_fetch_started, model_fetch_retry, model_fetch_complete,
-             model_fetch_failed, model_verified, model_check_failed]
+             model_fetch_failed, model_verified, model_prefetched, model_check_failed]
     fields:
       # The supervisor's own: when, which supervisor run (random per start),
       # which source build.
@@ -180,7 +182,7 @@ structured:
       file: {string: '^([A-Za-z0-9_-][A-Za-z0-9_.-]*|[.][A-Za-z0-9_-][A-Za-z0-9_.-]*)(/([A-Za-z0-9_-][A-Za-z0-9_.-]*|[.][A-Za-z0-9_-][A-Za-z0-9_.-]*)){0,8}$'}
       host: {string: '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$'}
       attempt: {int: true}
-      error_class: {string: '^(http_error|connection|timeout|size_mismatch|digest_mismatch|io|manifest_digest|manifest_invalid|unsafe_path|unavailable|writable|missing|extra|unexpected_file|index_invalid|root|range_unsupported)$'}
+      error_class: {string: '^(http_error|connection|timeout|size_mismatch|digest_mismatch|io|manifest_digest|manifest_invalid|unsafe_path|unavailable|writable|missing|extra|unexpected_file|index_invalid|root|root_mismatch|range_unsupported)$'}
       http_status: {int: true}
       expected_size: {int: true}
       got_size: {int: true}
