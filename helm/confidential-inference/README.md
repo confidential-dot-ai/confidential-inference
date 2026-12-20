@@ -667,7 +667,10 @@ undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
 door pod by `app.kubernetes.io/name: <c8s.frontDoorPodLabelName>` and
 `app.kubernetes.io/instance: c8s`, and forwards TCP 443 to the router's TLS
 listener 8443 and TCP 80 to its ACME listener 8080, which serves only the
-HTTP challenge and no inference. On a managed cluster it stands in for the
+HTTP challenge and no inference. The Service publishes the router pod while
+it is not ready (`publishNotReadyAddresses`): a router with public hostnames
+is ready only once it holds their ACME certificate, which it gets over port
+80 of this Service, so without it the challenge never reaches the router. On a managed cluster it stands in for the
 outer public Service of `docs/network-ports.yaml` (`managedPublicEntry`), with
 the router pod, not a guest host port, as its target: it forwards TCP unchanged
 and TLS still ends in the attested router. Use it where C8s runs the router

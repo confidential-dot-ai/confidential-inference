@@ -95,6 +95,7 @@ def check_front_door_load_balancer() -> None:
     assert service["spec"]["selector"] == {"app.kubernetes.io/name": "router", "app.kubernetes.io/instance": "c8s"}
     assert [(port["port"], port["targetPort"]) for port in service["spec"]["ports"]] == [(443, 8443), (80, 8080)]
     assert service["spec"]["externalTrafficPolicy"] == "Cluster"
+    assert service["spec"]["publishNotReadyAddresses"] is True
     (local,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
                                         "--set", "c8s.frontDoorLoadBalancer.externalTrafficPolicy=Local")
                 if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]

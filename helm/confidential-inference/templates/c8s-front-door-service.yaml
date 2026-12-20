@@ -13,6 +13,9 @@ metadata:
 spec:
   type: LoadBalancer
   externalTrafficPolicy: {{ .Values.c8s.frontDoorLoadBalancer.externalTrafficPolicy }}
+  # The router is ready only once it holds its ACME certificate, which it gets
+  # over this Service's port 80: a not-ready router must still be a backend.
+  publishNotReadyAddresses: true
   selector:
     app.kubernetes.io/name: {{ .Values.c8s.frontDoorPodLabelName }}
     app.kubernetes.io/instance: c8s
