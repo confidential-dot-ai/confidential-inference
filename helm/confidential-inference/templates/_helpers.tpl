@@ -12,6 +12,49 @@ confidential.ai/environment: {{ .Values.environment | quote }}
 {{- define "confidential-inference.selector" -}}
 app.kubernetes.io/part-of: {{ include "confidential-inference.name" .root }}
 app.kubernetes.io/component: {{ .component }}
+{{- with .root.Values.additionalModel }}
+confidential.ai/model: {{ .key | quote }}
+{{- end }}
+{{- end }}
+
+{{- /* additionalModels: "-<key>" in the names of an additional model's
+       objects (templates/additional-models.yaml), nothing for the primary
+       model. */}}
+{{- define "confidential-inference.modelSuffix" -}}
+{{- with .Values.additionalModel }}-{{ .key }}{{ end -}}
+{{- end }}
+
+{{- /* Set every key of .src into .dst, merging maps key by key. A value of
+       .src replaces the one of .dst even when it is false, 0 or empty, which
+       mergeOverwrite would skip. */}}
+{{- define "confidential-inference.mergeInto" -}}
+{{- $dst := .dst -}}
+{{- range $key, $value := .src -}}
+{{- if and (kindIs "map" $value) (kindIs "map" (index $dst $key)) -}}
+{{- include "confidential-inference.mergeInto" (dict "dst" (index $dst $key) "src" $value) -}}
+{{- else -}}
+{{- $_ := set $dst $key $value -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{- /* The values of the additional model .model: .values, a deep copy of
+       the chart's values, with the model's inference and scheduling set over
+       the primary model's and additionalModel {key} added. */}}
+{{- define "confidential-inference.additionalModelValues" -}}
+{{- include "confidential-inference.mergeInto" (dict "dst" .values "src" (dict "inference" (.model.inference | default dict) "scheduling" (.model.scheduling | default dict) "additionalModel" (dict "key" .model.key))) -}}
+{{- end }}
+
+{{- /* The inference values of every model as a JSON list: the primary
+       model's, then each additional model's. */}}
+{{- define "confidential-inference.modelInferences" -}}
+{{- $models := list .Values.inference -}}
+{{- range $model := .Values.additionalModels -}}
+{{- $values := deepCopy $.Values -}}
+{{- include "confidential-inference.additionalModelValues" (dict "values" $values "model" $model) -}}
+{{- $models = append $models $values.inference -}}
+{{- end -}}
+{{- toJson $models -}}
 {{- end }}
 
 {{- /* Selector for the headless telemetry scrape Services. It omits

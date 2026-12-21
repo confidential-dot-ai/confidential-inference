@@ -102,6 +102,20 @@
         "attestationApiPort": {"const": 8400}
       }
     },
+    "additionalModels": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key"],
+        "properties": {
+          "key": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?$"},
+          "inference": {"type": "object"},
+          "scheduling": {"type": "object"}
+        }
+      }
+    },
     "inference": {
       "type": "object",
       "required": ["enabled", "mode", "replicas", "gpusPerReplica", "gpuArchitectures", "attestedWorkload", "port", "metricsPort", "autoscaling", "model", "simulator"],

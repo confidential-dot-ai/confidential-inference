@@ -615,6 +615,24 @@ inference:
         cpu: "1"
         memory: 1Gi
 
+# More models behind the same gateway and cluster router, each with its own
+# pairs and PD routers (templates/additional-models.yaml). inference.* is the
+# primary model. Each entry:
+#   key         1 to 16 lowercase letters, digits and inner hyphens: the
+#               objects are inference-pair-<key>, pd-router-<key>-<i>, and
+#               their C8s allowlist entries the same names
+#   inference   values set over inference.*: at least model (name, revision,
+#               c8sVolumeSource or download, mountVerification), and the
+#               replicas, recipe (pair), gpu and kernel cache seed values that
+#               differ. The pair and PD router ports must be the primary
+#               model's.
+#   scheduling  values set over scheduling.* for this model's pods
+# With additionalModels, runtimeConfig.modelRoutes must route every public
+# model name to a served model (an inference.model.name), and every served
+# model must have a route. The README of this chart ("Several models")
+# explains the rollout.
+additionalModels: []
+
 router:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: sglang-router

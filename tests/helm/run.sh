@@ -8,4 +8,5 @@ python3 -m unittest discover -s "$repo_root/tests/helm" -p test_qwen35_staging.p
 python3 -m unittest discover -s "$repo_root/tests/helm" -p test_vanilla_v41.py
 python3 -m unittest discover -s "$repo_root/tests/helm" -p test_pair_layout.py
 python3 -m unittest discover -s "$repo_root/tests/helm" -p test_golden_renders.py
+python3 -m unittest discover -s "$repo_root/tests/helm" -p test_additional_models.py
 exit 0

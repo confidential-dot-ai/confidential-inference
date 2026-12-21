@@ -20,12 +20,23 @@ differ in the pair they reach, so each claims its own entry
 (<pdRouter.attestedWorkloadPrefix>-<i>).
 */}}
 {{- define "confidential-inference.pairHost" -}}
-{{- printf "inference-pair-%d.inference-pairs.%s.svc.cluster.local" (int .index) .root.Release.Namespace -}}
+{{- $suffix := include "confidential-inference.modelSuffix" .root -}}
+{{- printf "inference-pair%s-%d.inference-pairs%s.%s.svc.cluster.local" $suffix (int .index) $suffix .root.Release.Namespace -}}
+{{- end }}
+
+{{- /* The ports of a pair and its PD router. The network policies open the
+       primary model's, so every additional model must have the same. */}}
+{{- define "confidential-inference.pairPorts" -}}
+{{- $pair := .Values.inference.pair -}}
+{{- $prefills := list -}}
+{{- range (include "confidential-inference.pairPrefills" . | fromJsonArray) }}{{ $prefills = append $prefills (list (int .port) (int .bootstrapPort)) }}{{ end -}}
+{{- toJson (dict "prefills" $prefills "decode" (int $pair.decode.port) "router" (int $pair.router.port) "routerMetrics" (int $pair.router.metricsPort) "status" (int $pair.statusPort) "metrics" (int .Values.inference.metricsPort)) -}}
 {{- end }}
 
 {{- define "confidential-inference.source.inference-pairs" -}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
 {{- $pair := .Values.inference.pair }}
+{{- $suffix := include "confidential-inference.modelSuffix" . }}
 {{- $prefills := include "confidential-inference.pairPrefills" . | fromJsonArray }}
 {{- $decode := $pair.decode }}
 {{- $router := $pair.router }}
@@ -202,7 +213,7 @@ differ in the pair they reach, so each claims its own entry
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: kernel-cache-manifest
+  name: kernel-cache-manifest{{ $suffix }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
 data:
@@ -212,7 +223,7 @@ data:
 apiVersion: v1
 kind: Service
 metadata:
-  name: inference-pairs
+  name: inference-pairs{{ $suffix }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: inference-pair
@@ -232,12 +243,12 @@ spec:
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: inference-pair
+  name: inference-pair{{ $suffix }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: inference-pair
 spec:
-  serviceName: inference-pairs
+  serviceName: inference-pairs{{ $suffix }}
   replicas: {{ int .Values.inference.replicas }}
   podManagementPolicy: Parallel
   updateStrategy:
@@ -252,7 +263,7 @@ spec:
         {{- include "confidential-inference.selector" (dict "root" . "component" "inference-pair") | nindent 8 }}
         confidential.ai/environment: {{ .Values.environment | quote }}
       annotations:
-        confidential.ai/cw: {{ $pair.attestedWorkload | quote }}
+        confidential.ai/cw: {{ printf "%s%s" $pair.attestedWorkload $suffix | quote }}
         {{- if not $download }}
         confidential.ai/c8s-volumes: {{ printf "%s=%s" $volumeName .Values.inference.model.c8sVolumeSource | quote }}
         confidential.ai/c8s-volume-dir: {{ .Values.inference.model.volumeDirectory | quote }}
@@ -378,10 +389,11 @@ spec:
         {{- if $seed.enabled }}
         - name: kernel-cache-manifest
           configMap:
-            name: kernel-cache-manifest
+            name: kernel-cache-manifest{{ $suffix }}
         {{- end }}
 {{- range $index := until (int .Values.inference.replicas) }}
-{{- $name := printf "%s-%d" $pair.pdRouter.attestedWorkloadPrefix $index }}
+{{- $name := printf "%s%s-%d" $pair.pdRouter.attestedWorkloadPrefix $suffix $index }}
+{{- $replica := ternary (printf "%s-%d" (trimPrefix "-" $suffix) $index) (toString $index) (ne $suffix "") }}
 {{- $host := include "confidential-inference.pairHost" (dict "root" $ "index" $index) }}
 ---
 # The PD router of replica {{ $index }}: every request to one of inference-pair-{{ $index }}'s
@@ -404,12 +416,12 @@ spec:
   selector:
     matchLabels:
       {{- include "confidential-inference.selector" (dict "root" $ "component" "pd-router") | nindent 6 }}
-      confidential.ai/replica: {{ $index | quote }}
+      confidential.ai/replica: {{ $replica | quote }}
   template:
     metadata:
       labels:
         {{- include "confidential-inference.selector" (dict "root" $ "component" "pd-router") | nindent 8 }}
-        confidential.ai/replica: {{ $index | quote }}
+        confidential.ai/replica: {{ $replica | quote }}
         confidential.ai/environment: {{ $.Values.environment | quote }}
         # The cache-aware router discovers only pods with this label "true".
         confidential.ai/traffic-eligible: "true"

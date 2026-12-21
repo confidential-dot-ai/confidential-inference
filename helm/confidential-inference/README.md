@@ -666,6 +666,61 @@ could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
 
+## Several models (`additionalModels`)
+
+One release can serve more than one model behind the same gateway, front
+door and cluster router. `inference.*` is the primary model. Each entry of
+`additionalModels` adds one more, with its own pairs, model volume (or
+download), kernel cache seed and PD routers:
+
+```yaml
+additionalModels:
+  - key: "1214"
+    # Set over inference.*: the second recipe's inference values
+    # (scripts/recipe-values.py) and the environment's model source.
+    inference:
+      model:
+        name: example/model-b
+        c8sVolumeSource: /example/volumes/model-b
+        volumeNames: [model-b]
+        # revision, mountVerification, ...
+      pair:
+        plan: example-plan-b
+        # the recipe's prefills, decode, router, kernelCache.seed, ...
+    scheduling: {}
+runtimeConfig:
+  modelRoutes:
+    example/model-a: [example/model-a]
+    example/model-b: [example/model-b]
+```
+
+The chart renders, for each entry, the StatefulSet `inference-pair-<key>`
+(Service `inference-pairs-<key>`, pods `inference-pair-<key>-<i>`) and the
+Deployments `pd-router-<key>-<i>`. Their C8s allowlist entries have the same
+names, so the deployment's allowlist policy lists them next to the primary
+model's (`inference-pair`, `pd-router-<i>`), each with its own model volume,
+seed and launch plan. The objects keep the components `inference-pair` and
+`pd-router`, so the network policies, the PD router scrape and the log agent
+cover them; the pair and PD router ports must be the primary model's.
+
+The one cluster router finds the PD routers of every model. Each PD router
+reports its pair's `--served-model-name` (the model's `inference.model.name`),
+and the router sends a request only to the PD routers of the served model
+that `runtimeConfig.modelRoutes` names for the request's `model`. The gateway
+serves the public names of `runtimeConfig.modelRoutes` and answers 404 for
+any other. The chart refuses a route to a model that no entry serves, a
+served model with no route, and two entries with the same
+`inference.model.name`. The gateway limits (`gateway.protection`) hold for
+all models together. Only `inference.layout: pair` supports
+`additionalModels`.
+
+Add a model with a release render that adds its entry and its routes. The
+primary model's pairs and PD routers do not change; the cluster router rolls
+(its routes), the gateway rolls (its model list, use a gateway slot), and the
+telemetry collector and log agent roll (their targets). The new pairs start
+beside the serving ones. Remove a model the same way: drop its routes and its
+entry.
+
 ## C8s front door load balancer
 
 `c8s.frontDoorLoadBalancer.enabled` renders a Service of type LoadBalancer,

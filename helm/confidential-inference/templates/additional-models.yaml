@@ -1,0 +1,64 @@
+{{- /*
+additionalModels: more models behind the same gateway and cluster router.
+The primary model is inference.*; each entry here adds one model with its own
+pairs (inference-pair-<key>, its own model volume or download, kernel cache
+seed and launch plan) and its own PD routers (pd-router-<key>-<i>), each pod
+claiming its own C8s allowlist entry. The cluster router (templates/sglang-router.yaml)
+discovers every model's PD routers and sends a request only to the PD routers
+of the backend model that runtimeConfig.modelRoutes names for the request's
+model: each PD router reports its pair's --served-model-name, the model's
+inference.model.name.
+*/}}
+{{- if .Values.additionalModels }}
+{{- if not (and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair")) }}
+{{- fail "additionalModels needs inference.layout pair" }}
+{{- end }}
+{{- $ports := include "confidential-inference.pairPorts" . }}
+{{- $served := list .Values.inference.model.name }}
+{{- $keys := list }}
+{{- range $model := .Values.additionalModels }}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,14}[a-z0-9])?$" ($model.key | default "")) }}
+{{- fail (printf "additionalModels: key %q must be 1 to 16 lowercase letters, digits and inner hyphens" ($model.key | default "")) }}
+{{- end }}
+{{- if has $model.key $keys }}
+{{- fail (printf "additionalModels: key %s is used twice" $model.key) }}
+{{- end }}
+{{- $keys = append $keys $model.key }}
+{{- $values := deepCopy $.Values }}
+{{- include "confidential-inference.additionalModelValues" (dict "values" $values "model" $model) }}
+{{- $root := dict "Values" $values "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
+{{- if ne ($values.inference.layout | default "worker") "pair" }}
+{{- fail (printf "additionalModels %s: inference.layout must be pair" $model.key) }}
+{{- end }}
+{{- if ne (include "confidential-inference.pairPorts" $root) $ports }}
+{{- fail (printf "additionalModels %s: the pair and PD router ports must be the primary model's %s (the network policies open those), not %s" $model.key $ports (include "confidential-inference.pairPorts" $root)) }}
+{{- end }}
+{{- if has $values.inference.model.name $served }}
+{{- fail (printf "additionalModels %s: inference.model.name %s is already served: the cluster router tells the models apart by this name" $model.key $values.inference.model.name) }}
+{{- end }}
+{{- $served = append $served $values.inference.model.name }}
+---
+{{ include "confidential-inference.applyWorkloadOverrides" (dict "root" $root "body" (include "confidential-inference.source.inference-pairs" $root)) }}
+{{- end }}
+{{- /* Every public model goes to one served model, and every served model
+       has a public name: a request for a model without a route would reach
+       any model's PD routers. */}}
+{{- $routes := .Values.runtimeConfig.modelRoutes }}
+{{- if not $routes }}
+{{- fail "additionalModels needs runtimeConfig.modelRoutes: each public model name and the served model (inference.model.name) it goes to" }}
+{{- end }}
+{{- $routed := list }}
+{{- range $public, $backends := $routes }}
+{{- range $backends }}
+{{- if not (has . $served) }}
+{{- fail (printf "runtimeConfig.modelRoutes %s names %s, which no model serves (%v)" $public . $served) }}
+{{- end }}
+{{- $routed = append $routed . }}
+{{- end }}
+{{- end }}
+{{- range $served }}
+{{- if not (has . $routed) }}
+{{- fail (printf "runtimeConfig.modelRoutes has no route to %s" .) }}
+{{- end }}
+{{- end }}
+{{- end }}

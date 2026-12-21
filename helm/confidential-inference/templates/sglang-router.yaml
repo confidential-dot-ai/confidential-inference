@@ -3,6 +3,18 @@
 {{- if lt (int .Values.router.requestTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) }}
 {{- fail "router.requestTimeoutSeconds must be at least gateway.protection.upstreamTimeoutSeconds: the router would end a long request first" }}
 {{- end }}
+{{- /* With additionalModels the router serves the replicas of every model. */}}
+{{- $models := include "confidential-inference.modelInferences" . | fromJsonArray }}
+{{- $replicas := 0 }}
+{{- $fewestReplicas := int .Values.inference.replicas }}
+{{- $running := 0 }}
+{{- $startupSeconds := 0 }}
+{{- range $models }}
+{{- $replicas = add $replicas (int .replicas) }}
+{{- $fewestReplicas = min $fewestReplicas (int .replicas) }}
+{{- $running = add $running (mul (int .replicas) (int (dig "pair" "decode" "maxRunningRequests" 0 .))) }}
+{{- $startupSeconds = max $startupSeconds (int (dig "pair" "startupTimeoutSeconds" 0 .)) }}
+{{- end }}
 {{- if gt (int .Values.router.maxConcurrentRequests) 0 }}
 {{- $perWorker := int (include "confidential-inference.workerMaxRunningRequests" .) }}
 {{- if eq $perWorker 0 }}
@@ -10,6 +22,9 @@
 {{- end }}
 {{- if lt (int .Values.router.maxConcurrentRequests) (mul $perWorker (int .Values.inference.replicas)) }}
 {{- fail "router.maxConcurrentRequests must be at least inference.replicas x the worker's maxRunningRequests: the router would hold requests that the workers can run" }}
+{{- end }}
+{{- if and .Values.additionalModels (lt (int .Values.router.maxConcurrentRequests) $running) }}
+{{- fail "router.maxConcurrentRequests must be at least the sum over the models of replicas x the decode worker's maxRunningRequests: the router would hold requests that the workers can run" }}
 {{- end }}
 {{- end }}
 apiVersion: v1
@@ -229,7 +244,7 @@ spec:
             - --health-check-interval-secs=2
             - --health-check-timeout-secs=5
             - --health-failure-threshold=3
-            {{- if eq (int .Values.inference.replicas) 1 }}
+            {{- if eq $fewestReplicas 1 }}
             # One worker: with no peer to fail over to, an open circuit would
             # only turn transient failures into a service-wide 503 window for
             # the cooldown, so the breaker is disabled. The health checks above
@@ -260,7 +275,7 @@ spec:
             {{- end }}
             {{- if .Values.inference.enabled }}
             # Production workers can need more than 30 minutes to load and tune the model.
-            - --worker-startup-timeout-secs={{ if eq (.Values.inference.layout | default "worker") "pair" }}{{ .Values.inference.pair.startupTimeoutSeconds }}{{ else }}3600{{ end }}
+            - --worker-startup-timeout-secs={{ if .Values.additionalModels }}{{ $startupSeconds }}{{ else if eq (.Values.inference.layout | default "worker") "pair" }}{{ .Values.inference.pair.startupTimeoutSeconds }}{{ else }}3600{{ end }}
             {{- end }}
             - --host=0.0.0.0
             - --port={{ .Values.router.port }}

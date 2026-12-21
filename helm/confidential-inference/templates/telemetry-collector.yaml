@@ -92,6 +92,36 @@ receivers:
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
         {{- end }}
+        {{- /* additionalModels: the same targets for each model's pairs, the
+               replica named inference-pair-<key>-<i>. */}}
+        {{- $inferences := include "confidential-inference.modelInferences" . | fromJsonArray }}
+        {{- range $position, $model := .Values.additionalModels }}
+        {{- $inference := index $inferences (add1 $position) }}
+        {{- range $index := until (int $inference.replicas) }}
+        {{- $replica := printf "inference-pair-%s-%d" $model.key $index }}
+        {{- $host := printf "%s.inference-pairs-%s.%s.svc.cluster.local" $replica $model.key $ns }}
+        {{- range (include "confidential-inference.pairPrefills" (dict "Values" (dict "inference" $inference)) | fromJsonArray) }}
+        - job_name: {{ printf "%s-%s" $replica .name }}
+          static_configs:
+            - targets: [{{ printf "%s:%d" $host (int .port) | quote }}]
+              labels: {component: inference-prefill, replica: {{ $replica | quote }}}
+          metric_relabel_configs:
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
+        {{- end }}
+        - job_name: {{ printf "%s-decode" $replica }}
+          static_configs:
+            - targets: [{{ printf "%s:%d" $host (int $inference.pair.decode.port) | quote }}]
+              labels: {component: inference-decode, replica: {{ $replica | quote }}}
+          metric_relabel_configs:
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
+        - job_name: {{ printf "inference-gpu-%s-%d" $model.key $index }}
+          static_configs:
+            - targets: [{{ printf "%s:%d" $host (int $inference.metricsPort) | quote }}]
+              labels: {component: inference-gpu, replica: {{ $replica | quote }}}
+          metric_relabel_configs:
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
+        {{- end }}
+        {{- end }}
         - job_name: pd-router
           dns_sd_configs:
             - names: [{{ printf "telemetry-pd-routers.%s.svc.cluster.local" $ns | quote }}]
