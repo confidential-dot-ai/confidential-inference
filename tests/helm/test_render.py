@@ -1142,6 +1142,7 @@ def main() -> None:
         for container in router["spec"]["template"]["spec"]["containers"]
         if container["name"] == "sglang-router"
     )
+    check_router_policy()
     check_router_discovery(inference_documents)
     assert router["spec"]["strategy"]["rollingUpdate"] == {
         "maxUnavailable": 0,
@@ -1522,6 +1523,28 @@ def check_flashinfer_disable_jit(production: list[dict]) -> None:
                                '--set-string', 'inference.flashinferDisableJit=yes'],
                               capture_output=True, text=True)
     assert rejected.returncode != 0 and 'flashinferDisableJit' in rejected.stderr, rejected.stderr
+
+
+def check_router_policy() -> None:
+    """Routing knobs reach the cluster router; invalid types and ranges fail early."""
+    router = next(item for item in render("--set", "router.policy=power_of_two",
+                                        "--set-json", 'router.cacheThreshold=0.6',
+                                        "--set", "router.balanceAbsThreshold=8",
+                                        "--set-json", 'router.balanceRelThreshold=1.2')
+                  if item["kind"] == "Deployment" and item["metadata"]["name"] == "sglang-router")
+    args = router["spec"]["template"]["spec"]["containers"][0]["args"]
+    for flag in ("--policy=power_of_two", "--cache-threshold=0.6",
+                 "--balance-abs-threshold=8", "--balance-rel-threshold=1.2"):
+        assert flag in args, args
+    for key, values in {
+        "policy": ('"unknown"', '0', 'null'),
+        "cacheThreshold": ('-0.1', '1.1', '"0.3"', 'null'),
+        "balanceAbsThreshold": ('-1', '1.5', '"8"', 'null'),
+        "balanceRelThreshold": ('0.9', '"1.5"', 'null'),
+    }.items():
+        for value in values:
+            helm("template", "example", str(CHART), *NEUTRAL_MODE,
+                 "--set-json", f"router.{key}={value}", success=False)
 
 
 def check_router_discovery(documents: list[dict]) -> None:

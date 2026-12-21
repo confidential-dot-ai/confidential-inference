@@ -205,10 +205,10 @@ spec:
             - --selector=app.kubernetes.io/component=inference-worker
             - --selector=confidential.ai/traffic-eligible=true
             {{- end }}
-            - --policy=cache_aware
-            - --cache-threshold=0.3
-            - --balance-abs-threshold=64
-            - --balance-rel-threshold=1.5
+            - --policy={{ .Values.router.policy }}
+            - --cache-threshold={{ .Values.router.cacheThreshold }}
+            - --balance-abs-threshold={{ .Values.router.balanceAbsThreshold }}
+            - --balance-rel-threshold={{ .Values.router.balanceRelThreshold }}
             - --eviction-interval-secs=60
             - --max-tree-size=67108864
             # The router checks each worker with /health_generate, a 1-token

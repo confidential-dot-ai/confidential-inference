@@ -271,6 +271,10 @@ in turn and wait for it to be Ready before the next (each costs a full pair
 reload); a pair that is evicted or deleted later is placed by the selector. `scheduling.routerNodeSelector` places the
 cache-aware router by node labels instead of `routerNodeName`.
 
+The cluster-level router uses `router.policy` (default `cache_aware`). Supported policies are `random`, `round_robin`, `cache_aware`, `power_of_two`, `prefix_hash`, and `manual`. `cache_aware` favors prefix reuse; `round_robin` spreads request counts, not work; `power_of_two` favors lower inflight load without prefix affinity. Changing these values affects the cluster router, not the per-pair PD routers.
+
+With `cache_aware`, `router.cacheThreshold` (default `0.3`, range 0–1) is the prefix-match fraction above which cache affinity applies. Raising it requires a stronger match; unmatched requests favor lower load. `router.balanceAbsThreshold` (default `64`, nonnegative integer) and `router.balanceRelThreshold` (default `1.5`, at least 1) override affinity only when **both** `max - min > balanceAbsThreshold` and `max > min * balanceRelThreshold`, where load is inflight requests, not KV usage. Lower balance thresholds favor even load sooner but may reduce cache reuse and duplicate cached prefixes; higher thresholds preserve affinity longer but can skew traffic under shared-prefix workloads. These three thresholds tune `cache_aware`, not the other policies. Defaults preserve the existing router arguments and allowlist; changing them requires re-rendering and signing the deployment allowlist and rolling the router.
+
 The router finds the workers with Kubernetes service discovery. It watches
 the pods of its namespace with the labels
 `app.kubernetes.io/component=inference-worker` and
