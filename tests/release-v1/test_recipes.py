@@ -256,6 +256,7 @@ class RecipeTests(unittest.TestCase):
                       and item["metadata"]["name"] == "sglang-router")
         router_container = router["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(router_container["image"], images["confidentialSglangRouter"])
+        # Recipes retain the chart default; non-default policies are chart overrides.
         self.assertIn("--policy=cache_aware", router_container["args"])
 
     def test_an_invalid_recipe_is_refused(self):

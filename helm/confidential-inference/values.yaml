@@ -646,6 +646,12 @@ router:
   replicas: 1
   port: 30000
   metricsPort: 29000
+  # Cluster-level routing: cache affinity versus even inflight load.
+  # See README.md for policy choices and threshold tradeoffs.
+  policy: cache_aware
+  cacheThreshold: 0.3
+  balanceAbsThreshold: 64
+  balanceRelThreshold: 1.5
   # --request-timeout-secs: the total time of one request to a worker, its
   # stream included. It must be at least
   # gateway.protection.upstreamTimeoutSeconds, so the gateway, not the

@@ -271,6 +271,12 @@ in turn and wait for it to be Ready before the next (each costs a full pair
 reload); a pair that is evicted or deleted later is placed by the selector. `scheduling.routerNodeSelector` places the
 cache-aware router by node labels instead of `routerNodeName`.
 
+The cluster-level router uses `router.policy` (default `cache_aware`). `cache_aware` favors prefix reuse; `random` spreads requests randomly without affinity; `round_robin` spreads request counts, not work, without affinity; `power_of_two` favors lower inflight load without prefix affinity; `prefix_hash` assigns prefixes by hash; `manual` routes by the gateway's `X-SMG-Routing-Key`, with unkeyed requests going to a random worker. Random and round-robin routing give up conversation affinity for prefix-cache reuse. The gateway emits its own key for chat completions and Responses, not completions, and ignores caller-supplied keys (see `services/gateway/src/routing_key.rs`); policies that do not consume this header leave it unused. These six names were checked against `sgl-model-gateway/src/main.rs` at the pinned confidential-sglang source `945d1e37d3ae`; recheck the CLI choices when updating that image.
+
+Recipes remain `cache_aware`-only: `routing.policy` records the chart default, not an enforced deployment setting. `router.policy`, `router.cacheThreshold`, `router.balanceAbsThreshold`, and `router.balanceRelThreshold` are direct chart overrides, not recipe fields. Changing them affects the cluster router, not the per-pair PD routers, which retain their launch plan's arguments.
+
+With `cache_aware`, `router.cacheThreshold` (default `0.3`, range 0–1) is the prefix-match fraction above which cache affinity applies. Raising it requires a stronger match; unmatched requests favor lower load. `router.balanceAbsThreshold` (default `64`, integer 0–65536) and `router.balanceRelThreshold` (default `1.5`, at least 1) override affinity only when **both** `max - min > balanceAbsThreshold` and `max > min * balanceRelThreshold`, where load is inflight requests, not KV usage. Lower balance thresholds favor even load sooner but may reduce cache reuse and duplicate cached prefixes; higher thresholds preserve affinity longer but can skew traffic under shared-prefix workloads. These three thresholds tune `cache_aware`, not the other policies. Defaults preserve the existing router arguments and allowlist; changing them requires re-rendering and signing the deployment allowlist and rolling the router.
+
 The router finds the workers with Kubernetes service discovery. It watches
 the pods of its namespace with the labels
 `app.kubernetes.io/component=inference-worker` and
@@ -795,5 +801,6 @@ cache reads out). A worker reports them with `--enable-cache-report`; the
 chart sets it on the aggregated worker, and a pair's launch plan must set it.
 
 The gateway derives its own `X-SMG-Routing-Key` when it can identify a
-conversation and ignores the caller's routing header. The aggregated router's
-`cache_aware` policy picks a worker by prefix match and load.
+conversation and ignores the caller's routing header. When `router.policy` is
+`cache_aware` (the default), the aggregated router picks a worker by prefix
+match and load.

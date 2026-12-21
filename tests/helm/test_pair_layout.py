@@ -106,6 +106,22 @@ class PairLayoutTests(unittest.TestCase):
         cls.documents = documents(render())
         cls.two = documents(render("--set", "inference.replicas=2"))
 
+    def test_cluster_routing_overrides_leave_pd_router_args_unchanged(self):
+        changed = documents(render("--set", "router.policy=power_of_two",
+                                   "--set-json", "router.cacheThreshold=0.6",
+                                   "--set-json", "router.balanceAbsThreshold=65536",
+                                   "--set-json", "router.balanceRelThreshold=1.2"))
+        def args(found, name):
+            return named(found, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]["args"]
+        pd_names = [item["metadata"]["name"] for item in self.documents
+                    if item["kind"] == "Deployment" and item["metadata"]["name"].startswith("pd-router-")]
+        self.assertTrue(pd_names)
+        for name in pd_names:
+            self.assertEqual(args(changed, name), args(self.documents, name))
+        for flag in ("--policy=power_of_two", "--cache-threshold=0.6",
+                     "--balance-abs-threshold=65536", "--balance-rel-threshold=1.2"):
+            self.assertIn(flag, args(changed, "sglang-router"))
+
     def test_one_statefulset_of_identical_pairs_and_no_worker(self):
         for found, replicas in ((self.documents, 1), (self.two, 2)):
             pairs = named(found, "StatefulSet", "inference-pair")
