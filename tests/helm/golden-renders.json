@@ -1,0 +1,20 @@
+{
+  "defaults-simulator": "e88099478cc4398a26f29462749e2c3223510270173dda54a295111d1d0dbcf4",
+  "pair-deepseek-v41-flash-1214-1m-4xb300": "e337f3cc86da4a2b4e3a7f37ccf08f1d5d3d0f0fa20b6e7b6da62b038c7c415b",
+  "pair-deepseek-v41-flash-1214-1m-4xb300-telemetry": "1b778c5c0588ac218280050ab04737b13a1f83b44eac6ea388d8c42d3e2a391b",
+  "pair-deepseek-v41-flash-1214-1m-4xb300-volume-seed": "56c04628df2b9ce812b5fe4e2157821200776f863b2861ef874a73d0ddf03b02",
+  "pair-deepseek-v41-flash-1m-4xb200": "6147dc8e780556f796d316ed337e3c7b0bba578207fe0cc81379d58f2dfdb9fe",
+  "pair-deepseek-v41-flash-1m-4xb200-telemetry": "fe122a9623bbafb13380523f989029a4608da0ed9b058ab258e3b17159b26287",
+  "pair-deepseek-v41-flash-1m-4xb200-volume-seed": "af1fd32d649d48c157b1a2b0afe14993db3af1fe2cd768796e7794068c6dfedc",
+  "pair-deepseek-v41-flash-1m-4xb300": "51a142dc97a54b20494414713ddf5de158d42081136c458b72d71ad5d015a214",
+  "pair-deepseek-v41-flash-1m-4xb300-telemetry": "802b6d4ea52e6e43dc9cce1e4a1943e5d610ae270ad1fd7d992e0666d627b872",
+  "pair-deepseek-v41-flash-1m-4xb300-volume-seed": "b884a4833427c03eec4183eb0ed0c2b2fa691cc81d0f933493a4f402c97cf5af",
+  "pair-deepseek-v41-flash-262k-4xb200": "1c64238e9a63c04625d283346fd806e3a1e0f90b5f99f7e6c009ff3973d54818",
+  "pair-deepseek-v41-flash-262k-4xb200-telemetry": "4a408c48e781a2e09798118d58af59a3ee77b49007e5bff5c95e62ae9b62b36e",
+  "pair-deepseek-v41-flash-262k-4xb200-volume-seed": "c85a7e4dd1ac03afc83bc1016d33c545bc94a1de9da129f3e16e42355cdd7d7f",
+  "production": "f0c75c63a21fbac6d3db9e03ecdf3a79348ecc6f3d03a0034d4dc59b541ba131",
+  "qwen35-staging": "5c68a73d0762b326f1fcd1c09837af77e66a46f882a94fd5782f18f32f45a04e",
+  "staging": "b930daa6ff21778dac0df52a51cfc58461b3d753d2bf8cd784a661da90e5c6f4",
+  "staging-gateway-slot": "aeb5689cd12b9041ab2931e930a460feab4bb3d9832cd3c83af6924a274800f6",
+  "vanilla-v41": "7d66176f5165384d561dca62e71741ca8013dd8149c01661082902522ff2eafa"
+}
