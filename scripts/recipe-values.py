@@ -96,7 +96,7 @@ PAIR_ENV = ("CUDA_VISIBLE_DEVICES", "SGLANG_HOST_IP")
 # The worker env of a CED-split plan (confidential-sglang launch.py --ced-split):
 # its prefill runs the encoder layers only and sets no --speculative-algorithm.
 CED_SPLIT_ENV = "SGLANG_OPT_DSV41_CED_SPLIT"
-# The chart's router runs this one routing policy (templates/sglang-router.yaml).
+# Recipes record the chart default; deployments may override router.* directly.
 ROUTING_POLICIES = ("cache_aware",)
 
 

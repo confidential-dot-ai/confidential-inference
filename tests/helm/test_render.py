@@ -1539,7 +1539,7 @@ def check_router_policy() -> None:
     for key, values in {
         "policy": ('"unknown"', '0', 'null'),
         "cacheThreshold": ('-0.1', '1.1', '"0.3"', 'null'),
-        "balanceAbsThreshold": ('-1', '1.5', '"8"', 'null'),
+        "balanceAbsThreshold": ('-1', '1.5', '"8"', 'null', '65537', '1000000'),
         "balanceRelThreshold": ('0.9', '"1.5"', 'null'),
     }.items():
         for value in values:

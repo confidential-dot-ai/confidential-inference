@@ -239,10 +239,9 @@ spec:
             # With more than one worker, keep the circuit breaker but set the
             # failure threshold (5) above the retry count (2) so one request's
             # own retries cannot by themselves trip a breaker. The intended
-            # effect is that a single request cannot open a circuit and
-            # cascade across the pool; this relies on the cache_aware policy
-            # keeping a request's retries on one worker while its circuit is
-            # closed (the policy lives in the pinned upstream sglang-router).
+            # effect holds for every policy: at most 3 attempts cannot reach
+            # 5 failures on any worker, whether affinity concentrates those
+            # attempts on one worker or another policy spreads them out.
             # Only a sustained burst of distinct transport faults opens a
             # circuit, and it recovers in 5 s.
             - --retry-max-retries=2
