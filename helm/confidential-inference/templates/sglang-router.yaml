@@ -260,7 +260,7 @@ spec:
             {{- end }}
             {{- if .Values.inference.enabled }}
             # Production workers can need more than 30 minutes to load and tune the model.
-            - --worker-startup-timeout-secs=3600
+            - --worker-startup-timeout-secs={{ if eq (.Values.inference.layout | default "worker") "pair" }}{{ .Values.inference.pair.startupTimeoutSeconds }}{{ else }}3600{{ end }}
             {{- end }}
             - --host=0.0.0.0
             - --port={{ .Values.router.port }}

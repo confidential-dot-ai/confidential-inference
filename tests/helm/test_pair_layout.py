@@ -122,6 +122,16 @@ class PairLayoutTests(unittest.TestCase):
                      "--balance-abs-threshold=65536", "--balance-rel-threshold=1.2"):
             self.assertIn(flag, args(changed, "sglang-router"))
 
+    def test_cluster_and_pd_routers_share_the_pair_startup_budget(self):
+        for budget in (10800, 21600):
+            with self.subTest(budget=budget):
+                found = documents(render("--set", f"inference.pair.startupTimeoutSeconds={budget}",
+                                         "--set", "inference.replicas=2"))
+                self.assertEqual(pair_config(found)["startupTimeoutSeconds"], budget)
+                for name in ("sglang-router", "pd-router-0", "pd-router-1"):
+                    container = named(found, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]
+                    self.assertIn(f"--worker-startup-timeout-secs={budget}", container["args"])
+
     def test_one_statefulset_of_identical_pairs_and_no_worker(self):
         for found, replicas in ((self.documents, 1), (self.two, 2)):
             pairs = named(found, "StatefulSet", "inference-pair")
