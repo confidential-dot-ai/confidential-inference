@@ -56,6 +56,9 @@ struct CatalogSnapshot {
     accepted_targets: BTreeMap<String, String>,
     /// Canary-only models + aliases (only callable by entitled canary/monitoring keys).
     canary_targets: BTreeMap<String, String>,
+    /// Model IDs marked `canary` in any previous policy (cleared only on explicit
+    /// promotion to `active`/`draining`, so an omitted canary never auto-promotes).
+    ever_canary: BTreeSet<String>,
 }
 
 /// Thread-safe live model catalog shared across all gateway request handlers.
@@ -118,6 +121,7 @@ impl LiveModelCatalog {
             advertised_ids,
             accepted_targets,
             canary_targets: BTreeMap::new(),
+            ever_canary: BTreeSet::new(),
         };
         Self {
             fallback_catalog_ids,
@@ -128,6 +132,21 @@ impl LiveModelCatalog {
             provider_feed,
             state: RwLock::new(initial),
         }
+    }
+
+    /// True when the catalog is ready to serve traffic: always true when no
+    /// external catalog URL is configured, or once at least one valid catalog
+    /// policy has loaded (subsequent poll failures keep last-good readiness).
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        if !self.require_initial_policy {
+            return true;
+        }
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy
+            .is_some()
     }
 
     /// Return the model IDs (and active aliases) to advertise on `GET /v1/models`.
@@ -206,6 +225,13 @@ impl LiveModelCatalog {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (id, entry) in &policy {
+                if entry.state == ModelRolloutState::Canary {
+                    guard.ever_canary.insert(id.clone());
+                } else {
+                    guard.ever_canary.remove(id);
+                }
+            }
             guard.policy = Some(policy);
             self.recompute(&mut guard);
             guard
@@ -258,11 +284,15 @@ impl LiveModelCatalog {
 
         // Build effective policy: any configured fallback model omitted from a
         // partial or empty pricing/catalog response remains active by default
-        // (preserving legacy pricing-only `{"items": []}` behavior).
+        // (preserving legacy pricing-only `{"items": []}` behavior), EXCEPT
+        // models previously marked `canary`, which never auto-promote on omission.
         let effective_policy: Option<BTreeMap<String, ModelPolicy>> =
             snap.policy.as_ref().map(|policy| {
                 let mut merged = policy.clone();
                 for id in &self.fallback_inference_ids {
+                    if snap.ever_canary.contains(id) {
+                        continue;
+                    }
                     merged.entry(id.clone()).or_insert_with(|| ModelPolicy {
                         state: ModelRolloutState::Active,
                         aliases: Vec::new(),
@@ -393,8 +423,15 @@ impl CatalogClient {
     /// Returns a static reason code if the URL or TLS settings are invalid.
     pub fn new(config: &CatalogClientConfig) -> Result<Self, &'static str> {
         let parsed = url::Url::parse(&config.url).map_err(|_| "invalid_url")?;
-        if !matches!(parsed.scheme(), "https" | "http") {
+        if parsed.scheme() != "https" {
             return Err("invalid_scheme");
+        }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("invalid_url");
         }
         let host = parsed.host_str().ok_or("missing_host")?.to_owned();
         let mut builder = reqwest::Client::builder()
@@ -775,5 +812,77 @@ mod tests {
             t.await.expect("reader ok");
         }
         writer.await.expect("writer ok");
+    }
+
+    #[test]
+    fn readiness_and_canary_omission_never_auto_promote() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::from(["key-canary".to_owned()]),
+            true,
+            None,
+        );
+        assert!(!catalog.is_ready());
+        catalog.apply_upstream_models(BTreeSet::from([
+            "model-1017".to_owned(),
+            "model-1214".to_owned(),
+        ]));
+        assert!(!catalog.is_ready());
+        catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![
+                    item("model-1017", Some(ModelRolloutState::Active), &[]),
+                    item("model-1214", Some(ModelRolloutState::Canary), &[]),
+                ],
+            })
+            .expect("initial policy");
+        assert!(catalog.is_ready());
+        // Omitting model-1214 in a later partial/empty catalog must NOT promote it to active.
+        catalog
+            .apply_catalog(&PricingFeedResponse { items: vec![] })
+            .expect("empty catalog");
+        assert!(catalog.is_ready());
+        assert_eq!(
+            catalog.resolve_inference_model("model-1214", "key-customer"),
+            None
+        );
+        assert_eq!(
+            catalog
+                .resolve_inference_model("model-1017", "key-customer")
+                .as_deref(),
+            Some("model-1017")
+        );
+    }
+
+    #[test]
+    fn catalog_client_requires_plain_https() {
+        for bad in [
+            "http://api.example.com/v1/catalog",
+            "https://user:pass@api.example.com/v1/catalog",
+            "https://api.example.com/v1/catalog?foo=bar",
+            "https://api.example.com/v1/catalog#frag",
+        ] {
+            let err = CatalogClient::new(&CatalogClientConfig {
+                url: bad.to_owned(),
+                token: Some("tok".to_owned()),
+                api_version: None,
+                connect_address: None,
+                tls_ca_pem: None,
+            })
+            .err();
+            assert!(err.is_some(), "expected {bad} to fail");
+        }
+        assert!(
+            CatalogClient::new(&CatalogClientConfig {
+                url: "https://api.example.com/v1/inference-deployments/dep-1/catalog".to_owned(),
+                token: Some("tok".to_owned()),
+                api_version: Some("2026-10-15".to_owned()),
+                connect_address: None,
+                tls_ca_pem: None,
+            })
+            .is_ok()
+        );
     }
 }

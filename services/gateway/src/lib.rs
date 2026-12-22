@@ -402,6 +402,13 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response<Body> {
         )
             .into_response();
     }
+    if !state.live_catalog.is_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"catalog_not_ready"})),
+        )
+            .into_response();
+    }
     (StatusCode::OK, Json(json!({"status":"ready"}))).into_response()
 }
 

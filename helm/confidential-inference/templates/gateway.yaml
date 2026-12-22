@@ -1,8 +1,20 @@
 {{- define "confidential-inference.source.gateway" -}}
 {{- $deployment := include "confidential-inference.gatewayDeployment" . }}
 {{- $cloudKeys := eq .Values.gateway.keySource "cloud" }}
-{{- if and $cloudKeys .Values.gateway.providerFeed.pricingUrl (not (hasPrefix (trimSuffix "/" .Values.gateway.cloud.url) .Values.gateway.providerFeed.pricingUrl)) }}
-{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud must use the gateway.cloud.url origin so it shares the Cloud egress allowlist" }}
+{{- if .Values.gateway.providerFeed.pricingUrl }}
+{{- $pricingURL := urlParse .Values.gateway.providerFeed.pricingUrl }}
+{{- if or (ne $pricingURL.scheme "https") (not $pricingURL.host) $pricingURL.userinfo $pricingURL.query $pricingURL.fragment }}
+{{- fail "gateway.providerFeed.pricingUrl must be a plain https:// URL with no userinfo, query, or fragment" }}
+{{- end }}
+{{- if $cloudKeys }}
+{{- $cloudURL := urlParse (required "gateway.cloud.url is required" .Values.gateway.cloud.url) }}
+{{- if ne $pricingURL.host $cloudURL.host }}
+{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud must use the gateway.cloud.url host so it shares the Cloud egress allowlist" }}
+{{- end }}
+{{- if not .Values.gateway.c8sSecrets.catalogToken }}
+{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud requires gateway.c8sSecrets.catalogToken" }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- if and $cloudKeys .Values.gateway.usage.enabled }}
 {{- fail "gateway.usage.enabled needs gateway.keySource admin" }}
