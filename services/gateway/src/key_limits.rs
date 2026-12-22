@@ -43,7 +43,8 @@
 //!   counts makes the spend too high for a short time, never too low.
 //!   Tokens that no event carries (a response from an unapproved model,
 //!   `crate::usage::Observation::model_mismatch`) stay until the window
-//!   ends, the process restarts, or a snapshot removes the key's budget.
+//!   ends, the process restarts, or a snapshot removes the key's budget or
+//!   changes its window.
 //!
 //! The spend of other replicas since the last pull is not visible. The
 //! overshoot is at most the tokens all replicas use in one pull interval
@@ -353,7 +354,7 @@ impl KeyLimits {
 
     /// Count tokens of `key_id` that no usage event carries. A newer admin
     /// count keeps them; the window end, a restart, or a policy without a
-    /// budget drops them.
+    /// budget or with another window drops them.
     pub fn record_unreported_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
         self.charge(key_id, tokens, now_ms, false);
     }
@@ -708,6 +709,17 @@ mod tests {
         limits.replace_policies(HashMap::from([(
             KEY.to_owned(),
             budget(100, BudgetWindow::Day),
+        )]));
+        assert_eq!(limits.spent_tokens(KEY, NOON), Some(0));
+    }
+
+    #[test]
+    fn unreported_tokens_end_with_a_change_of_window() {
+        let limits = limits(budget(100, BudgetWindow::Day));
+        limits.record_unreported_tokens(KEY, 60, NOON);
+        limits.replace_policies(HashMap::from([(
+            KEY.to_owned(),
+            budget(100, BudgetWindow::Month),
         )]));
         assert_eq!(limits.spent_tokens(KEY, NOON), Some(0));
     }

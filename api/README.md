@@ -81,7 +81,8 @@ replica adds the tokens of the requests it finished itself. A response
 from an unapproved upstream model has a usage event without token counts
 (`product-usage.md`), so the admin never counts it. Only the replica that
 served it counts its tokens, in memory, until the window ends, the process
-restarts, or a snapshot removes the key's budget. The budget is therefore a
+restarts, or a snapshot removes the key's budget or changes its window. The
+budget is therefore a
 soft limit: the spend can go over the budget by the requests in flight, by
 the tokens other replicas used since the last pull, and by the tokens of
 unapproved-model responses that this replica does not count. The
