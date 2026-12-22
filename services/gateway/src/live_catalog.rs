@@ -39,10 +39,30 @@ const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum model IDs accepted from upstream `/v1/models`.
 const MAX_UPSTREAM_MODELS: usize = 256;
 
-/// Policy entry for one model from the live catalog feed.
+/// Resolved routing target for one incoming inference request.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ModelPolicy {
+pub struct ResolvedTarget {
+    /// Canonical public model ID (used for response rewriting & usage accounting).
+    pub public_model: String,
+    /// Backend `--served-model-name` sent to `sglang-router`.
+    pub backend_model: String,
+}
+
+/// One weighted routing candidate for a public model ID or alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WeightedTarget {
+    public_model: String,
+    backend_model: String,
+    weight: u8,
+}
+
+/// Policy entry for one deployment in the live endpoint feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeploymentPolicy {
+    public_model: String,
+    backend_model: String,
     state: ModelRolloutState,
+    traffic_percent: u8,
     aliases: Vec<String>,
 }
 
@@ -50,15 +70,51 @@ struct ModelPolicy {
 #[derive(Clone, Debug)]
 struct CatalogSnapshot {
     upstream_healthy: Option<BTreeSet<String>>,
-    policy: Option<BTreeMap<String, ModelPolicy>>,
+    policy: Option<Vec<DeploymentPolicy>>,
     advertised_ids: Vec<String>,
-    /// Publicly callable models + aliases (`active` and `draining`).
-    accepted_targets: BTreeMap<String, String>,
+    /// Publicly callable models + aliases (`active` and `draining`), with weights.
+    accepted_targets: BTreeMap<String, Vec<WeightedTarget>>,
     /// Canary-only models + aliases (only callable by entitled canary/monitoring keys).
-    canary_targets: BTreeMap<String, String>,
+    canary_targets: BTreeMap<String, Vec<WeightedTarget>>,
     /// Model IDs marked `canary` in any previous policy (cleared only on explicit
     /// promotion to `active`/`draining`, so an omitted canary never auto-promotes).
     ever_canary: BTreeSet<String>,
+}
+
+static WEIGHT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_weight_roll(total: u32) -> u32 {
+    let mut z = WEIGHT_COUNTER
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    #[allow(clippy::cast_possible_truncation)]
+    let v = (z % u64::from(total)) as u32;
+    v
+}
+
+fn pick_weighted(targets: &[WeightedTarget]) -> Option<ResolvedTarget> {
+    let total: u32 = targets.iter().map(|t| u32::from(t.weight)).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut roll = next_weight_roll(total);
+    for target in targets {
+        let w = u32::from(target.weight);
+        if w == 0 {
+            continue;
+        }
+        if roll < w {
+            return Some(ResolvedTarget {
+                public_model: target.public_model.clone(),
+                backend_model: target.backend_model.clone(),
+            });
+        }
+        roll -= w;
+    }
+    None
 }
 
 /// Thread-safe live model catalog shared across all gateway request handlers.
@@ -119,7 +175,16 @@ impl LiveModelCatalog {
         } else {
             let accepted = fallback_inference_ids
                 .iter()
-                .map(|id| (id.clone(), id.clone()))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        vec![WeightedTarget {
+                            public_model: id.clone(),
+                            backend_model: id.clone(),
+                            weight: 100,
+                        }],
+                    )
+                })
                 .collect();
             (fallback_catalog_ids.clone(), accepted)
         };
@@ -168,64 +233,99 @@ impl LiveModelCatalog {
             .clone()
     }
 
-    /// Resolve a requested model ID (or alias) to the canonical backend model ID
-    /// for `key_id`. `canary` models are only resolved for keys listed in
-    /// `canary_key_ids`.
+    /// Resolve a requested model ID (or alias) to the canonical public model ID
+    /// and backend `--served-model-name` for `key_id`, applying weighted traffic
+    /// splitting across healthy deployments. `canary` deployments are only
+    /// resolved for keys listed in `canary_key_ids`.
     #[must_use]
-    pub fn resolve_inference_model(&self, requested: &str, key_id: &str) -> Option<String> {
+    pub fn resolve_inference_model(&self, requested: &str, key_id: &str) -> Option<ResolvedTarget> {
         let guard = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(target) = guard.accepted_targets.get(requested) {
-            return Some(target.clone());
+        if let Some(targets) = guard.accepted_targets.get(requested)
+            && let Some(chosen) = pick_weighted(targets)
+        {
+            return Some(chosen);
         }
-        if self.canary_key_ids.contains(key_id) {
-            return guard.canary_targets.get(requested).cloned();
+        if self.canary_key_ids.contains(key_id)
+            && let Some(targets) = guard.canary_targets.get(requested)
+        {
+            return pick_weighted(targets);
         }
         None
     }
 
-    /// Apply a validated catalog / pricing response from Cloud or Admin.
+    /// Apply a validated endpoint catalog / pricing response from Cloud or Admin.
     ///
     /// # Errors
     ///
     /// Returns a short static reason code if validation fails; leaves the
     /// current snapshot untouched.
     pub fn apply_catalog(&self, response: &PricingFeedResponse) -> Result<usize, &'static str> {
-        if let Some(feed) = &self.provider_feed {
-            feed.apply_pricing(response)?;
-        }
-        let mut policy = BTreeMap::new();
+        let mut policy = Vec::with_capacity(response.items.len());
+        let mut seen_deployments = BTreeSet::new();
+        let mut seen_legacy_models = BTreeSet::new();
+        let mut public_models = BTreeSet::new();
         let mut seen_aliases = BTreeSet::new();
         for item in &response.items {
             if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
                 return Err("invalid_model_id");
             }
+            if let Some(dep_id) = item.deployment_id.as_deref() {
+                if dep_id.is_empty() || dep_id.len() > 256 || dep_id.chars().any(char::is_control) {
+                    return Err("invalid_deployment_id");
+                }
+                if !seen_deployments.insert(dep_id.to_owned()) {
+                    return Err("duplicate_deployment_id");
+                }
+            } else if !seen_legacy_models.insert(item.id.clone()) {
+                return Err("duplicate_model_id");
+            }
+            let backend_model = match item.backend_model.as_deref() {
+                Some(backend) => {
+                    if backend.is_empty()
+                        || backend.len() > 256
+                        || backend.chars().any(char::is_control)
+                    {
+                        return Err("invalid_backend_model");
+                    }
+                    backend.to_owned()
+                }
+                None => item.id.clone(),
+            };
+            let traffic_percent = item.traffic_percent.unwrap_or(100);
+            if traffic_percent > 100 {
+                return Err("invalid_traffic_percent");
+            }
+            let mut item_aliases = BTreeSet::new();
             for alias in &item.aliases {
                 if alias.is_empty()
                     || alias.len() > 256
                     || alias.chars().any(char::is_control)
                     || alias == &item.id
+                    || !item_aliases.insert(alias.as_str())
                 {
                     return Err("invalid_alias");
                 }
-                if !seen_aliases.insert(alias.clone()) {
-                    return Err("duplicate_alias");
-                }
+                seen_aliases.insert(alias.clone());
             }
-            let entry = ModelPolicy {
+            public_models.insert(item.id.clone());
+            policy.push(DeploymentPolicy {
+                public_model: item.id.clone(),
+                backend_model,
                 state: item.state.unwrap_or(ModelRolloutState::Active),
+                traffic_percent,
                 aliases: item.aliases.clone(),
-            };
-            if policy.insert(item.id.clone(), entry).is_some() {
-                return Err("duplicate_model_id");
-            }
+            });
         }
         for alias in &seen_aliases {
-            if policy.contains_key(alias) {
+            if public_models.contains(alias) {
                 return Err("alias_conflicts_with_model");
             }
+        }
+        if let Some(feed) = &self.provider_feed {
+            feed.apply_pricing(response)?;
         }
 
         let count = policy.len();
@@ -234,12 +334,16 @@ impl LiveModelCatalog {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (id, entry) in &policy {
+            let mut active_or_draining = BTreeSet::new();
+            for entry in &policy {
                 if entry.state == ModelRolloutState::Canary {
-                    guard.ever_canary.insert(id.clone());
+                    guard.ever_canary.insert(entry.public_model.clone());
                 } else {
-                    guard.ever_canary.remove(id);
+                    active_or_draining.insert(entry.public_model.clone());
                 }
+            }
+            for id in active_or_draining {
+                guard.ever_canary.remove(&id);
             }
             guard.policy = Some(policy);
             self.recompute(&mut guard);
@@ -275,11 +379,13 @@ impl LiveModelCatalog {
         }
     }
 
-    fn is_healthy(&self, public_id: &str, healthy: &BTreeSet<String>) -> bool {
-        if healthy.contains(public_id) {
+    fn is_healthy(&self, backend_id: &str, public_id: &str, healthy: &BTreeSet<String>) -> bool {
+        if healthy.contains(backend_id) {
             return true;
         }
-        if let Some(backends) = self.model_routes.get(public_id) {
+        if backend_id == public_id
+            && let Some(backends) = self.model_routes.get(public_id)
+        {
             return backends.iter().any(|b| healthy.contains(b));
         }
         false
@@ -287,74 +393,120 @@ impl LiveModelCatalog {
 
     #[allow(clippy::too_many_lines)]
     fn recompute(&self, snap: &mut CatalogSnapshot) {
-        let mut advertised = Vec::new();
-        let mut accepted = BTreeMap::new();
-        let mut canary = BTreeMap::new();
+        let mut advertised_set = BTreeSet::new();
+        let mut accepted: BTreeMap<String, Vec<WeightedTarget>> = BTreeMap::new();
+        let mut canary: BTreeMap<String, Vec<WeightedTarget>> = BTreeMap::new();
 
         // Build effective policy: in legacy state-free pricing mode, configured
         // fallback models omitted from a partial or empty pricing response
         // remain active unless previously marked `canary`. In rollout-aware
-        // catalog mode (`allow_unlisted_fallback == false`), omitted models
+        // endpoint mode (`allow_unlisted_fallback == false`), omitted models
         // never auto-promote to active (even on the first response after restart).
-        let effective_policy: Option<BTreeMap<String, ModelPolicy>> =
-            snap.policy.as_ref().map(|policy| {
-                let mut merged = policy.clone();
-                if self.allow_unlisted_fallback {
-                    for id in &self.fallback_inference_ids {
-                        if snap.ever_canary.contains(id) {
-                            continue;
-                        }
-                        merged.entry(id.clone()).or_insert_with(|| ModelPolicy {
-                            state: ModelRolloutState::Active,
-                            aliases: Vec::new(),
-                        });
+        let effective_policy: Option<Vec<DeploymentPolicy>> = snap.policy.as_ref().map(|policy| {
+            let mut merged = policy.clone();
+            if self.allow_unlisted_fallback {
+                let present: BTreeSet<&str> =
+                    policy.iter().map(|p| p.public_model.as_str()).collect();
+                for id in &self.fallback_inference_ids {
+                    if present.contains(id.as_str()) || snap.ever_canary.contains(id) {
+                        continue;
+                    }
+                    merged.push(DeploymentPolicy {
+                        public_model: id.clone(),
+                        backend_model: id.clone(),
+                        state: ModelRolloutState::Active,
+                        traffic_percent: 100,
+                        aliases: Vec::new(),
+                    });
+                }
+            }
+            merged
+        });
+
+        let mut push_policy = |p: &DeploymentPolicy| {
+            let target = WeightedTarget {
+                public_model: p.public_model.clone(),
+                backend_model: p.backend_model.clone(),
+                weight: p.traffic_percent,
+            };
+            match p.state {
+                ModelRolloutState::Canary => {
+                    let canary_target = WeightedTarget {
+                        weight: p.traffic_percent.max(1),
+                        ..target
+                    };
+                    canary
+                        .entry(p.public_model.clone())
+                        .or_default()
+                        .push(canary_target.clone());
+                    for alias in &p.aliases {
+                        canary
+                            .entry(alias.clone())
+                            .or_default()
+                            .push(canary_target.clone());
                     }
                 }
-                merged
-            });
+                ModelRolloutState::Active => {
+                    if p.traffic_percent > 0 {
+                        accepted
+                            .entry(p.public_model.clone())
+                            .or_default()
+                            .push(target.clone());
+                        advertised_set.insert(p.public_model.clone());
+                        for alias in &p.aliases {
+                            accepted
+                                .entry(alias.clone())
+                                .or_default()
+                                .push(target.clone());
+                            advertised_set.insert(alias.clone());
+                        }
+                    }
+                }
+                ModelRolloutState::Draining => {
+                    if p.traffic_percent > 0 {
+                        accepted
+                            .entry(p.public_model.clone())
+                            .or_default()
+                            .push(target.clone());
+                        for alias in &p.aliases {
+                            accepted
+                                .entry(alias.clone())
+                                .or_default()
+                                .push(target.clone());
+                        }
+                    }
+                }
+            }
+        };
 
         match (&snap.upstream_healthy, &effective_policy) {
             (Some(healthy), Some(policy)) => {
                 // Full intersection: Cluster Reality ∩ Business Policy.
-                for (id, p) in policy {
-                    if !self.is_healthy(id, healthy) {
+                for p in policy {
+                    if !self.is_healthy(&p.backend_model, &p.public_model, healthy) {
                         continue;
                     }
-                    match p.state {
-                        ModelRolloutState::Canary => {
-                            canary.insert(id.clone(), id.clone());
-                            for alias in &p.aliases {
-                                canary.insert(alias.clone(), id.clone());
-                            }
-                        }
-                        ModelRolloutState::Active => {
-                            accepted.insert(id.clone(), id.clone());
-                            advertised.push(id.clone());
-                            for alias in &p.aliases {
-                                accepted.insert(alias.clone(), id.clone());
-                                advertised.push(alias.clone());
-                            }
-                        }
-                        ModelRolloutState::Draining => {
-                            accepted.insert(id.clone(), id.clone());
-                            for alias in &p.aliases {
-                                accepted.insert(alias.clone(), id.clone());
-                            }
-                        }
-                    }
+                    push_policy(p);
                 }
             }
             (Some(healthy), None) => {
                 if !self.require_initial_policy {
                     // Only `SGLang` router health is active (no external catalog URL).
                     for id in &self.fallback_inference_ids {
-                        if self.is_healthy(id, healthy) {
-                            accepted.insert(id.clone(), id.clone());
+                        if self.is_healthy(id, id, healthy) {
+                            accepted
+                                .entry(id.clone())
+                                .or_default()
+                                .push(WeightedTarget {
+                                    public_model: id.clone(),
+                                    backend_model: id.clone(),
+                                    weight: 100,
+                                });
                         }
                     }
                     for id in &self.fallback_catalog_ids {
-                        if self.is_healthy(id, healthy) {
-                            advertised.push(id.clone());
+                        if self.is_healthy(id, id, healthy) {
+                            advertised_set.insert(id.clone());
                         }
                     }
                 }
@@ -367,43 +519,33 @@ impl LiveModelCatalog {
                     .iter()
                     .map(String::as_str)
                     .collect();
-                for (id, p) in policy {
-                    if !fallback.contains(id.as_str()) {
+                for p in policy {
+                    if !fallback.contains(p.public_model.as_str()) {
                         continue;
                     }
-                    match p.state {
-                        ModelRolloutState::Canary => {
-                            canary.insert(id.clone(), id.clone());
-                            for alias in &p.aliases {
-                                canary.insert(alias.clone(), id.clone());
-                            }
-                        }
-                        ModelRolloutState::Active => {
-                            accepted.insert(id.clone(), id.clone());
-                            advertised.push(id.clone());
-                            for alias in &p.aliases {
-                                accepted.insert(alias.clone(), id.clone());
-                                advertised.push(alias.clone());
-                            }
-                        }
-                        ModelRolloutState::Draining => {
-                            accepted.insert(id.clone(), id.clone());
-                            for alias in &p.aliases {
-                                accepted.insert(alias.clone(), id.clone());
-                            }
-                        }
-                    }
+                    push_policy(p);
                 }
             }
             (None, None) => {
-                advertised.clone_from(&self.fallback_catalog_ids);
-                for id in &self.fallback_inference_ids {
-                    accepted.insert(id.clone(), id.clone());
+                if !self.require_initial_policy {
+                    for id in &self.fallback_catalog_ids {
+                        advertised_set.insert(id.clone());
+                    }
+                    for id in &self.fallback_inference_ids {
+                        accepted
+                            .entry(id.clone())
+                            .or_default()
+                            .push(WeightedTarget {
+                                public_model: id.clone(),
+                                backend_model: id.clone(),
+                                weight: 100,
+                            });
+                    }
                 }
             }
         }
 
-        snap.advertised_ids = advertised;
+        snap.advertised_ids = advertised_set.into_iter().collect();
         snap.accepted_targets = accepted;
         snap.canary_targets = canary;
     }
@@ -611,11 +753,35 @@ mod tests {
 
     fn item(id: &str, state: Option<ModelRolloutState>, aliases: &[&str]) -> PricingFeedItem {
         PricingFeedItem {
+            deployment_id: None,
             id: id.to_owned(),
+            backend_model: None,
             name: None,
             price: sample_price(),
             next_price: None,
             state,
+            traffic_percent: None,
+            aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn deployment_item(
+        dep_id: &str,
+        id: &str,
+        backend: &str,
+        state: ModelRolloutState,
+        traffic_percent: u8,
+        aliases: &[&str],
+    ) -> PricingFeedItem {
+        PricingFeedItem {
+            deployment_id: Some(dep_id.to_owned()),
+            id: id.to_owned(),
+            backend_model: Some(backend.to_owned()),
+            name: None,
+            price: sample_price(),
+            next_price: None,
+            state: Some(state),
+            traffic_percent: Some(traffic_percent),
             aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
@@ -662,6 +828,7 @@ mod tests {
         assert_eq!(
             catalog
                 .resolve_inference_model("model-1017", "key-customer")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
         );
@@ -678,12 +845,14 @@ mod tests {
         assert_eq!(
             catalog
                 .resolve_inference_model("model-1214", "key-canary")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1214")
         );
         assert_eq!(
             catalog
                 .resolve_inference_model("flash", "key-canary")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1214")
         );
@@ -705,14 +874,86 @@ mod tests {
             .expect("valid catalog flip");
         assert_eq!(
             catalog.advertised_model_ids(),
-            vec!["model-1214".to_owned(), "flash".to_owned()]
+            vec!["flash".to_owned(), "model-1214".to_owned()]
         );
         assert_eq!(
             catalog
                 .resolve_inference_model("flash", "key-customer")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1214")
         );
+    }
+
+    #[test]
+    fn weighted_traffic_split_across_same_model_deployments() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1214".to_owned()],
+            vec!["model-1214".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::from(["key-canary".to_owned()]),
+            true,
+            false,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from([
+            "1214-old".to_owned(),
+            "1214-new".to_owned(),
+        ]));
+        catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![
+                    deployment_item(
+                        "dep-old",
+                        "model-1214",
+                        "1214-old",
+                        ModelRolloutState::Active,
+                        90,
+                        &["flash"],
+                    ),
+                    deployment_item(
+                        "dep-new",
+                        "model-1214",
+                        "1214-new",
+                        ModelRolloutState::Active,
+                        10,
+                        &["flash"],
+                    ),
+                ],
+            })
+            .expect("two deployments for same model");
+
+        assert_eq!(
+            catalog.advertised_model_ids(),
+            vec!["flash".to_owned(), "model-1214".to_owned()]
+        );
+        let mut old_hits = 0usize;
+        let mut new_hits = 0usize;
+        for _ in 0..1000 {
+            let r = catalog
+                .resolve_inference_model("model-1214", "key-customer")
+                .expect("resolved");
+            assert_eq!(r.public_model, "model-1214");
+            match r.backend_model.as_str() {
+                "1214-old" => old_hits += 1,
+                "1214-new" => new_hits += 1,
+                other => panic!("unexpected backend {other}"),
+            }
+        }
+        assert!(
+            old_hits > 750 && new_hits > 30,
+            "old={old_hits} new={new_hits}"
+        );
+
+        // If the 90% deployment becomes unhealthy, 100% of traffic shifts to 1214-new.
+        catalog.apply_upstream_models(BTreeSet::from(["1214-new".to_owned()]));
+        for _ in 0..20 {
+            let r = catalog
+                .resolve_inference_model("flash", "key-customer")
+                .expect("failover");
+            assert_eq!(r.public_model, "model-1214");
+            assert_eq!(r.backend_model, "1214-new");
+        }
     }
 
     #[test]
@@ -730,6 +971,7 @@ mod tests {
         assert_eq!(
             catalog
                 .resolve_inference_model("model-1017", "key-customer")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
         );
@@ -792,11 +1034,14 @@ mod tests {
                 for _ in 0..200 {
                     assert_eq!(
                         c.resolve_inference_model("model-1017", "key-customer")
+                            .map(|r| r.public_model)
                             .as_deref(),
                         Some("model-1017")
                     );
                     assert_eq!(
-                        c.resolve_inference_model("flash", "key-canary").as_deref(),
+                        c.resolve_inference_model("flash", "key-canary")
+                            .map(|r| r.public_model)
+                            .as_deref(),
                         Some("model-1214")
                     );
                     let _ = c.advertised_model_ids();
@@ -864,6 +1109,7 @@ mod tests {
         assert_eq!(
             catalog
                 .resolve_inference_model("model-1017", "key-customer")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
         );
@@ -901,6 +1147,7 @@ mod tests {
         assert_eq!(
             legacy
                 .resolve_inference_model("model-1017", "key-customer")
+                .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
         );

@@ -612,7 +612,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     else {
         return client_error(StatusCode::BAD_REQUEST, "model_required");
     };
-    let Some(resolved_model) = state.live_catalog.resolve_inference_model(&model, &key_id) else {
+    let Some(resolved) = state.live_catalog.resolve_inference_model(&model, &key_id) else {
         state
             .metrics
             .record_key_rejection("model_not_found", &key_id);
@@ -620,10 +620,10 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // not found, not an authorization failure of the key.
         return client_error(StatusCode::NOT_FOUND, "model_not_found");
     };
-    if resolved_model != model {
-        payload["model"] = Value::String(resolved_model.clone());
+    if resolved.backend_model != model {
+        payload["model"] = Value::String(resolved.backend_model.clone());
     }
-    let model = resolved_model.as_str();
+    let model = resolved.public_model.as_str();
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }

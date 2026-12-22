@@ -407,11 +407,20 @@ pub enum ModelRolloutState {
 }
 
 /// One model pricing / catalog entry from `GATEWAY_PRICING_URL` or Cloud
-/// `GET /v1/inference-deployments/{id}/catalog`.
+/// `GET /v1/inference-endpoints/{id}/catalog` (or legacy `/api/gateway/pricing`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PricingFeedItem {
+    /// Optional deployment ID when the endpoint feed lists one entry per
+    /// deployment (allowing the same public model `id` to appear in two
+    /// deployments during an engine ramp).
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     pub id: String,
+    /// Optional backend `--served-model-name` targeted in `sglang-router`
+    /// (defaults to `id` when omitted).
+    #[serde(default)]
+    pub backend_model: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     pub price: TokenPrice,
@@ -419,6 +428,10 @@ pub struct PricingFeedItem {
     pub next_price: Option<TokenPrice>,
     #[serde(default)]
     pub state: Option<ModelRolloutState>,
+    /// Traffic weight (`0..=100`) for weighted splitting across healthy
+    /// deployments serving the same public model or alias. Defaults to `100`.
+    #[serde(default)]
+    pub traffic_percent: Option<u8>,
     #[serde(default)]
     pub aliases: Vec<String>,
 }
@@ -500,19 +513,32 @@ impl LiveProviderFeed {
             return Err("too_many_items");
         }
         let mut overrides: BTreeMap<&str, (&str, Option<&str>, &str)> = BTreeMap::new();
+        let mut seen_deployments: BTreeSet<&str> = BTreeSet::new();
         for item in &response.items {
             if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
                 return Err("invalid_model_id");
+            }
+            if let Some(dep_id) = item.deployment_id.as_deref() {
+                if dep_id.is_empty() || dep_id.len() > 256 || dep_id.chars().any(char::is_control) {
+                    return Err("invalid_deployment_id");
+                }
+                if !seen_deployments.insert(dep_id) {
+                    return Err("duplicate_deployment_id");
+                }
             }
             let (input, cached_input, output) = validate_token_price(&item.price)?;
             if let Some(next) = &item.next_price {
                 validate_token_price(next)?;
             }
-            if overrides
-                .insert(item.id.as_str(), (input, cached_input, output))
-                .is_some()
-            {
-                return Err("duplicate_model_id");
+            if let Some(prev) = overrides.insert(item.id.as_str(), (input, cached_input, output)) {
+                // Multi-deployment endpoint feeds may list the same model ID
+                // across two deployments (e.g. old vs new engine image).
+                if item.deployment_id.is_none() {
+                    return Err("duplicate_model_id");
+                }
+                if prev != (input, cached_input, output) {
+                    return Err("conflicting_model_price");
+                }
             }
         }
 
