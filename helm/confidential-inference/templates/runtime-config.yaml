@@ -4,6 +4,11 @@
 {{- $routes := .Values.runtimeConfig.modelRoutes }}
 {{- if not $routes }}
 {{- $routes = dict .Values.inference.model.name (list .Values.inference.model.name) }}
+{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- if and (gt (int $pool.replicas) 0) $pool.model $pool.model.name }}
+{{- $_ := set $routes $pool.model.name (list $pool.model.name) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- toJson $routes }}
 {{- end }}

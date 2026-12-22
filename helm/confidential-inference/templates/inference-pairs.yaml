@@ -32,9 +32,6 @@ differ in the pair they reach, so each claims its own entry
 {{- $vals := deepCopy $.Values }}
 {{- $inf := deepCopy $vals.inference }}
 {{- $_ := set $inf "replicas" (int $pool.replicas) }}
-{{- if $pool.engineImage }}
-{{- $_ := set $inf "engineImage" $pool.engineImage }}
-{{- end }}
 {{- if $pool.model }}
 {{- $_ := set $inf "model" (mergeOverwrite (deepCopy $inf.model) (deepCopy $pool.model)) }}
 {{- end }}
@@ -73,9 +70,8 @@ differ in the pair they reach, so each claims its own entry
 {{- if ne .Values.inference.mode "model" }}
 {{- fail "inference.layout pair needs inference.mode model" }}
 {{- end }}
-{{- $engineKey := .Values.inference.engineImage | default "" }}
-{{- if not (has $engineKey (list "confidentialSglangEngine" "confidentialSglangEngineSecondary")) }}
-{{- fail "inference.layout pair needs inference.engineImage confidentialSglangEngine or confidentialSglangEngineSecondary, the image that bakes the launch plan" }}
+{{- if ne (.Values.inference.engineImage | default "") "confidentialSglangEngine" }}
+{{- fail "inference.layout pair needs inference.engineImage confidentialSglangEngine, the image that bakes the launch plan" }}
 {{- end }}
 {{- if not (and $pair.plan $prefills $decode $router) }}
 {{- fail "inference.layout pair needs inference.pair.plan, prefill (or prefills), decode and router: render them from a pair recipe (scripts/recipe-values.py)" }}
@@ -488,7 +484,7 @@ spec:
   selector:
     matchLabels:
       {{- include "confidential-inference.selector" (dict "root" $root "component" "pd-router") | nindent 6 }}
-      confidential.ai/replica: {{ $index | quote }}
+      confidential.ai/replica: {{ ternary (printf "%s-%d" $poolName $index) (printf "%d" $index) (ne $poolName "") | quote }}
       {{- if $poolName }}
       confidential.ai/pair-pool: {{ $poolName | quote }}
       {{- end }}
@@ -496,7 +492,7 @@ spec:
     metadata:
       labels:
         {{- include "confidential-inference.selector" (dict "root" $root "component" "pd-router") | nindent 8 }}
-        confidential.ai/replica: {{ $index | quote }}
+        confidential.ai/replica: {{ ternary (printf "%s-%d" $poolName $index) (printf "%d" $index) (ne $poolName "") | quote }}
         {{- if $poolName }}
         confidential.ai/pair-pool: {{ $poolName | quote }}
         {{- end }}
