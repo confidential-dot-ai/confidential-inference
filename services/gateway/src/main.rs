@@ -288,6 +288,7 @@ async fn main() -> Result<()> {
         model_routes,
         canary_key_ids,
         !args.pricing_url.is_empty(),
+        admin.is_some(),
         provider_feed.clone(),
     ));
     let upstream_base_url = args.inference_url.trim_end_matches('/').to_owned();

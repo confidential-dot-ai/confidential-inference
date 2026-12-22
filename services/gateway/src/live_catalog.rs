@@ -73,6 +73,11 @@ pub struct LiveModelCatalog {
     /// first valid catalog policy loads so `canary` models cannot be invoked by
     /// ordinary keys during startup.
     require_initial_policy: bool,
+    /// When true (legacy state-free admin pricing feed), configured fallback
+    /// models omitted from a response remain `active` unless previously marked
+    /// `canary`. When false (rollout-aware Cloud catalog), omitted models stay
+    /// inactive even on the first response after a restart.
+    allow_unlisted_fallback: bool,
     provider_feed: Option<Arc<LiveProviderFeed>>,
     state: RwLock<CatalogSnapshot>,
 }
@@ -91,6 +96,7 @@ impl LiveModelCatalog {
             BTreeMap::new(),
             BTreeSet::new(),
             false,
+            true,
             provider_feed,
         )
     }
@@ -98,12 +104,14 @@ impl LiveModelCatalog {
     /// Build a live catalog with explicit public->backend route mappings and
     /// key IDs authorized to invoke `canary` models.
     #[must_use]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub fn with_routes_and_canary_keys(
         fallback_catalog_ids: Vec<String>,
         fallback_inference_ids: Vec<String>,
         model_routes: BTreeMap<String, Vec<String>>,
         canary_key_ids: BTreeSet<String>,
         require_initial_policy: bool,
+        allow_unlisted_fallback: bool,
         provider_feed: Option<Arc<LiveProviderFeed>>,
     ) -> Self {
         let (advertised_ids, accepted_targets) = if require_initial_policy {
@@ -129,6 +137,7 @@ impl LiveModelCatalog {
             model_routes,
             canary_key_ids,
             require_initial_policy,
+            allow_unlisted_fallback,
             provider_feed,
             state: RwLock::new(initial),
         }
@@ -282,21 +291,24 @@ impl LiveModelCatalog {
         let mut accepted = BTreeMap::new();
         let mut canary = BTreeMap::new();
 
-        // Build effective policy: any configured fallback model omitted from a
-        // partial or empty pricing/catalog response remains active by default
-        // (preserving legacy pricing-only `{"items": []}` behavior), EXCEPT
-        // models previously marked `canary`, which never auto-promote on omission.
+        // Build effective policy: in legacy state-free pricing mode, configured
+        // fallback models omitted from a partial or empty pricing response
+        // remain active unless previously marked `canary`. In rollout-aware
+        // catalog mode (`allow_unlisted_fallback == false`), omitted models
+        // never auto-promote to active (even on the first response after restart).
         let effective_policy: Option<BTreeMap<String, ModelPolicy>> =
             snap.policy.as_ref().map(|policy| {
                 let mut merged = policy.clone();
-                for id in &self.fallback_inference_ids {
-                    if snap.ever_canary.contains(id) {
-                        continue;
+                if self.allow_unlisted_fallback {
+                    for id in &self.fallback_inference_ids {
+                        if snap.ever_canary.contains(id) {
+                            continue;
+                        }
+                        merged.entry(id.clone()).or_insert_with(|| ModelPolicy {
+                            state: ModelRolloutState::Active,
+                            aliases: Vec::new(),
+                        });
                     }
-                    merged.entry(id.clone()).or_insert_with(|| ModelPolicy {
-                        state: ModelRolloutState::Active,
-                        aliases: Vec::new(),
-                    });
                 }
                 merged
             });
@@ -616,6 +628,7 @@ mod tests {
             BTreeMap::from([("model-1214".to_owned(), vec!["backend-1214".to_owned()])]),
             BTreeSet::from(["key-canary".to_owned()]),
             true,
+            false,
             None,
         );
         // Fail closed before initial catalog policy loads, even if upstream is healthy.
@@ -756,6 +769,7 @@ mod tests {
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
             false,
+            true,
             None,
         ));
         catalog.apply_upstream_models(BTreeSet::from([
@@ -816,12 +830,15 @@ mod tests {
 
     #[test]
     fn readiness_and_canary_omission_never_auto_promote() {
+        // Rollout-aware catalog mode: first response omitting model-1214 after a
+        // restart must keep model-1214 non-active (neither advertised nor callable).
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1017".to_owned(), "model-1214".to_owned()],
             vec!["model-1017".to_owned(), "model-1214".to_owned()],
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
             true,
+            false,
             None,
         );
         assert!(!catalog.is_ready());
@@ -832,24 +849,57 @@ mod tests {
         assert!(!catalog.is_ready());
         catalog
             .apply_catalog(&PricingFeedResponse {
-                items: vec![
-                    item("model-1017", Some(ModelRolloutState::Active), &[]),
-                    item("model-1214", Some(ModelRolloutState::Canary), &[]),
-                ],
+                items: vec![item("model-1017", Some(ModelRolloutState::Active), &[])],
             })
-            .expect("initial policy");
+            .expect("first policy omitting model-1214");
         assert!(catalog.is_ready());
-        // Omitting model-1214 in a later partial/empty catalog must NOT promote it to active.
-        catalog
-            .apply_catalog(&PricingFeedResponse { items: vec![] })
-            .expect("empty catalog");
-        assert!(catalog.is_ready());
+        assert_eq!(
+            catalog.advertised_model_ids(),
+            vec!["model-1017".to_owned()]
+        );
         assert_eq!(
             catalog.resolve_inference_model("model-1214", "key-customer"),
             None
         );
         assert_eq!(
             catalog
+                .resolve_inference_model("model-1017", "key-customer")
+                .as_deref(),
+            Some("model-1017")
+        );
+
+        // Legacy pricing mode: empty catalog keeps pinned fallback active, except
+        // any model explicitly marked canary.
+        let legacy = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::from(["key-canary".to_owned()]),
+            true,
+            true,
+            None,
+        );
+        legacy.apply_upstream_models(BTreeSet::from([
+            "model-1017".to_owned(),
+            "model-1214".to_owned(),
+        ]));
+        legacy
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![
+                    item("model-1017", Some(ModelRolloutState::Active), &[]),
+                    item("model-1214", Some(ModelRolloutState::Canary), &[]),
+                ],
+            })
+            .expect("initial legacy policy");
+        legacy
+            .apply_catalog(&PricingFeedResponse { items: vec![] })
+            .expect("empty legacy catalog");
+        assert_eq!(
+            legacy.resolve_inference_model("model-1214", "key-customer"),
+            None
+        );
+        assert_eq!(
+            legacy
                 .resolve_inference_model("model-1017", "key-customer")
                 .as_deref(),
             Some("model-1017")
