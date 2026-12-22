@@ -179,6 +179,8 @@ pub(crate) struct ModelResponse<W = OpenAiOutput> {
     untracked_choices: bool,
     /// The request's `n`: choices `i * n .. (i + 1) * n` share prompt `i`.
     choices_per_prompt: u64,
+    /// The choices of the request: `n` for each prompt.
+    expected_choices: u64,
     /// A choice reported its `finish_reason`.
     choice_finished: bool,
     stream_done: bool,
@@ -199,6 +201,7 @@ impl ModelResponse<OpenAiOutput> {
             choices: ChoiceSum::default(),
             untracked_choices: false,
             choices_per_prompt: 1,
+            expected_choices: 1,
             choice_finished: false,
             stream_done: false,
             expected_model: None,
@@ -219,6 +222,7 @@ impl<W: Output> ModelResponse<W> {
             choices,
             untracked_choices,
             choices_per_prompt,
+            expected_choices,
             choice_finished,
             stream_done,
             expected_model,
@@ -236,6 +240,7 @@ impl<W: Output> ModelResponse<W> {
             choices,
             untracked_choices,
             choices_per_prompt,
+            expected_choices,
             choice_finished,
             stream_done,
             expected_model,
@@ -262,6 +267,11 @@ impl<W: Output> ModelResponse<W> {
         self
     }
 
+    pub(crate) fn expected_choices(mut self, choices: u64) -> Self {
+        self.expected_choices = choices.max(1);
+        self
+    }
+
     pub(crate) fn observation(&self) -> Observation {
         self.observation
     }
@@ -275,9 +285,12 @@ impl<W: Output> ModelResponse<W> {
     pub(crate) fn choice_finished(&self) -> bool {
         self.choice_finished
     }
-    /// The observation leaves out a choice the upstream reported usage for.
-    pub(crate) fn untracked_choices(&self) -> bool {
-        self.untracked_choices
+    /// The observation counts every choice: the final aggregate, or the
+    /// per-chunk usage of each expected choice.
+    pub(crate) fn usage_complete(&self) -> bool {
+        self.observation.final_usage
+            || (!self.untracked_choices
+                && self.choices.choices.len() as u64 >= self.expected_choices)
     }
 
     fn observe(&mut self, value: &Value, final_usage: bool) {
@@ -781,14 +794,14 @@ mod tests {
         }
         let tracked = u64::try_from(MAXIMUM_CHOICES).unwrap();
         assert_eq!(response.observation().output, Some(tracked));
-        assert!(response.untracked_choices());
+        assert!(response.untracked_choices);
         // A tracked choice still moves on.
         response.push(chunk(0, 5).as_bytes()).unwrap();
         assert_eq!(response.observation().output, Some(tracked + 4));
         response
             .push(b"data: {\"model\":\"backend\",\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":9000}}\n\n")
             .unwrap();
-        assert!(!response.untracked_choices());
+        assert!(!response.untracked_choices);
     }
 
     #[test]

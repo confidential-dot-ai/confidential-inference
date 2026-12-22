@@ -136,6 +136,42 @@ async fn a_close_after_the_error_event_keeps_the_outcome() -> TestResult {
     Ok(())
 }
 
+/// With several choices, the read goes on until each reported usage.
+#[tokio::test]
+async fn a_close_before_every_choice_reported_reads_on_to_the_others() -> TestResult {
+    let chunk = |index: u64, completion: u64| {
+        let choices = format!(r#"[{{"index":{index},"delta":{{"content":"hi"}}}}]"#);
+        frame(
+            "model-a",
+            &choices,
+            &format!(r#","usage":{{"prompt_tokens":60,"completion_tokens":{completion}}}"#),
+        )
+    };
+    // Two choices of one prompt, or one choice of each of two prompts.
+    let cases = [
+        (CHAT, json!({"n": 2}), 60),
+        ("/v1/completions", json!({"prompt": ["a", "b"]}), 120),
+    ];
+    for (route, extra, input) in cases {
+        let steps = vec![chunk(0, 1), Step::Release, chunk(1, 2), Step::Pings];
+        let gateway = start(script(steps), protection()).await?;
+        gateway
+            .read(route, &request(route, &extra), Some(HI))
+            .await?;
+        until("the read after the close", || async { gateway.reading() }).await?;
+        gateway.upstream.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), gateway.upstream.dropped.notified()).await?;
+        let event = gateway.event(Outcome::Cancelled).await?;
+        assert_eq!(
+            (event.input_tokens, event.output_tokens),
+            (Some(input), Some(3)),
+            "{route}"
+        );
+        assert_eq!(gateway.keys.spent(), input + 3, "{route}");
+    }
+    Ok(())
+}
+
 const PROMPT_TOKENS: u64 = 12;
 const WORDS: [&str; 3] = ["Hel", "lo", " world"];
 /// The worker sends this comment after the finish chunks.

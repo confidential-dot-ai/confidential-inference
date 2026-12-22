@@ -658,6 +658,12 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .and_then(Value::as_f64)
         .filter(|n| n.fract() == 0.0 && *n >= 1.0)
         .map_or(1, |n| n as u64);
+    // A text completion of several prompts has `n` choices for each.
+    let prompts = match payload.get("prompt").and_then(Value::as_array) {
+        Some(prompts) if !prompts.iter().all(Value::is_number) => prompts.len() as u64,
+        _ => 1,
+    };
+    let expected_choices = choices_per_prompt.saturating_mul(prompts);
     if internal_stream_usage {
         if !payload.get("stream_options").is_some_and(Value::is_object) {
             payload["stream_options"] = json!({});
@@ -743,6 +749,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 hide_final_usage,
                 intermediate_usage,
                 choices_per_prompt,
+                expected_choices,
                 first_token_timeout: config.protection.first_token_timeout,
                 idle_timeout: config.protection.stream_idle_timeout,
                 keep_alive: config.protection.stream_keep_alive,
@@ -887,6 +894,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         hide_final_usage,
         intermediate_usage,
         choices_per_prompt,
+        expected_choices,
         first_token_timeout: config.protection.first_token_timeout,
         idle_timeout: config.protection.stream_idle_timeout,
         keep_alive: config.protection.stream_keep_alive,
@@ -951,6 +959,7 @@ struct Relay {
     hide_final_usage: bool,
     intermediate_usage: model_response::IntermediateUsage,
     choices_per_prompt: u64,
+    expected_choices: u64,
     first_token_timeout: Duration,
     idle_timeout: Duration,
     keep_alive: Duration,
@@ -1071,6 +1080,7 @@ fn relay_stream<H: Send + 'static>(
             hide_final_usage,
             intermediate_usage,
             choices_per_prompt,
+            expected_choices,
             first_token_timeout,
             idle_timeout,
             keep_alive,
@@ -1083,7 +1093,7 @@ fn relay_stream<H: Send + 'static>(
             response_metrics.observe(value, observation, &metrics, &metric_model, &metric_key_id, started);
         };
         let expected_model = usage_request.as_ref().map(|usage| usage.served_model().to_owned());
-        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).intermediate_usage(intermediate_usage).choices_per_prompt(choices_per_prompt).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
+        let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).intermediate_usage(intermediate_usage).choices_per_prompt(choices_per_prompt).expected_choices(expected_choices).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
         let mut deadline = tokio::time::Instant::now() + first_token_timeout;
@@ -1132,13 +1142,11 @@ fn relay_stream<H: Send + 'static>(
                                 if let Some(usage) = &mut usage_request && model_response.stream_done() { usage.finish(usage::Outcome::Completed); }
                                 if let Some(usage) = &usage_request {
                                     let observed = usage.observation.input.is_some() || usage.observation.output.is_some();
-                                    // An observation that leaves choices out is read on to the final aggregate.
-                                    let counted = observed && !model_response.untracked_choices();
                                     // Read on only when the rest is short: the upstream reports
                                     // usage per chunk, or a choice already finished. A router that
                                     // drops `continuous_usage_stats` would otherwise decode to the end.
                                     let short = observed || model_response.choice_finished();
-                                    read_on.want(is_event_stream && short && !(model_response.stream_done() || counted));
+                                    read_on.want(is_event_stream && short && !(model_response.stream_done() || model_response.usage_complete()));
                                 }
                                 for &byte in &output {
                                     match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
