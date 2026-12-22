@@ -108,8 +108,13 @@ struct AddressWindow {
     requests: u32,
 }
 
+/// One slot of a key's concurrency limit (`ProtectionState::key_slot`).
+pub struct KeySlot {
+    _permit: OwnedSemaphorePermit,
+}
+
 pub struct InferencePermits {
-    _key: OwnedSemaphorePermit,
+    _key: KeySlot,
     _admission: OwnedSemaphorePermit,
     _execution: OwnedSemaphorePermit,
 }
@@ -137,18 +142,18 @@ impl ProtectionState {
         }
     }
 
-    /// Reserve one key slot, one bounded queue slot, and one execution slot.
-    /// `key_concurrency` is the key's own limit (`crate::key_limits`); `None`
-    /// takes `per_key_concurrency`.
+    /// Take one slot of the key's concurrency limit. `key_concurrency` is the
+    /// key's own limit (`crate::key_limits`); `None` takes
+    /// `per_key_concurrency`.
     ///
     /// # Errors
     ///
-    /// Returns an error when any capacity limit rejects the request.
-    pub async fn inference_permits(
+    /// Returns an error when the key has no slot free.
+    pub fn key_slot(
         &self,
         key_id: &str,
         key_concurrency: Option<usize>,
-    ) -> Result<InferencePermits, CapacityError> {
+    ) -> Result<KeySlot, CapacityError> {
         let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
         let key_slots = {
             let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
@@ -163,7 +168,20 @@ impl ProtectionState {
             }
             slot.1.clone()
         };
-        let key = key_slots.try_acquire_owned().map_err(|_| CapacityError)?;
+        key_slots
+            .try_acquire_owned()
+            .map(|permit| KeySlot { _permit: permit })
+            .map_err(|_| CapacityError)
+    }
+
+    /// Reserve one bounded queue slot and one execution slot for a request
+    /// that holds `key`, and keep `key` with them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queue is full or the wait for an execution
+    /// slot times out.
+    pub async fn inference_permits(&self, key: KeySlot) -> Result<InferencePermits, CapacityError> {
         let admission = self
             .inference_admission
             .clone()
@@ -378,10 +396,11 @@ fn admit(
 /// drain at once; a refusal with no drain slot free leaves the body unread and
 /// closes the connection. The inference handler reuses this for the
 /// refusals it raises after the middleware admits a request but before it
-/// reads the body (a per-key limit, the key store not ready, or the body-
-/// memory budget). A declared length over `maximum_body_bytes` is not drained
-/// here (its drain cap is `maximum_body_bytes`); the oversize-413 path is
-/// `refuse_oversize`, which drains up to `OVERSIZE_LINGER_FACTOR` times the cap.
+/// reads the body (a per-key limit or concurrency, the key store not ready, or
+/// the body-memory budget). A declared length over `maximum_body_bytes` is not
+/// drained here (its drain cap is `maximum_body_bytes`); the oversize-413 path
+/// is `refuse_oversize`, which drains up to `OVERSIZE_LINGER_FACTOR` times the
+/// cap.
 pub async fn refuse_unread(
     state: &ProtectionState,
     drain_timeout: Duration,
@@ -426,7 +445,7 @@ const OVERSIZE_LINGER_FACTOR: usize = 2;
 /// never held for the full body timeout. No admin route calls this today.
 ///
 /// `refuse_unread` still drains its non-oversize pre-body refusals (a per-key
-/// limit, the key store not ready, the body-memory budget) up to
+/// limit or concurrency, the key store not ready, the body-memory budget) up to
 /// `ProtectionConfig.maximum_body_bytes`; those are not gated on the oversize
 /// decision, so they need no coupling to the gateway cap this takes.
 pub async fn refuse_oversize(

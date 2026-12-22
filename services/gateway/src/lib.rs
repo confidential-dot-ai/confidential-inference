@@ -492,6 +492,24 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     }
+    // The key's slot is taken before the body is read, so a key cannot hold
+    // more global and per-address slots in the body read than its limit.
+    let Ok(key_slot) = state
+        .protection
+        .key_slot(&key_id, state.keys.concurrency(&key_id))
+    else {
+        state
+            .metrics
+            .record_key_rejection("inference_capacity", &key_id);
+        release_capacity(&request);
+        return protection::refuse_unread(
+            &state.protection,
+            config.protection.body_timeout,
+            request,
+            protection::overload("inference_capacity"),
+        )
+        .await;
+    };
     let started = Instant::now();
     let router_request = state.metrics.router_request(&state.router_label);
     let declared = request
@@ -505,10 +523,11 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // instead of a reset (`protection::refuse_oversize`); the front door
         // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
         let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
-        // Release the capacity slots first (same as the other handler
-        // refusals) so draining a slow oversize upload holds no global or
-        // per-address slot.
+        // Release the capacity and key slots first (same as the other
+        // handler refusals) so draining a slow oversize upload holds no
+        // global, per-address or key slot.
         release_capacity(&request);
+        drop(key_slot);
         return protection::refuse_oversize(
             &state.protection,
             config.protection.body_timeout,
@@ -532,6 +551,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Err(error) => {
             let refusal = body_memory_refused(&state, &error);
             release_capacity(&request);
+            drop(key_slot);
             return protection::refuse_unread(
                 &state.protection,
                 config.protection.body_timeout,
@@ -659,10 +679,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let _ = body_reservation.resize(body.len(), body_memory);
     let queue_started = Instant::now();
     state.metrics.enter_queue();
-    let permits = state
-        .protection
-        .inference_permits(&key_id, state.keys.concurrency(&key_id))
-        .await;
+    let permits = state.protection.inference_permits(key_slot).await;
     state
         .metrics
         .leave_queue(queue_started.elapsed().as_secs_f64());
