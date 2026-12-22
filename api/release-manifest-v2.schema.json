@@ -322,6 +322,36 @@
           "description": "The SHA-256 of the record asset.",
           "$ref": "#/$defs/sha256Digest"
         },
+        "secondaryRecord": {
+          "description": "Optional second confidential-sglang record whose engine image is exposed as images.confidentialSglangEngineSecondary for side-by-side engine ramps.",
+          "type": "string",
+          "pattern": "^images-[0-9a-f]{12}$"
+        },
+        "secondaryRecordSha256": {
+          "description": "The SHA-256 of the optional secondary record asset.",
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "secondaryEngine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reference",
+            "buildDigests"
+          ],
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/imageReference"
+            },
+            "buildDigests": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/sha256Digest"
+              }
+            }
+          }
+        },
         "sourceCommit": {
           "$ref": "#/$defs/gitCommit"
         },

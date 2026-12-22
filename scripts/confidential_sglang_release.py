@@ -71,6 +71,7 @@ CHART_KEYS = {
     "engine-cpu": "confidentialSglangEngineCpu",
     "router": "confidentialSglangRouter",
 }
+SECONDARY_ENGINE_KEY = "confidentialSglangEngineSecondary"
 REQUIRED_COMPONENTS = ("engine", "router")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -232,12 +233,16 @@ def read_layout(name: str, layout: str, inputs: Path | None = None) -> dict[str,
 
 
 def release_pin(spec_section: Any, inputs: Path = INPUTS) -> dict[str, Any]:
-    """The manifest block of the pin: the record, its SHA-256, each image by digest, and each layout."""
-    require(isinstance(spec_section, dict) and set(spec_section) == {"record"},
-            "confidentialSglang holds exactly record")
+    """The manifest block of the pin: the record, optional secondaryRecord, each image by digest, and each layout."""
+    require(
+        isinstance(spec_section, dict)
+        and "record" in spec_section
+        and set(spec_section) <= {"record", "secondaryRecord"},
+        "confidentialSglang holds record and optional secondaryRecord",
+    )
     data, record = read_record(spec_section["record"], inputs)
     layouts = read_layouts(spec_section["record"], record["sourceCommit"], inputs)
-    return {
+    pin: dict[str, Any] = {
         "repository": REPOSITORY,
         "record": spec_section["record"],
         "recordAsset": f"{spec_section['record']}.json",
@@ -249,11 +254,25 @@ def release_pin(spec_section: Any, inputs: Path = INPUTS) -> dict[str, Any]:
                    for component, entry in sorted(record["images"].items())},
         **({"layouts": {layout: sha256(content) for layout, content in sorted(layouts.items())}} if layouts else {}),
     }
+    if "secondaryRecord" in spec_section:
+        sec_name = spec_section["secondaryRecord"]
+        sec_data, sec_record = read_record(sec_name, inputs)
+        sec_engine = sec_record["images"]["engine"]
+        pin["secondaryRecord"] = sec_name
+        pin["secondaryRecordSha256"] = sha256(sec_data)
+        pin["secondaryEngine"] = {
+            "reference": f"{sec_engine['image']}@{sec_engine['digest']}",
+            "buildDigests": list(sec_engine["buildDigests"]),
+        }
+    return pin
 
 
 def chart_images(pin: dict[str, Any]) -> dict[str, str]:
     """The pinned images by chart image key."""
-    return {CHART_KEYS[component]: entry["reference"] for component, entry in pin["images"].items()}
+    out = {CHART_KEYS[component]: entry["reference"] for component, entry in pin["images"].items()}
+    if "secondaryEngine" in pin:
+        out[SECONDARY_ENGINE_KEY] = pin["secondaryEngine"]["reference"]
+    return out
 
 
 def download(name: str, directory: Path,

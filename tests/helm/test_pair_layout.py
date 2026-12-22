@@ -874,6 +874,124 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+    def test_additional_pair_pool_renders_1214_alongside_1017(self):
+        engine_1214 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        extra_pool = [{
+            "name": "1214",
+            "replicas": 2,
+            "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-1214"},
+            "engineImage": "confidentialSglangEngineSecondary",
+            "servedModelName": "deepseek-ai/DeepSeek-V4.1-Flash-1214-v2",
+            "model": {
+                "name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+            },
+            "pair": {
+                "plan": "dsv41-b300-4x-ced-1214",
+                "decode": {"port": 8044},
+            },
+        }]
+        res = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_1214}",
+            "--set-json", 'scheduling.inferencePoolSelector={"cloud.confidential.ai/node-pool":"gpu"}',
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            "--set", "router.maxConcurrentRequests=1024",
+            values=self.values,
+        )
+        found = documents(res)
+        primary_sts = named(found, "StatefulSet", "inference-pair")
+        pool_sts = named(found, "StatefulSet", "inference-pair-1214")
+        self.assertEqual(
+            primary_sts["spec"]["template"]["spec"]["nodeSelector"],
+            {"cloud.confidential.ai/node-pool": "gpu"},
+        )
+        self.assertEqual(
+            pool_sts["spec"]["template"]["spec"]["nodeSelector"],
+            {"cloud.confidential.ai/node-pool": "gpu-1214"},
+        )
+        self.assertEqual(
+            pool_sts["spec"]["template"]["spec"]["containers"][0]["image"],
+            engine_1214,
+        )
+        self.assertEqual(pool_sts["spec"]["replicas"], 2)
+        self.assertEqual(
+            pool_sts["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"],
+            "inference-pair-1214",
+        )
+        # Both primary and 1214 PD routers carry sglang-router discovery labels,
+        # and additional pool replica labels are disjoint from primary.
+        for pd_name, expected_replica in (
+            ("pd-router-0", "0"),
+            ("pd-router-1214-0", "1214-0"),
+            ("pd-router-1214-1", "1214-1"),
+        ):
+            dep = named(found, "Deployment", pd_name)
+            labels = dep["spec"]["template"]["metadata"]["labels"]
+            self.assertEqual(labels["app.kubernetes.io/component"], "pd-router")
+            self.assertEqual(labels["confidential.ai/traffic-eligible"], "true")
+            self.assertEqual(labels["confidential.ai/replica"], expected_replica)
+        # Per-pool NetworkPolicies allow the 1214 pool's decode port 8044.
+        pool_pd_np = named(found, "NetworkPolicy", "pd-router-paths-1214")
+        pool_pair_np = named(found, "NetworkPolicy", "pair-ingress-1214")
+        pd_ports = {p["port"] for rule in pool_pd_np["spec"]["egress"] for p in rule["ports"]}
+        pair_ports = {p["port"] for p in pool_pair_np["spec"]["ingress"][0]["ports"]}
+        self.assertIn(8044, pd_ports)
+        self.assertIn(8044, pair_ports)
+        # Both primary and additional pool models are wired into gateway & router routes.
+        gw = named(found, "Deployment", "gateway")
+        gw_env = {e["name"]: e["value"] for e in gw["spec"]["template"]["spec"]["containers"][0]["env"]}
+        gw_cfg = json.loads(gw_env["GATEWAY_RUNTIME_CONFIG"])
+        self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
+        self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
+
+    def test_additional_pair_pool_usage_allows_same_public_model_engine_ramp(self):
+        primary_model = self.values["inference"]["model"]["name"]
+        engine_v2 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        extra_pool = [{
+            "name": "v2",
+            "replicas": 1,
+            "engineImage": "confidentialSglangEngineSecondary",
+            "servedModelName": f"{primary_model}-v2",
+        }]
+        usage_models = {
+            primary_model: {
+                "served_model": primary_model,
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        # Same public model with servedModelName override renders cleanly when
+        # gateway.usage.models[<public>].served_model stays pinned to primary.
+        res = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(usage_models)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+        )
+        found = documents(res)
+        self.assertIsNotNone(named(found, "Deployment", "gateway"))
+
+        # An unrelated served_model still fails fast.
+        bad_usage = {
+            primary_model: {
+                "served_model": "some-other-model",
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        bad = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(bad_usage)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must match active additionalPairPools entry", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

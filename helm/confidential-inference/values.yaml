@@ -614,6 +614,15 @@ inference:
       resources:
         cpu: "1"
         memory: 1Gi
+  # Additional pair pools rendered behind the same shared sglang-router (for
+  # multi-model clusters and zero-downtime model rollouts, e.g. 1017 + 1214).
+  # Each entry inherits defaults from `inference` and overrides pool-specific
+  # fields: name, replicas, poolSelector, engineImage, servedModelName, model,
+  # and pair. engineImage selects a release-signed engine key from images.*
+  # (confidentialSglangEngine or confidentialSglangEngineSecondary).
+  # servedModelName overrides --served-model-name so two pools can serve the
+  # same public model on different engine images behind one sglang-router.
+  additionalPairPools: []
 
 router:
   # This is the exact c8s policy entry for this workload.

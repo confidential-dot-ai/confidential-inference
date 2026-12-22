@@ -274,6 +274,95 @@ spec:
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
     {{- end }}
+{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- if gt (int $pool.replicas) 0 }}
+{{- $poolVals := deepCopy $.Values }}
+{{- $poolInf := deepCopy $poolVals.inference }}
+{{- if $pool.pair }}
+{{- $mergedPair := mergeOverwrite (deepCopy $poolInf.pair) (deepCopy $pool.pair) }}
+{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
+{{- $_ := unset $mergedPair "prefill" }}
+{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
+{{- $_ := unset $mergedPair "prefills" }}
+{{- end }}
+{{- $_ := set $poolInf "pair" $mergedPair }}
+{{- end }}
+{{- $_ := set $poolVals "inference" $poolInf }}
+{{- $poolCtx := dict "Values" $poolVals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
+{{- $poolPrefills := include "confidential-inference.pairPrefills" $poolCtx | fromJsonArray }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pd-router-paths-{{ $pool.name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: pd-router
+      confidential.ai/pair-pool: {{ $pool.name | quote }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: sglang-router
+      ports:
+        - {protocol: TCP, port: {{ $poolInf.pair.router.port }}}
+    {{- if $.Values.telemetry.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: telemetry-collector
+      ports:
+        - {protocol: TCP, port: {{ $poolInf.pair.router.metricsPort }}}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: inference-pair
+              confidential.ai/pair-pool: {{ $pool.name | quote }}
+      ports:
+        {{- range $poolPrefills }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
+        - {protocol: TCP, port: {{ $poolInf.pair.decode.port }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pair-ingress-{{ $pool.name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: inference-pair
+      confidential.ai/pair-pool: {{ $pool.name | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: pd-router
+              confidential.ai/pair-pool: {{ $pool.name | quote }}
+      ports:
+        {{- range $poolPrefills }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
+        - {protocol: TCP, port: {{ $poolInf.pair.decode.port }}}
+    {{- if $.Values.telemetry.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: telemetry-collector
+      ports:
+        {{- range $poolPrefills }}
+        - {protocol: TCP, port: {{ int .port }}}
+        {{- end }}
+        - {protocol: TCP, port: {{ $poolInf.pair.decode.port }}}
+        - {protocol: TCP, port: {{ $.Values.inference.metricsPort }}}
+    {{- end }}
+{{- end }}
+{{- end }}
 ---
 {{- end }}
 {{- if .Values.telemetry.enabled }}
