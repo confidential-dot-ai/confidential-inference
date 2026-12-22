@@ -26,12 +26,15 @@ differ in the pair they reach, so each claims its own entry
 
 {{- define "confidential-inference.source.inference-pairs" -}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "engineImageOverride" "") }}
+{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "") }}
 {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $vals := deepCopy $.Values }}
 {{- $inf := deepCopy $vals.inference }}
 {{- $_ := set $inf "replicas" (int $pool.replicas) }}
+{{- if $pool.engineImage }}
+{{- $_ := set $inf "engineImage" $pool.engineImage }}
+{{- end }}
 {{- if $pool.model }}
 {{- $_ := set $inf "model" (mergeOverwrite (deepCopy $inf.model) (deepCopy $pool.model)) }}
 {{- end }}
@@ -52,7 +55,7 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 {{- $poolCtx := dict "Values" $vals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
 ---
-{{- include "confidential-inference.renderPairPool" (dict "root" $poolCtx "poolName" $pool.name "suffix" (printf "-%s" $pool.name) "engineImageOverride" ($pool.engineImageOverride | default "")) }}
+{{- include "confidential-inference.renderPairPool" (dict "root" $poolCtx "poolName" $pool.name "suffix" (printf "-%s" $pool.name)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -61,7 +64,6 @@ differ in the pair they reach, so each claims its own entry
 {{- define "confidential-inference.renderPairPool" -}}
 {{- $poolName := .poolName -}}
 {{- $suffix := .suffix -}}
-{{- $engineImageOverride := .engineImageOverride -}}
 {{- $root := .root -}}
 {{- with $root -}}
 {{- $pair := .Values.inference.pair }}
@@ -71,8 +73,9 @@ differ in the pair they reach, so each claims its own entry
 {{- if ne .Values.inference.mode "model" }}
 {{- fail "inference.layout pair needs inference.mode model" }}
 {{- end }}
-{{- if ne (.Values.inference.engineImage | default "") "confidentialSglangEngine" }}
-{{- fail "inference.layout pair needs inference.engineImage confidentialSglangEngine, the image that bakes the launch plan" }}
+{{- $engineKey := .Values.inference.engineImage | default "" }}
+{{- if not (has $engineKey (list "confidentialSglangEngine" "confidentialSglangEngineSecondary")) }}
+{{- fail "inference.layout pair needs inference.engineImage confidentialSglangEngine or confidentialSglangEngineSecondary, the image that bakes the launch plan" }}
 {{- end }}
 {{- if not (and $pair.plan $prefills $decode $router) }}
 {{- fail "inference.layout pair needs inference.pair.plan, prefill (or prefills), decode and router: render them from a pair recipe (scripts/recipe-values.py)" }}
@@ -124,7 +127,7 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 {{- $volumeName := first .Values.inference.model.volumeNames }}
 {{- $modelPath := printf "%s/%s" .Values.inference.model.volumeDirectory $volumeName }}
-{{- $image := $engineImageOverride | default (include "confidential-inference.workerImage" .) }}
+{{- $image := include "confidential-inference.workerImage" . }}
 {{- /* The model gate: download (inference.model.download), check every byte
        (or, with mountVerification.check root, the pinned verity root hash),
        then lock the Engram shards. sglang-pair starts the workers once the
@@ -235,15 +238,30 @@ differ in the pair they reach, so each claims its own entry
 {{- $config := dict "workers" $workers "modelGate" $gate "statusPort" (int $pair.statusPort) "progressTimeoutSeconds" (int $pair.progressTimeoutSeconds) "startupTimeoutSeconds" (int $pair.startupTimeoutSeconds) "shutdownTimeoutSeconds" (int (include "confidential-inference.pairShutdownSeconds" .)) }}
 {{- /* Only when set: an sglang-pair before confidential-sglang #30 refuses the key. */}}
 {{- if $pair.parallelStart }}{{ $_ := set $config "parallelStart" true }}{{ end }}
+{{- if and $poolName $download }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-manifest{{ $suffix }}
+  labels:
+    {{- include "confidential-inference.labels" . | nindent 4 }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+data:
+  manifest.json: {{ .Values.inference.model.download.manifest | quote }}
+---
+{{- end }}
 {{- if $seed.enabled }}
 # The byte manifest of inference.pair.kernelCache.seed. fetch-model checks it
 # against the SHA-256 that the pair's argv pins.
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: kernel-cache-manifest
+  name: kernel-cache-manifest{{ $suffix }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
 data:
   manifest.json: {{ $seed.manifest | quote }}
 ---
@@ -427,12 +445,21 @@ spec:
           emptyDir:
             sizeLimit: {{ $pair.scratchSizeLimit }}
         {{- if $download }}
+        {{- if $poolName }}
+        - name: model-download
+          emptyDir:
+            sizeLimit: {{ .Values.inference.model.download.sizeLimit }}
+        - name: model-manifest
+          configMap:
+            name: model-manifest{{ $suffix }}
+        {{- else }}
         {{- include "confidential-inference.modelDownloadVolumes" . | nindent 8 }}
+        {{- end }}
         {{- end }}
         {{- if $seed.enabled }}
         - name: kernel-cache-manifest
           configMap:
-            name: kernel-cache-manifest
+            name: kernel-cache-manifest{{ $suffix }}
         {{- end }}
 {{- range $index := until (int .Values.inference.replicas) }}
 {{- $name := printf "%s-%d" $pair.pdRouter.attestedWorkloadPrefix $index }}

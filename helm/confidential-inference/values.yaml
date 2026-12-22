@@ -617,7 +617,7 @@ inference:
   # Additional pair pools rendered behind the same shared sglang-router (for
   # multi-model clusters and zero-downtime model rollouts, e.g. 1017 + 1214).
   # Each entry inherits defaults from `inference` and overrides pool-specific
-  # fields: name, replicas, poolSelector, engineImageOverride, model, and pair.
+  # fields: name, replicas, poolSelector, engineImage, model, and pair.
   additionalPairPools: []
 
 router:

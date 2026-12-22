@@ -880,7 +880,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
             "name": "1214",
             "replicas": 2,
             "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-1214"},
-            "engineImageOverride": engine_1214,
+            "engineImage": "confidentialSglangEngineSecondary",
             "model": {
                 "name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
                 "revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
@@ -889,6 +889,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         }]
         res = render(
             *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_1214}",
             "--set-json", 'scheduling.inferencePoolSelector={"cloud.confidential.ai/node-pool":"gpu"}',
             "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
             "--set", "router.maxConcurrentRequests=1024",
