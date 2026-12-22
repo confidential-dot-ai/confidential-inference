@@ -95,6 +95,13 @@ spec:
             cidr: {{ printf "%s/32" (ternary .Values.gateway.cloud .Values.gateway.admin (eq .Values.gateway.keySource "cloud")).address | quote }}
       ports:
         - {protocol: TCP, port: 443}
+    {{- if and (ne .Values.gateway.keySource "cloud") .Values.gateway.providerFeed.pricingUrl .Values.gateway.c8sSecrets.catalogToken }}
+    - to:
+        - ipBlock:
+            cidr: {{ printf "%s/32" (required "gateway.cloud.address is required when gateway.c8sSecrets.catalogToken is set" .Values.gateway.cloud.address) | quote }}
+      ports:
+        - {protocol: TCP, port: 443}
+    {{- end }}
     - to:
         - podSelector:
             matchLabels:

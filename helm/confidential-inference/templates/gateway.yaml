@@ -6,12 +6,12 @@
 {{- if or (ne $pricingURL.scheme "https") (not $pricingURL.host) $pricingURL.userinfo $pricingURL.query $pricingURL.fragment }}
 {{- fail "gateway.providerFeed.pricingUrl must be a plain https:// URL with no userinfo, query, or fragment" }}
 {{- end }}
-{{- if $cloudKeys }}
+{{- if or $cloudKeys .Values.gateway.c8sSecrets.catalogToken }}
 {{- $cloudURL := urlParse (required "gateway.cloud.url is required" .Values.gateway.cloud.url) }}
 {{- if ne $pricingURL.host $cloudURL.host }}
-{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud must use the gateway.cloud.url host so it shares the Cloud egress allowlist" }}
+{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud or gateway.c8sSecrets.catalogToken must use the gateway.cloud.url host so it shares the Cloud egress allowlist" }}
 {{- end }}
-{{- if not .Values.gateway.c8sSecrets.catalogToken }}
+{{- if and $cloudKeys (not .Values.gateway.c8sSecrets.catalogToken) }}
 {{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud requires gateway.c8sSecrets.catalogToken" }}
 {{- end }}
 {{- end }}
@@ -101,7 +101,11 @@ spec:
         confidential.ai/c8s-secrets: {{ printf "%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath | quote }}
         {{- end }}
         {{- else }}
+        {{- if and .Values.gateway.providerFeed.pricingUrl $secrets.catalogToken }}
+        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath $secrets.catalogToken.name $secrets.catalogToken.sourcePath | quote }}
+        {{- else }}
         confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath | quote }}
+        {{- end }}
         {{- end }}
         confidential.ai/c8s-secret-dir: /run/c8s/secrets
     spec:
@@ -179,10 +183,14 @@ spec:
             # The settings are environment, so the exact allowlist pins them.
             - name: GATEWAY_RUNTIME_CONFIG
               value: {{ include "confidential-inference.gatewaySettings" . | quote }}
+            {{- if .Values.gateway.canaryKeyIds }}
+            - name: GATEWAY_CANARY_KEY_IDS
+              value: {{ join "," .Values.gateway.canaryKeyIds | quote }}
+            {{- end }}
             {{- if .Values.gateway.providerFeed.pricingUrl }}
             - name: GATEWAY_PRICING_URL
               value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}
-            {{- if and $cloudKeys .Values.gateway.c8sSecrets.catalogToken }}
+            {{- if .Values.gateway.c8sSecrets.catalogToken }}
             - name: GATEWAY_CATALOG_TOKEN_FILE
               value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.catalogToken.name | quote }}
             {{- end }}

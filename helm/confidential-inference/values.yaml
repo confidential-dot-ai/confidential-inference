@@ -251,6 +251,9 @@ gateway:
   # supportedParameters holds V2 capability descriptors for every model. The
   # gateway keeps only the ones enabled unconstrained by gateway.supportedParameters
   # and writes max_tokens from maxOutputTokens.
+  # Optional key IDs entitled to route to `canary` deployments on this gateway
+  # (useful on `keySource: admin` deployments before keys migrate to Cloud).
+  canaryKeyIds: []
   providerFeed:
     models: []
     # Optional pinned https:// URL polled every 30s for live model pricing

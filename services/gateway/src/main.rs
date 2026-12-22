@@ -282,13 +282,35 @@ async fn main() -> Result<()> {
         )?;
         (keys, Some(admin))
     };
+    let explicit_catalog_token = if args.pricing_url.is_empty() {
+        None
+    } else if let Ok(path) = std::env::var("GATEWAY_CATALOG_TOKEN_FILE") {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let bytes = wait_for_bounded_file(std::path::Path::new(trimmed), 4_096, secret_wait)
+                .context("read GATEWAY_CATALOG_TOKEN_FILE")?;
+            let token = String::from_utf8(bytes)
+                .context("GATEWAY_CATALOG_TOKEN_FILE must be UTF-8")?
+                .trim()
+                .to_owned();
+            (!token.is_empty()).then_some(token)
+        }
+    } else {
+        std::env::var("GATEWAY_CATALOG_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty())
+    };
+    let endpoint_catalog_mode =
+        !args.pricing_url.is_empty() && (admin.is_none() || explicit_catalog_token.is_some());
     let live_catalog = Arc::new(live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
         catalog_model_ids.clone(),
         inference_model_ids.clone(),
         model_routes,
         canary_key_ids,
-        !args.pricing_url.is_empty() && admin.is_none(),
-        admin.is_some(),
+        endpoint_catalog_mode,
+        !endpoint_catalog_mode,
         provider_feed.clone(),
     ));
     let upstream_base_url = args.inference_url.trim_end_matches('/').to_owned();
@@ -298,27 +320,8 @@ async fn main() -> Result<()> {
         live_catalog.clone(),
     ));
     if !args.pricing_url.is_empty() {
-        let catalog_token = if let Some(a) = admin.as_ref() {
-            Some(a.token.clone())
-        } else if let Ok(path) = std::env::var("GATEWAY_CATALOG_TOKEN_FILE") {
-            let trimmed = path.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let bytes =
-                    wait_for_bounded_file(std::path::Path::new(trimmed), 4_096, secret_wait)
-                        .context("read GATEWAY_CATALOG_TOKEN_FILE")?;
-                let token = String::from_utf8(bytes)
-                    .context("GATEWAY_CATALOG_TOKEN_FILE must be UTF-8")?
-                    .trim()
-                    .to_owned();
-                (!token.is_empty()).then_some(token)
-            }
-        } else {
-            std::env::var("GATEWAY_CATALOG_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty())
-        };
+        let catalog_token =
+            explicit_catalog_token.or_else(|| admin.as_ref().map(|a| a.token.clone()));
         let catalog_client = Arc::new(
             live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
                 url: args.pricing_url.clone(),

@@ -503,6 +503,7 @@
           }
         },
         "keySource": {"enum": ["admin", "cloud"]},
+        "canaryKeyIds": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"}},
         "cloud": {
           "type": "object",
           "additionalProperties": false,
