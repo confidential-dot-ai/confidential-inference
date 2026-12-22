@@ -114,6 +114,30 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
     }
 }
 
+fn parse_output_format(payload: &Value) -> Result<Option<Value>, Invalid> {
+    let format = payload["output_config"]
+        .get("format")
+        .filter(|v| !v.is_null());
+    let legacy_format = payload.get("output_format").filter(|v| !v.is_null());
+    if format.is_some() && legacy_format.is_some() {
+        return Err("invalid_messages_output_format");
+    }
+    let Some(format) = format.or(legacy_format) else {
+        return Ok(None);
+    };
+    if format["type"] != "json_schema" || !format["schema"].is_object() {
+        return Err("invalid_messages_output_format");
+    }
+    Ok(Some(json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "messages_output",
+            "schema": format["schema"],
+            "strict": true
+        }
+    })))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
     let _object = payload.as_object().ok_or("invalid_messages_request")?;
@@ -276,6 +300,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
     }
     if let Some(level) = effort {
         result["reasoning_effort"] = json!(level);
+    }
+    if let Some(format) = parse_output_format(payload)? {
+        result["response_format"] = format;
     }
     // metadata identifies the caller for some providers. This service keeps
     // no customer metadata and does not send it to the worker.
@@ -744,12 +771,32 @@ mod tests {
         req["output_config"] = json!({"effort":"extreme"});
         assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_config");
 
-        // Unrecognized output_config keys (such as format) are ignored safely.
+        // Unrecognized output_config keys are ignored safely.
         let mut req = base.clone();
-        req["output_config"] = json!({"format":{"type":"json_schema"}});
+        req["output_config"] = json!({"future_key":true});
         let translated = request(&req).unwrap();
         assert!(translated.get("output_config").is_none());
         assert!(translated.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn invalid_output_formats_are_rejected() {
+        let base =
+            json!({"model":"public","max_tokens":64,"messages":[{"role":"user","content":"hi"}]});
+        for format in [
+            json!({"type":"json_schema"}),
+            json!({"type":"json_schema","schema":[]}),
+            json!({"type":"unknown","schema":{}}),
+            json!("json_schema"),
+        ] {
+            let mut req = base.clone();
+            req["output_config"] = json!({"format":format});
+            assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_format");
+        }
+        let mut req = base;
+        req["output_config"] = json!({"format":{"type":"json_schema","schema":{}}});
+        req["output_format"] = req["output_config"]["format"].clone();
+        assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_format");
     }
 
     #[test]

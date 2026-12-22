@@ -271,6 +271,50 @@ async fn sdk_key_json_tools_and_usage() {
     assert_usage(&g);
 }
 #[tokio::test]
+async fn structured_output_schema_is_forwarded() {
+    let g = gateway().await;
+    let schema = json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["yes", "no"]}},
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    let format = json!({"type":"json_schema","schema":schema});
+    for stream in [false, true] {
+        for legacy in [false, true] {
+            let mut body = payload();
+            body["stream"] = json!(stream);
+            body["output_config"] = json!({"effort":"low"});
+            if legacy {
+                body["output_format"] = format.clone();
+            } else {
+                body["output_config"]["format"] = format.clone();
+            }
+            let (status, _, _) = send(&g, &body, &[("x-api-key", "accepted")]).await;
+            assert_eq!(status, StatusCode::OK);
+            let received = g.received.lock().unwrap();
+            let upstream = &received.last().unwrap().1;
+            assert_eq!(
+                upstream["response_format"],
+                json!({
+                    "type":"json_schema",
+                    "json_schema":{"name":"messages_output","schema":schema,"strict":true}
+                })
+            );
+            assert_eq!(upstream["reasoning_effort"], "low");
+            assert_eq!(upstream["stream"], stream);
+            assert!(upstream.get("output_config").is_none());
+            assert!(upstream.get("output_format").is_none());
+        }
+    }
+    let mut body = payload();
+    body["output_config"] = json!({"format":{"type":"json_schema"}});
+    let (status, _, _) = send(&g, &body, &[("x-api-key", "accepted")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(g.received.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn streaming_text_and_tool_arguments_have_messages_events() {
     let g = gateway().await;
     let mut body = payload();
