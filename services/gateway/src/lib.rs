@@ -724,9 +724,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         upstream = upstream.header(routing_key::HEADER.clone(), value);
     }
     let mut send = Box::pin(upstream.body(body).send());
-    // Set before the body is first polled: a client can close it before that.
     let read_on = Arc::new(ReadOn::default());
-    read_on.want(streaming && usage_request.is_some());
     let header_wait = config.protection.stream_header_wait;
     let upstream = if streaming && !header_wait.is_zero() {
         let waited = tokio::time::timeout(header_wait, &mut send).await;
@@ -959,6 +957,11 @@ struct Relay {
     read_on: Arc<ReadOn>,
 }
 
+/// How long a stream is read on after its client closed it. Only the rest
+/// of a stream that reports usage per chunk, or whose choice finished, is
+/// read on, so this bounds an upstream that stalls.
+const READ_ON_LIMIT: Duration = Duration::from_secs(10);
+
 /// Shared by a stream body and its relay: whether the client closed the
 /// body, and whether reading on would still observe the request's usage.
 #[derive(Default)]
@@ -981,9 +984,9 @@ impl ReadOn {
     }
 }
 
-/// The body of a streamed response. When the client closes it before its
-/// usage was observed, the relay goes on in a task without a reader, so the
-/// tokens the upstream reports are still counted (`relay_stream`).
+/// The body of a streamed response. When the client closes it while the
+/// relay wants to read on (`ReadOn`), the relay goes on in a task without a
+/// reader, so the tokens the upstream reports are still counted.
 struct ClientBody<S: futures_util::Stream + Send + 'static> {
     relay: Option<Pin<Box<S>>>,
     read_on: Arc<ReadOn>,
@@ -1029,11 +1032,14 @@ impl<S: futures_util::Stream + Send + 'static> Drop for ClientBody<S> {
         };
         self.read_on.closed.store(true, Ordering::Relaxed);
         let reading = self.metrics.read_after_close();
-        // Bounded: the relay stops at observed usage, the end or failure of
-        // the upstream stream, its first-token or idle deadline, or
-        // `STREAMS_ENDING`. It keeps its permits and gauges until then.
+        // The relay stops at observed usage, the end or failure of the
+        // upstream stream, `STREAMS_ENDING`, or `READ_ON_LIMIT`. It keeps its
+        // permits until then: the upstream still works for it.
         runtime.spawn(async move {
-            while relay.next().await.is_some() {}
+            let _ = tokio::time::timeout(READ_ON_LIMIT, async {
+                while relay.next().await.is_some() {}
+            })
+            .await;
             drop(relay);
             drop(reading);
         });
@@ -1071,7 +1077,6 @@ fn relay_stream<H: Send + 'static>(
             read_on,
         } = relay;
         let _held = held;
-        read_on.want(usage_request.is_some() && rewrite_model && is_event_stream);
         let mut upstream_stream = upstream.bytes_stream();
         let mut response_metrics = ResponseMetrics::new();
         let mut observe = |value: &Value, observation| {
@@ -1129,7 +1134,11 @@ fn relay_stream<H: Send + 'static>(
                                     let observed = usage.observation.input.is_some() || usage.observation.output.is_some();
                                     // An observation that leaves choices out is read on to the final aggregate.
                                     let counted = observed && !model_response.untracked_choices();
-                                    read_on.want(is_event_stream && !(model_response.stream_done() || counted));
+                                    // Read on only when the rest is short: the upstream reports
+                                    // usage per chunk, or a choice already finished. A router that
+                                    // drops `continuous_usage_stats` would otherwise decode to the end.
+                                    let short = observed || model_response.choice_finished();
+                                    read_on.want(is_event_stream && short && !(model_response.stream_done() || counted));
                                 }
                                 for &byte in &output {
                                     match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
@@ -1262,12 +1271,11 @@ where
             }
         };
         if let Some(usage) = &mut relay.usage_request {
-            usage.finish(if relay.read_on.closed() { usage::Outcome::Cancelled } else { usage::Outcome::Failed });
+            usage.finish(usage::Outcome::Failed);
         }
         let mut model_response = model_response::ModelResponse::new(relay.model.clone(), true)
             .with_output(relay.api.output(true, relay.exclude_reasoning));
         relay.metrics.record_stream_error(relay.api.metric_label(), reason);
-        relay.read_on.want(false);
         yield stream_failure(model_response.failure(failure), true, false);
         drop(held);
     }

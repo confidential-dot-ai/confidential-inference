@@ -179,6 +179,8 @@ pub(crate) struct ModelResponse<W = OpenAiOutput> {
     untracked_choices: bool,
     /// The request's `n`: choices `i * n .. (i + 1) * n` share prompt `i`.
     choices_per_prompt: u64,
+    /// A choice reported its `finish_reason`.
+    choice_finished: bool,
     stream_done: bool,
     expected_model: Option<String>,
     model_mismatch: bool,
@@ -197,6 +199,7 @@ impl ModelResponse<OpenAiOutput> {
             choices: ChoiceSum::default(),
             untracked_choices: false,
             choices_per_prompt: 1,
+            choice_finished: false,
             stream_done: false,
             expected_model: None,
             model_mismatch: false,
@@ -216,6 +219,7 @@ impl<W: Output> ModelResponse<W> {
             choices,
             untracked_choices,
             choices_per_prompt,
+            choice_finished,
             stream_done,
             expected_model,
             model_mismatch,
@@ -232,6 +236,7 @@ impl<W: Output> ModelResponse<W> {
             choices,
             untracked_choices,
             choices_per_prompt,
+            choice_finished,
             stream_done,
             expected_model,
             model_mismatch,
@@ -266,6 +271,9 @@ impl<W: Output> ModelResponse<W> {
     }
     pub(crate) fn stream_done(&self) -> bool {
         self.stream_done
+    }
+    pub(crate) fn choice_finished(&self) -> bool {
+        self.choice_finished
     }
     /// The observation leaves out a choice the upstream reported usage for.
     pub(crate) fn untracked_choices(&self) -> bool {
@@ -386,6 +394,9 @@ impl<W: Output> ModelResponse<W> {
             && value.get("usage").is_some_and(Value::is_object);
         self.observe(&value, final_usage);
         observe(&value, self.observation);
+        self.choice_finished |= value["choices"]
+            .as_array()
+            .is_some_and(|choices| choices.iter().any(|c| c["finish_reason"].is_string()));
         if final_usage && self.hide_final_usage {
             return Ok(Vec::new());
         }
