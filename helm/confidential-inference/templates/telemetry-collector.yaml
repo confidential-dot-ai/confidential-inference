@@ -1,8 +1,8 @@
 {{- /*
 The telemetry collector: the stock OpenTelemetry Collector (contrib) and the
 only pod of the release with an exit out of the TEE. Its allowlist entry
-declares one egress, TCP to telemetry.relay.address, port telemetry.relay.port
-(C8s #1047). The whole pipeline is one argument, so `args: exact` in the
+declares its egress, TCP to telemetry.relay.address, port telemetry.relay.port,
+and with telemetry.metrics.ingest the ingest's address too (C8s #1047). The whole pipeline is one argument, so `args: exact` in the
 allowlist pins what is scraped, what is dropped, and where it is sent.
 Credentials come from the telemetry.secretName Secret; they cannot change the
 destination.
@@ -12,6 +12,7 @@ destination.
 {{- $relay := printf "https://%s" $t.relay.serverName -}}
 {{- $ns := .Release.Namespace -}}
 {{- $auth := "/mnt/c8s-data/telemetry-relay" -}}
+{{- $ingest := $t.metrics.ingest.serverName -}}
 {{- /*
 The log policy (templates/_log-policy.tpl). The node log agents apply it
 first; the collector applies it again to every record they send.
@@ -30,11 +31,13 @@ first; the collector applies it again to every record they send.
 extensions:
   health_check:
     endpoint: 0.0.0.0:{{ $t.healthPort }}
+  {{- if not $ingest }}
   oauth2client:
     client_id: {{ $t.metrics.clientId | quote }}
     client_secret_file: {{ printf "%s/entra-client-secret" $auth }}
     token_url: {{ printf "%s/entra/%s/oauth2/v2.0/token" $relay $t.metrics.tenantId | quote }}
     scopes: ["https://monitor.azure.com/.default"]
+  {{- end }}
   basicauth/loki:
     client_auth:
       username: {{ $t.logs.username | quote }}
@@ -234,6 +237,8 @@ processors:
       - {{ printf "set(log.cache[\"keep\"], true) where %s and IsString(%s[\"msg\"]) and Len(%s[\"msg\"]) <= 256" $when $b $b | toJson }}
       {{- if eq $source "c8s" }}
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $b "when" $when "fields" $p.c8sTextFields) | nindent 6 }}
+      {{- /* As the node agent: status only on the front door's line. */}}
+      - {{ printf "delete_key(%s, \"status\") where %s and %s[\"msg\"] != \"front door response\"" $b $when $b | toJson }}
       {{- end }}
       {{- end }}
       - {{ printf "keep_keys(%s, %s) where %s" $b (include "confidential-inference.logPolicy.keys" (dict "policy" $p "source" $source)) $when | toJson }}
@@ -283,8 +288,17 @@ connectors:
     metrics_flush_interval: 30s
 exporters:
   prometheusremotewrite:
+    {{- if $ingest }}
+    # The endpoint authenticates the collector by its client certificate.
+    endpoint: {{ printf "https://%s/api/v1/write" $ingest | quote }}
+    tls:
+      cert_file: {{ printf "%s/ingest-tls.crt" $auth }}
+      key_file: {{ printf "%s/ingest-tls.key" $auth }}
+      min_version: "1.3"
+    {{- else }}
     endpoint: {{ printf "%s/prometheus/dataCollectionRules/%s/streams/Microsoft-PrometheusMetrics/api/v1/write?api-version=2023-04-24" $relay $t.metrics.dataCollectionRule | quote }}
     auth: {authenticator: oauth2client}
+    {{- end }}
     external_labels:
       environment: {{ .Values.environment | quote }}
       # `cluster`, not `deployment`: kube-state-metrics series carry their own
@@ -303,7 +317,7 @@ exporters:
     logs_endpoint: {{ printf "%s/otlp/v1/logs" $relay | quote }}
     auth: {authenticator: basicauth/loki}
 service:
-  extensions: [health_check, oauth2client, basicauth/loki]
+  extensions: [health_check, {{ if not $ingest }}oauth2client, {{ end }}basicauth/loki]
   telemetry:
     # JSON lines on stderr: the node log agent keeps their level and message.
     logs: {level: info, encoding: json}
@@ -342,9 +356,17 @@ service:
 {{- $_ := required "telemetry.relay.serverName is required" $t.relay.serverName }}
 {{- $_ := required "telemetry.relay.address is required" $t.relay.address }}
 {{- $_ := required "telemetry.deployment is required" $t.deployment }}
+{{- if $t.metrics.ingest.serverName }}
+{{- $_ := required "telemetry.metrics.ingest.address is required" $t.metrics.ingest.address }}
+{{- $_ := required "deployment is required with telemetry.metrics.ingest: the receiver binds deployment_name to the certificate" .Values.deployment }}
+{{- if eq $t.metrics.ingest.address $t.relay.address }}{{ fail "telemetry.metrics.ingest.address must differ from telemetry.relay.address" }}{{ end }}
+{{- if eq (lower (trimSuffix "." $t.metrics.ingest.serverName)) (lower (trimSuffix "." $t.relay.serverName)) }}{{ fail "telemetry.metrics.ingest.serverName must differ from telemetry.relay.serverName" }}{{ end }}
+{{- else }}
+{{- if $t.metrics.ingest.address }}{{ fail "telemetry.metrics.ingest.address needs telemetry.metrics.ingest.serverName" }}{{ end }}
 {{- $_ := required "telemetry.metrics.tenantId is required" $t.metrics.tenantId }}
 {{- $_ := required "telemetry.metrics.clientId is required" $t.metrics.clientId }}
 {{- $_ := required "telemetry.metrics.dataCollectionRule is required" $t.metrics.dataCollectionRule }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -366,11 +388,15 @@ spec:
         confidential.ai/environment: {{ .Values.environment | quote }}
     spec:
       nodeSelector:
-        kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName | quote }}
-      # The relay address is also the allowlist exit; no DNS answer can move it.
+        {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
+      # Each address is also an allowlist exit; no DNS answer can move it.
       hostAliases:
         - ip: {{ $t.relay.address | quote }}
           hostnames: [{{ $t.relay.serverName | quote }}]
+        {{- with $t.metrics.ingest }}{{ if .serverName }}
+        - ip: {{ .address | quote }}
+          hostnames: [{{ .serverName | quote }}]
+        {{- end }}{{ end }}
       enableServiceLinks: false
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: telemetry-collector

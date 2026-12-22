@@ -106,6 +106,32 @@ class PairLayoutTests(unittest.TestCase):
         cls.documents = documents(render())
         cls.two = documents(render("--set", "inference.replicas=2"))
 
+    def test_cluster_routing_overrides_leave_pd_router_args_unchanged(self):
+        changed = documents(render("--set", "router.policy=power_of_two",
+                                   "--set-json", "router.cacheThreshold=0.6",
+                                   "--set-json", "router.balanceAbsThreshold=65536",
+                                   "--set-json", "router.balanceRelThreshold=1.2"))
+        def args(found, name):
+            return named(found, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]["args"]
+        pd_names = [item["metadata"]["name"] for item in self.documents
+                    if item["kind"] == "Deployment" and item["metadata"]["name"].startswith("pd-router-")]
+        self.assertTrue(pd_names)
+        for name in pd_names:
+            self.assertEqual(args(changed, name), args(self.documents, name))
+        for flag in ("--policy=power_of_two", "--cache-threshold=0.6",
+                     "--balance-abs-threshold=65536", "--balance-rel-threshold=1.2"):
+            self.assertIn(flag, args(changed, "sglang-router"))
+
+    def test_cluster_and_pd_routers_share_the_pair_startup_budget(self):
+        for budget in (10800, 21600):
+            with self.subTest(budget=budget):
+                found = documents(render("--set", f"inference.pair.startupTimeoutSeconds={budget}",
+                                         "--set", "inference.replicas=2"))
+                self.assertEqual(pair_config(found)["startupTimeoutSeconds"], budget)
+                for name in ("sglang-router", "pd-router-0", "pd-router-1"):
+                    container = named(found, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]
+                    self.assertIn(f"--worker-startup-timeout-secs={budget}", container["args"])
+
     def test_one_statefulset_of_identical_pairs_and_no_worker(self):
         for found, replicas in ((self.documents, 1), (self.two, 2)):
             pairs = named(found, "StatefulSet", "inference-pair")
@@ -244,6 +270,26 @@ class PairLayoutTests(unittest.TestCase):
                     and item["metadata"]["name"] == "inference-pair")
         self.assertEqual(pair["spec"]["template"]["spec"]["terminationGracePeriodSeconds"],
                          config["shutdownTimeoutSeconds"] + 15)
+
+    def test_pool_selectors_place_the_pairs_and_the_router_by_node_labels(self):
+        pair = named(self.two, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        router = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]
+        self.assertNotIn("nodeSelector", pair)
+        self.assertEqual(list(router["nodeSelector"]), ["kubernetes.io/hostname"])
+        gpu, cpu = {"cloud.confidential.ai/node-pool": "gpu"}, {"cloud.confidential.ai/node-pool": "cpu"}
+        found = documents(render("--set", "inference.replicas=2",
+                                 "--set-json", f"scheduling.inferencePoolSelector={json.dumps(gpu)}",
+                                 "--set-json", f"scheduling.routerNodeSelector={json.dumps(cpu)}"))
+        pair = named(found, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        self.assertEqual(pair["nodeSelector"], gpu)
+        self.assertNotIn("affinity", pair)
+        self.assertEqual(named(found, "Deployment", "sglang-router")["spec"]["template"]["spec"]["nodeSelector"], cpu)
+        # The pool selector replaces the volume's node pin and inferenceNodeSelector.
+        for extra in (VOLUME, ("--set-json", 'scheduling.inferenceNodeSelector={"role": "other"}')):
+            pair = named(documents(render(*extra, "--set-json", f"scheduling.inferencePoolSelector={json.dumps(gpu)}")),
+                         "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+            self.assertEqual(pair["nodeSelector"], gpu)
+            self.assertNotIn("affinity", pair)
 
     def test_the_cache_aware_router_routes_between_the_pd_routers(self):
         container = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]["containers"][0]
@@ -595,6 +641,22 @@ class PairLayoutTests(unittest.TestCase):
             self.assertIn("--model-path=/mnt/c8s-data/models/persistent", worker["command"])
         admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
         self.assertEqual(admission["refusals"](found), [])
+
+    def test_the_gate_checks_the_pinned_verity_root_only_with_check_root(self):
+        root = "c" * 64
+        pin = ("--set-string", f"inference.model.mountVerification.verityRootHash={root}")
+        gate = pair_config(documents(render(*VOLUME, *pin)))["modelGate"]
+        self.assertFalse([arg for arg in gate if arg.startswith("--expected-verity-root")])
+        gate = pair_config(documents(render(*VOLUME, *pin, "--set", "inference.model.mountVerification.check=root")))[
+            "modelGate"]
+        self.assertIn(f"--expected-verity-root={root}", gate[:gate.index("--")])
+        result = render(*VOLUME, "--set", "inference.model.mountVerification.check=root", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs verityRootHash", result.stderr)
+        # The environment turns the download on.
+        result = render(*pin, "--set", "inference.model.mountVerification.check=root", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not inference.model.download", result.stderr)
 
     def test_the_volume_consumer_allowlist_rules(self):
         """The allowlist generator gives the pair the volume's `data` mount rule and `secrets` grant,

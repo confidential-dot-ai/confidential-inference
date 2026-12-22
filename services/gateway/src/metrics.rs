@@ -61,6 +61,7 @@ pub struct GatewayMetrics {
     key_registry_pepper_mismatch_rows: IntGauge,
     key_registry_pepper_mismatch: IntGauge,
     key_registry_fetch_failures: IntCounterVec,
+    pricing_fetch_failures: IntCounterVec,
     usage_events_dropped: IntCounter,
     usage_events_pending: IntGauge,
     usage_send_failures: IntCounterVec,
@@ -282,6 +283,12 @@ impl GatewayMetrics {
                 "Count of failed key snapshot pulls from the admin by reason",
                 &["reason"],
             ),
+            pricing_fetch_failures: counter(
+                r,
+                "gateway_pricing_fetch_failed_total",
+                "Count of failed pricing feed pulls by reason",
+                &["reason"],
+            ),
             usage_events_dropped: register(
                 r,
                 IntCounter::new(
@@ -481,6 +488,13 @@ impl GatewayMetrics {
     /// Count one failed key snapshot pull under a fixed reason code.
     pub fn record_key_registry_fetch_failure(&self, reason: &'static str) {
         self.key_registry_fetch_failures
+            .with_label_values(&[reason])
+            .inc();
+    }
+
+    /// Count one failed pricing feed pull under a fixed reason code.
+    pub fn record_pricing_fetch_failure(&self, reason: &'static str) {
+        self.pricing_fetch_failures
             .with_label_values(&[reason])
             .inc();
     }

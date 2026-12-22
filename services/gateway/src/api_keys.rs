@@ -1,6 +1,6 @@
 //! The gateway's API keys: an in-memory copy of the admin key registry.
 //!
-//! The admin registry is the only key store. The gateway holds the latest
+//! With the admin key source, the admin registry is the only key store. The gateway holds the latest
 //! snapshot in memory and never writes key material to disk. It gets the
 //! snapshot in two ways (`crate::admin_client`): it pulls it from the admin
 //! at startup and every 30 s, and the admin may push it through
@@ -13,6 +13,11 @@
 //!
 //! The store also holds the per-key limits of the snapshot
 //! (`crate::key_limits`).
+//!
+//! With Confidential Cloud keys ([`KeyStore::with_cloud`],
+//! `gateway.keySource: cloud`) none of the above applies: there is no
+//! snapshot, the store is ready at once, Cloud answers for each key
+//! (`crate::cloud_keys`), and every key gets one default policy.
 
 use std::{
     collections::HashMap,
@@ -33,8 +38,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use futures_util::future::BoxFuture;
+
 use crate::{
-    ApiKeyVerifier,
+    ApiKeyVerifier, NoAnswer,
+    cloud_keys::CloudKeys,
     key_limits::{KeyLimits, KeyPolicy, LimitRejection, ParsedTokenUsage, TokenUsage},
     key_registry::{
         KeyHashAlgorithm, RevisionDecision, SnapshotError, SnapshotPush, SnapshotPushResult,
@@ -71,6 +79,7 @@ pub struct KeyStore {
     metrics: Option<Arc<GatewayMetrics>>,
     snapshot: RwLock<Option<Snapshot>>,
     limits: KeyLimits,
+    cloud: Option<CloudKeys>,
 }
 
 /// The body of `GET /admin/v1/api-keys/source`.
@@ -107,7 +116,17 @@ impl KeyStore {
             metrics: None,
             snapshot: RwLock::new(None),
             limits: KeyLimits::new(),
+            cloud: None,
         })
+    }
+
+    /// Take the keys from Confidential Cloud instead of a snapshot, each
+    /// with the limits of `policy` (`crate::cloud_keys`).
+    #[must_use]
+    pub fn with_cloud(mut self, cloud: CloudKeys, policy: KeyPolicy) -> Self {
+        self.limits.set_default(policy);
+        self.cloud = Some(cloud);
+        self
     }
 
     #[must_use]
@@ -371,8 +390,15 @@ impl ApiKeyVerifier for KeyStore {
         self.verify_revoked(bearer)
     }
 
+    fn lookup<'a>(&'a self, bearer: &'a str) -> BoxFuture<'a, Result<Option<String>, NoAnswer>> {
+        match &self.cloud {
+            Some(cloud) => Box::pin(cloud.lookup(bearer)),
+            None => Box::pin(std::future::ready(Ok(self.verify(bearer)))),
+        }
+    }
+
     fn is_ready(&self) -> bool {
-        self.cached_revision().is_some()
+        self.cloud.is_some() || self.cached_revision().is_some()
     }
 
     fn admit(&self, key_id: &str) -> Result<(), LimitRejection> {

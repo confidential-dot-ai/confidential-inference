@@ -14,7 +14,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use hmac::{Hmac, Mac};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ use uuid::Uuid;
 pub mod admin_auth;
 pub mod admin_client;
 pub mod api_keys;
+pub mod cloud_keys;
 mod inference_api;
 pub mod key_limits;
 pub mod key_registry;
@@ -49,8 +50,18 @@ use metrics::GatewayMetrics;
 use protection::{ProtectionConfig, ProtectionState};
 use response_metrics::ResponseMetrics;
 
+/// A key source that gave no answer: the request is refused with `503`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoAnswer;
+
 pub trait ApiKeyVerifier: Send + Sync + 'static {
     fn verify_bearer(&self, bearer: &str) -> Option<String>;
+
+    /// The record ID of a live key, from a source that may not answer
+    /// (`crate::cloud_keys`).
+    fn lookup<'a>(&'a self, bearer: &'a str) -> BoxFuture<'a, Result<Option<String>, NoAnswer>> {
+        Box::pin(std::future::ready(Ok(self.verify_bearer(bearer))))
+    }
 
     /// Return the stable record ID only when the supplied key is revoked.
     fn verify_revoked_bearer(&self, _bearer: &str) -> Option<String> {
@@ -141,9 +152,9 @@ pub struct GatewayConfig {
     /// (`GATEWAY_RUNTIME_CONFIG` `supportedParameters`). Empty uses
     /// `settings::DEFAULT_SUPPORTED_PARAMETER_NAMES`.
     pub supported_parameters: Vec<settings::SupportedParameter>,
-    /// The body of `GET /v1/provider/models` (`crate::provider_feed`).
-    /// `None`: the route answers 404.
-    pub provider_feed: Option<Value>,
+    /// Live provider models feed for `GET /v1/provider/models`
+    /// (`crate::provider_feed`). `None`: the route answers 404.
+    pub provider_feed: Option<Arc<provider_feed::LiveProviderFeed>>,
 }
 
 #[derive(Clone)]
@@ -387,7 +398,7 @@ async fn provider_models(State(state): State<Arc<AppState>>, headers: HeaderMap)
         status: 200,
         key_id: None,
     });
-    (StatusCode::OK, Json(feed.clone())).into_response()
+    (StatusCode::OK, Json(feed.document())).into_response()
 }
 
 async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
@@ -440,7 +451,15 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .get::<String>()
         .cloned()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    if !state.keys.is_ready() {
+    // A key source with no answer is refused like one that is not ready.
+    // The request keeps its capacity permits while Confidential Cloud
+    // answers, so the global and per-address limits bound the checks.
+    let authentication = if state.keys.is_ready() {
+        authenticate(&state, request.headers()).await
+    } else {
+        None
+    };
+    let Some(authentication) = authentication else {
         state.metrics.record_rejection("key_registry_not_ready");
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
         release_capacity(&request);
@@ -451,8 +470,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             refusal,
         )
         .await;
-    }
-    let (key_id, salt) = match authenticate(&state, request.headers()) {
+    };
+    let (key_id, salt) = match authentication {
         Authentication::Active(key_id, salt) => (key_id, salt),
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
@@ -1145,20 +1164,22 @@ enum Authentication {
     Invalid,
 }
 
-fn authenticate(state: &AppState, headers: &HeaderMap) -> Authentication {
+/// `None`: the key source gave no answer.
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Authentication> {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
     else {
-        return Authentication::Invalid;
+        return Some(Authentication::Invalid);
     };
     let Some(bearer) = value.strip_prefix("Bearer ") else {
-        return Authentication::Invalid;
+        return Some(Authentication::Invalid);
     };
     if bearer.is_empty() || bearer.len() > 256 {
-        return Authentication::Invalid;
+        return Some(Authentication::Invalid);
     }
-    if let Some(key_id) = state.keys.verify_bearer(bearer) {
+    let found = state.keys.lookup(bearer).await.ok()?;
+    let authentication = if let Some(key_id) = found {
         // A domain-specific MAC keyed by the bearer is stable across
         // gateway replicas and changes when the credential changes.
         let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
@@ -1169,7 +1190,8 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Authentication {
         Authentication::Revoked(key_id)
     } else {
         Authentication::Invalid
-    }
+    };
+    Some(authentication)
 }
 
 fn unauthorized(state: &AppState) -> Response<Body> {
@@ -1801,6 +1823,61 @@ mod tests {
             response.headers().get(header::CONNECTION),
             Some(&HeaderValue::from_static("close"))
         );
+    }
+
+    /// A key source that answers through `lookup`, as Confidential Cloud
+    /// keys do: no answer, or a refusal.
+    struct LookupKeys(bool);
+    impl ApiKeyVerifier for LookupKeys {
+        fn verify_bearer(&self, _value: &str) -> Option<String> {
+            None
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _bearer: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, NoAnswer>> {
+            let answer = if self.0 { Err(NoAnswer) } else { Ok(None) };
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_source_without_an_answer_is_503_and_a_refusal_is_401() {
+        for (no_answer, status, code) in [
+            (
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "key_registry_not_ready",
+            ),
+            (false, StatusCode::UNAUTHORIZED, "invalid_api_key"),
+        ] {
+            let app =
+                app_with_protection(Arc::new(LookupKeys(no_answer)), ProtectionConfig::default());
+            let ready = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/ready")
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| unreachable!()),
+                )
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            assert_eq!(ready.status(), StatusCode::OK, "no snapshot to wait for");
+            let response = app
+                .oneshot(post_with_body(Body::from("{}"), 2))
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            assert_eq!(response.status(), status);
+            let bytes = to_bytes(response.into_body(), 1_024)
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default()["error"]["code"],
+                code
+            );
+        }
     }
 
     #[tokio::test]
