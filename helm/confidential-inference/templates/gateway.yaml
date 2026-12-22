@@ -1,9 +1,6 @@
 {{- define "confidential-inference.source.gateway" -}}
 {{- $deployment := include "confidential-inference.gatewayDeployment" . }}
 {{- $cloudKeys := eq .Values.gateway.keySource "cloud" }}
-{{- if and $cloudKeys .Values.gateway.providerFeed.pricingUrl }}
-{{- fail "gateway.providerFeed.pricingUrl needs gateway.keySource admin: the pricing poll uses the admin client" }}
-{{- end }}
 {{- if and $cloudKeys .Values.gateway.usage.enabled }}
 {{- fail "gateway.usage.enabled needs gateway.keySource admin" }}
 {{- end }}

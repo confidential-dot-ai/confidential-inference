@@ -397,7 +397,17 @@ pub struct PricingFeedResponse {
     pub items: Vec<PricingFeedItem>,
 }
 
-/// One model pricing entry from `GATEWAY_PRICING_URL`.
+/// Rollout state for one model on a deployment.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRolloutState {
+    Canary,
+    Active,
+    Draining,
+}
+
+/// One model pricing / catalog entry from `GATEWAY_PRICING_URL` or Cloud
+/// `GET /v1/inference-deployments/{id}/catalog`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PricingFeedItem {
@@ -407,6 +417,10 @@ pub struct PricingFeedItem {
     pub price: TokenPrice,
     #[serde(default)]
     pub next_price: Option<TokenPrice>,
+    #[serde(default)]
+    pub state: Option<ModelRolloutState>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// Per-million-token USD prices, matching Confidential Cloud's `TokenPrice`.
@@ -430,6 +444,7 @@ pub struct TokenPrice {
 pub struct LiveProviderFeed {
     base_feed: Option<ProviderFeed>,
     enabled_parameters: BTreeSet<String>,
+    current_feed: RwLock<Option<ProviderFeed>>,
     current_document: RwLock<Value>,
 }
 
@@ -440,6 +455,7 @@ impl LiveProviderFeed {
         let enabled_refs: BTreeSet<&str> = enabled_parameters.iter().map(String::as_str).collect();
         let initial = base_feed.document(&enabled_refs);
         Self {
+            current_feed: RwLock::new(Some(base_feed.clone())),
             base_feed: Some(base_feed),
             enabled_parameters,
             current_document: RwLock::new(initial),
@@ -452,6 +468,7 @@ impl LiveProviderFeed {
         Self {
             base_feed: None,
             enabled_parameters: BTreeSet::new(),
+            current_feed: RwLock::new(None),
             current_document: RwLock::new(document),
         }
     }
@@ -515,10 +532,36 @@ impl LiveProviderFeed {
             self.enabled_parameters.iter().map(String::as_str).collect();
         let next_document = updated.document(&enabled_refs);
         *self
+            .current_feed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updated);
+        *self
             .current_document
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
         Ok(matched)
+    }
+
+    /// Update each model's `is_ready` flag in the rendered `/v1/provider/models`
+    /// document based on the live intersection of SGLang health and rollout state.
+    pub fn apply_readiness(&self, ready_model_ids: &BTreeSet<String>) {
+        let mut feed_guard = self
+            .current_feed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(feed) = feed_guard.as_mut() else {
+            return;
+        };
+        for model in &mut feed.models {
+            model.is_ready = ready_model_ids.contains(&model.id);
+        }
+        let enabled_refs: BTreeSet<&str> =
+            self.enabled_parameters.iter().map(String::as_str).collect();
+        let next_document = feed.document(&enabled_refs);
+        *self
+            .current_document
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
     }
 }
 

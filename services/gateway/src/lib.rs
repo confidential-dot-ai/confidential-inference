@@ -32,6 +32,7 @@ pub mod cloud_keys;
 mod inference_api;
 pub mod key_limits;
 pub mod key_registry;
+pub mod live_catalog;
 pub mod log_privacy;
 mod messages;
 pub mod metrics;
@@ -160,6 +161,7 @@ pub struct GatewayConfig {
 #[derive(Clone)]
 struct AppState {
     config: GatewayConfig,
+    live_catalog: Arc<live_catalog::LiveModelCatalog>,
     router_label: String,
     http: reqwest::Client,
     keys: Arc<dyn ApiKeyVerifier>,
@@ -262,6 +264,27 @@ pub fn router_with_admin(
     usage: Option<Arc<usage::Recorder>>,
     admin: Router,
 ) -> Router {
+    let live_catalog = Arc::new(live_catalog::LiveModelCatalog::new(
+        config.catalog_model_ids.clone(),
+        config.inference_model_ids.clone(),
+        config.provider_feed.clone(),
+    ));
+    router_with_admin_and_catalog(config, live_catalog, keys, audit, metrics, http, usage, admin)
+}
+
+/// Build the gateway with an externally shared `LiveModelCatalog` updated by
+/// background pollers (in-cluster SGLang `/v1/models` and external catalog).
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_admin_and_catalog(
+    config: GatewayConfig,
+    live_catalog: Arc<live_catalog::LiveModelCatalog>,
+    keys: Arc<dyn ApiKeyVerifier>,
+    audit: Arc<dyn AuditSink>,
+    metrics: Arc<GatewayMetrics>,
+    http: reqwest::Client,
+    usage: Option<Arc<usage::Recorder>>,
+    admin: Router,
+) -> Router {
     let protection = Arc::new(ProtectionState::new(config.protection.clone()));
     let limits =
         middleware::from_fn_with_state(protection.clone(), protection::enforce_public_limits);
@@ -277,6 +300,7 @@ pub fn router_with_admin(
         .map(Arc::new);
     let state = Arc::new(AppState {
         config,
+        live_catalog,
         router_label,
         http,
         keys,
@@ -374,9 +398,9 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response<Body> {
 
 async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
     let models: Vec<_> = state
-        .config
-        .catalog_model_ids
-        .iter()
+        .live_catalog
+        .advertised_model_ids()
+        .into_iter()
         .map(|id| json!({"id":id,"object":"model","owned_by":"confidential.ai"}))
         .collect();
     state.audit.record(AuditEvent {
@@ -572,19 +596,18 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     else {
         return client_error(StatusCode::BAD_REQUEST, "model_required");
     };
-    if !config
-        .inference_model_ids
-        .iter()
-        .any(|candidate| candidate == &model)
-    {
+    let Some(resolved_model) = state.live_catalog.resolve_inference_model(&model) else {
         state
             .metrics
             .record_key_rejection("model_not_found", &key_id);
         // The served models are the same for every key: an unknown model is
         // not found, not an authorization failure of the key.
         return client_error(StatusCode::NOT_FOUND, "model_not_found");
+    };
+    if resolved_model != model {
+        payload["model"] = Value::String(resolved_model.clone());
     }
-    let model = model.as_str();
+    let model = resolved_model.as_str();
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }

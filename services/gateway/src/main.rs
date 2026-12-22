@@ -21,11 +21,11 @@ use confidential_gateway::{
     admin_client::{self, AdminClient},
     api_keys::{KeyStore, admin_router},
     cloud_keys::CloudKeys,
-    log_privacy,
+    live_catalog, log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
     provider_feed::LiveProviderFeed,
-    router_with_admin,
+    router_with_admin_and_catalog,
     settings::GatewaySettings,
     usage::Recorder,
 };
@@ -271,17 +271,51 @@ async fn main() -> Result<()> {
         )?;
         (keys, Some(admin))
     };
-    let app = router_with_admin(
+    let live_catalog = Arc::new(live_catalog::LiveModelCatalog::new(
+        catalog_model_ids.clone(),
+        inference_model_ids.clone(),
+        provider_feed.clone(),
+    ));
+    let upstream_base_url = args.inference_url.trim_end_matches('/').to_owned();
+    tokio::spawn(live_catalog::sync_upstream_models(
+        http.clone(),
+        upstream_base_url.clone(),
+        live_catalog.clone(),
+    ));
+    if !args.pricing_url.is_empty() {
+        let catalog_token = admin
+            .as_ref()
+            .map(|a| a.token.clone())
+            .or_else(|| std::env::var("GATEWAY_CATALOG_TOKEN").ok().filter(|t| !t.is_empty()));
+        let catalog_client = Arc::new(
+            live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
+                url: args.pricing_url.clone(),
+                token: catalog_token,
+                api_version: Some("2026-10-15".to_owned()),
+                connect_address: None,
+                tls_ca_pem: None,
+            })
+            .map_err(anyhow::Error::msg)
+            .context("configure the live model catalog client")?,
+        );
+        tokio::spawn(live_catalog::sync_catalog(
+            catalog_client,
+            live_catalog.clone(),
+            metrics.clone(),
+        ));
+    }
+    let app = router_with_admin_and_catalog(
         GatewayConfig {
             catalog_model_ids,
             inference_model_ids,
-            upstream_base_url: args.inference_url.trim_end_matches('/').to_owned(),
+            upstream_base_url,
             maximum_body_bytes: args.maximum_body_bytes,
             upstream_timeout: timeout,
             protection,
             supported_parameters,
             provider_feed,
         },
+        live_catalog,
         keys,
         Arc::new(TracingAuditSink::new(key_pseudonyms)),
         metrics.clone(),
@@ -347,6 +381,7 @@ async fn main() -> Result<()> {
 /// The admin's key snapshot pull, usage delivery and admin routes.
 struct AdminSource {
     client: Arc<AdminClient>,
+    token: String,
     usage: Option<Arc<Recorder>>,
     routes: axum::Router,
 }
@@ -354,7 +389,7 @@ struct AdminSource {
 fn admin_source(
     args: &Args,
     keys: &Arc<KeyStore>,
-    provider_feed: Option<Arc<LiveProviderFeed>>,
+    _provider_feed: Option<Arc<LiveProviderFeed>>,
     metrics: &Arc<GatewayMetrics>,
     protection: &ProtectionConfig,
     secret_wait: Duration,
@@ -365,10 +400,11 @@ fn admin_source(
         secret_wait,
     )?)
     .context("invalid admin client secret")?;
+    let admin_token = secret.token.clone();
     let admin_config = admin_client::Config {
         endpoint: args.admin_endpoint.clone(),
         token: secret.token,
-        pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
+        pricing_url: None,
         tls_ca_pem: None,
         connect_address: None,
         models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
@@ -379,15 +415,6 @@ fn admin_source(
         keys.clone(),
         metrics.clone(),
     ));
-    if admin.has_pricing_url()
-        && let Some(feed) = provider_feed
-    {
-        tokio::spawn(admin_client::sync_pricing(
-            admin.clone(),
-            feed,
-            metrics.clone(),
-        ));
-    }
     let usage = args.usage_enabled.then(|| {
         // Each process is one producer instance; the pod hostname is fixed.
         let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
@@ -422,6 +449,7 @@ fn admin_source(
     ));
     Ok(AdminSource {
         client: admin,
+        token: admin_token,
         usage,
         routes: admin_routes,
     })
