@@ -739,6 +739,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 usage_request,
                 metrics: Arc::clone(&state.metrics),
                 model: model.to_owned(),
+                expected_backend_model: (resolved.backend_model != resolved.public_model)
+                    .then_some(resolved.backend_model.clone()),
                 key_id: key_id.clone(),
                 started,
                 api,
@@ -881,6 +883,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         usage_request,
         metrics: Arc::clone(&state.metrics),
         model: model.to_owned(),
+        expected_backend_model: (resolved.backend_model != resolved.public_model)
+            .then_some(resolved.backend_model.clone()),
         key_id: key_id.clone(),
         started,
         api,
@@ -938,6 +942,7 @@ struct Relay {
     usage_request: Option<usage::RequestUsage>,
     metrics: Arc<GatewayMetrics>,
     model: String,
+    expected_backend_model: Option<String>,
     key_id: String,
     started: Instant,
     api: Api,
@@ -951,6 +956,7 @@ struct Relay {
 /// The client's body of a router response: the converted chunks, SSE
 /// keep-alives while the router is silent, and the API's error event when it
 /// fails. `held` lives as long as the body: capacity permits and gauges.
+#[allow(clippy::too_many_lines)]
 fn relay_stream<H: Send + 'static>(
     upstream: reqwest::Response,
     status: StatusCode,
@@ -964,6 +970,7 @@ fn relay_stream<H: Send + 'static>(
             mut usage_request,
             metrics,
             model: metric_model,
+            expected_backend_model,
             key_id: metric_key_id,
             started,
             api,
@@ -979,7 +986,11 @@ fn relay_stream<H: Send + 'static>(
         let mut observe = |value: &Value, observation| {
             response_metrics.observe(value, observation, &metrics, &metric_model, &metric_key_id, started);
         };
-        let expected_model = usage_request.as_ref().map(|usage| usage.served_model().to_owned());
+        let expected_model = usage_request.as_ref().map(|usage| {
+            expected_backend_model
+                .clone()
+                .unwrap_or_else(|| usage.served_model().to_owned())
+        });
         let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.

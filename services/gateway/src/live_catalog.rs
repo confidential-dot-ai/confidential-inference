@@ -62,6 +62,7 @@ struct DeploymentPolicy {
     public_model: String,
     backend_model: String,
     state: ModelRolloutState,
+    explicit_state: bool,
     traffic_percent: u8,
     aliases: Vec<String>,
 }
@@ -235,23 +236,25 @@ impl LiveModelCatalog {
 
     /// Resolve a requested model ID (or alias) to the canonical public model ID
     /// and backend `--served-model-name` for `key_id`, applying weighted traffic
-    /// splitting across healthy deployments. `canary` deployments are only
-    /// resolved for keys listed in `canary_key_ids`.
+    /// splitting across healthy deployments. For keys in `canary_key_ids`,
+    /// healthy `canary` deployments take precedence so canary keys can test a
+    /// canary deployment even when the same model also has active deployments.
     #[must_use]
     pub fn resolve_inference_model(&self, requested: &str, key_id: &str) -> Option<ResolvedTarget> {
         let guard = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(targets) = guard.accepted_targets.get(requested)
+        if self.canary_key_ids.contains(key_id)
+            && let Some(targets) = guard.canary_targets.get(requested)
             && let Some(chosen) = pick_weighted(targets)
         {
             return Some(chosen);
         }
-        if self.canary_key_ids.contains(key_id)
-            && let Some(targets) = guard.canary_targets.get(requested)
+        if let Some(targets) = guard.accepted_targets.get(requested)
+            && let Some(chosen) = pick_weighted(targets)
         {
-            return pick_weighted(targets);
+            return Some(chosen);
         }
         None
     }
@@ -262,6 +265,7 @@ impl LiveModelCatalog {
     ///
     /// Returns a short static reason code if validation fails; leaves the
     /// current snapshot untouched.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_catalog(&self, response: &PricingFeedResponse) -> Result<usize, &'static str> {
         let mut policy = Vec::with_capacity(response.items.len());
         let mut seen_deployments = BTreeSet::new();
@@ -310,11 +314,17 @@ impl LiveModelCatalog {
                 }
                 seen_aliases.insert(alias.clone());
             }
+            let state = match item.state {
+                Some(s) => s,
+                None if !self.allow_unlisted_fallback => return Err("missing_state"),
+                None => ModelRolloutState::Active,
+            };
             public_models.insert(item.id.clone());
             policy.push(DeploymentPolicy {
                 public_model: item.id.clone(),
                 backend_model,
-                state: item.state.unwrap_or(ModelRolloutState::Active),
+                state,
+                explicit_state: item.state.is_some(),
                 traffic_percent,
                 aliases: item.aliases.clone(),
             });
@@ -335,11 +345,15 @@ impl LiveModelCatalog {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut active_or_draining = BTreeSet::new();
-            for entry in &policy {
+            for entry in &mut policy {
                 if entry.state == ModelRolloutState::Canary {
                     guard.ever_canary.insert(entry.public_model.clone());
-                } else {
+                } else if entry.explicit_state {
                     active_or_draining.insert(entry.public_model.clone());
+                } else if guard.ever_canary.contains(&entry.public_model) {
+                    // Legacy state-free pricing update must never promote a
+                    // previously-canary model to Active.
+                    entry.state = ModelRolloutState::Canary;
                 }
             }
             for id in active_or_draining {
@@ -403,18 +417,34 @@ impl LiveModelCatalog {
         // endpoint mode (`allow_unlisted_fallback == false`), omitted models
         // never auto-promote to active (even on the first response after restart).
         let effective_policy: Option<Vec<DeploymentPolicy>> = snap.policy.as_ref().map(|policy| {
-            let mut merged = policy.clone();
+            let fallback: BTreeSet<&str> = self
+                .fallback_inference_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut merged: Vec<DeploymentPolicy> = if self.allow_unlisted_fallback {
+                // In legacy pricing mode, keep fallback_inference_ids authoritative
+                // so a pricing feed cannot admit unconfigured models.
+                policy
+                    .iter()
+                    .filter(|p| fallback.contains(p.public_model.as_str()))
+                    .cloned()
+                    .collect()
+            } else {
+                policy.clone()
+            };
             if self.allow_unlisted_fallback {
-                let present: BTreeSet<&str> =
-                    policy.iter().map(|p| p.public_model.as_str()).collect();
+                let present: BTreeSet<String> =
+                    merged.iter().map(|p| p.public_model.clone()).collect();
                 for id in &self.fallback_inference_ids {
-                    if present.contains(id.as_str()) || snap.ever_canary.contains(id) {
+                    if present.contains(id) || snap.ever_canary.contains(id) {
                         continue;
                     }
                     merged.push(DeploymentPolicy {
                         public_model: id.clone(),
                         backend_model: id.clone(),
                         state: ModelRolloutState::Active,
+                        explicit_state: false,
                         traffic_percent: 100,
                         aliases: Vec::new(),
                     });
@@ -1011,7 +1041,7 @@ mod tests {
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
             false,
-            true,
+            false,
             None,
         ));
         catalog.apply_upstream_models(BTreeSet::from([
