@@ -617,8 +617,11 @@ inference:
   # Additional pair pools rendered behind the same shared sglang-router (for
   # multi-model clusters and zero-downtime model rollouts, e.g. 1017 + 1214).
   # Each entry inherits defaults from `inference` and overrides pool-specific
-  # fields: name, replicas, poolSelector, model, and pair. All pools run the
-  # signed release's images.confidentialSglangEngine image.
+  # fields: name, replicas, poolSelector, engineImage, servedModelName, model,
+  # and pair. engineImage selects a release-signed engine key from images.*
+  # (confidentialSglangEngine or confidentialSglangEngineSecondary).
+  # servedModelName overrides --served-model-name so two pools can serve the
+  # same public model on different engine images behind one sglang-router.
   additionalPairPools: []
 
 router:

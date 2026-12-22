@@ -875,10 +875,13 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
     def test_additional_pair_pool_renders_1214_alongside_1017(self):
+        engine_1214 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
         extra_pool = [{
             "name": "1214",
             "replicas": 2,
             "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-1214"},
+            "engineImage": "confidentialSglangEngineSecondary",
+            "servedModelName": "deepseek-ai/DeepSeek-V4.1-Flash-1214-v2",
             "model": {
                 "name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
                 "revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
@@ -890,6 +893,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         }]
         res = render(
             *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_1214}",
             "--set-json", 'scheduling.inferencePoolSelector={"cloud.confidential.ai/node-pool":"gpu"}',
             "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
             "--set", "router.maxConcurrentRequests=1024",
@@ -908,7 +912,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         )
         self.assertEqual(
             pool_sts["spec"]["template"]["spec"]["containers"][0]["image"],
-            primary_sts["spec"]["template"]["spec"]["containers"][0]["image"],
+            engine_1214,
         )
         self.assertEqual(pool_sts["spec"]["replicas"], 2)
         self.assertEqual(

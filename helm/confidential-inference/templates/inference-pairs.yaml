@@ -26,12 +26,15 @@ differ in the pair they reach, so each claims its own entry
 
 {{- define "confidential-inference.source.inference-pairs" -}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "") }}
+{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "servedModelName" "") }}
 {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $vals := deepCopy $.Values }}
 {{- $inf := deepCopy $vals.inference }}
 {{- $_ := set $inf "replicas" (int $pool.replicas) }}
+{{- if $pool.engineImage }}
+{{- $_ := set $inf "engineImage" $pool.engineImage }}
+{{- end }}
 {{- if $pool.model }}
 {{- $_ := set $inf "model" (mergeOverwrite (deepCopy $inf.model) (deepCopy $pool.model)) }}
 {{- end }}
@@ -58,7 +61,7 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 {{- $poolCtx := dict "Values" $vals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
 ---
-{{- include "confidential-inference.renderPairPool" (dict "root" $poolCtx "poolName" $pool.name "suffix" (printf "-%s" $pool.name)) }}
+{{- include "confidential-inference.renderPairPool" (dict "root" $poolCtx "poolName" $pool.name "suffix" (printf "-%s" $pool.name) "servedModelName" ($pool.servedModelName | default "")) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -67,6 +70,7 @@ differ in the pair they reach, so each claims its own entry
 {{- define "confidential-inference.renderPairPool" -}}
 {{- $poolName := .poolName -}}
 {{- $suffix := .suffix -}}
+{{- $servedModelName := .servedModelName -}}
 {{- $root := .root -}}
 {{- with $root -}}
 {{- $pair := .Values.inference.pair }}
@@ -76,8 +80,9 @@ differ in the pair they reach, so each claims its own entry
 {{- if ne .Values.inference.mode "model" }}
 {{- fail "inference.layout pair needs inference.mode model" }}
 {{- end }}
-{{- if ne (.Values.inference.engineImage | default "") "confidentialSglangEngine" }}
-{{- fail "inference.layout pair needs inference.engineImage confidentialSglangEngine, the image that bakes the launch plan" }}
+{{- $engineKey := .Values.inference.engineImage | default "" }}
+{{- if not (has $engineKey (list "confidentialSglangEngine" "confidentialSglangEngineSecondary")) }}
+{{- fail "inference.layout pair needs inference.engineImage confidentialSglangEngine or confidentialSglangEngineSecondary, the image that bakes the launch plan" }}
 {{- end }}
 {{- if not (and $pair.plan $prefills $decode $router) }}
 {{- fail "inference.layout pair needs inference.pair.plan, prefill (or prefills), decode and router: render them from a pair recipe (scripts/recipe-values.py)" }}
@@ -232,7 +237,7 @@ differ in the pair they reach, so each claims its own entry
 {{- if $root.Values.inference.flashinferDisableJit }}{{ $_ := set $env "FLASHINFER_DISABLE_JIT" "1" }}{{ end }}
 {{- $command := concat (list $pair.python "-m" "sglang.launch_server"
       (printf "--model-path=%s" $modelPath)
-      (printf "--served-model-name=%s" $root.Values.inference.model.name)
+      (printf "--served-model-name=%s" ($servedModelName | default $root.Values.inference.model.name))
       "--host=0.0.0.0"
       "--warmups=confidential_cold_path") $worker.args }}
 {{- $workers = append $workers (dict "role" $item.role "gpus" (int $worker.gpus) "ranks" (int $worker.gpus) "port" (int $worker.port) "command" $command "env" $env) }}

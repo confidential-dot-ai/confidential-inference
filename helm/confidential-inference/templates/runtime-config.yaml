@@ -6,8 +6,16 @@
 {{- $routes = dict .Values.inference.model.name (list .Values.inference.model.name) }}
 {{- end }}
 {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
-{{- if and (gt (int $pool.replicas) 0) $pool.model $pool.model.name (not (hasKey $routes $pool.model.name)) }}
-{{- $_ := set $routes $pool.model.name (list $pool.model.name) }}
+{{- if and (gt (int $pool.replicas) 0) (or (and $pool.model $pool.model.name) $pool.servedModelName) }}
+{{- $publicName := $.Values.inference.model.name }}
+{{- if and $pool.model $pool.model.name }}
+{{- $publicName = $pool.model.name }}
+{{- end }}
+{{- $backendName := $pool.servedModelName | default $publicName }}
+{{- $existing := index $routes $publicName | default list }}
+{{- if not (has $backendName $existing) }}
+{{- $_ := set $routes $publicName (append $existing $backendName) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- toJson $routes }}
