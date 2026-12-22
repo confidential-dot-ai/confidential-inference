@@ -280,12 +280,15 @@ pub fn app() -> Router {
 
 /// Build the public maintenance router with its trusted proxy list.
 pub fn app_with_config(config: ProtectionConfig) -> Router {
-    let state = Arc::new(ProtectionState {
+    router(Arc::new(ProtectionState {
         config,
         requests: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         addresses: Arc::new(Mutex::new(BTreeMap::new())),
         address_slots: Arc::new(Mutex::new(BTreeMap::new())),
-    });
+    }))
+}
+
+fn router(state: Arc<ProtectionState>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/completions", post(unavailable))
