@@ -229,6 +229,7 @@ async fn main() -> Result<()> {
     let mut supported_parameters = Vec::new();
     let mut provider_feed = None;
     let mut cloud_keys = None;
+    let mut model_routes = std::collections::BTreeMap::new();
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
@@ -237,6 +238,7 @@ async fn main() -> Result<()> {
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         supported_parameters = settings.supported_parameters;
+        model_routes = settings.model_routes;
         cloud_keys = settings.cloud_keys;
     }
     validate_args(&args)?;
@@ -256,6 +258,15 @@ async fn main() -> Result<()> {
     let http = confidential_gateway::inference_client(timeout, &args.inference_url)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
+    let mut canary_key_ids: std::collections::BTreeSet<String> = cloud_keys
+        .as_ref()
+        .map(|c| c.monitoring_key_ids.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Ok(raw) = std::env::var("GATEWAY_CANARY_KEY_IDS") {
+        for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            canary_key_ids.insert(id.to_owned());
+        }
+    }
     let (keys, admin) = if let Some(config) = cloud_keys {
         let cloud = CloudKeys::new(&config, None, None).map_err(anyhow::Error::msg)?;
         (Arc::new(keys.with_cloud(cloud, config.policy())), None)
@@ -271,9 +282,11 @@ async fn main() -> Result<()> {
         )?;
         (keys, Some(admin))
     };
-    let live_catalog = Arc::new(live_catalog::LiveModelCatalog::new(
+    let live_catalog = Arc::new(live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
         catalog_model_ids.clone(),
         inference_model_ids.clone(),
+        model_routes,
+        canary_key_ids,
         provider_feed.clone(),
     ));
     let upstream_base_url = args.inference_url.trim_end_matches('/').to_owned();
@@ -283,10 +296,27 @@ async fn main() -> Result<()> {
         live_catalog.clone(),
     ));
     if !args.pricing_url.is_empty() {
-        let catalog_token = admin
-            .as_ref()
-            .map(|a| a.token.clone())
-            .or_else(|| std::env::var("GATEWAY_CATALOG_TOKEN").ok().filter(|t| !t.is_empty()));
+        let catalog_token = if let Some(a) = admin.as_ref() {
+            Some(a.token.clone())
+        } else if let Ok(path) = std::env::var("GATEWAY_CATALOG_TOKEN_FILE") {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let bytes =
+                    wait_for_bounded_file(std::path::Path::new(trimmed), 4_096, secret_wait)
+                        .context("read GATEWAY_CATALOG_TOKEN_FILE")?;
+                let token = String::from_utf8(bytes)
+                    .context("GATEWAY_CATALOG_TOKEN_FILE must be UTF-8")?
+                    .trim()
+                    .to_owned();
+                (!token.is_empty()).then_some(token)
+            }
+        } else {
+            std::env::var("GATEWAY_CATALOG_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        };
         let catalog_client = Arc::new(
             live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
                 url: args.pricing_url.clone(),

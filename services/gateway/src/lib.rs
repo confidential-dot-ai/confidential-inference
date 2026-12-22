@@ -269,7 +269,16 @@ pub fn router_with_admin(
         config.inference_model_ids.clone(),
         config.provider_feed.clone(),
     ));
-    router_with_admin_and_catalog(config, live_catalog, keys, audit, metrics, http, usage, admin)
+    router_with_admin_and_catalog(
+        config,
+        live_catalog,
+        keys,
+        audit,
+        metrics,
+        http,
+        usage,
+        admin,
+    )
 }
 
 /// Build the gateway with an externally shared `LiveModelCatalog` updated by
@@ -596,7 +605,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     else {
         return client_error(StatusCode::BAD_REQUEST, "model_required");
     };
-    let Some(resolved_model) = state.live_catalog.resolve_inference_model(&model) else {
+    let Some(resolved_model) = state.live_catalog.resolve_inference_model(&model, &key_id) else {
         state
             .metrics
             .record_key_rejection("model_not_found", &key_id);

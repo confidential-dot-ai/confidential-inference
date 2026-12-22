@@ -52,13 +52,20 @@ struct CatalogSnapshot {
     upstream_healthy: Option<BTreeSet<String>>,
     policy: Option<BTreeMap<String, ModelPolicy>>,
     advertised_ids: Vec<String>,
+    /// Publicly callable models + aliases (`active` and `draining`).
     accepted_targets: BTreeMap<String, String>,
+    /// Canary-only models + aliases (only callable by entitled canary/monitoring keys).
+    canary_targets: BTreeMap<String, String>,
 }
 
 /// Thread-safe live model catalog shared across all gateway request handlers.
 pub struct LiveModelCatalog {
     fallback_catalog_ids: Vec<String>,
     fallback_inference_ids: Vec<String>,
+    /// Optional public -> backend model name map (from `runtimeConfig.modelRoutes`).
+    model_routes: BTreeMap<String, Vec<String>>,
+    /// Key IDs entitled to call `canary` models (e.g. Cloud `monitoringKeyIds`).
+    canary_key_ids: BTreeSet<String>,
     provider_feed: Option<Arc<LiveProviderFeed>>,
     state: RwLock<CatalogSnapshot>,
 }
@@ -71,6 +78,25 @@ impl LiveModelCatalog {
         fallback_inference_ids: Vec<String>,
         provider_feed: Option<Arc<LiveProviderFeed>>,
     ) -> Self {
+        Self::with_routes_and_canary_keys(
+            fallback_catalog_ids,
+            fallback_inference_ids,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            provider_feed,
+        )
+    }
+
+    /// Build a live catalog with explicit public->backend route mappings and
+    /// key IDs authorized to invoke `canary` models.
+    #[must_use]
+    pub fn with_routes_and_canary_keys(
+        fallback_catalog_ids: Vec<String>,
+        fallback_inference_ids: Vec<String>,
+        model_routes: BTreeMap<String, Vec<String>>,
+        canary_key_ids: BTreeSet<String>,
+        provider_feed: Option<Arc<LiveProviderFeed>>,
+    ) -> Self {
         let accepted_targets = fallback_inference_ids
             .iter()
             .map(|id| (id.clone(), id.clone()))
@@ -80,10 +106,13 @@ impl LiveModelCatalog {
             policy: None,
             advertised_ids: fallback_catalog_ids.clone(),
             accepted_targets,
+            canary_targets: BTreeMap::new(),
         };
         Self {
             fallback_catalog_ids,
             fallback_inference_ids,
+            model_routes,
+            canary_key_ids,
             provider_feed,
             state: RwLock::new(initial),
         }
@@ -99,16 +128,22 @@ impl LiveModelCatalog {
             .clone()
     }
 
-    /// Resolve a requested model ID (or alias) to the canonical backend model ID.
-    /// Returns `None` if the model is not currently accepted for inference.
+    /// Resolve a requested model ID (or alias) to the canonical backend model ID
+    /// for `key_id`. `canary` models are only resolved for keys listed in
+    /// `canary_key_ids`.
     #[must_use]
-    pub fn resolve_inference_model(&self, requested: &str) -> Option<String> {
-        self.state
+    pub fn resolve_inference_model(&self, requested: &str, key_id: &str) -> Option<String> {
+        let guard = self
+            .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .accepted_targets
-            .get(requested)
-            .cloned()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(target) = guard.accepted_targets.get(requested) {
+            return Some(target.clone());
+        }
+        if self.canary_key_ids.contains(key_id) {
+            return guard.canary_targets.get(requested).cloned();
+        }
+        None
     }
 
     /// Apply a validated catalog / pricing response from Cloud or Admin.
@@ -161,7 +196,11 @@ impl LiveModelCatalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.policy = Some(policy);
             self.recompute(&mut guard);
-            guard.advertised_ids.iter().cloned().collect::<BTreeSet<_>>()
+            guard
+                .advertised_ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
         };
         if let Some(feed) = &self.provider_feed {
             feed.apply_readiness(&ready_ids);
@@ -178,32 +217,74 @@ impl LiveModelCatalog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.upstream_healthy = Some(healthy);
             self.recompute(&mut guard);
-            guard.advertised_ids.iter().cloned().collect::<BTreeSet<_>>()
+            guard
+                .advertised_ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
         };
         if let Some(feed) = &self.provider_feed {
             feed.apply_readiness(&ready_ids);
         }
     }
 
+    fn is_healthy(&self, public_id: &str, healthy: &BTreeSet<String>) -> bool {
+        if healthy.contains(public_id) {
+            return true;
+        }
+        if let Some(backends) = self.model_routes.get(public_id) {
+            return backends.iter().any(|b| healthy.contains(b));
+        }
+        false
+    }
+
     fn recompute(&self, snap: &mut CatalogSnapshot) {
         let mut advertised = Vec::new();
         let mut accepted = BTreeMap::new();
+        let mut canary = BTreeMap::new();
 
-        match (&snap.upstream_healthy, &snap.policy) {
+        // Build effective policy: any configured fallback model omitted from a
+        // partial or empty pricing/catalog response remains active by default
+        // (preserving legacy pricing-only `{"items": []}` behavior).
+        let effective_policy: Option<BTreeMap<String, ModelPolicy>> =
+            snap.policy.as_ref().map(|policy| {
+                let mut merged = policy.clone();
+                for id in &self.fallback_inference_ids {
+                    merged.entry(id.clone()).or_insert_with(|| ModelPolicy {
+                        state: ModelRolloutState::Active,
+                        aliases: Vec::new(),
+                    });
+                }
+                merged
+            });
+
+        match (&snap.upstream_healthy, &effective_policy) {
             (Some(healthy), Some(policy)) => {
                 // Full intersection: Cluster Reality ∩ Business Policy.
                 for (id, p) in policy {
-                    if !healthy.contains(id) {
+                    if !self.is_healthy(id, healthy) {
                         continue;
                     }
-                    accepted.insert(id.clone(), id.clone());
-                    for alias in &p.aliases {
-                        accepted.insert(alias.clone(), id.clone());
-                    }
-                    if p.state == ModelRolloutState::Active {
-                        advertised.push(id.clone());
-                        for alias in &p.aliases {
-                            advertised.push(alias.clone());
+                    match p.state {
+                        ModelRolloutState::Canary => {
+                            canary.insert(id.clone(), id.clone());
+                            for alias in &p.aliases {
+                                canary.insert(alias.clone(), id.clone());
+                            }
+                        }
+                        ModelRolloutState::Active => {
+                            accepted.insert(id.clone(), id.clone());
+                            advertised.push(id.clone());
+                            for alias in &p.aliases {
+                                accepted.insert(alias.clone(), id.clone());
+                                advertised.push(alias.clone());
+                            }
+                        }
+                        ModelRolloutState::Draining => {
+                            accepted.insert(id.clone(), id.clone());
+                            for alias in &p.aliases {
+                                accepted.insert(alias.clone(), id.clone());
+                            }
                         }
                     }
                 }
@@ -211,12 +292,12 @@ impl LiveModelCatalog {
             (Some(healthy), None) => {
                 // Only SGLang router health is active (no external catalog URL).
                 for id in &self.fallback_inference_ids {
-                    if healthy.contains(id) {
+                    if self.is_healthy(id, healthy) {
                         accepted.insert(id.clone(), id.clone());
                     }
                 }
                 for id in &self.fallback_catalog_ids {
-                    if healthy.contains(id) {
+                    if self.is_healthy(id, healthy) {
                         advertised.push(id.clone());
                     }
                 }
@@ -233,14 +314,26 @@ impl LiveModelCatalog {
                     if !fallback.contains(id.as_str()) {
                         continue;
                     }
-                    accepted.insert(id.clone(), id.clone());
-                    for alias in &p.aliases {
-                        accepted.insert(alias.clone(), id.clone());
-                    }
-                    if p.state == ModelRolloutState::Active {
-                        advertised.push(id.clone());
-                        for alias in &p.aliases {
-                            advertised.push(alias.clone());
+                    match p.state {
+                        ModelRolloutState::Canary => {
+                            canary.insert(id.clone(), id.clone());
+                            for alias in &p.aliases {
+                                canary.insert(alias.clone(), id.clone());
+                            }
+                        }
+                        ModelRolloutState::Active => {
+                            accepted.insert(id.clone(), id.clone());
+                            advertised.push(id.clone());
+                            for alias in &p.aliases {
+                                accepted.insert(alias.clone(), id.clone());
+                                advertised.push(alias.clone());
+                            }
+                        }
+                        ModelRolloutState::Draining => {
+                            accepted.insert(id.clone(), id.clone());
+                            for alias in &p.aliases {
+                                accepted.insert(alias.clone(), id.clone());
+                            }
                         }
                     }
                 }
@@ -255,6 +348,7 @@ impl LiveModelCatalog {
 
         snap.advertised_ids = advertised;
         snap.accepted_targets = accepted;
+        snap.canary_targets = canary;
     }
 }
 
@@ -463,9 +557,11 @@ mod tests {
 
     #[test]
     fn canary_active_draining_and_unhealthy_intersection() {
-        let catalog = LiveModelCatalog::new(
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1017".to_owned()],
             vec!["model-1017".to_owned()],
+            BTreeMap::from([("model-1214".to_owned(), vec!["backend-1214".to_owned()])]),
+            BTreeSet::from(["key-canary".to_owned()]),
             None,
         );
         catalog
@@ -477,31 +573,51 @@ mod tests {
                 ],
             })
             .expect("valid catalog");
-        // SGLang reports 1017 and 1214 healthy, but NOT model-down.
+        // SGLang reports 1017 and backend-1214 healthy, but NOT model-down.
         catalog.apply_upstream_models(BTreeSet::from([
             "model-1017".to_owned(),
-            "model-1214".to_owned(),
+            "backend-1214".to_owned(),
         ]));
 
         // Neither draining nor canary nor unhealthy is advertised on /v1/models.
         assert!(catalog.advertised_model_ids().is_empty());
-        // Both draining (1017) and canary (1214 + alias "flash") are accepted for inference.
+        // Draining (1017) is accepted for any key.
         assert_eq!(
-            catalog.resolve_inference_model("model-1017").as_deref(),
+            catalog
+                .resolve_inference_model("model-1017", "key-customer")
+                .as_deref(),
             Some("model-1017")
         );
+        // Canary (1214 + alias "flash") is REJECTED for ordinary customer keys,
+        // and ACCEPTED for entitled canary keys.
         assert_eq!(
-            catalog.resolve_inference_model("model-1214").as_deref(),
+            catalog.resolve_inference_model("model-1214", "key-customer"),
+            None
+        );
+        assert_eq!(
+            catalog.resolve_inference_model("flash", "key-customer"),
+            None
+        );
+        assert_eq!(
+            catalog
+                .resolve_inference_model("model-1214", "key-canary")
+                .as_deref(),
             Some("model-1214")
         );
         assert_eq!(
-            catalog.resolve_inference_model("flash").as_deref(),
+            catalog
+                .resolve_inference_model("flash", "key-canary")
+                .as_deref(),
             Some("model-1214")
         );
-        // Unhealthy model is rejected even though policy says active.
-        assert_eq!(catalog.resolve_inference_model("model-down"), None);
+        // Unhealthy model is rejected even for canary keys.
+        assert_eq!(
+            catalog.resolve_inference_model("model-down", "key-canary"),
+            None
+        );
 
-        // Flip 1214 to active -> now 1214 and its alias appear on /v1/models.
+        // Flip 1214 to active -> now 1214 and its alias appear on /v1/models
+        // and are accepted for ordinary customer keys.
         catalog
             .apply_catalog(&PricingFeedResponse {
                 items: vec![
@@ -513,6 +629,32 @@ mod tests {
         assert_eq!(
             catalog.advertised_model_ids(),
             vec!["model-1214".to_owned(), "flash".to_owned()]
+        );
+        assert_eq!(
+            catalog
+                .resolve_inference_model("flash", "key-customer")
+                .as_deref(),
+            Some("model-1214")
+        );
+    }
+
+    #[test]
+    fn empty_catalog_keeps_fallback_models_active() {
+        let catalog = LiveModelCatalog::new(
+            vec!["model-1017".to_owned()],
+            vec!["model-1017".to_owned()],
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from(["model-1017".to_owned()]));
+        catalog
+            .apply_catalog(&PricingFeedResponse { items: vec![] })
+            .expect("empty catalog allowed");
+        assert_eq!(catalog.advertised_model_ids(), vec!["model-1017"]);
+        assert_eq!(
+            catalog
+                .resolve_inference_model("model-1017", "key-customer")
+                .as_deref(),
+            Some("model-1017")
         );
     }
 
@@ -544,9 +686,11 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_reads_during_live_state_flips_never_stall_or_fail() {
-        let catalog = Arc::new(LiveModelCatalog::new(
+        let catalog = Arc::new(LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1017".to_owned()],
             vec!["model-1017".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::from(["key-canary".to_owned()]),
             None,
         ));
         catalog.apply_upstream_models(BTreeSet::from([
@@ -568,11 +712,12 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 for _ in 0..200 {
                     assert_eq!(
-                        c.resolve_inference_model("model-1017").as_deref(),
+                        c.resolve_inference_model("model-1017", "key-customer")
+                            .as_deref(),
                         Some("model-1017")
                     );
                     assert_eq!(
-                        c.resolve_inference_model("flash").as_deref(),
+                        c.resolve_inference_model("flash", "key-canary").as_deref(),
                         Some("model-1214")
                     );
                     let _ = c.advertised_model_ids();

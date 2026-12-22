@@ -11,6 +11,9 @@
 {{- define "confidential-inference.gatewaySettings" -}}
 {{- $names := keys (include "confidential-inference.modelRoutes" . | fromJson) | sortAlpha }}
 {{- $settings := dict "schemaVersion" 1 "catalogModelIds" $names "inferenceModelIds" $names "attestationCacheSeconds" .Values.runtimeConfig.attestationCacheSeconds }}
+{{- with .Values.runtimeConfig.modelRoutes }}
+{{- $_ := set $settings "modelRoutes" . }}
+{{- end }}
 {{- if .Values.router.enabled }}
 {{- $_ := set $settings "routerService" (include "confidential-inference.routerService" .) }}
 {{- end }}

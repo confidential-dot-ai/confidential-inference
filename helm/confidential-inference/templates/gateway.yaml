@@ -1,6 +1,9 @@
 {{- define "confidential-inference.source.gateway" -}}
 {{- $deployment := include "confidential-inference.gatewayDeployment" . }}
 {{- $cloudKeys := eq .Values.gateway.keySource "cloud" }}
+{{- if and $cloudKeys .Values.gateway.providerFeed.pricingUrl (not (hasPrefix (trimSuffix "/" .Values.gateway.cloud.url) .Values.gateway.providerFeed.pricingUrl)) }}
+{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud must use the gateway.cloud.url origin so it shares the Cloud egress allowlist" }}
+{{- end }}
 {{- if and $cloudKeys .Values.gateway.usage.enabled }}
 {{- fail "gateway.usage.enabled needs gateway.keySource admin" }}
 {{- end }}
@@ -80,7 +83,11 @@ spec:
         # or volume.
         {{- $secrets := .Values.gateway.c8sSecrets }}
         {{- if $cloudKeys }}
+        {{- if and .Values.gateway.providerFeed.pricingUrl $secrets.catalogToken }}
+        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.catalogToken.name $secrets.catalogToken.sourcePath | quote }}
+        {{- else }}
         confidential.ai/c8s-secrets: {{ printf "%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath | quote }}
+        {{- end }}
         {{- else }}
         confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath | quote }}
         {{- end }}
@@ -160,6 +167,14 @@ spec:
             # The settings are environment, so the exact allowlist pins them.
             - name: GATEWAY_RUNTIME_CONFIG
               value: {{ include "confidential-inference.gatewaySettings" . | quote }}
+            {{- if .Values.gateway.providerFeed.pricingUrl }}
+            - name: GATEWAY_PRICING_URL
+              value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}
+            {{- if and $cloudKeys .Values.gateway.c8sSecrets.catalogToken }}
+            - name: GATEWAY_CATALOG_TOKEN_FILE
+              value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.catalogToken.name | quote }}
+            {{- end }}
+            {{- end }}
             {{- if not $cloudKeys }}
             - name: GATEWAY_ADMIN_CONFIG_FILE
               value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.adminConfig.name | quote }}
@@ -167,10 +182,6 @@ spec:
             # the rest of the environment. The secret holds only the token.
             - name: GATEWAY_ADMIN_ENDPOINT
               value: {{ .Values.gateway.admin.url | quote }}
-            {{- if .Values.gateway.providerFeed.pricingUrl }}
-            - name: GATEWAY_PRICING_URL
-              value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}
-            {{- end }}
             {{- if .Values.gateway.usage.enabled }}
             - name: GATEWAY_USAGE_ENABLED
               value: "true"
