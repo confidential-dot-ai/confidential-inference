@@ -334,6 +334,29 @@ impl LiveModelCatalog {
                 return Err("alias_conflicts_with_model");
             }
         }
+        // A canary deployment must target a distinct backend model from any
+        // publicly callable (active/draining) deployment; otherwise sglang-router
+        // cannot isolate canary traffic from ordinary traffic.
+        let mut public_backends = BTreeSet::new();
+        let mut canary_backends = BTreeSet::new();
+        for entry in &policy {
+            let effective_backend = if self.allow_unlisted_fallback {
+                entry.public_model.as_str()
+            } else {
+                entry.backend_model.as_str()
+            };
+            match entry.state {
+                ModelRolloutState::Active | ModelRolloutState::Draining => {
+                    public_backends.insert(effective_backend);
+                }
+                ModelRolloutState::Canary => {
+                    canary_backends.insert(effective_backend);
+                }
+            }
+        }
+        if canary_backends.iter().any(|b| public_backends.contains(b)) {
+            return Err("canary_backend_conflicts_with_public");
+        }
         if let Some(feed) = &self.provider_feed {
             feed.apply_pricing(response)?;
         }
@@ -1226,6 +1249,81 @@ mod tests {
         assert_eq!(
             catalog.resolve_inference_model("model-1017", "key-customer"),
             None
+        );
+    }
+
+    #[test]
+    fn canary_and_active_sharing_backend_model_is_rejected() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1214".to_owned()],
+            vec!["model-1214".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::from(["key-canary".to_owned()]),
+            false,
+            false,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from([
+            "model-1214".to_owned(),
+            "model-1214-v2".to_owned(),
+        ]));
+        // Valid snapshot with distinct backends succeeds.
+        catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![
+                    deployment_item(
+                        "dep-active",
+                        "model-1214",
+                        "model-1214",
+                        ModelRolloutState::Active,
+                        100,
+                        &[],
+                    ),
+                    deployment_item(
+                        "dep-canary",
+                        "model-1214",
+                        "model-1214-v2",
+                        ModelRolloutState::Canary,
+                        0,
+                        &[],
+                    ),
+                ],
+            })
+            .expect("distinct backends succeed");
+
+        // Conflicting snapshot where canary shares active's backend is rejected
+        // and preserves the last valid snapshot.
+        let err = catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![
+                    deployment_item(
+                        "dep-active",
+                        "model-1214",
+                        "model-1214",
+                        ModelRolloutState::Active,
+                        100,
+                        &[],
+                    ),
+                    deployment_item(
+                        "dep-canary",
+                        "model-1214",
+                        "model-1214",
+                        ModelRolloutState::Canary,
+                        0,
+                        &[],
+                    ),
+                ],
+            })
+            .expect_err("overlapping backend must fail");
+        assert_eq!(err, "canary_backend_conflicts_with_public");
+
+        // Previous valid snapshot remains intact.
+        assert_eq!(
+            catalog
+                .resolve_inference_model("model-1214", "key-canary")
+                .map(|r| r.backend_model)
+                .as_deref(),
+            Some("model-1214-v2")
         );
     }
 
