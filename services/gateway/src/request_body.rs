@@ -462,4 +462,71 @@ mod tests {
             Err(ReadError::Failed)
         );
     }
+
+    /// An item that holds a clone of `live` while it exists.
+    struct Tracked {
+        _live: Arc<()>,
+        bytes: &'static [u8],
+    }
+
+    impl AsRef<[u8]> for Tracked {
+        fn as_ref(&self) -> &[u8] {
+            self.bytes
+        }
+    }
+
+    /// A body of `items`, and the most items alive when the reader asked for
+    /// the next one.
+    fn tracked_body(
+        items: Vec<&'static [u8]>,
+    ) -> (Body, Arc<std::sync::atomic::AtomicUsize>) {
+        let live = Arc::new(());
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = most.clone();
+        let stream = futures_util::stream::iter(items).map(move |item| {
+            recorded.fetch_max(
+                Arc::strong_count(&live) - 1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            Ok::<_, std::io::Error>(Bytes::from_owner(Tracked {
+                _live: live.clone(),
+                bytes: item,
+            }))
+        });
+        (Body::from_stream(stream), most)
+    }
+
+    static BYTES: [u8; 256] = {
+        let mut bytes = [0u8; 256];
+        let mut index = 0;
+        while index < 256 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                bytes[index] = index as u8;
+            }
+            index += 1;
+        }
+        bytes
+    };
+
+    #[tokio::test]
+    async fn read_copies_one_byte_items_without_keeping_them() {
+        let items: Vec<&'static [u8]> = (0..4_096)
+            .map(|index| &BYTES[index % 256..=index % 256])
+            .collect();
+        let expected: Vec<u8> = items.concat();
+        let (body, most) = tracked_body(items);
+        let read = read(body, None, expected.len()).await;
+        assert_eq!(read.as_deref(), Ok(&expected[..]));
+        let most = most.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(most <= 1, "{most} items alive at once");
+    }
+
+    #[tokio::test]
+    async fn read_ignores_empty_items() {
+        let (body, _) = tracked_body(vec![b"", b"ab", b"", b"", b"c", b""]);
+        assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b"abc"[..]));
+        let (body, _) = tracked_body(vec![b"", b""]);
+        assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b""[..]));
+    }
 }
