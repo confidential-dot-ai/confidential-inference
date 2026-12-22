@@ -796,6 +796,10 @@ def check_telemetry_collector() -> None:
     assert "oauth2client" not in config["extensions"] and "oauth2client" not in config["service"]["extensions"]
     # The receiver binds deployment_name to the certificate, so ingest mode needs `deployment`.
     assert exporter["external_labels"]["deployment_name"] == "staging-0123456789ab"
+    # So a swapped certificate cannot reattribute metrics, and the threat model must say so.
+    relay_row = next(line for line in (ROOT / "docs/threat-model.md").read_text().splitlines()
+                     if line.startswith("| Secret `telemetry-relay`"))
+    assert "receiver refuses the series" in relay_row and "stored under" not in relay_row, relay_row
     assert config["exporters"]["otlphttp/loki"]["logs_endpoint"] == "https://relay.example.com/otlp/v1/logs"
     pod = next(item for item in ingest if item["kind"] == "Deployment"
                and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]

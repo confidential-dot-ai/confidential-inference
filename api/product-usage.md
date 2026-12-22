@@ -37,7 +37,7 @@ One event describes one completed, failed, cancelled, or interrupted request. Th
 
 The event has exactly these fields. Null means not observed; zero is a measured zero. The served model, model revision, producer, environment, cluster, and key realm are not event fields. The admin takes them from the token's binding.
 
-When the upstream response names a model other than the served model of the binding, the event carries null token counts and `final_usage` false, because the admin would attribute the counts to the approved model. The gateway still charges the observed tokens to the key's token budget on that replica until the budget window ends, and counts the request in `gateway_usage_model_mismatch_total`.
+When the upstream response names a model other than the served model of the binding, the event carries null token counts and `final_usage` false, because the admin would attribute the counts to the approved model. The gateway still charges the observed tokens to the key's token budget, but only in the memory of that replica: other replicas never count them, and the charge ends with the budget window, a restart of that process, or a snapshot that removes the key's budget or changes its window. The gateway counts the request in `gateway_usage_model_mismatch_total`.
 
 ### Cancelled streams
 
