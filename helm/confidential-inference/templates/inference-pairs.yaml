@@ -20,11 +20,50 @@ differ in the pair they reach, so each claims its own entry
 (<pdRouter.attestedWorkloadPrefix>-<i>).
 */}}
 {{- define "confidential-inference.pairHost" -}}
-{{- printf "inference-pair-%d.inference-pairs.%s.svc.cluster.local" (int .index) .root.Release.Namespace -}}
+{{- $suffix := .suffix | default "" -}}
+{{- printf "inference-pair%s-%d.inference-pairs%s.%s.svc.cluster.local" $suffix (int .index) $suffix .root.Release.Namespace -}}
 {{- end }}
 
 {{- define "confidential-inference.source.inference-pairs" -}}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
+{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "engineImageOverride" "") }}
+{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- if gt (int $pool.replicas) 0 }}
+{{- $vals := deepCopy $.Values }}
+{{- $inf := deepCopy $vals.inference }}
+{{- $_ := set $inf "replicas" (int $pool.replicas) }}
+{{- if $pool.model }}
+{{- $_ := set $inf "model" (mergeOverwrite (deepCopy $inf.model) (deepCopy $pool.model)) }}
+{{- end }}
+{{- if $pool.pair }}
+{{- $_ := set $inf "pair" (mergeOverwrite (deepCopy $inf.pair) (deepCopy $pool.pair)) }}
+{{- end }}
+{{- if not (and $pool.pair (hasKey $pool.pair "attestedWorkload")) }}
+{{- $_ := set $inf.pair "attestedWorkload" (printf "%s-%s" $inf.pair.attestedWorkload $pool.name) }}
+{{- end }}
+{{- if not (and $pool.pair (hasKey $pool.pair "pdRouter") (hasKey $pool.pair.pdRouter "attestedWorkloadPrefix")) }}
+{{- $_ := set $inf.pair.pdRouter "attestedWorkloadPrefix" (printf "%s-%s" $inf.pair.pdRouter.attestedWorkloadPrefix $pool.name) }}
+{{- end }}
+{{- $_ := set $vals "inference" $inf }}
+{{- if $pool.poolSelector }}
+{{- $sched := deepCopy $vals.scheduling }}
+{{- $_ := set $sched "inferencePoolSelector" (deepCopy $pool.poolSelector) }}
+{{- $_ := set $vals "scheduling" $sched }}
+{{- end }}
+{{- $poolCtx := dict "Values" $vals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
+---
+{{- include "confidential-inference.renderPairPool" (dict "root" $poolCtx "poolName" $pool.name "suffix" (printf "-%s" $pool.name) "engineImageOverride" ($pool.engineImageOverride | default "")) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{- define "confidential-inference.renderPairPool" -}}
+{{- $poolName := .poolName -}}
+{{- $suffix := .suffix -}}
+{{- $engineImageOverride := .engineImageOverride -}}
+{{- $root := .root -}}
+{{- with $root -}}
 {{- $pair := .Values.inference.pair }}
 {{- $prefills := include "confidential-inference.pairPrefills" . | fromJsonArray }}
 {{- $decode := $pair.decode }}
@@ -85,7 +124,7 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 {{- $volumeName := first .Values.inference.model.volumeNames }}
 {{- $modelPath := printf "%s/%s" .Values.inference.model.volumeDirectory $volumeName }}
-{{- $image := include "confidential-inference.workerImage" . }}
+{{- $image := $engineImageOverride | default (include "confidential-inference.workerImage" .) }}
 {{- /* The model gate: download (inference.model.download), check every byte
        (or, with mountVerification.check root, the pinned verity root hash),
        then lock the Engram shards. sglang-pair starts the workers once the
@@ -212,32 +251,41 @@ data:
 apiVersion: v1
 kind: Service
 metadata:
-  name: inference-pairs
+  name: inference-pairs{{ $suffix }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: inference-pair
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
 spec:
   clusterIP: None
   publishNotReadyAddresses: true
   selector:
     {{- include "confidential-inference.selector" (dict "root" . "component" "inference-pair") | nindent 4 }}
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
   ports:
     {{- range $prefills }}
     - {name: {{ .name }}, port: {{ int .port }}, targetPort: {{ .name }}}
     {{- end }}
     - {name: decode, port: {{ $decode.port }}, targetPort: decode}
 ---
-# The pairs: pods inference-pair-0 to inference-pair-<replicas - 1>, one per
+# The pairs: pods inference-pair{{ $suffix }}-0 to inference-pair{{ $suffix }}-<replicas - 1>, one per
 # replica, all the same. Plan {{ $pair.plan }} ({{ $pair.layoutSha256 }}).
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: inference-pair
+  name: inference-pair{{ $suffix }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: inference-pair
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
 spec:
-  serviceName: inference-pairs
+  serviceName: inference-pairs{{ $suffix }}
   replicas: {{ int .Values.inference.replicas }}
   podManagementPolicy: Parallel
   updateStrategy:
@@ -246,10 +294,16 @@ spec:
   selector:
     matchLabels:
       {{- include "confidential-inference.selector" (dict "root" . "component" "inference-pair") | nindent 6 }}
+      {{- if $poolName }}
+      confidential.ai/pair-pool: {{ $poolName | quote }}
+      {{- end }}
   template:
     metadata:
       labels:
         {{- include "confidential-inference.selector" (dict "root" . "component" "inference-pair") | nindent 8 }}
+        {{- if $poolName }}
+        confidential.ai/pair-pool: {{ $poolName | quote }}
+        {{- end }}
         confidential.ai/environment: {{ .Values.environment | quote }}
       annotations:
         confidential.ai/cw: {{ $pair.attestedWorkload | quote }}
@@ -382,9 +436,9 @@ spec:
         {{- end }}
 {{- range $index := until (int .Values.inference.replicas) }}
 {{- $name := printf "%s-%d" $pair.pdRouter.attestedWorkloadPrefix $index }}
-{{- $host := include "confidential-inference.pairHost" (dict "root" $ "index" $index) }}
+{{- $host := include "confidential-inference.pairHost" (dict "root" $root "index" $index "suffix" $suffix) }}
 ---
-# The PD router of replica {{ $index }}: every request to one of inference-pair-{{ $index }}'s
+# The PD router of replica {{ $index }}: every request to one of inference-pair{{ $suffix }}-{{ $index }}'s
 # prefills and its decode. Decode reaches a prefill's KV bootstrap server on
 # loopback inside the pair (harden_dist.py), whatever address this router gives.
 apiVersion: apps/v1
@@ -392,8 +446,11 @@ kind: Deployment
 metadata:
   name: {{ $name }}
   labels:
-    {{- include "confidential-inference.labels" $ | nindent 4 }}
+    {{- include "confidential-inference.labels" $root | nindent 4 }}
     app.kubernetes.io/component: pd-router
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
 spec:
   replicas: 1
   strategy:
@@ -403,14 +460,20 @@ spec:
       maxSurge: 1
   selector:
     matchLabels:
-      {{- include "confidential-inference.selector" (dict "root" $ "component" "pd-router") | nindent 6 }}
+      {{- include "confidential-inference.selector" (dict "root" $root "component" "pd-router") | nindent 6 }}
       confidential.ai/replica: {{ $index | quote }}
+      {{- if $poolName }}
+      confidential.ai/pair-pool: {{ $poolName | quote }}
+      {{- end }}
   template:
     metadata:
       labels:
-        {{- include "confidential-inference.selector" (dict "root" $ "component" "pd-router") | nindent 8 }}
+        {{- include "confidential-inference.selector" (dict "root" $root "component" "pd-router") | nindent 8 }}
         confidential.ai/replica: {{ $index | quote }}
-        confidential.ai/environment: {{ $.Values.environment | quote }}
+        {{- if $poolName }}
+        confidential.ai/pair-pool: {{ $poolName | quote }}
+        {{- end }}
+        confidential.ai/environment: {{ $root.Values.environment | quote }}
         # The cache-aware router discovers only pods with this label "true".
         confidential.ai/traffic-eligible: "true"
       annotations:
@@ -418,23 +481,23 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $router.metricsPort | quote }}
     spec:
-      {{- with $.Values.scheduling.inferenceNodeSelector }}
+      {{- with $root.Values.scheduling.inferenceNodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- include "confidential-inference.nodeLossTolerations" $ | nindent 6 }}
+      {{- include "confidential-inference.nodeLossTolerations" $root | nindent 6 }}
       enableServiceLinks: false
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: {{ $name }}
       serviceAccountName: confidential-inference
       # The same drain as the cluster router (templates/sglang-router.yaml).
-      terminationGracePeriodSeconds: {{ add (int $.Values.router.endpointDrainSeconds) (int (include "confidential-inference.routerShutdownGraceSeconds" $)) 15 }}
+      terminationGracePeriodSeconds: {{ add (int $root.Values.router.endpointDrainSeconds) (int (include "confidential-inference.routerShutdownGraceSeconds" $root)) 15 }}
       securityContext:
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: pd-router
-          image: {{ include "confidential-inference.routerImage" $ }}
+          image: {{ include "confidential-inference.routerImage" $root }}
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -458,8 +521,8 @@ spec:
             {{- end }}
             # The total time of one request, its stream included. The
             # gateway's upstreamTimeoutSeconds ends a request first.
-            - --request-timeout-secs={{ $.Values.router.requestTimeoutSeconds }}
-            - --shutdown-grace-period-secs={{ include "confidential-inference.routerShutdownGraceSeconds" $ }}
+            - --request-timeout-secs={{ $root.Values.router.requestTimeoutSeconds }}
+            - --shutdown-grace-period-secs={{ include "confidential-inference.routerShutdownGraceSeconds" $root }}
             # The pair can take hours to download, check, load and warm.
             - --worker-startup-timeout-secs={{ $pair.startupTimeoutSeconds }}
             - --host=0.0.0.0
@@ -473,11 +536,11 @@ spec:
             requests:
               cpu: {{ $pair.pdRouter.resources.cpu | quote }}
               memory: {{ $pair.pdRouter.resources.memory }}
-          {{- if gt (int $.Values.router.endpointDrainSeconds) 0 }}
+          {{- if gt (int $root.Values.router.endpointDrainSeconds) 0 }}
           lifecycle:
             preStop:
               sleep:
-                seconds: {{ $.Values.router.endpointDrainSeconds }}
+                seconds: {{ $root.Values.router.endpointDrainSeconds }}
           {{- end }}
           # /readiness is 200 while the router has a healthy prefill and decode:
           # the cache-aware router then adds this pod.

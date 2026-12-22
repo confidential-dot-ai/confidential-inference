@@ -874,6 +874,53 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+    def test_additional_pair_pool_renders_1214_alongside_1017(self):
+        engine_1214 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        extra_pool = [{
+            "name": "1214",
+            "replicas": 2,
+            "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-1214"},
+            "engineImageOverride": engine_1214,
+            "model": {
+                "name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+            },
+            "pair": {"plan": "dsv41-b300-4x-ced-1214"},
+        }]
+        res = render(
+            *VOLUME,
+            "--set-json", 'scheduling.inferencePoolSelector={"cloud.confidential.ai/node-pool":"gpu"}',
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            "--set", "router.maxConcurrentRequests=1024",
+            values=self.values,
+        )
+        found = documents(res)
+        primary_sts = named(found, "StatefulSet", "inference-pair")
+        pool_sts = named(found, "StatefulSet", "inference-pair-1214")
+        self.assertEqual(
+            primary_sts["spec"]["template"]["spec"]["nodeSelector"],
+            {"cloud.confidential.ai/node-pool": "gpu"},
+        )
+        self.assertEqual(
+            pool_sts["spec"]["template"]["spec"]["nodeSelector"],
+            {"cloud.confidential.ai/node-pool": "gpu-1214"},
+        )
+        self.assertEqual(
+            pool_sts["spec"]["template"]["spec"]["containers"][0]["image"],
+            engine_1214,
+        )
+        self.assertEqual(pool_sts["spec"]["replicas"], 2)
+        self.assertEqual(
+            pool_sts["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"],
+            "inference-pair-1214",
+        )
+        # Both primary and 1214 PD routers carry the sglang-router discovery labels.
+        for pd_name in ("pd-router-0", "pd-router-1214-0", "pd-router-1214-1"):
+            dep = named(found, "Deployment", pd_name)
+            labels = dep["spec"]["template"]["metadata"]["labels"]
+            self.assertEqual(labels["app.kubernetes.io/component"], "pd-router")
+            self.assertEqual(labels["confidential.ai/traffic-eligible"], "true")
+
 
 if __name__ == "__main__":
     unittest.main()

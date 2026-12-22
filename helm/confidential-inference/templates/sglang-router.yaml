@@ -8,8 +8,12 @@
 {{- if eq $perWorker 0 }}
 {{- fail "router.maxConcurrentRequests needs inference.maxRunningRequests: the chart cannot check the ceiling against the model's own value" }}
 {{- end }}
-{{- if lt (int .Values.router.maxConcurrentRequests) (mul $perWorker (int .Values.inference.replicas)) }}
-{{- fail "router.maxConcurrentRequests must be at least inference.replicas x the worker's maxRunningRequests: the router would hold requests that the workers can run" }}
+{{- $totalReplicas := int .Values.inference.replicas }}
+{{- range (.Values.inference.additionalPairPools | default list) }}
+{{- $totalReplicas = add $totalReplicas (int .replicas) }}
+{{- end }}
+{{- if lt (int .Values.router.maxConcurrentRequests) (mul $perWorker $totalReplicas) }}
+{{- fail "router.maxConcurrentRequests must be at least total inference replicas x the worker's maxRunningRequests: the router would hold requests that the workers can run" }}
 {{- end }}
 {{- end }}
 apiVersion: v1
