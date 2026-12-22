@@ -287,32 +287,52 @@ async fn main() -> Result<()> {
     } else if let Ok(path) = std::env::var("GATEWAY_CATALOG_TOKEN_FILE") {
         let trimmed = path.trim();
         if trimmed.is_empty() {
-            None
-        } else {
-            let bytes = wait_for_bounded_file(std::path::Path::new(trimmed), 4_096, secret_wait)
-                .context("read GATEWAY_CATALOG_TOKEN_FILE")?;
-            let token = String::from_utf8(bytes)
-                .context("GATEWAY_CATALOG_TOKEN_FILE must be UTF-8")?
-                .trim()
-                .to_owned();
-            (!token.is_empty()).then_some(token)
+            bail!("GATEWAY_CATALOG_TOKEN_FILE is set but empty");
         }
+        let bytes = wait_for_bounded_file(std::path::Path::new(trimmed), 4_096, secret_wait)
+            .context("read GATEWAY_CATALOG_TOKEN_FILE")?;
+        let token = String::from_utf8(bytes)
+            .context("GATEWAY_CATALOG_TOKEN_FILE must be UTF-8")?
+            .trim()
+            .to_owned();
+        if token.is_empty() {
+            bail!("GATEWAY_CATALOG_TOKEN_FILE is empty");
+        }
+        Some(token)
+    } else if let Ok(raw) = std::env::var("GATEWAY_CATALOG_TOKEN") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("GATEWAY_CATALOG_TOKEN is set but empty");
+        }
+        Some(trimmed.to_owned())
     } else {
-        std::env::var("GATEWAY_CATALOG_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
+        None
+    };
+    let usage_bindings: std::collections::BTreeMap<String, String> = if args.usage_enabled {
+        let parsed: std::collections::BTreeMap<String, confidential_gateway::usage::Model> =
+            serde_json::from_str(&args.usage_models)
+                .context("parse GATEWAY_USAGE_MODELS for live catalog binding check")?;
+        parsed
+            .into_iter()
+            .map(|(public, model)| (public, model.served_model))
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
     };
     let endpoint_catalog_mode =
         !args.pricing_url.is_empty() && (admin.is_none() || explicit_catalog_token.is_some());
-    let live_catalog = Arc::new(live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
-        catalog_model_ids.clone(),
-        inference_model_ids.clone(),
-        model_routes,
-        canary_key_ids,
-        endpoint_catalog_mode,
-        !endpoint_catalog_mode,
-        provider_feed.clone(),
-    ));
+    let live_catalog = Arc::new(
+        live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
+            catalog_model_ids.clone(),
+            inference_model_ids.clone(),
+            model_routes,
+            canary_key_ids,
+            endpoint_catalog_mode,
+            !endpoint_catalog_mode,
+            provider_feed.clone(),
+        )
+        .with_usage_bindings(usage_bindings),
+    );
     let upstream_base_url = args.inference_url.trim_end_matches('/').to_owned();
     tokio::spawn(live_catalog::sync_upstream_models(
         http.clone(),
@@ -320,8 +340,26 @@ async fn main() -> Result<()> {
         live_catalog.clone(),
     ));
     if !args.pricing_url.is_empty() {
-        let catalog_token =
-            explicit_catalog_token.or_else(|| admin.as_ref().map(|a| a.token.clone()));
+        let catalog_token = if let Some(tok) = explicit_catalog_token {
+            Some(tok)
+        } else if let Some(a) = admin.as_ref() {
+            let pricing_uri: reqwest::Url = args
+                .pricing_url
+                .parse()
+                .context("parse GATEWAY_PRICING_URL")?;
+            let admin_uri: reqwest::Url = args
+                .admin_endpoint
+                .parse()
+                .context("parse GATEWAY_ADMIN_ENDPOINT")?;
+            if pricing_uri.origin() != admin_uri.origin() {
+                bail!(
+                    "GATEWAY_PRICING_URL must share the GATEWAY_ADMIN_ENDPOINT origin when no explicit catalog token is configured"
+                );
+            }
+            Some(a.token.clone())
+        } else {
+            None
+        };
         let catalog_client = Arc::new(
             live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
                 url: args.pricing_url.clone(),

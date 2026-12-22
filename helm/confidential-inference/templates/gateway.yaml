@@ -119,12 +119,26 @@ spec:
       {{- if or (ne $sourceURL.scheme "https") (contains ":" $sourceURL.host) }}
       {{- fail (printf "%s.url must be https on the default port" $sourceName) }}
       {{- end }}
-      {{- if and $cloudKeys (or (has $source.address (list "192.0.2.10" "0.0.0.0")) (hasSuffix ".invalid" $sourceURL.host)) }}
+      {{- $hybridCloudCatalog := and (not $cloudKeys) .Values.gateway.providerFeed.pricingUrl .Values.gateway.c8sSecrets.catalogToken }}
+      {{- if or $cloudKeys $hybridCloudCatalog }}
+      {{- $cloudSrcURL := urlParse (required "gateway.cloud.url is required" .Values.gateway.cloud.url) }}
+      {{- if or (ne $cloudSrcURL.scheme "https") (contains ":" $cloudSrcURL.host) }}
+      {{- fail "gateway.cloud.url must be https on the default port" }}
+      {{- end }}
+      {{- if or (has .Values.gateway.cloud.address (list "192.0.2.10" "0.0.0.0")) (hasSuffix ".invalid" $cloudSrcURL.host) }}
       {{- fail "gateway.cloud.url and gateway.cloud.address must be set to Cloud's: the defaults are examples and 0.0.0.0 is no address" }}
+      {{- end }}
       {{- end }}
       hostAliases:
         - ip: {{ required (printf "%s.address is required" $sourceName) $source.address | quote }}
           hostnames: [{{ $sourceURL.host | quote }}]
+        {{- if $hybridCloudCatalog }}
+        {{- $cloudHost := (urlParse .Values.gateway.cloud.url).host }}
+        {{- if ne $cloudHost $sourceURL.host }}
+        - ip: {{ required "gateway.cloud.address is required when gateway.c8sSecrets.catalogToken is set" .Values.gateway.cloud.address | quote }}
+          hostnames: [{{ $cloudHost | quote }}]
+        {{- end }}
+        {{- end }}
       enableServiceLinks: false
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: gateway

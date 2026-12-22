@@ -135,6 +135,10 @@ pub struct LiveModelCatalog {
     /// `canary`. When false (rollout-aware Cloud catalog), omitted models stay
     /// inactive even on the first response after a restart.
     allow_unlisted_fallback: bool,
+    /// Optional public -> `served_model` usage bindings (when `gateway.usage.enabled`
+    /// is true). When non-empty, every catalog entry's `(public_model, backend_model)`
+    /// must match an approved usage binding.
+    usage_bindings: BTreeMap<String, String>,
     provider_feed: Option<Arc<LiveProviderFeed>>,
     state: RwLock<CatalogSnapshot>,
 }
@@ -204,9 +208,18 @@ impl LiveModelCatalog {
             canary_key_ids,
             require_initial_policy,
             allow_unlisted_fallback,
+            usage_bindings: BTreeMap::new(),
             provider_feed,
             state: RwLock::new(initial),
         }
+    }
+
+    /// Enforce that every catalog entry matches a configured `usage.models`
+    /// `(public_model -> served_model)` binding before it is accepted.
+    #[must_use]
+    pub fn with_usage_bindings(mut self, usage_bindings: BTreeMap<String, String>) -> Self {
+        self.usage_bindings = usage_bindings;
+        self
     }
 
     /// True when the catalog is ready to serve traffic: always true when no
@@ -366,6 +379,19 @@ impl LiveModelCatalog {
         }
         if canary_backends.iter().any(|b| public_backends.contains(b)) {
             return Err("canary_backend_conflicts_with_public");
+        }
+        if !self.usage_bindings.is_empty() {
+            for entry in &policy {
+                let effective_backend = if self.allow_unlisted_fallback {
+                    entry.public_model.as_str()
+                } else {
+                    entry.backend_model.as_str()
+                };
+                match self.usage_bindings.get(entry.public_model.as_str()) {
+                    Some(expected) if expected == effective_backend => {}
+                    _ => return Err("backend_model_mismatch_with_usage_binding"),
+                }
+            }
         }
         if let Some(feed) = &self.provider_feed {
             feed.apply_pricing(response)?;
