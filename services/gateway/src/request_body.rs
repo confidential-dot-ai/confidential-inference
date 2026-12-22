@@ -539,6 +539,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_returns_no_spare_capacity() {
+        let (body, _) = tracked_body(vec![b"a", b"b", b"c"]);
+        let read = read(body, None, 1_024)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(Vec::from(read).capacity(), 3);
+    }
+
+    #[tokio::test]
+    async fn read_stops_at_the_item_that_crosses_the_limit() {
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = pulled.clone();
+        let items: [&'static [u8]; 4] = [b"ab", b"ab", b"abc", b"a"];
+        let stream = futures_util::stream::iter(items).map(move |item| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok::<_, std::io::Error>(Bytes::from_static(item))
+        });
+        assert_eq!(
+            read(Body::from_stream(stream), None, 6).await,
+            Err(ReadError::TooLarge)
+        );
+        assert_eq!(pulled.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
     async fn read_ignores_empty_items() {
         let (body, _) = tracked_body(vec![b"", b"ab", b"", b"", b"c", b""]);
         assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b"abc"[..]));
