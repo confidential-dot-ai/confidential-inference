@@ -180,11 +180,13 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
                 if attach_to_last && let Some(last) = messages.last_mut() {
                     if !pending_reasoning.is_empty() {
                         let extra = std::mem::take(&mut pending_reasoning).join("\n");
-                        let combined = match last["reasoning_content"].as_str() {
-                            Some(prev) if !prev.is_empty() => format!("{prev}\n{extra}"),
-                            _ => extra,
-                        };
-                        last["reasoning_content"] = json!(combined);
+                        match last.get_mut("reasoning_content") {
+                            Some(Value::String(prev)) if !prev.is_empty() => {
+                                prev.push('\n');
+                                prev.push_str(&extra);
+                            }
+                            _ => last["reasoning_content"] = json!(extra),
+                        }
                     }
                     if let Some(calls) = last.get_mut("tool_calls").and_then(Value::as_array_mut) {
                         calls.push(call);
