@@ -175,6 +175,12 @@ spec:
               value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}
             {{- end }}
             {{- if .Values.gateway.usage.enabled }}
+            {{- $usageModels := .Values.gateway.usage.models | default dict }}
+            {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+            {{- if and (gt (int $pool.replicas) 0) $pool.model $pool.model.name (not (hasKey $usageModels $pool.model.name)) }}
+            {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for active additionalPairPools entry %q" $pool.model.name $pool.name) }}
+            {{- end }}
+            {{- end }}
             - name: GATEWAY_USAGE_ENABLED
               value: "true"
             - name: GATEWAY_USAGE_MODELS
