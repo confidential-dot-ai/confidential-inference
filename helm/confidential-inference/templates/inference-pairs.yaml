@@ -36,7 +36,13 @@ differ in the pair they reach, so each claims its own entry
 {{- $_ := set $inf "model" (mergeOverwrite (deepCopy $inf.model) (deepCopy $pool.model)) }}
 {{- end }}
 {{- if $pool.pair }}
-{{- $_ := set $inf "pair" (mergeOverwrite (deepCopy $inf.pair) (deepCopy $pool.pair)) }}
+{{- $mergedPair := mergeOverwrite (deepCopy $inf.pair) (deepCopy $pool.pair) }}
+{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
+{{- $_ := unset $mergedPair "prefill" }}
+{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
+{{- $_ := unset $mergedPair "prefills" }}
+{{- end }}
+{{- $_ := set $inf "pair" $mergedPair }}
 {{- end }}
 {{- if not (and $pool.pair (hasKey $pool.pair "attestedWorkload")) }}
 {{- $_ := set $inf.pair "attestedWorkload" (printf "%s-%s" $inf.pair.attestedWorkload $pool.name) }}

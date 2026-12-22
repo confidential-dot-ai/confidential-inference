@@ -1,13 +1,13 @@
 {{- /* The gateway settings and the router routes are environment, so the
        exact allowlist pins them, and a change rolls the pod. */}}
 {{- define "confidential-inference.modelRoutes" -}}
-{{- $routes := .Values.runtimeConfig.modelRoutes }}
+{{- $routes := deepCopy (.Values.runtimeConfig.modelRoutes | default dict) }}
 {{- if not $routes }}
 {{- $routes = dict .Values.inference.model.name (list .Values.inference.model.name) }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
-{{- if and (gt (int $pool.replicas) 0) $pool.model $pool.model.name }}
-{{- $_ := set $routes $pool.model.name (list $pool.model.name) }}
 {{- end }}
+{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- if and (gt (int $pool.replicas) 0) $pool.model $pool.model.name (not (hasKey $routes $pool.model.name)) }}
+{{- $_ := set $routes $pool.model.name (list $pool.model.name) }}
 {{- end }}
 {{- end }}
 {{- toJson $routes }}

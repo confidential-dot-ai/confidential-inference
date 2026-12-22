@@ -279,7 +279,13 @@ spec:
 {{- $poolVals := deepCopy $.Values }}
 {{- $poolInf := deepCopy $poolVals.inference }}
 {{- if $pool.pair }}
-{{- $_ := set $poolInf "pair" (mergeOverwrite (deepCopy $poolInf.pair) (deepCopy $pool.pair)) }}
+{{- $mergedPair := mergeOverwrite (deepCopy $poolInf.pair) (deepCopy $pool.pair) }}
+{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
+{{- $_ := unset $mergedPair "prefill" }}
+{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
+{{- $_ := unset $mergedPair "prefills" }}
+{{- end }}
+{{- $_ := set $poolInf "pair" $mergedPair }}
 {{- end }}
 {{- $_ := set $poolVals "inference" $poolInf }}
 {{- $poolCtx := dict "Values" $poolVals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
@@ -299,7 +305,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: router
+              app.kubernetes.io/component: sglang-router
       ports:
         - {protocol: TCP, port: {{ $poolInf.pair.router.port }}}
     {{- if $.Values.telemetry.enabled }}
