@@ -176,9 +176,10 @@ spec:
             {{- end }}
             {{- if .Values.gateway.usage.enabled }}
             {{- $usageModels := .Values.gateway.usage.models | default dict }}
+            {{- $primaryPublicName := .Values.inference.model.name }}
             {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
             {{- if gt (int $pool.replicas) 0 }}
-            {{- $publicName := $.Values.inference.model.name }}
+            {{- $publicName := $primaryPublicName }}
             {{- if and $pool.model $pool.model.name }}
             {{- $publicName = $pool.model.name }}
             {{- end }}
@@ -187,8 +188,10 @@ spec:
             {{- if not $binding }}
             {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for active additionalPairPools entry %q" $publicName $pool.name) }}
             {{- end }}
-            {{- if ne ($binding.served_model | default "") $servedName }}
-            {{- fail (printf "gateway.usage.models[%q].served_model (%q) must match active additionalPairPools entry %q served model (%q)" $publicName ($binding.served_model | default "") $pool.name $servedName) }}
+            {{- $bindingServed := $binding.served_model | default "" }}
+            {{- $samePublicAsPrimary := eq $publicName $primaryPublicName }}
+            {{- if and (ne $bindingServed $servedName) (not (and $samePublicAsPrimary (eq $bindingServed $primaryPublicName))) }}
+            {{- fail (printf "gateway.usage.models[%q].served_model (%q) must match active additionalPairPools entry %q served model (%q)" $publicName $bindingServed $pool.name $servedName) }}
             {{- end }}
             {{- end }}
             {{- end }}

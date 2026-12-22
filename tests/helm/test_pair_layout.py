@@ -945,6 +945,53 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
         self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
 
+    def test_additional_pair_pool_usage_allows_same_public_model_engine_ramp(self):
+        primary_model = self.values["inference"]["model"]["name"]
+        engine_v2 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        extra_pool = [{
+            "name": "v2",
+            "replicas": 1,
+            "engineImage": "confidentialSglangEngineSecondary",
+            "servedModelName": f"{primary_model}-v2",
+        }]
+        usage_models = {
+            primary_model: {
+                "served_model": primary_model,
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        # Same public model with servedModelName override renders cleanly when
+        # gateway.usage.models[<public>].served_model stays pinned to primary.
+        res = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(usage_models)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+        )
+        found = documents(res)
+        self.assertIsNotNone(named(found, "Deployment", "gateway"))
+
+        # An unrelated served_model still fails fast.
+        bad_usage = {
+            primary_model: {
+                "served_model": "some-other-model",
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        bad = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(bad_usage)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must match active additionalPairPools entry", bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
