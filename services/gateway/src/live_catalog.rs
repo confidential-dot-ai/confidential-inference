@@ -66,6 +66,10 @@ pub struct LiveModelCatalog {
     model_routes: BTreeMap<String, Vec<String>>,
     /// Key IDs entitled to call `canary` models (e.g. Cloud `monitoringKeyIds`).
     canary_key_ids: BTreeSet<String>,
+    /// When true (an external catalog URL is configured), fail closed until the
+    /// first valid catalog policy loads so `canary` models cannot be invoked by
+    /// ordinary keys during startup.
+    require_initial_policy: bool,
     provider_feed: Option<Arc<LiveProviderFeed>>,
     state: RwLock<CatalogSnapshot>,
 }
@@ -83,6 +87,7 @@ impl LiveModelCatalog {
             fallback_inference_ids,
             BTreeMap::new(),
             BTreeSet::new(),
+            false,
             provider_feed,
         )
     }
@@ -95,16 +100,22 @@ impl LiveModelCatalog {
         fallback_inference_ids: Vec<String>,
         model_routes: BTreeMap<String, Vec<String>>,
         canary_key_ids: BTreeSet<String>,
+        require_initial_policy: bool,
         provider_feed: Option<Arc<LiveProviderFeed>>,
     ) -> Self {
-        let accepted_targets = fallback_inference_ids
-            .iter()
-            .map(|id| (id.clone(), id.clone()))
-            .collect();
+        let (advertised_ids, accepted_targets) = if require_initial_policy {
+            (Vec::new(), BTreeMap::new())
+        } else {
+            let accepted = fallback_inference_ids
+                .iter()
+                .map(|id| (id.clone(), id.clone()))
+                .collect();
+            (fallback_catalog_ids.clone(), accepted)
+        };
         let initial = CatalogSnapshot {
             upstream_healthy: None,
             policy: None,
-            advertised_ids: fallback_catalog_ids.clone(),
+            advertised_ids,
             accepted_targets,
             canary_targets: BTreeMap::new(),
         };
@@ -113,6 +124,7 @@ impl LiveModelCatalog {
             fallback_inference_ids,
             model_routes,
             canary_key_ids,
+            require_initial_policy,
             provider_feed,
             state: RwLock::new(initial),
         }
@@ -238,6 +250,7 @@ impl LiveModelCatalog {
         false
     }
 
+    #[allow(clippy::too_many_lines)]
     fn recompute(&self, snap: &mut CatalogSnapshot) {
         let mut advertised = Vec::new();
         let mut accepted = BTreeMap::new();
@@ -290,15 +303,17 @@ impl LiveModelCatalog {
                 }
             }
             (Some(healthy), None) => {
-                // Only SGLang router health is active (no external catalog URL).
-                for id in &self.fallback_inference_ids {
-                    if self.is_healthy(id, healthy) {
-                        accepted.insert(id.clone(), id.clone());
+                if !self.require_initial_policy {
+                    // Only `SGLang` router health is active (no external catalog URL).
+                    for id in &self.fallback_inference_ids {
+                        if self.is_healthy(id, healthy) {
+                            accepted.insert(id.clone(), id.clone());
+                        }
                     }
-                }
-                for id in &self.fallback_catalog_ids {
-                    if self.is_healthy(id, healthy) {
-                        advertised.push(id.clone());
+                    for id in &self.fallback_catalog_ids {
+                        if self.is_healthy(id, healthy) {
+                            advertised.push(id.clone());
+                        }
                     }
                 }
             }
@@ -559,11 +574,22 @@ mod tests {
     #[test]
     fn canary_active_draining_and_unhealthy_intersection() {
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
-            vec!["model-1017".to_owned()],
-            vec!["model-1017".to_owned()],
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
             BTreeMap::from([("model-1214".to_owned(), vec!["backend-1214".to_owned()])]),
             BTreeSet::from(["key-canary".to_owned()]),
+            true,
             None,
+        );
+        // Fail closed before initial catalog policy loads, even if upstream is healthy.
+        catalog.apply_upstream_models(BTreeSet::from([
+            "model-1017".to_owned(),
+            "backend-1214".to_owned(),
+        ]));
+        assert!(catalog.advertised_model_ids().is_empty());
+        assert_eq!(
+            catalog.resolve_inference_model("model-1214", "key-customer"),
+            None
         );
         catalog
             .apply_catalog(&PricingFeedResponse {
@@ -692,6 +718,7 @@ mod tests {
             vec!["model-1017".to_owned()],
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
+            false,
             None,
         ));
         catalog.apply_upstream_models(BTreeSet::from([
