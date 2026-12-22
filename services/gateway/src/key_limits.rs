@@ -43,11 +43,13 @@
 //!   counts makes the spend too high for a short time, never too low.
 //!   Tokens that no event carries (a response from an unapproved model,
 //!   `crate::usage::Observation::model_mismatch`) stay until the window
-//!   ends.
+//!   ends, the process restarts, or a snapshot removes the key's budget.
 //!
 //! The spend of other replicas since the last pull is not visible. The
 //! overshoot is at most the tokens all replicas use in one pull interval
-//! plus one usage delivery interval, plus the requests in flight.
+//! plus one usage delivery interval, plus the requests in flight, plus the
+//! unreported tokens this replica does not hold: other replicas never see
+//! them, and a restart drops them.
 //!
 //! Without usage events (`GATEWAY_USAGE_ENABLED=false`) the admin has no
 //! data and this replica counts nothing, so the gateway cannot enforce a
@@ -349,8 +351,9 @@ impl KeyLimits {
         self.charge(key_id, tokens, now_ms, true);
     }
 
-    /// Count tokens of `key_id` that no usage event carries. They stay
-    /// counted until the window ends, not only until the admin's next count.
+    /// Count tokens of `key_id` that no usage event carries. A newer admin
+    /// count keeps them; the window end, a restart, or a policy without a
+    /// budget drops them.
     pub fn record_unreported_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
         self.charge(key_id, tokens, now_ms, false);
     }
@@ -695,6 +698,18 @@ mod tests {
             Err(LimitRejection::TokenBudgetExhausted { .. })
         ));
         assert_eq!(limits.spent_tokens(KEY, NOON + 12 * 3_600_000), Some(0));
+    }
+
+    #[test]
+    fn unreported_tokens_end_with_the_budget_of_the_key() {
+        let limits = limits(budget(100, BudgetWindow::Day));
+        limits.record_unreported_tokens(KEY, 60, NOON);
+        limits.replace_policies(HashMap::from([(KEY.to_owned(), rate(60, None))]));
+        limits.replace_policies(HashMap::from([(
+            KEY.to_owned(),
+            budget(100, BudgetWindow::Day),
+        )]));
+        assert_eq!(limits.spent_tokens(KEY, NOON), Some(0));
     }
 
     #[test]
