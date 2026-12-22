@@ -55,7 +55,8 @@ jobs:
         run: |
           # A fix uses a new patch version. Tags are never moved or reused.
           git fetch --no-tags origin \
-            '+refs/heads/main:refs/remotes/origin/main'
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/v0.27:refs/remotes/origin/v0.27'
           if gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "The release version is already published." >&2
@@ -69,7 +70,8 @@ jobs:
             exit 1
           fi
           git merge-base --is-ancestor HEAD refs/remotes/origin/main \
-            || { echo "The release tag does not point to a commit on main." >&2; exit 1; }
+            || git merge-base --is-ancestor HEAD refs/remotes/origin/v0.27 \
+            || { echo "The release tag does not point to a commit on main or v0.27." >&2; exit 1; }
 
       - name: install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2

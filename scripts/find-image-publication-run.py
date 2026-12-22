@@ -167,6 +167,7 @@ def main() -> int:
         selected = named_run(args.repository, args.tag) if args.tag else None
         commit, run_id = find_nearest(
             args.repository, args.release_commit, selected_run=selected,
+            branches=("main", "v0.27"),
         )
     except LookupError as error:
         print(f"find-image-publication-run: {error}", file=sys.stderr)
