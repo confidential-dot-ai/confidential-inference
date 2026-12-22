@@ -224,10 +224,10 @@ differ in the pair they reach, so each claims its own entry
 {{- $env := deepCopy $worker.env }}
 {{- $_ := set $env "HF_HUB_OFFLINE" "1" }}
 {{- $_ := set $env "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION" "false" }}
-{{- if $.Values.inference.flashinferDisableJit }}{{ $_ := set $env "FLASHINFER_DISABLE_JIT" "1" }}{{ end }}
+{{- if $root.Values.inference.flashinferDisableJit }}{{ $_ := set $env "FLASHINFER_DISABLE_JIT" "1" }}{{ end }}
 {{- $command := concat (list $pair.python "-m" "sglang.launch_server"
       (printf "--model-path=%s" $modelPath)
-      (printf "--served-model-name=%s" $.Values.inference.model.name)
+      (printf "--served-model-name=%s" $root.Values.inference.model.name)
       "--host=0.0.0.0"
       "--warmups=confidential_cold_path") $worker.args }}
 {{- $workers = append $workers (dict "role" $item.role "gpus" (int $worker.gpus) "ranks" (int $worker.gpus) "port" (int $worker.port) "command" $command "env" $env) }}
