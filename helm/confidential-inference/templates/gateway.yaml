@@ -177,8 +177,19 @@ spec:
             {{- if .Values.gateway.usage.enabled }}
             {{- $usageModels := .Values.gateway.usage.models | default dict }}
             {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
-            {{- if and (gt (int $pool.replicas) 0) $pool.model $pool.model.name (not (hasKey $usageModels $pool.model.name)) }}
-            {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for active additionalPairPools entry %q" $pool.model.name $pool.name) }}
+            {{- if gt (int $pool.replicas) 0 }}
+            {{- $publicName := $.Values.inference.model.name }}
+            {{- if and $pool.model $pool.model.name }}
+            {{- $publicName = $pool.model.name }}
+            {{- end }}
+            {{- $servedName := $pool.servedModelName | default $publicName }}
+            {{- $binding := index $usageModels $publicName }}
+            {{- if not $binding }}
+            {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for active additionalPairPools entry %q" $publicName $pool.name) }}
+            {{- end }}
+            {{- if ne ($binding.served_model | default "") $servedName }}
+            {{- fail (printf "gateway.usage.models[%q].served_model (%q) must match active additionalPairPools entry %q served model (%q)" $publicName ($binding.served_model | default "") $pool.name $servedName) }}
+            {{- end }}
             {{- end }}
             {{- end }}
             - name: GATEWAY_USAGE_ENABLED
