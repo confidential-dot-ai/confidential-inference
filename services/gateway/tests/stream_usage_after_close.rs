@@ -26,10 +26,12 @@ use confidential_gateway::{
     router_with_usage,
     usage::{Event, MAX_PENDING_EVENTS, Model, Outcome, Recorder},
 };
+use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -292,6 +294,7 @@ fn snapshot() -> Result<SnapshotPush, serde_json::Error> {
 }
 
 struct Gateway {
+    app: Router,
     url: String,
     upstream: Arc<Upstream>,
     keys: Arc<KeyStore>,
@@ -343,14 +346,16 @@ async fn start(
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
+    let served = app.clone();
     tokio::spawn(async move {
         axum::serve(
             listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
+            served.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
     });
     Ok(Gateway {
+        app,
         url: format!("http://{address}/v1/chat/completions"),
         upstream,
         keys,
@@ -636,6 +641,45 @@ async fn assert_read_ends_cancelled(script: Script, protection: ProtectionConfig
 async fn a_read_ended_by_the_upstream_is_cancelled() -> TestResult {
     assert_read_ends_cancelled(Script::EndOnRelease, protection()).await?;
     assert_read_ends_cancelled(Script::ErrorOnRelease, protection()).await
+}
+
+/// The client drops the body right after it read the error event, before the
+/// gateway ends the stream.
+#[tokio::test]
+async fn a_close_after_the_error_event_keeps_the_outcome() -> TestResult {
+    for (script, outcome) in [
+        (Script::PerChunkUsageAndErrorOnRelease, Outcome::Failed),
+        (Script::ErrorOnRelease, Outcome::Interrupted),
+        (Script::EndOnRelease, Outcome::Interrupted),
+    ] {
+        let gateway = start(script, ProtectionConfig::default()).await?;
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {BEARER}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"model-a","stream":true,"messages":[{"role":"user","content":"hi"}]})
+                    .to_string(),
+            ))?;
+        let response = gateway.app.clone().oneshot(request).await?;
+        // The response headers are in: a failure from here on is in the stream.
+        gateway.upstream.release.notify_one();
+        let mut body = response.into_body().into_data_stream();
+        let mut text = String::new();
+        while !text.contains("\"error\"") {
+            let chunk = tokio::time::timeout(Duration::from_secs(10), body.next())
+                .await?
+                .ok_or_else(|| format!("no error event: {text}"))??;
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        drop(body);
+        until("the usage event", || async {
+            gateway.recorder.pending() > 0
+        })
+        .await?;
+        let (_, events) = gateway.recorder.batch(1).ok_or("no usage event")?;
+        assert_eq!(events[0].outcome, outcome);
+    }
+    Ok(())
 }
 
 #[tokio::test]

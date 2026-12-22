@@ -1102,6 +1102,7 @@ fn relay_stream<H: Send + 'static>(
             // The gateway is about to end its graceful shutdown: end the
             // stream with the API's error event, not a cut connection.
             let Some(next) = waited else {
+                read_on.want(false);
                 if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
                 metrics.record_stream_error(api.metric_label(), "gateway_stopping");
                 yield stream_failure(model_response.failure(std::io::Error::other("gateway stopping")), event_ended, line_open);
@@ -1111,11 +1112,14 @@ fn relay_stream<H: Send + 'static>(
                 Err(_) if tick < deadline => { yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n")); continue; }
                 next => next,
             };
+            // The stream is over: a close from here on keeps its outcome.
+            if !matches!(next, Ok(Some(Ok(_)))) { read_on.want(false); }
             match next {
                 Ok(Some(Ok(chunk))) => {
                     deadline = tokio::time::Instant::now() + idle_timeout;
                     if rewrite_model {
                         let pushed = model_response.push_observed(&chunk, &mut observe);
+                        if pushed.is_err() { read_on.want(false); }
                         // A chunk that ends in an error can still carry usage before it.
                         if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); }
                         match pushed {
@@ -1263,6 +1267,7 @@ where
         let mut model_response = model_response::ModelResponse::new(relay.model.clone(), true)
             .with_output(relay.api.output(true, relay.exclude_reasoning));
         relay.metrics.record_stream_error(relay.api.metric_label(), reason);
+        relay.read_on.want(false);
         yield stream_failure(model_response.failure(failure), true, false);
         drop(held);
     }
