@@ -1353,4 +1353,82 @@ mod tests {
         assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
         assert!(!text.contains("server_error"), "{text}");
     }
+
+    fn call(id: &str) -> Value {
+        json!({"type": "function_call", "call_id": id, "name": "calc", "arguments": "{}"})
+    }
+
+    fn tool(id: &str) -> Value {
+        json!({"id": id, "type": "function", "function": {"name": "calc", "arguments": "{}"}})
+    }
+
+    fn reasoning(text: &str) -> Value {
+        json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": text}]})
+    }
+
+    #[test]
+    fn reasoning_between_calls_joins_onto_one_assistant_message() {
+        let input = json!([
+            {"type": "message", "role": "user", "content": "go"},
+            reasoning("a"),
+            call("c1"),
+            reasoning(""),
+            call("c2"),
+            reasoning("b"),
+            reasoning("c"),
+            call("c3"),
+            call("c4"),
+            reasoning("d"),
+            call("c5"),
+            {"type": "message", "role": "assistant", "content": "hi"},
+            reasoning("e"),
+            call("c6"),
+            reasoning("f"),
+            call("c7")
+        ]);
+        let messages = convert_input(&input, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&messages).unwrap(),
+            serde_json::to_string(&json!([
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "a\nb\nc\nd",
+                    "tool_calls": [tool("c1"), tool("c2"), tool("c3"), tool("c4"), tool("c5")]
+                },
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "reasoning_content": "e\nf",
+                    "tool_calls": [tool("c6"), tool("c7")]
+                }
+            ]))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn reasoning_between_calls_accumulates_in_linear_time() {
+        // Rebuilding the joined string on every call copies about 128 GiB here;
+        // appending copies 32 MiB.
+        const PAIRS: usize = 8 * 1024;
+        let text = "r".repeat(4 * 1024);
+        let mut items = vec![json!({"type": "message", "role": "user", "content": "go"})];
+        for index in 0..PAIRS {
+            items.push(reasoning(&text));
+            items.push(call(&format!("c{index}")));
+        }
+        let input = Value::Array(items);
+        let started = std::time::Instant::now();
+        let messages = convert_input(&input, None).unwrap();
+        let elapsed = started.elapsed();
+        let joined = messages[1]["reasoning_content"].as_str().unwrap();
+        assert_eq!(joined.len(), PAIRS * (text.len() + 1) - 1);
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), PAIRS);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "convert_input took {elapsed:?}"
+        );
+    }
 }
