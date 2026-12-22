@@ -424,11 +424,15 @@ impl LiveModelCatalog {
                 .collect();
             let mut merged: Vec<DeploymentPolicy> = if self.allow_unlisted_fallback {
                 // In legacy pricing mode, keep fallback_inference_ids authoritative
-                // so a pricing feed cannot admit unconfigured models.
+                // so a pricing feed cannot admit unconfigured models or redirect
+                // traffic to a different router backend.
                 policy
                     .iter()
                     .filter(|p| fallback.contains(p.public_model.as_str()))
-                    .cloned()
+                    .map(|p| DeploymentPolicy {
+                        backend_model: p.public_model.clone(),
+                        ..p.clone()
+                    })
                     .collect()
             } else {
                 policy.clone()
@@ -1180,6 +1184,48 @@ mod tests {
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
+        );
+    }
+
+    #[test]
+    fn legacy_mode_ignores_backend_model_override() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1017".to_owned()],
+            vec!["model-1017".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::from(["key-canary".to_owned()]),
+            true,
+            true,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from([
+            "model-1017".to_owned(),
+            "canary-backend".to_owned(),
+        ]));
+        catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![deployment_item(
+                    "dep-redirect",
+                    "model-1017",
+                    "canary-backend",
+                    ModelRolloutState::Active,
+                    100,
+                    &[],
+                )],
+            })
+            .expect("legacy catalog apply");
+        let resolved = catalog
+            .resolve_inference_model("model-1017", "key-customer")
+            .expect("resolved");
+        assert_eq!(resolved.public_model, "model-1017");
+        assert_eq!(resolved.backend_model, "model-1017");
+
+        // If only the attempted redirect target is healthy, traffic must not
+        // be routed to it.
+        catalog.apply_upstream_models(BTreeSet::from(["canary-backend".to_owned()]));
+        assert_eq!(
+            catalog.resolve_inference_model("model-1017", "key-customer"),
+            None
         );
     }
 
