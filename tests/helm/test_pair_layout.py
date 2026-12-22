@@ -945,7 +945,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
         self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
 
-    def test_additional_pair_pool_usage_allows_same_public_model_engine_ramp(self):
+    def test_additional_pair_pool_usage_rejects_ambiguous_admin_engine_ramp(self):
         primary_model = self.values["inference"]["model"]["name"]
         engine_v2 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
         extra_pool = [{
@@ -960,37 +960,46 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                 "model_revision": self.values["inference"]["model"]["revision"],
             }
         }
-        # Same public model with servedModelName override renders cleanly when
-        # gateway.usage.models[<public>].served_model stays pinned to primary.
-        res = render(
+        # Legacy admin usage mode rejects same-public-model servedModelName ramp
+        # so unbilled usage mismatch cannot occur.
+        bad = render(
             *VOLUME,
             "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
             "--set", "gateway.usage.enabled=true",
             "--set-json", f"gateway.usage.models={json.dumps(usage_models)}",
             "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
             values=self.values,
-        )
-        found = documents(res)
-        self.assertIsNotNone(named(found, "Deployment", "gateway"))
-
-        # An unrelated served_model still fails fast.
-        bad_usage = {
-            primary_model: {
-                "served_model": "some-other-model",
-                "model_revision": self.values["inference"]["model"]["revision"],
-            }
-        }
-        bad = render(
-            *VOLUME,
-            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
-            "--set", "gateway.usage.enabled=true",
-            "--set-json", f"gateway.usage.models={json.dumps(bad_usage)}",
-            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
-            values=self.values,
             check=False,
         )
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("must match active additionalPairPools entry", bad.stderr)
+
+        # Duplicate pool names fail fast.
+        dup = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set-json", f"inference.additionalPairPools={json.dumps([extra_pool[0], extra_pool[0]])}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertIn("duplicate inference.additionalPairPools entry name", dup.stderr)
+
+        # Router routes map each pool's backend 1-to-1 (never expanding P -> [P, P-v2]).
+        res = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+        )
+        found = documents(res)
+        router_dep = named(found, "Deployment", "sglang-router")
+        router_env = {e["name"]: e["value"] for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        routes = json.loads(router_env["CI_ROUTER_MODEL_ROUTES"])["routes"]
+        self.assertEqual(routes[f"{primary_model}-v2"], [f"{primary_model}-v2"])
+        for k, backends in routes.items():
+            if k != f"{primary_model}-v2":
+                self.assertNotIn(f"{primary_model}-v2", backends)
 
 
 if __name__ == "__main__":

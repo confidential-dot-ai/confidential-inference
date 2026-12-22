@@ -306,6 +306,12 @@
         "runId",
         "images"
       ],
+      "dependentRequired": {
+        "secondaryRecord": ["secondaryRecordSha256", "secondaryEngine"],
+        "secondaryRecordSha256": ["secondaryRecord", "secondaryEngine"],
+        "secondaryEngine": ["secondaryRecord", "secondaryRecordSha256"],
+        "secondaryLayouts": ["secondaryRecord", "secondaryRecordSha256", "secondaryEngine"]
+      },
       "properties": {
         "repository": {
           "const": "confidential-dot-ai/confidential-sglang"
@@ -350,6 +356,17 @@
                 "$ref": "#/$defs/sha256Digest"
               }
             }
+          }
+        },
+        "secondaryLayouts": {
+          "description": "SHA-256 digests of the launch layout files baked into the optional secondary engine record.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9._-]*\\.json$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256Digest"
           }
         },
         "sourceCommit": {

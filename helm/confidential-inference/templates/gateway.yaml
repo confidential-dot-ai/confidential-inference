@@ -209,9 +209,8 @@ spec:
             {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for active additionalPairPools entry %q" $publicName $pool.name) }}
             {{- end }}
             {{- $bindingServed := $binding.served_model | default "" }}
-            {{- $samePublicAsPrimary := eq $publicName $primaryPublicName }}
-            {{- if and (ne $bindingServed $servedName) (not (and $samePublicAsPrimary (eq $bindingServed $primaryPublicName))) }}
-            {{- fail (printf "gateway.usage.models[%q].served_model (%q) must match active additionalPairPools entry %q served model (%q)" $publicName $bindingServed $pool.name $servedName) }}
+            {{- if ne $bindingServed $servedName }}
+            {{- fail (printf "gateway.usage.models[%q].served_model (%q) must match active additionalPairPools entry %q served model (%q); same-model engine ramps with distinct servedModelName require gateway.keySource=cloud" $publicName $bindingServed $pool.name $servedName) }}
             {{- end }}
             {{- end }}
             {{- end }}

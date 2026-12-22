@@ -257,6 +257,7 @@ def release_pin(spec_section: Any, inputs: Path = INPUTS) -> dict[str, Any]:
     if "secondaryRecord" in spec_section:
         sec_name = spec_section["secondaryRecord"]
         sec_data, sec_record = read_record(sec_name, inputs)
+        sec_layouts = read_layouts(sec_name, sec_record["sourceCommit"], inputs)
         sec_engine = sec_record["images"]["engine"]
         pin["secondaryRecord"] = sec_name
         pin["secondaryRecordSha256"] = sha256(sec_data)
@@ -264,6 +265,10 @@ def release_pin(spec_section: Any, inputs: Path = INPUTS) -> dict[str, Any]:
             "reference": f"{sec_engine['image']}@{sec_engine['digest']}",
             "buildDigests": list(sec_engine["buildDigests"]),
         }
+        if sec_layouts:
+            pin["secondaryLayouts"] = {
+                layout: sha256(content) for layout, content in sorted(sec_layouts.items())
+            }
     return pin
 
 

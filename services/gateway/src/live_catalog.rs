@@ -267,11 +267,16 @@ impl LiveModelCatalog {
     /// current snapshot untouched.
     #[allow(clippy::too_many_lines)]
     pub fn apply_catalog(&self, response: &PricingFeedResponse) -> Result<usize, &'static str> {
+        const MAX_CATALOG_ITEMS: usize = 256;
+        if response.items.len() > MAX_CATALOG_ITEMS {
+            return Err("too_many_items");
+        }
         let mut policy = Vec::with_capacity(response.items.len());
         let mut seen_deployments = BTreeSet::new();
         let mut seen_legacy_models = BTreeSet::new();
         let mut public_models = BTreeSet::new();
         let mut seen_aliases = BTreeSet::new();
+        let endpoint_mode = !self.allow_unlisted_fallback;
         for item in &response.items {
             if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
                 return Err("invalid_model_id");
@@ -283,6 +288,8 @@ impl LiveModelCatalog {
                 if !seen_deployments.insert(dep_id.to_owned()) {
                     return Err("duplicate_deployment_id");
                 }
+            } else if endpoint_mode {
+                return Err("missing_deployment_id");
             } else if !seen_legacy_models.insert(item.id.clone()) {
                 return Err("duplicate_model_id");
             }
@@ -296,12 +303,15 @@ impl LiveModelCatalog {
                     }
                     backend.to_owned()
                 }
+                None if endpoint_mode => return Err("missing_backend_model"),
                 None => item.id.clone(),
             };
-            let traffic_percent = item.traffic_percent.unwrap_or(100);
-            if traffic_percent > 100 {
-                return Err("invalid_traffic_percent");
-            }
+            let traffic_percent = match item.traffic_percent {
+                Some(pct) if pct <= 100 => pct,
+                Some(_) => return Err("invalid_traffic_percent"),
+                None if endpoint_mode => return Err("missing_traffic_percent"),
+                None => 100,
+            };
             let mut item_aliases = BTreeSet::new();
             for alias in &item.aliases {
                 if alias.is_empty()
@@ -420,7 +430,8 @@ impl LiveModelCatalog {
         if healthy.contains(backend_id) {
             return true;
         }
-        if backend_id == public_id
+        if self.allow_unlisted_fallback
+            && backend_id == public_id
             && let Some(backends) = self.model_routes.get(public_id)
         {
             return backends.iter().any(|b| healthy.contains(b));
@@ -431,7 +442,8 @@ impl LiveModelCatalog {
     #[allow(clippy::too_many_lines)]
     fn recompute(&self, snap: &mut CatalogSnapshot) {
         let mut advertised_set = BTreeSet::new();
-        let mut accepted: BTreeMap<String, Vec<WeightedTarget>> = BTreeMap::new();
+        let mut active_targets: BTreeMap<String, Vec<WeightedTarget>> = BTreeMap::new();
+        let mut draining_targets: BTreeMap<String, Vec<WeightedTarget>> = BTreeMap::new();
         let mut canary: BTreeMap<String, Vec<WeightedTarget>> = BTreeMap::new();
 
         // Build effective policy: in legacy state-free pricing mode, configured
@@ -505,13 +517,13 @@ impl LiveModelCatalog {
                 }
                 ModelRolloutState::Active => {
                     if p.traffic_percent > 0 {
-                        accepted
+                        active_targets
                             .entry(p.public_model.clone())
                             .or_default()
                             .push(target.clone());
                         advertised_set.insert(p.public_model.clone());
                         for alias in &p.aliases {
-                            accepted
+                            active_targets
                                 .entry(alias.clone())
                                 .or_default()
                                 .push(target.clone());
@@ -521,12 +533,12 @@ impl LiveModelCatalog {
                 }
                 ModelRolloutState::Draining => {
                     if p.traffic_percent > 0 {
-                        accepted
+                        draining_targets
                             .entry(p.public_model.clone())
                             .or_default()
                             .push(target.clone());
                         for alias in &p.aliases {
-                            accepted
+                            draining_targets
                                 .entry(alias.clone())
                                 .or_default()
                                 .push(target.clone());
@@ -551,7 +563,7 @@ impl LiveModelCatalog {
                     // Only `SGLang` router health is active (no external catalog URL).
                     for id in &self.fallback_inference_ids {
                         if self.is_healthy(id, id, healthy) {
-                            accepted
+                            active_targets
                                 .entry(id.clone())
                                 .or_default()
                                 .push(WeightedTarget {
@@ -589,7 +601,7 @@ impl LiveModelCatalog {
                         advertised_set.insert(id.clone());
                     }
                     for id in &self.fallback_inference_ids {
-                        accepted
+                        active_targets
                             .entry(id.clone())
                             .or_default()
                             .push(WeightedTarget {
@@ -600,6 +612,14 @@ impl LiveModelCatalog {
                     }
                 }
             }
+        }
+
+        // Healthy `active` targets exclusively serve new ordinary traffic;
+        // `draining` targets only serve a model/alias when no healthy `active`
+        // target exists for it.
+        let mut accepted = active_targets;
+        for (model_or_alias, targets) in draining_targets {
+            accepted.entry(model_or_alias).or_insert(targets);
         }
 
         snap.advertised_ids = advertised_set.into_iter().collect();
@@ -810,14 +830,14 @@ mod tests {
 
     fn item(id: &str, state: Option<ModelRolloutState>, aliases: &[&str]) -> PricingFeedItem {
         PricingFeedItem {
-            deployment_id: None,
+            deployment_id: Some(format!("dep-{id}")),
             id: id.to_owned(),
-            backend_model: None,
+            backend_model: Some(id.to_owned()),
             name: None,
             price: sample_price(),
             next_price: None,
             state,
-            traffic_percent: None,
+            traffic_percent: Some(100),
             aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
@@ -857,7 +877,7 @@ mod tests {
         // Fail closed before initial catalog policy loads, even if upstream is healthy.
         catalog.apply_upstream_models(BTreeSet::from([
             "model-1017".to_owned(),
-            "backend-1214".to_owned(),
+            "model-1214".to_owned(),
         ]));
         assert!(catalog.advertised_model_ids().is_empty());
         assert_eq!(
@@ -868,7 +888,14 @@ mod tests {
             .apply_catalog(&PricingFeedResponse {
                 items: vec![
                     item("model-1017", Some(ModelRolloutState::Draining), &[]),
-                    item("model-1214", Some(ModelRolloutState::Canary), &["flash"]),
+                    deployment_item(
+                        "dep-1214",
+                        "model-1214",
+                        "backend-1214",
+                        ModelRolloutState::Canary,
+                        0,
+                        &["flash"],
+                    ),
                     item("model-down", Some(ModelRolloutState::Active), &[]),
                 ],
             })
@@ -925,7 +952,14 @@ mod tests {
             .apply_catalog(&PricingFeedResponse {
                 items: vec![
                     item("model-1017", Some(ModelRolloutState::Draining), &[]),
-                    item("model-1214", Some(ModelRolloutState::Active), &["flash"]),
+                    deployment_item(
+                        "dep-1214",
+                        "model-1214",
+                        "backend-1214",
+                        ModelRolloutState::Active,
+                        100,
+                        &["flash"],
+                    ),
                 ],
             })
             .expect("valid catalog flip");
@@ -1056,7 +1090,7 @@ mod tests {
                 item("model-1017", Some(ModelRolloutState::Canary), &[]),
             ],
         });
-        assert_eq!(err, Err("duplicate_model_id"));
+        assert_eq!(err, Err("duplicate_deployment_id"));
         assert_eq!(catalog.advertised_model_ids(), vec!["model-1017"]);
     }
 
@@ -1325,6 +1359,72 @@ mod tests {
                 .as_deref(),
             Some("model-1214-v2")
         );
+    }
+
+    #[test]
+    fn draining_never_receives_traffic_when_active_is_healthy_and_endpoint_requires_fields() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1214".to_owned()],
+            vec!["model-1214".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        );
+        // Endpoint mode rejects omitted deployment_id / backend_model / traffic_percent.
+        let missing = PricingFeedItem {
+            deployment_id: None,
+            id: "model-1214".to_owned(),
+            backend_model: None,
+            name: None,
+            price: sample_price(),
+            next_price: None,
+            state: Some(ModelRolloutState::Active),
+            traffic_percent: None,
+            aliases: vec![],
+        };
+        assert_eq!(
+            catalog.apply_catalog(&PricingFeedResponse {
+                items: vec![missing]
+            }),
+            Err("missing_deployment_id")
+        );
+
+        catalog.apply_upstream_models(BTreeSet::from([
+            "model-1214-old".to_owned(),
+            "model-1214-new".to_owned(),
+        ]));
+        catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![
+                    deployment_item(
+                        "dep-old",
+                        "model-1214",
+                        "model-1214-old",
+                        ModelRolloutState::Draining,
+                        100,
+                        &[],
+                    ),
+                    deployment_item(
+                        "dep-new",
+                        "model-1214",
+                        "model-1214-new",
+                        ModelRolloutState::Active,
+                        100,
+                        &[],
+                    ),
+                ],
+            })
+            .expect("apply draining + active");
+
+        // All 100 ordinary requests must go exclusively to the healthy active target.
+        for _ in 0..100 {
+            let resolved = catalog
+                .resolve_inference_model("model-1214", "key-customer")
+                .expect("active resolved");
+            assert_eq!(resolved.backend_model, "model-1214-new");
+        }
     }
 
     #[test]

@@ -287,7 +287,7 @@ async fn main() -> Result<()> {
         inference_model_ids.clone(),
         model_routes,
         canary_key_ids,
-        !args.pricing_url.is_empty(),
+        !args.pricing_url.is_empty() && admin.is_none(),
         admin.is_some(),
         provider_feed.clone(),
     ));

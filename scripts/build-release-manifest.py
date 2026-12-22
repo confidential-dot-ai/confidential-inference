@@ -209,8 +209,11 @@ def validate_spec(spec: Any) -> dict[str, Any]:
         else:
             require(OCI.fullmatch(image) is not None, f"images.{key} is not digest-pinned")
     require(images.get("c8sOperator") in core_images, "images.c8sOperator is not one of the c8s core images")
-    require(not set(images) & set(confidential_sglang_release.CHART_KEYS.values()),
-            "the confidential-sglang images come from confidentialSglang.record, not from images")
+    reserved_sglang_keys = set(confidential_sglang_release.CHART_KEYS.values()) | {
+        confidential_sglang_release.SECONDARY_ENGINE_KEY,
+    }
+    require(not set(images) & reserved_sglang_keys,
+            "the confidential-sglang images come from confidentialSglang.record/secondaryRecord, not from images")
     return spec
 
 
