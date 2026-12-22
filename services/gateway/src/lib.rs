@@ -282,7 +282,7 @@ pub fn router_with_admin(
 }
 
 /// Build the gateway with an externally shared `LiveModelCatalog` updated by
-/// background pollers (in-cluster SGLang `/v1/models` and external catalog).
+/// background pollers (in-cluster `SGLang` `/v1/models` and external catalog).
 #[allow(clippy::too_many_arguments)]
 pub fn router_with_admin_and_catalog(
     config: GatewayConfig,

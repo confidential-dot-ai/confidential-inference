@@ -543,7 +543,7 @@ impl LiveProviderFeed {
     }
 
     /// Update each model's `is_ready` flag in the rendered `/v1/provider/models`
-    /// document based on the live intersection of SGLang health and rollout state.
+    /// document based on the live intersection of `SGLang` health and rollout state.
     pub fn apply_readiness(&self, ready_model_ids: &BTreeSet<String>) {
         let mut feed_guard = self
             .current_feed

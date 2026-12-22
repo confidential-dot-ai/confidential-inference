@@ -1,8 +1,8 @@
-//! Live model catalog and in-cluster SGLang worker health intersection.
+//! Live model catalog and in-cluster `SGLang` worker health intersection.
 //!
 //! Combines two independent sources of truth off the request path:
 //! 1. **Cluster reality:** periodic `GET <upstream>/v1/models` against the
-//!    in-cluster SGLang router over the mesh (every 15 s) to know which models
+//!    in-cluster `SGLang` router over the mesh (every 15 s) to know which models
 //!    currently have healthy workers.
 //! 2. **Operator rollout policy:** periodic `GET` against a standalone catalog
 //!    URL (Cloud `GET /v1/inference-deployments/{id}/catalog` or Admin
@@ -30,7 +30,7 @@ use crate::{
 /// How often the gateway polls the live catalog / pricing URL.
 pub const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How often the gateway polls the in-cluster SGLang router `/v1/models`.
+/// How often the gateway polls the in-cluster `SGLang` router `/v1/models`.
 pub const UPSTREAM_MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Maximum response body accepted from either catalog or upstream `/v1/models`.
@@ -208,7 +208,7 @@ impl LiveModelCatalog {
         Ok(count)
     }
 
-    /// Apply a fresh set of healthy model IDs reported by the SGLang router.
+    /// Apply a fresh set of healthy model IDs reported by the `SGLang` router.
     pub fn apply_upstream_models(&self, healthy: BTreeSet<String>) {
         let ready_ids = {
             let mut guard = self
@@ -460,7 +460,7 @@ struct UpstreamModelEntry {
     id: String,
 }
 
-/// Fetch live healthy model IDs from the in-cluster SGLang router `/v1/models`.
+/// Fetch live healthy model IDs from the in-cluster `SGLang` router `/v1/models`.
 ///
 /// # Errors
 ///
@@ -495,7 +495,7 @@ pub async fn fetch_upstream_models(
     Ok(ids)
 }
 
-/// Poll the in-cluster SGLang router `/v1/models` every 15 s until shutdown.
+/// Poll the in-cluster `SGLang` router `/v1/models` every 15 s until shutdown.
 /// Any error keeps the last valid healthy set active.
 pub async fn sync_upstream_models(
     http: reqwest::Client,
@@ -508,7 +508,7 @@ pub async fn sync_upstream_models(
                 catalog.apply_upstream_models(healthy);
             }
             Err(reason) => {
-                tracing::warn!(reason, "upstream /v1/models health poll failed");
+                tracing::warn!(reason, "upstream models health poll failed");
             }
         }
         tokio::time::sleep(UPSTREAM_MODELS_REFRESH_INTERVAL).await;
@@ -530,6 +530,7 @@ async fn read_bounded_bytes(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::provider_feed::{PricingFeedItem, TokenPrice};

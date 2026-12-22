@@ -43,7 +43,7 @@ gatewayMessages:
   - "the pricing feed pull failed"
   - "refused the pulled model catalog"
   - "the model catalog pull failed"
-  - "upstream /v1/models health poll failed"
+  - "upstream models health poll failed"
   - "applied a key registry snapshot"
   - "refused a key registry snapshot: the pepper does not match"
   - "usage model identity did not match its approved binding"
