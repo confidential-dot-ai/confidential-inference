@@ -59,9 +59,9 @@ enum Script {
     HeadersOnRelease,
     /// Every frame but `[DONE]`, then keep-alive comments.
     UsageThenComments,
-    /// A chunk of a model other than the approved one, then keep-alive
-    /// comments.
-    OtherModelThenComments,
+    /// A chunk of a model other than the approved one, then its usage frame
+    /// and keep-alive comments once released.
+    OtherModelUsageOnRelease,
     /// The content and `finish_reason` chunks, then silence.
     NoUsage,
     /// The content and `finish_reason` chunks, then the usage frame and
@@ -130,9 +130,9 @@ fn finish() -> Bytes {
     )
 }
 
-fn usage() -> Bytes {
+fn usage(model: &str) -> Bytes {
     frame(
-        "model-a",
+        model,
         "[]",
         r#","usage":{"prompt_tokens":60,"completion_tokens":50}"#,
     )
@@ -199,13 +199,15 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
                     }
                     std::future::pending::<()>().await;
                 }
-                let first = if upstream.script == Script::OtherModelThenComments {
+                let first = if upstream.script == Script::OtherModelUsageOnRelease {
                     frame("other-model", r#"[{"index":0,"delta":{"content":"hi"}}]"#, "")
                 } else {
                     content()
                 };
                 yield Ok::<_, std::io::Error>(first);
-                if upstream.script == Script::OtherModelThenComments {
+                if upstream.script == Script::OtherModelUsageOnRelease {
+                    upstream.release.notified().await;
+                    yield Ok(usage("other-model"));
                     loop {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                         yield Ok(Bytes::from_static(b": ping\n\n"));
@@ -228,7 +230,7 @@ async fn start_upstream(script: Script) -> Result<(SocketAddr, Arc<Upstream>), s
                     }
                     _ => {}
                 }
-                yield Ok(usage());
+                yield Ok(usage("model-a"));
                 if matches!(
                     upstream.script,
                     Script::UsageThenComments | Script::UsageOnReleaseThenComments
@@ -546,8 +548,8 @@ async fn a_read_that_never_sees_usage_ends_at_the_idle_deadline() -> TestResult 
     Ok(())
 }
 
-/// Regression guard: a close after usage was observed, or on a response
-/// that can never supply usage, still drops the upstream request at once.
+/// Regression guard: a close after usage was observed still drops the
+/// upstream request at once.
 #[tokio::test]
 async fn a_close_with_nothing_left_to_observe_drops_the_upstream_request() -> TestResult {
     let gateway = start(Script::UsageThenComments, protection()).await?;
@@ -570,20 +572,26 @@ async fn a_close_with_nothing_left_to_observe_drops_the_upstream_request() -> Te
             .render_prometheus()
             .contains(&format!("{READING} 1"))
     );
+    Ok(())
+}
 
-    let gateway = start(Script::OtherModelThenComments, protection()).await?;
+/// The event carries no counts of an unapproved model, but the budget is
+/// still charged, so the read goes on until the usage frame.
+#[tokio::test]
+async fn a_close_on_an_unapproved_model_still_charges_the_budget() -> TestResult {
+    let gateway = start(Script::OtherModelUsageOnRelease, protection()).await?;
     let mut response = gateway.stream().await?;
     read_until(&mut response, "\"content\":\"hi\"").await?;
     drop(response);
+    gateway.read_starts().await?;
+    gateway.upstream.release.notify_one();
     tokio::time::timeout(Duration::from_secs(10), gateway.upstream.dropped.notified()).await?;
     let event = gateway.cancelled_event().await?;
     assert_eq!(event.input_tokens, None);
-    assert!(
-        !gateway
-            .metrics
-            .render_prometheus()
-            .contains(&format!("{READING} 1"))
-    );
+    assert_eq!(event.output_tokens, None);
+    assert!(!event.final_usage);
+    assert_eq!(gateway.keys.spent_tokens(KEY_ID), Some(110));
+    assert_eq!(gateway.refusal(BEARER).await?, "insufficient_quota");
     Ok(())
 }
 

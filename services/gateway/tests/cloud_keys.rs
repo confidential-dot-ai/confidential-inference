@@ -1,0 +1,361 @@
+//! Keys answered by a local HTTPS Confidential Cloud, through the key store.
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    http::{HeaderMap, StatusCode, header},
+    response::IntoResponse,
+    routing::get,
+};
+use confidential_gateway::{
+    ApiKeyVerifier, NoAnswer,
+    api_keys::KeyStore,
+    cloud_keys::{CloudKeys, Config, WHOAMI_PATH},
+    key_limits::{KeyPolicy, LimitRejection, RateLimit},
+};
+
+fn key(c: char) -> String {
+    format!("ci_{}", c.to_string().repeat(43))
+}
+
+/// A whoami: each listed key gets its listed status and body, any other
+/// `401`. While `down`, every request gets `503`.
+#[derive(Default)]
+struct Cloud {
+    answers: Mutex<HashMap<String, (StatusCode, String)>>,
+    down: AtomicBool,
+    slow: AtomicBool,
+    served: AtomicUsize,
+}
+
+impl Cloud {
+    fn answer(&self, key: &str, status: StatusCode, body: &str) {
+        self.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.to_owned(), (status, body.to_owned()));
+    }
+
+    fn served(&self) -> usize {
+        self.served.load(Ordering::SeqCst)
+    }
+}
+
+async fn start_cloud(
+    cloud: Arc<Cloud>,
+) -> Result<(SocketAddr, String), Box<dyn std::error::Error>> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let certified = rcgen::generate_simple_self_signed(vec!["cloud.test".to_owned()])?;
+    let certificate = certified.cert.pem();
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+        certificate.clone().into_bytes(),
+        certified.signing_key.serialize_pem().into_bytes(),
+    )
+    .await?;
+    let app = Router::new().route(
+        WHOAMI_PATH,
+        get(move |headers: HeaderMap| async move {
+            cloud.served.fetch_add(1, Ordering::SeqCst);
+            if cloud.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            if cloud.down.load(Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let bearer = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or_default();
+            let answer = cloud
+                .answers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(bearer)
+                .cloned();
+            match answer {
+                Some((status, body)) => (status, body).into_response(),
+                None => StatusCode::UNAUTHORIZED.into_response(),
+            }
+        }),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    tokio::spawn(axum_server::from_tcp_rustls(listener, tls).serve(app.into_make_service()));
+    Ok((address, certificate))
+}
+
+async fn store(
+    cloud: Arc<Cloud>,
+    answer_ttl: Duration,
+    stale_ttl: Duration,
+    policy: KeyPolicy,
+) -> Result<KeyStore, Box<dyn std::error::Error>> {
+    let (address, ca) = start_cloud(cloud).await?;
+    let config = Config {
+        origin: format!("https://cloud.test:{}", address.port()),
+        allowed_orgs: vec!["org-tenant".into()],
+        monitoring_key_ids: vec!["ik-monitor".into()],
+        rate_limit: None,
+        concurrency: None,
+    };
+    let keys = CloudKeys::new(&config, Some(&ca), Some("127.0.0.1".parse()?))?
+        .with_ttls(answer_ttl, stale_ttl);
+    Ok(KeyStore::new(vec![7; 32], "")
+        .map_err(|_| "pepper")?
+        .with_cloud(keys, policy))
+}
+
+const LIVE: &str = r#"{"keyId":"ik-live","orgId":"org-tenant"}"#;
+
+#[tokio::test]
+async fn cloud_decides_for_the_allowed_orgs_and_answers_are_kept()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let keys: Vec<String> = "abcdefg".chars().map(key).collect();
+    cloud.answer(&keys[0], StatusCode::OK, LIVE);
+    cloud.answer(
+        &keys[1],
+        StatusCode::OK,
+        r#"{"keyId":"ik-other","orgId":"org-other"}"#,
+    );
+    cloud.answer(&keys[2], StatusCode::OK, r#"{"keyId":"ik-no-org"}"#);
+    cloud.answer(&keys[3], StatusCode::PAYMENT_REQUIRED, "");
+    cloud.answer(&keys[4], StatusCode::INTERNAL_SERVER_ERROR, "");
+    cloud.answer(&keys[6], StatusCode::TOO_MANY_REQUESTS, "");
+    let ttl = Duration::from_secs(60);
+    let store = store(cloud.clone(), ttl, ttl, KeyPolicy::default()).await?;
+    assert!(store.is_ready());
+
+    assert_eq!(store.lookup(&keys[0]).await, Ok(Some("ik-live".into())));
+    for refused in &keys[1..4] {
+        assert_eq!(store.lookup(refused).await, Ok(None));
+    }
+    assert_eq!(store.lookup(&keys[5]).await, Ok(None), "unknown: 401");
+    assert_eq!(store.lookup(&keys[4]).await, Err(NoAnswer), "no answer");
+    assert_eq!(
+        store.lookup(&keys[6]).await,
+        Err(NoAnswer),
+        "429: no answer"
+    );
+    assert_eq!(cloud.served(), 7);
+    // Not of an inference key's form: refused without a request.
+    assert_eq!(store.lookup("sk-not-an-inference-key").await, Ok(None));
+    // Answers are kept; a check that got none is asked again.
+    assert_eq!(store.lookup(&keys[0]).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&keys[1]).await, Ok(None));
+    assert_eq!(store.lookup(&keys[4]).await, Err(NoAnswer));
+    assert_eq!(cloud.served(), 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_live_key_outlasts_an_outage_until_the_stale_time()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (live, refused, new) = (key('a'), key('b'), key('c'));
+    cloud.answer(&live, StatusCode::OK, LIVE);
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(100),
+        Duration::from_millis(400),
+        KeyPolicy::default(),
+    )
+    .await?;
+    assert_eq!(store.lookup(&live).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&refused).await, Ok(None));
+    cloud.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(store.lookup(&live).await, Ok(Some("ik-live".into())));
+    assert_eq!(
+        store.lookup(&refused).await,
+        Err(NoAnswer),
+        "a refusal is not kept stale"
+    );
+    assert_eq!(store.lookup(&new).await, Err(NoAnswer));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.lookup(&live).await, Err(NoAnswer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_429_never_keeps_a_live_key_past_its_fresh_answer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let live = key('a');
+    cloud.answer(&live, StatusCode::OK, LIVE);
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(100),
+        Duration::from_secs(600),
+        KeyPolicy::default(),
+    )
+    .await?;
+    assert_eq!(store.lookup(&live).await, Ok(Some("ik-live".into())));
+    // Revoked, and Cloud limits the gateway's address: no stale answer.
+    cloud.answer(&live, StatusCode::TOO_MANY_REQUESTS, "");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(store.lookup(&live).await, Err(NoAnswer));
+    // A later outage does not bring the dropped answer back.
+    cloud.down.store(true, Ordering::SeqCst);
+    assert_eq!(store.lookup(&live).await, Err(NoAnswer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_malformed_answer_is_no_answer() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (empty, odd, when) = (key('a'), key('b'), key('c'));
+    cloud.answer(
+        &when,
+        StatusCode::OK,
+        r#"{"keyId":"ik-live","orgId":"org-tenant","expiresAt":"tomorrow"}"#,
+    );
+    cloud.answer(
+        &empty,
+        StatusCode::OK,
+        r#"{"keyId":"","orgId":"org-tenant"}"#,
+    );
+    cloud.answer(
+        &odd,
+        StatusCode::OK,
+        r#"{"keyId":"ik live","orgId":"org-tenant"}"#,
+    );
+    let ttl = Duration::from_secs(60);
+    let store = store(cloud.clone(), ttl, ttl, KeyPolicy::default()).await?;
+    assert_eq!(store.lookup(&empty).await, Err(NoAnswer));
+    assert_eq!(store.lookup(&odd).await, Err(NoAnswer));
+    assert_eq!(
+        store.lookup(&when).await,
+        Err(NoAnswer),
+        "expiresAt not RFC 3339"
+    );
+    // Not kept: the next request asks again.
+    let served = cloud.served();
+    assert_eq!(store.lookup(&empty).await, Err(NoAnswer));
+    assert_eq!(cloud.served(), served + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_monitoring_key_of_another_org_is_served_by_its_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (customer, monitor, ours) = (key('a'), key('b'), key('c'));
+    cloud.answer(&customer, StatusCode::OK, LIVE);
+    cloud.answer(
+        &monitor,
+        StatusCode::OK,
+        r#"{"keyId":"ik-monitor","orgId":"org-operator"}"#,
+    );
+    cloud.answer(
+        &ours,
+        StatusCode::OK,
+        r#"{"keyId":"ik-other","orgId":"org-operator"}"#,
+    );
+    let ttl = Duration::from_secs(60);
+    let store = store(cloud, ttl, ttl, KeyPolicy::default()).await?;
+    assert_eq!(
+        store.lookup(&customer).await,
+        Ok(Some("ik-live".into())),
+        "allowed by org"
+    );
+    assert_eq!(
+        store.lookup(&monitor).await,
+        Ok(Some("ik-monitor".into())),
+        "allowed by key id"
+    );
+    assert_eq!(
+        store.lookup(&ours).await,
+        Ok(None),
+        "another key of the operator's org"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_cloud_key_gets_the_default_limits() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let ttl = Duration::from_secs(60);
+    let policy = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 1,
+            burst: None,
+        }),
+        token_budget: None,
+        concurrency: Some(8),
+    };
+    let store = store(cloud, ttl, ttl, policy).await?;
+    assert_eq!(store.concurrency("ik-live"), Some(8));
+    assert_eq!(store.admit("ik-live"), Ok(()));
+    assert!(matches!(
+        store.admit("ik-live"),
+        Err(LimitRejection::RateLimited { .. })
+    ));
+    assert_eq!(store.admit("ik-other"), Ok(()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_is_never_served_past_its_expiry() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (expiring, expired) = (key('a'), key('b'));
+    let at = |ms: i64| {
+        (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(ms))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default()
+    };
+    let body =
+        |at: String| format!(r#"{{"keyId":"ik-live","orgId":"org-tenant","expiresAt":"{at}"}}"#);
+    cloud.answer(&expiring, StatusCode::OK, &body(at(300)));
+    cloud.answer(&expired, StatusCode::OK, &body(at(-1_000)));
+    let ttl = Duration::from_secs(60);
+    let store = store(cloud.clone(), ttl, ttl, KeyPolicy::default()).await?;
+    assert_eq!(store.lookup(&expiring).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&expired).await, Ok(None));
+    cloud.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The kept answer is fresh, but the key expired.
+    assert_eq!(store.lookup(&expiring).await, Ok(None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_older_200_cannot_undo_a_newer_refusal() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let revoked = key('a');
+    cloud.answer(&revoked, StatusCode::OK, LIVE);
+    let ttl = Duration::from_secs(60);
+    let store = Arc::new(store(cloud.clone(), ttl, ttl, KeyPolicy::default()).await?);
+    cloud.slow.store(true, Ordering::SeqCst);
+    let earlier = {
+        let (store, revoked) = (store.clone(), revoked.clone());
+        tokio::spawn(async move { store.lookup(&revoked).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cloud.slow.store(false, Ordering::SeqCst);
+    cloud.answer(&revoked, StatusCode::UNAUTHORIZED, "");
+    assert_eq!(store.lookup(&revoked).await, Ok(None));
+    assert_eq!(earlier.await?, Ok(None), "the delayed 200 does not decide");
+    assert_eq!(store.lookup(&revoked).await, Ok(None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_answer_is_no_answer() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let big = key('a');
+    cloud.answer(&big, StatusCode::OK, &" ".repeat(10 << 20));
+    let ttl = Duration::from_secs(60);
+    let store = store(cloud, ttl, ttl, KeyPolicy::default()).await?;
+    assert_eq!(store.lookup(&big).await, Err(NoAnswer));
+    Ok(())
+}

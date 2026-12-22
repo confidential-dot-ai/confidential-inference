@@ -20,11 +20,14 @@ use confidential_gateway::{
     },
     admin_client::{self, AdminClient},
     api_keys::{KeyStore, admin_router},
+    cloud_keys::CloudKeys,
     log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
+    provider_feed::LiveProviderFeed,
     router_with_admin,
     settings::GatewaySettings,
+    usage::Recorder,
 };
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
@@ -68,6 +71,10 @@ struct Args {
     // control plane cannot point the gateway's exit at anything else.
     #[arg(long, env = "GATEWAY_ADMIN_ENDPOINT", default_value = "")]
     admin_endpoint: String,
+    /// Optional pinned `https://` URL polled every 30 s for live model pricing
+    /// (`GET /v1/inference-models` / `GET /api/gateway/pricing` JSON shape).
+    #[arg(long, env = "GATEWAY_PRICING_URL", default_value = "")]
+    pricing_url: String,
     #[arg(long, env = "GATEWAY_USAGE_MODELS", default_value = "{}")]
     usage_models: String,
     #[arg(long, env = "GATEWAY_USAGE_ENABLED", default_value_t = false)]
@@ -221,82 +228,49 @@ async fn main() -> Result<()> {
     let mut inference_model_ids = vec![args.model.clone()];
     let mut supported_parameters = Vec::new();
     let mut provider_feed = None;
+    let mut cloud_keys = None;
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
         apply_settings(&mut args, &settings).context("load gateway settings")?;
-        provider_feed = settings.provider_feed_document();
+        provider_feed = settings.live_provider_feed().map(Arc::new);
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         supported_parameters = settings.supported_parameters;
+        cloud_keys = settings.cloud_keys;
     }
     validate_args(&args)?;
+    if cloud_keys.is_some() && args.usage_enabled {
+        bail!("usage events need the admin key source");
+    }
     tracing::info!("gateway configuration validated");
 
     let secret_wait = Duration::from_secs(args.secret_wait_seconds);
     let metrics = Arc::new(GatewayMetrics::new(args.environment.clone()));
     let pepper = wait_for_bounded_file(&args.api_key_pepper_file, 4_096, secret_wait)?;
     let key_pseudonyms = log_privacy::KeyPseudonyms::from_pepper(&pepper);
-    let keys = Arc::new(
-        KeyStore::new(pepper, &args.environment)
-            .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
-            .with_metrics(metrics.clone()),
-    );
-    let secret: AdminSecret = serde_json::from_slice(&wait_for_bounded_file(
-        &args.admin_config_file,
-        65_536,
-        secret_wait,
-    )?)
-    .context("invalid admin client secret")?;
-    let admin_config = admin_client::Config {
-        endpoint: args.admin_endpoint.clone(),
-        token: secret.token,
-        tls_ca_pem: None,
-        connect_address: None,
-        models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
-    };
-    let admin = Arc::new(AdminClient::new(&admin_config).map_err(anyhow::Error::msg)?);
-    tokio::spawn(admin_client::sync_keys(
-        admin.clone(),
-        keys.clone(),
-        metrics.clone(),
-    ));
+    let keys = KeyStore::new(pepper, &args.environment)
+        .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
+        .with_metrics(metrics.clone());
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
     let http = confidential_gateway::inference_client(timeout, &args.inference_url)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
-    let usage = args.usage_enabled.then(|| {
-        // Each process is one producer instance; the pod hostname is fixed.
-        let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
-        let recorder = confidential_gateway::usage::Recorder::new(
-            &instance,
-            admin_config.models.clone(),
-            confidential_gateway::usage::MAX_PENDING_EVENTS,
-            metrics.clone(),
-        );
-        tokio::spawn(recorder.clone().deliver(admin.clone()));
-        recorder
-    });
-    let admin_certificate =
-        read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
-            .context("read the admin request signer certificate")?;
-    let mut admin_verifier = AdminRequestVerifier::from_certificate_pem(&admin_certificate)
-        .map_err(anyhow::Error::msg)
-        .context("parse the admin request signer certificate")?;
-    if args.admin_api_key_hashes_file.exists() {
-        let hashes = read_bounded(&args.admin_api_key_hashes_file, MAX_API_KEY_HASHES_BYTES)
-            .context("read the admin API key hashes")?;
-        admin_verifier = admin_verifier
-            .with_api_key_hashes(&hashes)
-            .map_err(anyhow::Error::msg)
-            .context("parse the admin API key hashes")?;
+    let (keys, admin) = if let Some(config) = cloud_keys {
+        let cloud = CloudKeys::new(&config, None, None).map_err(anyhow::Error::msg)?;
+        (Arc::new(keys.with_cloud(cloud, config.policy())), None)
     } else {
-        tracing::info!("no admin API key file; admin requests need the v1 signature");
-    }
-    let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
-        admin_verifier.with_body_timeout(protection.body_timeout),
-        require_signed_admin_request,
-    ));
+        let keys = Arc::new(keys);
+        let admin = admin_source(
+            &args,
+            &keys,
+            provider_feed.clone(),
+            &metrics,
+            &protection,
+            secret_wait,
+        )?;
+        (keys, Some(admin))
+    };
     let app = router_with_admin(
         GatewayConfig {
             catalog_model_ids,
@@ -312,8 +286,10 @@ async fn main() -> Result<()> {
         Arc::new(TracingAuditSink::new(key_pseudonyms)),
         metrics.clone(),
         http,
-        usage.clone(),
-        admin_routes,
+        admin.as_ref().and_then(|admin| admin.usage.clone()),
+        admin
+            .as_ref()
+            .map_or_else(axum::Router::new, |admin| admin.routes.clone()),
     );
     let app = with_instance_header(app, args.gateway_instance_id.as_deref())?;
 
@@ -356,13 +332,101 @@ async fn main() -> Result<()> {
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("serve the public gateway")?;
-    if let Some(usage) = usage {
+    if let Some(AdminSource {
+        client,
+        usage: Some(usage),
+        ..
+    }) = &admin
+    {
         // A stream read on after its client closed outlives its connection.
         // `end_streams` ends it before the graceful shutdown deadline.
         usage.records_closed().await;
-        usage.flush(&admin, USAGE_FLUSH_TIMEOUT).await;
+        usage.flush(client, USAGE_FLUSH_TIMEOUT).await;
     }
     Ok(())
+}
+
+/// The admin's key snapshot pull, usage delivery and admin routes.
+struct AdminSource {
+    client: Arc<AdminClient>,
+    usage: Option<Arc<Recorder>>,
+    routes: axum::Router,
+}
+
+fn admin_source(
+    args: &Args,
+    keys: &Arc<KeyStore>,
+    provider_feed: Option<Arc<LiveProviderFeed>>,
+    metrics: &Arc<GatewayMetrics>,
+    protection: &ProtectionConfig,
+    secret_wait: Duration,
+) -> Result<AdminSource> {
+    let secret: AdminSecret = serde_json::from_slice(&wait_for_bounded_file(
+        &args.admin_config_file,
+        65_536,
+        secret_wait,
+    )?)
+    .context("invalid admin client secret")?;
+    let admin_config = admin_client::Config {
+        endpoint: args.admin_endpoint.clone(),
+        token: secret.token,
+        pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
+        tls_ca_pem: None,
+        connect_address: None,
+        models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
+    };
+    let admin = Arc::new(AdminClient::new(&admin_config).map_err(anyhow::Error::msg)?);
+    tokio::spawn(admin_client::sync_keys(
+        admin.clone(),
+        keys.clone(),
+        metrics.clone(),
+    ));
+    if admin.has_pricing_url()
+        && let Some(feed) = provider_feed
+    {
+        tokio::spawn(admin_client::sync_pricing(
+            admin.clone(),
+            feed,
+            metrics.clone(),
+        ));
+    }
+    let usage = args.usage_enabled.then(|| {
+        // Each process is one producer instance; the pod hostname is fixed.
+        let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
+        let recorder = confidential_gateway::usage::Recorder::new(
+            &instance,
+            admin_config.models.clone(),
+            confidential_gateway::usage::MAX_PENDING_EVENTS,
+            metrics.clone(),
+        );
+        tokio::spawn(recorder.clone().deliver(admin.clone()));
+        recorder
+    });
+    let admin_certificate =
+        read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
+            .context("read the admin request signer certificate")?;
+    let mut admin_verifier = AdminRequestVerifier::from_certificate_pem(&admin_certificate)
+        .map_err(anyhow::Error::msg)
+        .context("parse the admin request signer certificate")?;
+    if args.admin_api_key_hashes_file.exists() {
+        let hashes = read_bounded(&args.admin_api_key_hashes_file, MAX_API_KEY_HASHES_BYTES)
+            .context("read the admin API key hashes")?;
+        admin_verifier = admin_verifier
+            .with_api_key_hashes(&hashes)
+            .map_err(anyhow::Error::msg)
+            .context("parse the admin API key hashes")?;
+    } else {
+        tracing::info!("no admin API key file; admin requests need the v1 signature");
+    }
+    let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
+        admin_verifier.with_body_timeout(protection.body_timeout),
+        require_signed_admin_request,
+    ));
+    Ok(AdminSource {
+        client: admin,
+        usage,
+        routes: admin_routes,
+    })
 }
 
 /// HTTP limits of the public listener.
@@ -809,6 +873,7 @@ mod tests {
         Args {
             admin_config_file: PathBuf::from("/run/c8s/secrets/product-usage"),
             admin_endpoint: "https://admin.example.com/api/usage/ingest".into(),
+            pricing_url: String::new(),
             usage_models: "{}".into(),
             usage_enabled: false,
             router_namespace: None,

@@ -99,24 +99,30 @@ impl Api {
 
     /// Apply gateway request policies.
     pub(crate) fn prepare(self, payload: &mut Value) -> Result<PreparedRequest, RequestError> {
-        match self {
+        let prepared = match self {
             Self::Messages => {
                 *payload = messages::request(payload).map_err(RequestError::Messages)?;
-                Ok(PreparedRequest {
+                PreparedRequest {
                     exclude_reasoning: false,
-                })
+                }
             }
             Self::Responses => {
                 *payload = responses::request(payload).map_err(RequestError::Responses)?;
-                Ok(PreparedRequest {
+                PreparedRequest {
                     exclude_reasoning: false,
-                })
+                }
             }
-            Self::ChatCompletions => prepare_chat_completions(payload).map_err(RequestError::Chat),
-            Self::Completions => Ok(PreparedRequest {
-                exclude_reasoning: false,
-            }),
-        }
+            Self::ChatCompletions => {
+                prepare_chat_completions(payload).map_err(RequestError::Chat)?
+            }
+            Self::Completions => {
+                return Ok(PreparedRequest {
+                    exclude_reasoning: false,
+                });
+            }
+        };
+        merge_leading_system_messages(payload);
+        Ok(prepared)
     }
 
     pub(crate) fn stream_usage(self, payload: &Value, recording: bool) -> bool {
@@ -463,6 +469,45 @@ fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'st
     Ok(PreparedRequest { exclude_reasoning })
 }
 
+/// Map the `developer` role to `system` and merge the leading system messages
+/// into one, in order. Strict chat templates (Qwen3.5) refuse a system message
+/// that is not the first message and do not know `developer`, and Responses
+/// clients such as codex send their instructions as several `developer` items.
+/// The merged message keeps the first message's other fields; its content is
+/// the text of each message, joined by a blank line.
+fn merge_leading_system_messages(payload: &mut Value) {
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) == Some("developer") {
+            message["role"] = json!("system");
+        }
+    }
+    let leading = messages
+        .iter()
+        .take_while(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        .count();
+    if leading < 2 {
+        return;
+    }
+    let text = messages[..leading]
+        .iter()
+        .map(|m| match &m["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect(),
+            _ => String::new(),
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    messages[0]["content"] = json!(text);
+    messages.drain(1..leading);
+}
+
 /// Keys permitted inside `chat_template_kwargs`. Anything else is refused so
 /// callers cannot smuggle arbitrary template-engine arguments to the worker.
 const ALLOWED_CHAT_TEMPLATE_KWARGS: &[&str] = &["thinking", "enable_thinking", "reasoning_effort"];
@@ -761,5 +806,74 @@ mod tests {
             prepare_chat_completions(&mut bad).unwrap_err(),
             "invalid_reasoning_parameter"
         );
+    }
+
+    #[test]
+    fn leading_system_and_developer_messages_merge_into_one_system_message() {
+        // codex: instructions as two developer items, then user items.
+        let mut body = json!({
+            "model": "public",
+            "instructions": "Be brief.",
+            "input": [
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": "Sandbox: read-only."}
+                ]},
+                {"type": "message", "role": "developer", "content": "Use tools."},
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "user", "content": "again"}
+            ]
+        });
+        assert!(Api::Responses.prepare(&mut body).is_ok());
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": "Be brief.\n\nSandbox: read-only.\n\nUse tools."},
+                {"role": "user", "content": "hi"},
+                {"role": "user", "content": "again"}
+            ])
+        );
+
+        let mut body = json!({
+            "model": "public",
+            "messages": [
+                {"role": "developer", "content": "a"},
+                {"role": "system", "name": "x", "content": [{"type": "text", "text": "b"}]},
+                {"role": "user", "content": "hi"},
+                {"role": "developer", "content": "later"}
+            ]
+        });
+        assert!(Api::ChatCompletions.prepare(&mut body).is_ok());
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": "a\n\nb"},
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "later"}
+            ])
+        );
+
+        let mut body = json!({
+            "model": "public",
+            "max_tokens": 16,
+            "system": "s",
+            "messages": [
+                {"role": "developer", "content": "d"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        assert!(Api::Messages.prepare(&mut body).is_ok());
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "s\n\nd");
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+
+        // One system message passes unchanged.
+        let single = json!([
+            {"role": "system", "content": [{"type": "text", "text": "s"}]},
+            {"role": "user", "content": "hi"}
+        ]);
+        let mut body = json!({"model": "public", "messages": single.clone()});
+        assert!(Api::ChatCompletions.prepare(&mut body).is_ok());
+        assert_eq!(body["messages"], single);
     }
 }

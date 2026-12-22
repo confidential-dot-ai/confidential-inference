@@ -96,7 +96,7 @@ PAIR_ENV = ("CUDA_VISIBLE_DEVICES", "SGLANG_HOST_IP")
 # The worker env of a CED-split plan (confidential-sglang launch.py --ced-split):
 # its prefill runs the encoder layers only and sets no --speculative-algorithm.
 CED_SPLIT_ENV = "SGLANG_OPT_DSV41_CED_SPLIT"
-# The chart's router runs this one routing policy (templates/sglang-router.yaml).
+# Recipes record the chart default; deployments may override router.* directly.
 ROUTING_POLICIES = ("cache_aware",)
 
 
@@ -178,11 +178,13 @@ def check(recipe: Any, directory_name: str) -> None:
         integer(replica["attestedGpuCount"], "replica.attestedGpuCount", gpus, 8)
 
     model = fields(recipe["model"], "model", {"repository", "revision", "manifest", "manifestSha256", "checkFiles",
-                                              "contextLength"})
+                                              "contextLength"}, {"verityRootHash"})
     text(model["repository"], "model.repository", REPOSITORY)
     text(model["revision"], "model.revision", COMMIT)
     require(model["manifest"] == "model-manifest.json", "model.manifest must be model-manifest.json")
     text(model["manifestSha256"], "model.manifestSha256", SHA256)
+    if "verityRootHash" in model:
+        text(model["verityRootHash"], "model.verityRootHash", SHA256)
     check_files = model["checkFiles"]
     require(isinstance(check_files, list) and len(set(check_files)) == len(check_files)
             and all(isinstance(item, str) and item and item != REVISION_METADATA for item in check_files),
@@ -499,6 +501,8 @@ def values(recipe: dict[str, Any], images: dict[str, Any], layout: dict[str, Any
         "mountVerification": {"revisionMetadata": REVISION_METADATA, "expectedFileList": expected_files(recipe)},
         "download": {"manifest": recipe["_modelManifest"]},
     }
+    if "verityRootHash" in model:
+        inference["model"]["mountVerification"]["verityRootHash"] = model["verityRootHash"]
     rendered: dict[str, Any] = {"inference": inference}
     parameters = recipe["behavior"].get("supportedParameters")
     if parameters:

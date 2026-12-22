@@ -62,6 +62,19 @@ router-headless
 {{- end }}
 
 {{/*
+The node selector of the gateway, the telemetry collector and the staging
+validation client: the labels of scheduling.gatewayNodeSelector, or else the
+node scheduling.gatewayNodeName.
+*/}}
+{{- define "confidential-inference.gatewayNodeSelector" -}}
+{{- with .Values.scheduling.gatewayNodeSelector -}}
+{{- toYaml . -}}
+{{- else -}}
+kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
 The distinct inference nodes, as a JSON list.
 */}}
 {{- define "confidential-inference.inferenceNodeNames" -}}
@@ -91,6 +104,27 @@ layer cannot remove a key of a map, but it replaces a list.
 {{- end -}}
 {{- end -}}
 {{- $files | sortAlpha | toJson -}}
+{{- end }}
+
+{{/*
+wait-for-model's root-hash argument. With mountVerification.check root, the
+gate checks that the C8s verity mapping under the model mount has the
+release-pinned root hash (verityRootHash) and does not hash every byte:
+dm-verity checks every read against that root. It needs the C8s model volume,
+so a download (a plain cache, no verity mapping) does not render. With check
+bytes (the default) the gate hashes every byte and this is empty.
+*/}}
+{{- define "confidential-inference.verityRootArgument" -}}
+{{- $verification := .Values.inference.model.mountVerification -}}
+{{- if eq ($verification.check | default "bytes") "root" -}}
+{{- if .Values.inference.model.download.enabled -}}
+{{- fail "inference.model.mountVerification.check root needs the C8s model volume, not inference.model.download" -}}
+{{- end -}}
+{{- if not $verification.verityRootHash -}}
+{{- fail "inference.model.mountVerification.check root needs verityRootHash" -}}
+{{- end -}}
+{{- printf "--expected-verity-root=%s" $verification.verityRootHash -}}
+{{- end -}}
 {{- end }}
 
 {{/* Apply source-controlled workload changes to the same chart used for release generation and deployment. */}}

@@ -30,7 +30,13 @@ impl ResponseMetrics {
         started: Instant,
     ) {
         // Counts are cumulative. Replace them and publish once on stream end.
-        self.usage = usage;
+        // Counts from an unapproved model are not published under the
+        // approved model's label.
+        self.usage = if usage.model_mismatch {
+            Observation::default()
+        } else {
+            usage
+        };
         record_finish_reasons(metrics, model, value);
         if has_output_delta(value) {
             let now = Instant::now();

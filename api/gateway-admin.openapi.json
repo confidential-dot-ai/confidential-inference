@@ -127,7 +127,7 @@
       "get": {
         "operationId": "getGatewayKeySnapshot",
         "summary": "Pull the key registry snapshot (served by the admin)",
-        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token. The gateway pulls at startup, every 5 seconds until the first snapshot is applied, then every 30 seconds. It follows no redirect, reads at most 4 MiB, and, when the Trust Authority secret sets `tls_ca_pem`, trusts only that CA. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Until the first snapshot is applied, the gateway's `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
+        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token. The gateway pulls at startup, every 5 seconds until the first snapshot is applied, then every 30 seconds. It follows no redirect, reads at most 4 MiB, and checks the admin's certificate against the image's public roots. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Until the first snapshot is applied, the gateway's `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
         "security": [
           {
             "gatewayBearerToken": []
@@ -543,7 +543,7 @@
           "tokens",
           "window"
         ],
-        "description": "The largest number of tokens (input tokens plus output tokens of the usage events) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`).",
+        "description": "The largest number of tokens (input tokens plus output tokens of the usage events) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`). A gateway that records no usage events cannot count the spend, so it refuses every request of a key with a budget (`429 token_budget_unavailable`).",
         "properties": {
           "tokens": {
             "type": "integer",

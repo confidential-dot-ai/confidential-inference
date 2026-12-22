@@ -41,12 +41,18 @@
 //!   [`USAGE_GRACE_SECONDS`]: the admin counts them now. The grace keeps
 //!   events that were still in the usage queue at `asOf`. An event in both
 //!   counts makes the spend too high for a short time, never too low.
+//!   Tokens that no event carries (a response from an unapproved model,
+//!   `crate::usage::Observation::model_mismatch`) stay until the window
+//!   ends.
 //!
 //! The spend of other replicas since the last pull is not visible. The
 //! overshoot is at most the tokens all replicas use in one pull interval
 //! plus one usage delivery interval, plus the requests in flight.
+//!
 //! Without usage events (`GATEWAY_USAGE_ENABLED=false`) the admin has no
-//! data and this replica counts nothing, so the budget is not enforced.
+//! data and this replica counts nothing, so the gateway cannot enforce a
+//! budget. It then refuses every request of a key with a budget
+//! ([`LimitRejection::SpendNotRecorded`]); keys without a budget are served.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -64,6 +70,8 @@ pub const MAX_BUDGET_TOKENS: u64 = 1_000_000_000_000_000;
 /// Local tokens recorded up to this many seconds before the admin's `asOf`
 /// stay in the local count. The gateway sends usage every 5 s.
 pub const USAGE_GRACE_SECONDS: i64 = 30;
+/// At this many buckets, a new key first drops the refilled ones.
+const MAX_BUCKETS: usize = 100_000;
 /// Local tokens older than this merge into one total per key.
 const RECENT_SECONDS: i64 = 600;
 const DAY_SECONDS: i64 = 86_400;
@@ -154,13 +162,16 @@ pub struct ParsedTokenUsage {
 }
 
 /// Why the gateway refused a request before it went upstream. Each answer
-/// is `429` with `Retry-After`.
+/// is `429`; all but [`Self::SpendNotRecorded`] carry `Retry-After`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitRejection {
     /// The request rate limit refused the request.
     RateLimited { retry_after_seconds: u64 },
     /// The key used its whole token budget for this window.
     TokenBudgetExhausted { retry_after_seconds: u64 },
+    /// The key has a token budget, but the gateway records no usage, so it
+    /// cannot count the spend.
+    SpendNotRecorded,
 }
 
 struct Bucket {
@@ -175,13 +186,17 @@ struct LocalSpend {
     recent: VecDeque<(i64, u64)>,
     older: u64,
     older_until: i64,
+    /// Tokens no usage event carries. The admin never counts them, so a
+    /// newer `asOf` keeps them.
+    unreported: u64,
 }
 
 impl LocalSpend {
     fn total(&self) -> u64 {
-        self.recent
-            .iter()
-            .fold(self.older, |sum, (_, tokens)| sum.saturating_add(*tokens))
+        self.recent.iter().fold(
+            self.older.saturating_add(self.unreported),
+            |sum, (_, tokens)| sum.saturating_add(*tokens),
+        )
     }
 }
 
@@ -192,6 +207,8 @@ struct Inner {
     local: HashMap<String, LocalSpend>,
     admin: HashMap<String, (i64, u64)>,
     usage_as_of: Option<i64>,
+    /// The limits of a key without its own (Confidential Cloud keys).
+    default: KeyPolicy,
 }
 
 /// The limit state of one gateway replica.
@@ -204,6 +221,11 @@ impl KeyLimits {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the limits of every key that has none of its own.
+    pub fn set_default(&self, policy: KeyPolicy) {
+        self.lock().default = policy;
     }
 
     /// Replace the limits of every key. Keys without limits are not kept.
@@ -263,9 +285,7 @@ impl KeyLimits {
     /// Returns the limit that refused the request.
     pub fn admit(&self, key_id: &str, now_ms: u64) -> Result<(), LimitRejection> {
         let mut inner = self.lock();
-        let Some(policy) = inner.policies.get(key_id).copied() else {
-            return Ok(());
-        };
+        let policy = inner.policies.get(key_id).copied().unwrap_or(inner.default);
         let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
         if let Some(budget) = policy.token_budget {
             let window_start = window_start(budget.window, now);
@@ -277,6 +297,9 @@ impl KeyLimits {
             }
         }
         if let Some(rate) = policy.rate_limit {
+            if inner.buckets.len() >= MAX_BUCKETS && !inner.buckets.contains_key(key_id) {
+                inner.drop_full_buckets(now_ms);
+            }
             let capacity = capacity(rate);
             let per_ms = f64::from(rate.requests_per_minute) / 60_000.0;
             let bucket = inner.buckets.entry(key_id.to_owned()).or_insert(Bucket {
@@ -301,14 +324,38 @@ impl KeyLimits {
         Ok(())
     }
 
+    /// Whether the row of `key_id` sets a token budget.
+    #[must_use]
+    pub fn has_token_budget(&self, key_id: &str) -> bool {
+        self.lock()
+            .policies
+            .get(key_id)
+            .is_some_and(|policy| policy.token_budget.is_some())
+    }
+
     /// The concurrency of `key_id` when its row sets one.
     #[must_use]
     pub fn concurrency(&self, key_id: &str) -> Option<u32> {
-        self.lock().policies.get(key_id)?.concurrency
+        let inner = self.lock();
+        inner
+            .policies
+            .get(key_id)
+            .unwrap_or(&inner.default)
+            .concurrency
     }
 
     /// Count the tokens of one finished request of `key_id`.
     pub fn record_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
+        self.charge(key_id, tokens, now_ms, true);
+    }
+
+    /// Count tokens of `key_id` that no usage event carries. They stay
+    /// counted until the window ends, not only until the admin's next count.
+    pub fn record_unreported_tokens(&self, key_id: &str, tokens: u64, now_ms: u64) {
+        self.charge(key_id, tokens, now_ms, false);
+    }
+
+    fn charge(&self, key_id: &str, tokens: u64, now_ms: u64, reported: bool) {
         if tokens == 0 {
             return;
         }
@@ -328,6 +375,10 @@ impl KeyLimits {
                 window_start,
                 ..LocalSpend::default()
             };
+        }
+        if !reported {
+            spend.unreported = spend.unreported.saturating_add(tokens);
+            return;
         }
         match spend.recent.back_mut() {
             Some((second, value)) if *second == now => *value = value.saturating_add(tokens),
@@ -361,6 +412,27 @@ impl KeyLimits {
 }
 
 impl Inner {
+    /// Drop the buckets that have refilled: a full bucket is the state a new
+    /// one starts in, so nothing is lost. Cloud keys have no snapshot that
+    /// prunes the buckets of keys gone.
+    fn drop_full_buckets(&mut self, now_ms: u64) {
+        let Self {
+            buckets,
+            policies,
+            default,
+            ..
+        } = self;
+        buckets.retain(|id, bucket| {
+            let Some(rate) = policies.get(id).unwrap_or(default).rate_limit else {
+                return false;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let elapsed = now_ms.saturating_sub(bucket.updated_ms) as f64;
+            let per_ms = f64::from(rate.requests_per_minute) / 60_000.0;
+            elapsed.mul_add(per_ms, bucket.level) < capacity(rate)
+        });
+    }
+
     fn spent(&self, key_id: &str, window_start: i64) -> u64 {
         let admin = self
             .admin
@@ -472,6 +544,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_key_with_a_budget_has_one() {
+        let limits = KeyLimits::new();
+        limits.replace_policies(HashMap::from([
+            (KEY.to_owned(), budget(10, BudgetWindow::Day)),
+            ("key_rate".to_owned(), rate(60, None)),
+        ]));
+        assert!(limits.has_token_budget(KEY));
+        assert!(!limits.has_token_budget("key_rate"));
+        assert!(!limits.has_token_budget("key_other"));
+    }
+
+    #[test]
+    fn a_key_without_its_own_limits_gets_the_default() {
+        let limits = limits(budget(1_000, BudgetWindow::Day));
+        limits.set_default(KeyPolicy {
+            concurrency: Some(8),
+            ..rate(60, Some(1))
+        });
+        assert_eq!(limits.concurrency("key_other"), Some(8));
+        assert_eq!(limits.admit("key_other", NOON), Ok(()));
+        assert!(limits.admit("key_other", NOON).is_err());
+        // A key with a row of its own keeps it.
+        assert_eq!(limits.concurrency(KEY), None);
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+    }
+
+    #[test]
+    fn refilled_buckets_make_room_for_new_keys() {
+        let limits = KeyLimits::new();
+        limits.set_default(rate(60, Some(1)));
+        for n in 0..MAX_BUCKETS {
+            assert_eq!(limits.admit(&format!("key_{n}"), NOON), Ok(()));
+        }
+        // Every bucket is in use: a new key drops none.
+        assert_eq!(limits.admit("key_new", NOON), Ok(()));
+        assert_eq!(limits.lock().buckets.len(), MAX_BUCKETS + 1);
+        // A minute later all have refilled, and a new key drops them.
+        assert_eq!(limits.admit("key_later", NOON + 61_000), Ok(()));
+        assert_eq!(limits.lock().buckets.len(), 1);
+    }
+
+    #[test]
     fn a_key_without_limits_is_always_admitted() {
         let limits = limits(KeyPolicy::default());
         for _ in 0..1_000 {
@@ -562,6 +677,24 @@ mod tests {
             keys: vec![],
         }));
         assert_eq!(limits.spent_tokens(KEY, NOON + 110_000), Some(114));
+    }
+
+    #[test]
+    fn unreported_tokens_survive_a_newer_admin_count_until_the_window_ends() {
+        let limits = limits(budget(100, BudgetWindow::Day));
+        limits.record_unreported_tokens(KEY, 60, NOON);
+        limits.record_tokens(KEY, 30, NOON);
+        assert!(limits.apply_usage(&ParsedTokenUsage {
+            as_of_unix: 1_794_571_200 + 3_600,
+            keys: vec![],
+        }));
+        assert_eq!(limits.spent_tokens(KEY, NOON + 3_600_000), Some(60));
+        limits.record_unreported_tokens(KEY, 40, NOON + 3_600_000);
+        assert!(matches!(
+            limits.admit(KEY, NOON + 3_600_000),
+            Err(LimitRejection::TokenBudgetExhausted { .. })
+        ));
+        assert_eq!(limits.spent_tokens(KEY, NOON + 12 * 3_600_000), Some(0));
     }
 
     #[test]

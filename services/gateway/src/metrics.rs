@@ -62,7 +62,9 @@ pub struct GatewayMetrics {
     key_registry_pepper_mismatch_rows: IntGauge,
     key_registry_pepper_mismatch: IntGauge,
     key_registry_fetch_failures: IntCounterVec,
+    pricing_fetch_failures: IntCounterVec,
     usage_events_dropped: IntCounter,
+    usage_model_mismatches: IntCounter,
     usage_events_pending: IntGauge,
     usage_send_failures: IntCounterVec,
     usage_events_rejected: IntCounterVec,
@@ -288,11 +290,24 @@ impl GatewayMetrics {
                 "Count of failed key snapshot pulls from the admin by reason",
                 &["reason"],
             ),
+            pricing_fetch_failures: counter(
+                r,
+                "gateway_pricing_fetch_failed_total",
+                "Count of failed pricing feed pulls by reason",
+                &["reason"],
+            ),
             usage_events_dropped: register(
                 r,
                 IntCounter::new(
                     "gateway_usage_events_dropped_total",
                     "Usage events dropped because the in-memory queue was full",
+                ),
+            ),
+            usage_model_mismatches: register(
+                r,
+                IntCounter::new(
+                    "gateway_usage_model_mismatch_total",
+                    "Requests whose upstream named a model other than the approved served model",
                 ),
             ),
             usage_events_pending: gauge(
@@ -498,9 +513,21 @@ impl GatewayMetrics {
             .inc();
     }
 
+    /// Count one failed pricing feed pull under a fixed reason code.
+    pub fn record_pricing_fetch_failure(&self, reason: &'static str) {
+        self.pricing_fetch_failures
+            .with_label_values(&[reason])
+            .inc();
+    }
+
     /// Count one usage event dropped from a full queue.
     pub fn record_usage_event_dropped(&self) {
         self.usage_events_dropped.inc();
+    }
+
+    /// Count one request whose upstream named an unapproved model.
+    pub fn record_usage_model_mismatch(&self) {
+        self.usage_model_mismatches.inc();
     }
 
     pub fn set_usage_events_pending(&self, pending: usize) {

@@ -88,11 +88,11 @@ spec:
       app.kubernetes.io/component: gateway
   policyTypes: [Egress]
   egress:
-    # The admin: key snapshot pull and usage events. Also the gateway's
-    # allowlist exit.
+    # The key source: the admin (key snapshot pull and usage events) or
+    # Confidential Cloud (key checks). Also the gateway's allowlist exit.
     - to:
         - ipBlock:
-            cidr: {{ printf "%s/32" .Values.gateway.admin.address | quote }}
+            cidr: {{ printf "%s/32" (ternary .Values.gateway.cloud .Values.gateway.admin (eq .Values.gateway.keySource "cloud")).address | quote }}
       ports:
         - {protocol: TCP, port: 443}
     - to:
@@ -331,9 +331,13 @@ spec:
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
         - {protocol: TCP, port: {{ .Values.inference.pair.router.metricsPort }}}
     {{- end }}
-    # The relay: the one exit, also declared in the collector's allowlist entry.
+    # The relay, and the metrics ingest endpoint when set: the exits, also declared
+    # in the collector's allowlist entry.
     - to:
         - ipBlock: {cidr: {{ printf "%s/32" .Values.telemetry.relay.address | quote }} }
+        {{- with .Values.telemetry.metrics.ingest }}{{ if .serverName }}
+        - ipBlock: {cidr: {{ printf "%s/32" .address | quote }} }
+        {{- end }}{{ end }}
       ports:
         - {protocol: TCP, port: {{ .Values.telemetry.relay.port }}}
     {{- with .Values.telemetry.kubeStateMetrics.target }}

@@ -172,6 +172,9 @@ spec:
             {{- range $file := include "confidential-inference.expectedFiles" $ | fromJsonArray }}
             - --expected-file={{ $file }}
             {{- end }}
+            {{- with include "confidential-inference.verityRootArgument" $ }}
+            - {{ . }}
+            {{- end }}
             {{- if $.Values.inference.gpuMetricsEnabled }}
             - --gpu-metrics-port={{ $.Values.inference.metricsPort }}
             {{- end }}
@@ -214,6 +217,9 @@ spec:
             - --revision-metadata={{ $.Values.inference.model.mountVerification.revisionMetadata }}
             {{- range $file := include "confidential-inference.expectedFiles" $ | fromJsonArray }}
             - --expected-file={{ $file }}
+            {{- end }}
+            {{- with include "confidential-inference.verityRootArgument" $ }}
+            - {{ . }}
             {{- end }}
             {{- if $.Values.inference.gpuMetricsEnabled }}
             - --gpu-metrics-port={{ $.Values.inference.metricsPort }}
