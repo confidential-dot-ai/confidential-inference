@@ -464,7 +464,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
         release_capacity(&request);
         return protection::refuse_unread(
-            &config.protection,
+            &state.protection,
             config.protection.body_timeout,
             request,
             refusal,
@@ -485,7 +485,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let refusal = limit_rejected(&state, &key_id, rejection);
         release_capacity(&request);
         return protection::refuse_unread(
-            &config.protection,
+            &state.protection,
             config.protection.body_timeout,
             request,
             refusal,
@@ -510,6 +510,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // per-address slot.
         release_capacity(&request);
         return protection::refuse_oversize(
+            &state.protection,
             config.protection.body_timeout,
             config.maximum_body_bytes,
             request,
@@ -532,7 +533,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             let refusal = body_memory_refused(&state, &error);
             release_capacity(&request);
             return protection::refuse_unread(
-                &config.protection,
+                &state.protection,
                 config.protection.body_timeout,
                 request,
                 refusal,

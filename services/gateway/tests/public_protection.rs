@@ -219,3 +219,108 @@ async fn public_requests_without_a_key_use_the_address_rate_limit() {
         .unwrap_or_else(|_| unreachable!());
     assert!(String::from_utf8_lossy(&bytes).contains("address_rate_limited"));
 }
+
+const BODY: &str = r#"{"model":"deepseek"}"#;
+
+fn upload(key: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, BODY.len())
+        .body(body)
+        .unwrap_or_else(|_| unreachable!())
+}
+
+/// A body that never yields a byte and reports each time it is polled.
+fn stalled_body() -> (Body, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let (polled, polls) = tokio::sync::mpsc::unbounded_channel();
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+        let _ = polled.send(());
+        std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+    }));
+    (body, polls)
+}
+
+#[tokio::test]
+async fn a_refusal_with_no_drain_slot_closes_without_reading_the_body() {
+    // Every request is refused before admission. A budget of one drain lets
+    // the first refusal drain and turns the second away unread.
+    let app = app(ProtectionConfig {
+        maximum_uri_bytes: 1,
+        global_request_concurrency: 1,
+        body_timeout: Duration::from_secs(3_600),
+        ..ProtectionConfig::default()
+    })
+    .await;
+    let (body, mut polls) = stalled_body();
+    let draining = tokio::spawn(app.clone().oneshot(upload("valid-a", body)));
+    polls
+        .recv()
+        .await
+        .unwrap_or_else(|| unreachable!("the first refusal drains its body"));
+
+    let (body, mut unread) = stalled_body();
+    let refused = tokio::time::timeout(
+        Duration::from_secs(60),
+        app.clone().oneshot(upload("valid-a", body)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the refusal waited for its body"))
+    .unwrap_or_else(|_| unreachable!());
+    assert_eq!(refused.status(), StatusCode::URI_TOO_LONG);
+    assert_eq!(refused.headers()[header::CONNECTION], "close");
+    assert!(unread.try_recv().is_err(), "the refusal read its body");
+    // A refusal with no body to drain needs no slot and keeps the connection.
+    let empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .body(Body::empty())
+                .unwrap_or_else(|_| unreachable!()),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(empty.status(), StatusCode::URI_TOO_LONG);
+    assert!(empty.headers().get(header::CONNECTION).is_none());
+
+    draining.abort();
+    let _ = draining.await;
+    let drained = app
+        .oneshot(upload("valid-a", Body::from(BODY)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(drained.status(), StatusCode::URI_TOO_LONG);
+    assert!(drained.headers().get(header::CONNECTION).is_none());
+}
+
+#[tokio::test]
+async fn a_finished_or_timed_out_drain_frees_its_slot() {
+    let app = app(ProtectionConfig {
+        maximum_uri_bytes: 1,
+        global_request_concurrency: 1,
+        body_timeout: Duration::from_millis(200),
+        ..ProtectionConfig::default()
+    })
+    .await;
+    let (body, _polls) = stalled_body();
+    let timed_out = app
+        .clone()
+        .oneshot(upload("valid-a", body))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(timed_out.headers()[header::CONNECTION], "close");
+    // Each drain below gets the only slot, so the one before freed it.
+    for _ in 0..2 {
+        let drained = app
+            .clone()
+            .oneshot(upload("valid-a", Body::from(BODY)))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(drained.status(), StatusCode::URI_TOO_LONG);
+        assert!(drained.headers().get(header::CONNECTION).is_none());
+    }
+}
