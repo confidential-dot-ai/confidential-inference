@@ -73,10 +73,10 @@
         "operationId": "getReady",
         "tags": ["health"],
         "summary": "Report whether the gateway holds a key snapshot",
-        "description": "The gateway reports 503 until it has applied its first key snapshot from the admin, then 200. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
+        "description": "With `gateway.keySource: admin` (the default) the gateway reports 503 until it has applied its first key snapshot from the admin, then 200. With Confidential Cloud keys (chart `gateway.keySource: cloud`) there is no snapshot and it reports 200 at once; a key that Confidential Cloud does not answer for gets 503 `key_registry_not_ready`. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
         "responses": {
           "200": {
-            "description": "The gateway holds a key snapshot.",
+            "description": "Ready: the gateway holds a key snapshot, or (cloud mode) needs none.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1121,7 +1121,7 @@
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
+        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). With chart `gateway.keySource: cloud`, a key that Confidential Cloud refuses (unknown, revoked, out of credits, which is Cloud's 402) or whose org is outside `cloudKeys.allowedOrgs` (and not in `monitoringKeyIds`) gets the same `invalid_api_key`. A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
@@ -1188,7 +1188,7 @@
         }
       },
       "InferenceUnavailable": {
-        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). A gateway that has not yet applied its first key snapshot from the admin answers `key_registry_not_ready` without `Retry-After`.",
+        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). A gateway that has not yet applied its first key snapshot from the admin, or (chart `gateway.keySource: cloud`) whose check of the key got no answer from Confidential Cloud, answers `key_registry_not_ready` without `Retry-After`; the cloud case is transient, and a retry may succeed.",
         "headers": {
           "Retry-After": {
             "description": "The number of seconds to wait before a retry. Sent with `inference_unavailable`; absent for `key_registry_not_ready`.",

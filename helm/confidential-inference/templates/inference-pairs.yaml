@@ -86,7 +86,8 @@ differ in the pair they reach, so each claims its own entry
 {{- $volumeName := first .Values.inference.model.volumeNames }}
 {{- $modelPath := printf "%s/%s" .Values.inference.model.volumeDirectory $volumeName }}
 {{- $image := include "confidential-inference.workerImage" . }}
-{{- /* The model gate: download (inference.model.download), check every byte,
+{{- /* The model gate: download (inference.model.download), check every byte
+       (or, with mountVerification.check root, the pinned verity root hash),
        then lock the Engram shards. sglang-pair starts the workers once the
        holder has written its ready file; the gate must keep running. */}}
 {{- $check := list "/usr/local/bin/wait-for-model" (printf "--path=%s" $modelPath) }}
@@ -100,6 +101,7 @@ differ in the pair they reach, so each claims its own entry
 {{- range $file := include "confidential-inference.expectedFiles" . | fromJsonArray }}
 {{- $check = append $check (printf "--expected-file=%s" $file) }}
 {{- end }}
+{{- with include "confidential-inference.verityRootArgument" . }}{{ $check = append $check . }}{{ end }}
 {{- if .Values.inference.gpuMetricsEnabled }}
 {{- $check = append $check (printf "--gpu-metrics-port=%v" .Values.inference.metricsPort) }}
 {{- end }}
@@ -264,7 +266,10 @@ spec:
       # The model and seed source addresses are also the pod's allowlist exits.
       {{- include "confidential-inference.sourceHostAliases" $aliasHosts | nindent 6 }}
       {{- end }}
-      {{- if $download }}
+      {{- if .Values.scheduling.inferencePoolSelector }}
+      nodeSelector:
+        {{- toYaml .Values.scheduling.inferencePoolSelector | nindent 8 }}
+      {{- else if $download }}
       {{- with .Values.scheduling.inferenceNodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
