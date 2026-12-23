@@ -136,6 +136,39 @@ def check_gateway_slot() -> None:
         assert result.returncode and error in result.stderr, result.stderr
 
 
+def check_router_slot() -> None:
+    """router.slot names a second sglang-router Deployment and C8s entry next
+    to the serving one; router.previousDeployment keeps the serving one during
+    upgrade."""
+    with tempfile.TemporaryDirectory() as directory:
+        values = Path(directory) / "values.yaml"
+        values.write_text(json.dumps({"router": {"slot": "b"}, "workloadOverridesEnabled": True, "workloadOverrides": {
+            "Deployment/sglang-router": {"spec": {"template": {"metadata": {"annotations": {"example": "kept"}}}}}}}))
+        documents = render("-f", str(values))
+    deployments = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Deployment"}
+    assert "sglang-router" not in deployments
+    slot = deployments["sglang-router-b"]
+    assert slot["spec"]["selector"]["matchLabels"]["confidential.ai/router-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["labels"]["confidential.ai/router-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"] == "sglang-router-b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["example"] == "kept"
+    # Services keep selecting both slots (no router-slot label in Service selector).
+    services = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Service"}
+    for svc_name in ("sglang-router", "router-headless"):
+        assert "confidential.ai/router-slot" not in services[svc_name]["spec"]["selector"]
+    # Outside a cluster (helm template, scripts/render-allowlist.py) the kept
+    # Deployment is not rendered; an upgrade fails when it does not run.
+    kept = ("--set", "router.slot=b", "--set", "router.previousDeployment=sglang-router")
+    assert [item["metadata"]["name"] for item in render(*kept) if item["kind"] == "Deployment" and
+            item["metadata"]["name"].startswith("sglang-router")] == ["sglang-router-b"]
+    live_ips = ("--set", "c8s.ta.cidrs={10.48.80.134/32}", "--set", "router.discovery.apiServer.address=10.48.80.136")
+    for arguments, error in ((("--is-upgrade", *live_ips), "does not run"),
+                             (("--set", "router.previousDeployment=sglang-router-b"), "names the Deployment of router.slot")):
+        result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
+                                cwd=ROOT, text=True, capture_output=True, check=False)
+        assert result.returncode and error in result.stderr, result.stderr
+
+
 def check_plain_http_behind_the_mesh() -> None:
     """c8s >= v0.64 (C8s #809): the per-pod mesh carries every pod-to-pod hop
     over mutual TLS and refuses its cert directory in app containers. The
@@ -1318,6 +1351,7 @@ def main() -> None:
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
     check_gateway_slot()
+    check_router_slot()
     check_front_door_load_balancer()
     check_model_cache()
     check_model_download()

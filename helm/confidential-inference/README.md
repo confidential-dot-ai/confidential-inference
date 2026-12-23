@@ -215,6 +215,31 @@ Two entries with the same content are refused, so a slot must differ from the
 serving one in image or settings. Workload overrides of `Deployment/gateway`
 apply to every slot.
 
+### Router slots
+
+An in-place `sglang-router` change is also an outage under C8s: overwriting
+the single `sglang-router` allowlist entry stops the running pod after the
+node delay (90 s) before the replacement is Ready.
+
+`router.slot: b` names the router Deployment and its allowlist entry
+`sglang-router-b` (no slot: `sglang-router`) and adds the pod label
+`confidential.ai/router-slot: b`. Both slots stay behind the unchanged
+`sglang-router` and `router-headless` Services. `router.previousDeployment`
+keeps the serving Deployment (`sglang-router` or `sglang-router-<slot>`)
+exactly as it runs until the new slot is Ready:
+
+1. Render the allowlist with `router.slot: b` and add the entry
+   `sglang-router-b`. Keep the serving entry. Wait for the node delay (90 s).
+2. `helm upgrade` with `router.slot=b` and
+   `router.previousDeployment=sglang-router`. Wait until `sglang-router-b` is
+   Ready.
+3. `helm upgrade` without `router.previousDeployment`. Helm deletes the old
+   Deployment; Kubernetes removes it from Service Endpoints and its pod drains
+   (`router.endpointDrainSeconds` + `router.shutdownGraceSeconds`).
+4. Remove the old allowlist entry after the old pod is gone.
+
+Workload overrides of `Deployment/sglang-router` apply to every slot.
+
 ## Gateway placement
 
 By default the gateway, the telemetry collector and the staging validation

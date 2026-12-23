@@ -1,5 +1,6 @@
 {{- define "confidential-inference.source.sglang-router" -}}
 {{- if .Values.router.enabled }}
+{{- $deployment := include "confidential-inference.routerDeployment" . }}
 {{- if lt (int .Values.router.requestTimeoutSeconds) (int .Values.gateway.protection.upstreamTimeoutSeconds) }}
 {{- fail "router.requestTimeoutSeconds must be at least gateway.protection.upstreamTimeoutSeconds: the router would end a long request first" }}
 {{- end }}
@@ -128,7 +129,7 @@ data:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: sglang-router
+  name: {{ $deployment }}
   labels:
     {{- include "confidential-inference.labels" . | nindent 4 }}
     app.kubernetes.io/component: sglang-router
@@ -152,13 +153,19 @@ spec:
   selector:
     matchLabels:
       {{- include "confidential-inference.selector" (dict "root" . "component" "sglang-router") | nindent 6 }}
+      {{- with .Values.router.slot }}
+      confidential.ai/router-slot: {{ . }}
+      {{- end }}
   template:
     metadata:
       labels:
         {{- include "confidential-inference.selector" (dict "root" . "component" "sglang-router") | nindent 8 }}
+        {{- with .Values.router.slot }}
+        confidential.ai/router-slot: {{ . }}
+        {{- end }}
         confidential.ai/environment: {{ .Values.environment | quote }}
       annotations:
-        confidential.ai/cw: sglang-router
+        confidential.ai/cw: {{ $deployment }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.router.metricsPort | quote }}
     spec:
@@ -372,4 +379,24 @@ spec:
 {{- end }}
 
 {{- end -}}
-{{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.sglang-router" .)) }}
+{{- $deployment := include "confidential-inference.routerDeployment" . }}
+{{- include "confidential-inference.applyWorkloadOverrides" (dict "root" . "body" (include "confidential-inference.source.sglang-router" .) "aliases" (dict $deployment "sglang-router")) }}
+{{- /* The slot that still serves while the new one starts (README.md, "Router
+slots"). Helm keeps the live Deployment as it runs: a changed pod template
+would restart it, and its allowlist entry would no longer match. */}}
+{{- if .Values.router.enabled }}
+{{- with .Values.router.previousDeployment }}
+{{- if eq . $deployment }}
+{{- fail "router.previousDeployment names the Deployment of router.slot" }}
+{{- end }}
+{{- $live := lookup "apps/v1" "Deployment" $.Release.Namespace . }}
+{{- if $live }}
+{{- $metadata := pick $live.metadata "name" "namespace" "labels" }}
+{{- $_ := set $metadata "annotations" (omit ($live.metadata.annotations | default dict) "deployment.kubernetes.io/revision" "kubectl.kubernetes.io/last-applied-configuration") }}
+---
+{{ toYaml (dict "apiVersion" "apps/v1" "kind" "Deployment" "metadata" $metadata "spec" $live.spec) }}
+{{- else if $.Release.IsUpgrade }}
+{{- fail (printf "router.previousDeployment %s does not run in namespace %s" . $.Release.Namespace) }}
+{{- end }}
+{{- end }}
+{{- end }}
