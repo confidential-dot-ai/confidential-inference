@@ -149,6 +149,7 @@ async fn gateway_with_usage(recording: bool) -> Gateway {
             "public".into(),
             Model {
                 served_model: "backend".into(),
+                served_models: Vec::new(),
                 model_revision: "revision".into(),
             },
         )]),

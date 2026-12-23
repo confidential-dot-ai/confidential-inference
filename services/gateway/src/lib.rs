@@ -37,6 +37,7 @@ pub mod cloud_keys;
 mod inference_api;
 pub mod key_limits;
 pub mod key_registry;
+pub mod live_catalog;
 pub mod log_privacy;
 mod messages;
 pub mod metrics;
@@ -174,6 +175,7 @@ pub struct GatewayConfig {
 #[derive(Clone)]
 struct AppState {
     config: GatewayConfig,
+    live_catalog: Arc<live_catalog::LiveModelCatalog>,
     router_label: String,
     http: reqwest::Client,
     keys: Arc<dyn ApiKeyVerifier>,
@@ -276,6 +278,36 @@ pub fn router_with_admin(
     usage: Option<Arc<usage::Recorder>>,
     admin: Router,
 ) -> Router {
+    let live_catalog = Arc::new(live_catalog::LiveModelCatalog::new(
+        config.catalog_model_ids.clone(),
+        config.inference_model_ids.clone(),
+        config.provider_feed.clone(),
+    ));
+    router_with_admin_and_catalog(
+        config,
+        live_catalog,
+        keys,
+        audit,
+        metrics,
+        http,
+        usage,
+        admin,
+    )
+}
+
+/// Build the gateway with an externally shared `LiveModelCatalog` updated by
+/// background pollers (in-cluster `SGLang` `/v1/models` and external catalog).
+#[allow(clippy::too_many_arguments)]
+pub fn router_with_admin_and_catalog(
+    config: GatewayConfig,
+    live_catalog: Arc<live_catalog::LiveModelCatalog>,
+    keys: Arc<dyn ApiKeyVerifier>,
+    audit: Arc<dyn AuditSink>,
+    metrics: Arc<GatewayMetrics>,
+    http: reqwest::Client,
+    usage: Option<Arc<usage::Recorder>>,
+    admin: Router,
+) -> Router {
     let protection = Arc::new(ProtectionState::new(config.protection.clone()));
     let limits =
         middleware::from_fn_with_state(protection.clone(), protection::enforce_public_limits);
@@ -291,6 +323,7 @@ pub fn router_with_admin(
         .map(Arc::new);
     let state = Arc::new(AppState {
         config,
+        live_catalog,
         router_label,
         http,
         keys,
@@ -383,14 +416,21 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response<Body> {
         )
             .into_response();
     }
+    if !state.live_catalog.is_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"catalog_not_ready"})),
+        )
+            .into_response();
+    }
     (StatusCode::OK, Json(json!({"status":"ready"}))).into_response()
 }
 
 async fn models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response<Body> {
     let models: Vec<_> = state
-        .config
-        .catalog_model_ids
-        .iter()
+        .live_catalog
+        .advertised_model_ids()
+        .into_iter()
         .map(|id| json!({"id":id,"object":"model","owned_by":"confidential.ai"}))
         .collect();
     state.audit.record(AuditEvent {
@@ -478,7 +518,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
         release_capacity(&request);
         return protection::refuse_unread(
-            &config.protection,
+            &state.protection,
             config.protection.body_timeout,
             request,
             refusal,
@@ -506,7 +546,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         let refusal = limit_rejected(&state, &key_id, rejection);
         release_capacity(&request);
         return protection::refuse_unread(
-            &config.protection,
+            &state.protection,
             config.protection.body_timeout,
             request,
             refusal,
@@ -531,6 +571,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // per-address slot.
         release_capacity(&request);
         return protection::refuse_oversize(
+            &state.protection,
             config.protection.body_timeout,
             config.maximum_body_bytes,
             request,
@@ -538,6 +579,24 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     }
+    // The key's slot is taken before the body is read, so a key cannot hold
+    // more global and per-address slots in the body read than its limit.
+    let Ok(key_slot) = state
+        .protection
+        .key_slot(&key_id, state.keys.concurrency(&key_id))
+    else {
+        state
+            .metrics
+            .record_key_rejection("inference_capacity", &key_id);
+        release_capacity(&request);
+        return protection::refuse_unread(
+            &state.protection,
+            config.protection.body_timeout,
+            request,
+            protection::overload("inference_capacity"),
+        )
+        .await;
+    };
     // The body's share of the memory budget, held until the router answers
     // (`crate::request_body`).
     let body_memory = &state.protection.body_memory;
@@ -552,8 +611,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Err(error) => {
             let refusal = body_memory_refused(&state, &error);
             release_capacity(&request);
+            drop(key_slot);
             return protection::refuse_unread(
-                &config.protection,
+                &state.protection,
                 config.protection.body_timeout,
                 request,
                 refusal,
@@ -593,11 +653,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     else {
         return client_error(StatusCode::BAD_REQUEST, "model_required");
     };
-    if !config
-        .inference_model_ids
-        .iter()
-        .any(|candidate| candidate == &model)
-    {
+    if !state.live_catalog.accepts_model(&model, &key_id) {
         state
             .metrics
             .record_key_rejection("model_not_found", &key_id);
@@ -605,11 +661,17 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // not found, not an authorization failure of the key.
         return client_error(StatusCode::NOT_FOUND, "model_not_found");
     }
-    let model = model.as_str();
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }
-    let prepared = match api.prepare(&mut payload) {
+    let allow_images = config.provider_feed.as_ref().is_some_and(|feed| {
+        state
+            .live_catalog
+            .allows_for_model(&model, &key_id, |canonical| {
+                feed.allows_inline_images(canonical)
+            })
+    });
+    let prepared = match api.prepare(&mut payload, allow_images) {
         Ok(prepared) => prepared,
         Err(error) => {
             state.metrics.record_key_rejection(error.code(), &key_id);
@@ -632,6 +694,20 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .routing_keys
         .as_ref()
         .and_then(|keys| keys.derive(&key_id, api.upstream_route(), &payload));
+    let Some(resolved) = state.live_catalog.resolve_inference_model(
+        &model,
+        &key_id,
+        routing_key.as_ref().map(HeaderValue::as_bytes),
+    ) else {
+        state
+            .metrics
+            .record_key_rejection("model_not_found", &key_id);
+        return client_error(StatusCode::NOT_FOUND, "model_not_found");
+    };
+    if resolved.backend_model != model {
+        payload["model"] = Value::String(resolved.backend_model.clone());
+    }
+    let model = resolved.public_model.as_str();
     payload["cache_salt"] = Value::String(salt);
     let mut usage_request = match &state.usage {
         Some(recorder) => {
@@ -699,10 +775,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let _ = body_reservation.resize(body.len(), body_memory);
     let queue_started = Instant::now();
     state.metrics.enter_queue();
-    let permits = state
-        .protection
-        .inference_permits(&key_id, state.keys.concurrency(&key_id))
-        .await;
+    let permits = state.protection.inference_permits(key_slot).await;
     state
         .metrics
         .leave_queue(queue_started.elapsed().as_secs_f64());
@@ -742,6 +815,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 usage_request,
                 metrics: Arc::clone(&state.metrics),
                 model: model.to_owned(),
+                expected_backend_model: (resolved.from_endpoint_catalog
+                    || resolved.backend_model != resolved.public_model)
+                    .then_some(resolved.backend_model.clone()),
                 key_id: key_id.clone(),
                 started,
                 api,
@@ -887,6 +963,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         usage_request,
         metrics: Arc::clone(&state.metrics),
         model: model.to_owned(),
+        expected_backend_model: (resolved.from_endpoint_catalog
+            || resolved.backend_model != resolved.public_model)
+            .then_some(resolved.backend_model.clone()),
         key_id: key_id.clone(),
         started,
         api,
@@ -952,6 +1031,7 @@ struct Relay {
     usage_request: Option<usage::RequestUsage>,
     metrics: Arc<GatewayMetrics>,
     model: String,
+    expected_backend_model: Option<String>,
     key_id: String,
     started: Instant,
     api: Api,
@@ -1073,6 +1153,7 @@ fn relay_stream<H: Send + 'static>(
             mut usage_request,
             metrics,
             model: metric_model,
+            expected_backend_model,
             key_id: metric_key_id,
             started,
             api,
@@ -1092,7 +1173,11 @@ fn relay_stream<H: Send + 'static>(
         let mut observe = |value: &Value, observation| {
             response_metrics.observe(value, observation, &metrics, &metric_model, &metric_key_id, started);
         };
-        let expected_model = usage_request.as_ref().map(|usage| usage.served_model().to_owned());
+        let expected_model = usage_request.as_ref().map(|usage| {
+            expected_backend_model
+                .clone()
+                .unwrap_or_else(|| usage.served_model().to_owned())
+        });
         let mut model_response = model_response::ModelResponse::new(metric_model.clone(), is_event_stream).hide_final_usage(hide_final_usage).intermediate_usage(intermediate_usage).choices_per_prompt(choices_per_prompt).expected_choices(expected_choices).expected_model(expected_model).with_output(api.output(is_event_stream, exclude_reasoning));
         // The first chunk of a stream comes after the queue and the prefill
         // of the whole prompt, so it has its own, longer timeout.
@@ -2105,11 +2190,10 @@ mod tests {
 
     // Each handler refusal that drains the body (a per-key limit, the key store
     // not ready, the body-memory budget) must release its capacity permits
-    // before the drain, so a slow refused upload does not hold a global or
-    // per-address slot. Both global and per-address capacity are pinned to 1,
-    // so a second request reaches its own refusal only if the first released
-    // both; otherwise the middleware turns it away with request_capacity or
-    // address_capacity before the handler runs.
+    // before the drain, so a slow refused upload does not hold a global,
+    // per-address or key slot. Each is pinned to 1, so a second request
+    // reaches its own refusal only if the first released them; otherwise it
+    // gets request_capacity, address_capacity or inference_capacity.
     async fn a_refusal_releases_capacity_before_draining(
         keys: Arc<dyn ApiKeyVerifier>,
         protection: ProtectionConfig,
@@ -2140,6 +2224,8 @@ mod tests {
             .oneshot(post_with_body(Body::from("{}"), 2))
             .await
             .unwrap_or_else(|_| unreachable!());
+        // The first refusal holds the only drain slot, so this one is not read.
+        assert_eq!(second.headers()[header::CONNECTION], "close");
         let body = to_bytes(second.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
@@ -2190,6 +2276,7 @@ mod tests {
             ProtectionConfig {
                 global_request_concurrency: 1,
                 per_address_concurrency: 1,
+                per_key_concurrency: 1,
                 maximum_body_bytes: 256 * 1024,
                 body_memory_bytes: 1,
                 ..ProtectionConfig::default()
@@ -2207,6 +2294,7 @@ mod tests {
         let protection = ProtectionConfig {
             global_request_concurrency: 1,
             per_address_concurrency: 1,
+            per_key_concurrency: 1,
             maximum_body_bytes: 512,
             ..ProtectionConfig::default()
         };
@@ -2234,6 +2322,7 @@ mod tests {
             .oneshot(post_with_body(Body::from(vec![b'x'; 600]), 600))
             .await
             .unwrap_or_else(|_| unreachable!());
+        assert_eq!(second.headers()[header::CONNECTION], "close");
         let body = to_bytes(second.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
@@ -2243,5 +2332,36 @@ mod tests {
             "the second oversize request reached its own 413, so the draining one released its capacity"
         );
         refused.abort();
+    }
+
+    // A declared length over the cap gets the drained 413 even when the key is
+    // full: the oversize check takes no key slot.
+    #[tokio::test]
+    async fn an_oversize_request_of_a_full_key_gets_its_413() {
+        let app = app_with_protection(
+            Arc::new(Keys),
+            ProtectionConfig {
+                per_key_concurrency: 1,
+                maximum_body_bytes: 512,
+                ..ProtectionConfig::default()
+            },
+        );
+        let (polled, mut polls) = tokio::sync::mpsc::unbounded_channel();
+        let stalled = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            let _ = polled.send(());
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }));
+        let holding = tokio::spawn(app.clone().oneshot(post_with_body(stalled, 100)));
+        polls
+            .recv()
+            .await
+            .unwrap_or_else(|| unreachable!("the first request reads its body"));
+        let oversize = app
+            .oneshot(post_with_body(Body::from(vec![b'x'; 600]), 600))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(oversize.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(oversize.headers().get(header::CONNECTION).is_none());
+        holding.abort();
     }
 }

@@ -98,22 +98,28 @@ impl Api {
     }
 
     /// Apply gateway request policies.
-    pub(crate) fn prepare(self, payload: &mut Value) -> Result<PreparedRequest, RequestError> {
+    pub(crate) fn prepare(
+        self,
+        payload: &mut Value,
+        allow_images: bool,
+    ) -> Result<PreparedRequest, RequestError> {
         let prepared = match self {
             Self::Messages => {
-                *payload = messages::request(payload).map_err(RequestError::Messages)?;
+                *payload =
+                    messages::request(payload, allow_images).map_err(RequestError::Messages)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
             }
             Self::Responses => {
-                *payload = responses::request(payload).map_err(RequestError::Responses)?;
+                *payload =
+                    responses::request(payload, allow_images).map_err(RequestError::Responses)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
             }
             Self::ChatCompletions => {
-                prepare_chat_completions(payload).map_err(RequestError::Chat)?
+                prepare_chat_completions(payload, allow_images).map_err(RequestError::Chat)?
             }
             Self::Completions => {
                 return Ok(PreparedRequest {
@@ -216,8 +222,55 @@ fn parse_chat_effort(value: &Value, error: &'static str) -> Result<ParsedEffort,
 /// Completions so multimodal payloads never reach the inference worker.
 /// Normalizes valid `OpenAI` assistant `refusal` text parts into `text` parts
 /// (matching `/v1/responses`), because `sgl-model-gateway` only accepts `text`.
+/// Allowed inline image MIME types, matching the engine's `harden_media.py`
+/// (`IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")`).
+pub(crate) fn is_allowed_image_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type.to_ascii_lowercase().as_str(),
+        "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+    )
+}
+
+/// Check that `data` is a non-empty base64 payload (ASCII base64 alphabet +
+/// optional whitespace).
+pub(crate) fn is_valid_base64_payload(data: &str) -> bool {
+    let mut non_ws = 0usize;
+    for byte in data.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if !(byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
+            return false;
+        }
+        non_ws += 1;
+    }
+    non_ws > 0
+}
+
+/// Validate an inline base64 image `data:` URL (`data:image/<fmt>;base64,<data>`).
+/// Rejects remote `http(s)://` URLs, local paths, non-image MIME types, and
+/// empty or malformed base64 payloads.
+pub(crate) fn is_valid_inline_image_data_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("data:")
+        .or_else(|| url.strip_prefix("DATA:"))
+    else {
+        return false;
+    };
+    let Some((header, data)) = rest.split_once(',') else {
+        return false;
+    };
+    let Some((media_type, encoding)) = header.split_once(';') else {
+        return false;
+    };
+    encoding.eq_ignore_ascii_case("base64")
+        && is_allowed_image_media_type(media_type.trim())
+        && is_valid_base64_payload(data)
+}
+
 fn reject_non_text_chat_content(
     object: &mut serde_json::Map<String, Value>,
+    allow_images: bool,
 ) -> Result<(), &'static str> {
     if let Some(messages) = object.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
@@ -240,6 +293,18 @@ fn reject_non_text_chat_content(
                                     return Err("invalid_chat_content");
                                 };
                                 *part = json!({"type": "text", "text": text});
+                            }
+                            Some("image_url") if allow_images => {
+                                let Some(url) = part
+                                    .get("image_url")
+                                    .and_then(|v| v.get("url"))
+                                    .and_then(Value::as_str)
+                                else {
+                                    return Err("invalid_chat_content");
+                                };
+                                if !is_valid_inline_image_data_url(url) {
+                                    return Err("unsupported_modality");
+                                }
                             }
                             Some(_) => return Err("unsupported_modality"),
                             None => return Err("invalid_chat_content"),
@@ -278,14 +343,17 @@ fn reject_non_text_chat_content(
 ///
 /// A body that is not a JSON object passes unchanged; the upstream rejects it.
 #[allow(clippy::too_many_lines)]
-fn prepare_chat_completions(payload: &mut Value) -> Result<PreparedRequest, &'static str> {
+fn prepare_chat_completions(
+    payload: &mut Value,
+    allow_images: bool,
+) -> Result<PreparedRequest, &'static str> {
     let Some(object) = payload.as_object_mut() else {
         return Ok(PreparedRequest {
             exclude_reasoning: false,
         });
     };
 
-    reject_non_text_chat_content(object)?;
+    reject_non_text_chat_content(object, allow_images)?;
 
     let has_reasoning_effort = object.get("reasoning_effort").is_some_and(|v| !v.is_null());
     let has_reasoning = object.get("reasoning").is_some_and(|v| !v.is_null());
@@ -709,7 +777,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "enabled", "effort": "high"}
         });
-        prepare_chat_completions(&mut body).unwrap();
+        prepare_chat_completions(&mut body, false).unwrap();
         assert!(body.get("thinking").is_none());
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(
@@ -723,7 +791,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning": {"effort": "low"}
         });
-        prepare_chat_completions(&mut body).unwrap();
+        prepare_chat_completions(&mut body, false).unwrap();
         assert!(body.get("reasoning").is_none());
         assert_eq!(body["reasoning_effort"], "low");
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
@@ -734,7 +802,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "reasoning_effort": 30
         });
-        prepare_chat_completions(&mut body).unwrap();
+        prepare_chat_completions(&mut body, false).unwrap();
         assert_eq!(body["reasoning_effort"], "30");
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], 30);
         assert_eq!(body["chat_template_kwargs"]["thinking"], true);
@@ -746,7 +814,7 @@ mod tests {
             "reasoning": {"effort": "low", "enabled": false}
         });
         assert_eq!(
-            prepare_chat_completions(&mut body).unwrap_err(),
+            prepare_chat_completions(&mut body, false).unwrap_err(),
             "conflicting_reasoning_parameters"
         );
 
@@ -757,7 +825,7 @@ mod tests {
             "thinking": {"type": "disabled"}
         });
         assert_eq!(
-            prepare_chat_completions(&mut body).unwrap_err(),
+            prepare_chat_completions(&mut body, false).unwrap_err(),
             "conflicting_reasoning_parameters"
         );
 
@@ -768,7 +836,7 @@ mod tests {
             "reasoning": null,
             "reasoning_effort": "high"
         });
-        prepare_chat_completions(&mut body).unwrap();
+        prepare_chat_completions(&mut body, false).unwrap();
         assert_eq!(body["reasoning_effort"], "high");
 
         // Explicit chat_template_kwargs.enable_thinking=false wins over effort
@@ -779,7 +847,7 @@ mod tests {
             "reasoning_effort": "high",
             "chat_template_kwargs": {"enable_thinking": false}
         });
-        prepare_chat_completions(&mut body).unwrap();
+        prepare_chat_completions(&mut body, false).unwrap();
         assert_eq!(body["chat_template_kwargs"]["thinking"], false);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
 
@@ -791,7 +859,7 @@ mod tests {
                 "thinking": bad_thinking
             });
             assert_eq!(
-                prepare_chat_completions(&mut bad).unwrap_err(),
+                prepare_chat_completions(&mut bad, false).unwrap_err(),
                 "invalid_thinking_parameter"
             );
         }
@@ -803,7 +871,7 @@ mod tests {
             "reasoning_effort": true
         });
         assert_eq!(
-            prepare_chat_completions(&mut bad).unwrap_err(),
+            prepare_chat_completions(&mut bad, false).unwrap_err(),
             "invalid_reasoning_parameter"
         );
     }
@@ -823,7 +891,7 @@ mod tests {
                 {"type": "message", "role": "user", "content": "again"}
             ]
         });
-        assert!(Api::Responses.prepare(&mut body).is_ok());
+        assert!(Api::Responses.prepare(&mut body, false).is_ok());
         assert_eq!(
             body["messages"],
             json!([
@@ -842,7 +910,7 @@ mod tests {
                 {"role": "developer", "content": "later"}
             ]
         });
-        assert!(Api::ChatCompletions.prepare(&mut body).is_ok());
+        assert!(Api::ChatCompletions.prepare(&mut body, false).is_ok());
         assert_eq!(
             body["messages"],
             json!([
@@ -861,7 +929,7 @@ mod tests {
                 {"role": "user", "content": "hi"}
             ]
         });
-        assert!(Api::Messages.prepare(&mut body).is_ok());
+        assert!(Api::Messages.prepare(&mut body, false).is_ok());
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "s\n\nd");
         assert_eq!(body["messages"][1]["role"], "user");
@@ -873,7 +941,101 @@ mod tests {
             {"role": "user", "content": "hi"}
         ]);
         let mut body = json!({"model": "public", "messages": single.clone()});
-        assert!(Api::ChatCompletions.prepare(&mut body).is_ok());
+        assert!(Api::ChatCompletions.prepare(&mut body, false).is_ok());
         assert_eq!(body["messages"], single);
+    }
+
+    #[test]
+    fn inline_base64_images_allowed_when_enabled_and_remote_urls_rejected() {
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+
+        // Chat Completions: rejected when allow_images=false, accepted when allow_images=true.
+        let chat_payload = json!({
+            "model": "vision",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": png}}
+                ]
+            }]
+        });
+        assert!(
+            Api::ChatCompletions
+                .prepare(&mut chat_payload.clone(), false)
+                .is_err()
+        );
+        assert!(
+            Api::ChatCompletions
+                .prepare(&mut chat_payload.clone(), true)
+                .is_ok()
+        );
+
+        // Remote URLs and non-image MIME types are always rejected even when allow_images=true.
+        for bad_url in [
+            "https://example.com/a.png",
+            "file:///etc/passwd",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+            "data:image/png;base64,",
+        ] {
+            let mut bad = json!({
+                "model": "vision",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": bad_url}}]
+                }]
+            });
+            assert!(Api::ChatCompletions.prepare(&mut bad, true).is_err());
+        }
+
+        // Responses API: translates input_image -> image_url when enabled.
+        let mut resp = json!({
+            "model": "vision",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "what is this"},
+                    {"type": "input_image", "image_url": png, "detail": "high"}
+                ]
+            }]
+        });
+        assert!(Api::Responses.prepare(&mut resp.clone(), false).is_err());
+        assert!(Api::Responses.prepare(&mut resp, true).is_ok());
+        assert_eq!(
+            resp["messages"][0]["content"][1],
+            json!({"type": "image_url", "image_url": {"url": png, "detail": "high"}})
+        );
+
+        // Anthropic Messages API: translates base64 image -> image_url when enabled, rejects url source.
+        let mut msg = json!({
+            "model": "vision",
+            "max_tokens": 32,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+                ]
+            }]
+        });
+        assert!(Api::Messages.prepare(&mut msg.clone(), false).is_err());
+        assert!(Api::Messages.prepare(&mut msg, true).is_ok());
+        assert_eq!(
+            msg["messages"][0]["content"][1],
+            json!({"type": "image_url", "image_url": {"url": png}})
+        );
+
+        let mut msg_url = json!({
+            "model": "vision",
+            "max_tokens": 32,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}
+                ]
+            }]
+        });
+        assert!(Api::Messages.prepare(&mut msg_url, true).is_err());
     }
 }

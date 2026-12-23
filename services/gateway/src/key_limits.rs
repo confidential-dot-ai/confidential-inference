@@ -15,10 +15,11 @@
 //! ## Concurrency (`concurrency`)
 //!
 //! The largest number of requests of the key in flight on each gateway
-//! replica. It replaces the deployment's `perKeyConcurrency` for this key,
-//! higher or lower, so one high-volume key can get more room than the
-//! others. A full key gets `429 inference_capacity` with `Retry-After`, like
-//! any other full slot (`crate::protection`).
+//! replica, counted from before the body is read. It replaces the
+//! deployment's `perKeyConcurrency` for this key, higher or lower, so one
+//! high-volume key can get more room than the others. A full key gets
+//! `429 inference_capacity` with `Retry-After`, like any other full slot
+//! (`crate::protection`).
 //!
 //! ## Token budget (`tokenBudget`)
 //!

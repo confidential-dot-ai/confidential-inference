@@ -53,8 +53,29 @@ pub struct FeedModel {
     pub pricing_usd_per_million_tokens: Pricing,
     #[serde(default)]
     pub datacenters: Vec<Datacenter>,
+    /// Allowed inline image input sources for this model (for example `["base64"]`).
+    /// Empty (the default) keeps the model text-only.
+    #[serde(default)]
+    pub image_sources: Vec<ImageSource>,
     /// `false` hides the endpoint at the router.
     pub is_ready: bool,
+}
+
+/// Supported image input source kinds in the `OpenRouter` V2 provider feed.
+/// Remote URLs are intentionally excluded to match the engine's inline-only
+/// media hardening (`harden_media.py`).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageSource {
+    Base64,
+}
+
+impl ImageSource {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Base64 => "base64",
+        }
+    }
 }
 
 /// Prices in US dollars per million tokens, as decimal strings. The feed
@@ -351,7 +372,14 @@ impl ProviderFeed {
                 {
                     "type": "image",
                     "supported_inputs": {
-                        "sources": {"type": "enum", "values": []}
+                        "sources": {
+                            "type": "enum",
+                            "values": model
+                                .image_sources
+                                .iter()
+                                .map(|source| source.name())
+                                .collect::<Vec<_>>()
+                        }
                     }
                 }
             ],
@@ -392,26 +420,53 @@ const MAX_PRICE_USD_PER_MILLION: u64 = 1_000_000;
 /// Cloud-compatible response shape for `GATEWAY_PRICING_URL`
 /// (`GET /v1/inference-models` / `GET /api/gateway/pricing`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PricingFeedResponse {
     pub items: Vec<PricingFeedItem>,
 }
 
-/// One model pricing entry from `GATEWAY_PRICING_URL`.
+/// Rollout state for one model on a deployment.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRolloutState {
+    Canary,
+    Active,
+    Draining,
+}
+
+/// One model pricing / catalog entry from `GATEWAY_PRICING_URL` or Cloud
+/// `GET /v1/inference-endpoints/{id}/catalog` (or legacy `/api/gateway/pricing`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PricingFeedItem {
+    /// Optional deployment ID when the endpoint feed lists one entry per
+    /// deployment (allowing the same public model `id` to appear in two
+    /// deployments during an engine ramp).
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     pub id: String,
+    /// Optional backend `--served-model-name` targeted in `sglang-router`
+    /// (defaults to `id` when omitted).
+    #[serde(default)]
+    pub backend_model: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     pub price: TokenPrice,
     #[serde(default)]
     pub next_price: Option<TokenPrice>,
+    #[serde(default)]
+    pub state: Option<ModelRolloutState>,
+    /// Traffic weight (`0..=100`) for weighted splitting across healthy
+    /// deployments serving the same public model or alias. Defaults to `100`.
+    #[serde(default)]
+    pub traffic_percent: Option<u8>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// Per-million-token USD prices, matching Confidential Cloud's `TokenPrice`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenPrice {
     pub currency: String,
     pub input_per_million_tokens: String,
@@ -430,6 +485,7 @@ pub struct TokenPrice {
 pub struct LiveProviderFeed {
     base_feed: Option<ProviderFeed>,
     enabled_parameters: BTreeSet<String>,
+    current_feed: RwLock<Option<ProviderFeed>>,
     current_document: RwLock<Value>,
 }
 
@@ -440,6 +496,7 @@ impl LiveProviderFeed {
         let enabled_refs: BTreeSet<&str> = enabled_parameters.iter().map(String::as_str).collect();
         let initial = base_feed.document(&enabled_refs);
         Self {
+            current_feed: RwLock::new(Some(base_feed.clone())),
             base_feed: Some(base_feed),
             enabled_parameters,
             current_document: RwLock::new(initial),
@@ -452,6 +509,7 @@ impl LiveProviderFeed {
         Self {
             base_feed: None,
             enabled_parameters: BTreeSet::new(),
+            current_feed: RwLock::new(None),
             current_document: RwLock::new(document),
         }
     }
@@ -463,6 +521,16 @@ impl LiveProviderFeed {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Return true when `model_id` is configured to accept inline base64 images.
+    #[must_use]
+    pub fn allows_inline_images(&self, model_id: &str) -> bool {
+        self.base_feed.as_ref().is_some_and(|feed| {
+            feed.models.iter().any(|model| {
+                model.id == model_id && model.image_sources.contains(&ImageSource::Base64)
+            })
+        })
     }
 
     /// Validate a pricing payload wholesale and atomically update the rendered
@@ -483,19 +551,32 @@ impl LiveProviderFeed {
             return Err("too_many_items");
         }
         let mut overrides: BTreeMap<&str, (&str, Option<&str>, &str)> = BTreeMap::new();
+        let mut seen_deployments: BTreeSet<&str> = BTreeSet::new();
         for item in &response.items {
             if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
                 return Err("invalid_model_id");
+            }
+            if let Some(dep_id) = item.deployment_id.as_deref() {
+                if dep_id.is_empty() || dep_id.len() > 256 || dep_id.chars().any(char::is_control) {
+                    return Err("invalid_deployment_id");
+                }
+                if !seen_deployments.insert(dep_id) {
+                    return Err("duplicate_deployment_id");
+                }
             }
             let (input, cached_input, output) = validate_token_price(&item.price)?;
             if let Some(next) = &item.next_price {
                 validate_token_price(next)?;
             }
-            if overrides
-                .insert(item.id.as_str(), (input, cached_input, output))
-                .is_some()
-            {
-                return Err("duplicate_model_id");
+            if let Some(prev) = overrides.insert(item.id.as_str(), (input, cached_input, output)) {
+                // Multi-deployment endpoint feeds may list the same model ID
+                // across two deployments (e.g. old vs new engine image).
+                if item.deployment_id.is_none() {
+                    return Err("duplicate_model_id");
+                }
+                if prev != (input, cached_input, output) {
+                    return Err("conflicting_model_price");
+                }
             }
         }
 
@@ -515,10 +596,36 @@ impl LiveProviderFeed {
             self.enabled_parameters.iter().map(String::as_str).collect();
         let next_document = updated.document(&enabled_refs);
         *self
+            .current_feed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updated);
+        *self
             .current_document
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
         Ok(matched)
+    }
+
+    /// Update each model's `is_ready` flag in the rendered `/v1/provider/models`
+    /// document based on the live intersection of `SGLang` health and rollout state.
+    pub fn apply_readiness(&self, ready_model_ids: &BTreeSet<String>) {
+        let mut feed_guard = self
+            .current_feed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(feed) = feed_guard.as_mut() else {
+            return;
+        };
+        for model in &mut feed.models {
+            model.is_ready = ready_model_ids.contains(&model.id);
+        }
+        let enabled_refs: BTreeSet<&str> =
+            self.enabled_parameters.iter().map(String::as_str).collect();
+        let next_document = feed.document(&enabled_refs);
+        *self
+            .current_document
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
     }
 }
 

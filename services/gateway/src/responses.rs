@@ -80,7 +80,7 @@ fn non_empty_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, Responses
         .ok_or(ResponsesError::Invalid("invalid_responses_request"))
 }
 
-fn parse_content_part(part: &Value) -> Result<Value, ResponsesError> {
+fn parse_content_part(part: &Value, allow_images: bool) -> Result<Value, ResponsesError> {
     match part.get("type").and_then(Value::as_str) {
         Some("input_text" | "output_text" | "text") => {
             let text = part
@@ -96,6 +96,20 @@ fn parse_content_part(part: &Value) -> Result<Value, ResponsesError> {
                 .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
             Ok(json!({"type": "text", "text": text}))
         }
+        Some("input_image") if allow_images => {
+            let url = part
+                .get("image_url")
+                .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
+            if !crate::inference_api::is_valid_inline_image_data_url(url) {
+                return Err(ResponsesError::Invalid("unsupported_modality"));
+            }
+            let mut image_url = json!({"url": url});
+            if let Some(detail) = part.get("detail").and_then(Value::as_str) {
+                image_url["detail"] = json!(detail);
+            }
+            Ok(json!({"type": "image_url", "image_url": image_url}))
+        }
         Some("input_image" | "input_audio" | "input_file") => {
             Err(ResponsesError::Invalid("unsupported_modality"))
         }
@@ -103,7 +117,7 @@ fn parse_content_part(part: &Value) -> Result<Value, ResponsesError> {
     }
 }
 
-fn convert_content(content: &Value) -> Result<Value, ResponsesError> {
+fn convert_content(content: &Value, allow_images: bool) -> Result<Value, ResponsesError> {
     if content.is_string() {
         return Ok(content.clone());
     }
@@ -112,7 +126,7 @@ fn convert_content(content: &Value) -> Result<Value, ResponsesError> {
         .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
     let mut converted = Vec::with_capacity(parts.len());
     for part in parts {
-        converted.push(parse_content_part(part)?);
+        converted.push(parse_content_part(part, allow_images)?);
     }
     Ok(Value::Array(converted))
 }
@@ -136,7 +150,11 @@ fn extract_reasoning_text(item: &Value) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>, ResponsesError> {
+fn convert_input(
+    input: &Value,
+    instructions: Option<&str>,
+    allow_images: bool,
+) -> Result<Vec<Value>, ResponsesError> {
     let mut messages = Vec::new();
     if let Some(inst) = instructions
         && !inst.is_empty()
@@ -180,11 +198,13 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
                 if attach_to_last && let Some(last) = messages.last_mut() {
                     if !pending_reasoning.is_empty() {
                         let extra = std::mem::take(&mut pending_reasoning).join("\n");
-                        let combined = match last["reasoning_content"].as_str() {
-                            Some(prev) if !prev.is_empty() => format!("{prev}\n{extra}"),
-                            _ => extra,
-                        };
-                        last["reasoning_content"] = json!(combined);
+                        match last.get_mut("reasoning_content") {
+                            Some(Value::String(prev)) if !prev.is_empty() => {
+                                prev.push('\n');
+                                prev.push_str(&extra);
+                            }
+                            _ => last["reasoning_content"] = json!(extra),
+                        }
                     }
                     if let Some(calls) = last.get_mut("tool_calls").and_then(Value::as_array_mut) {
                         calls.push(call);
@@ -215,7 +235,7 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
                 let content = if output.is_string() {
                     output.clone()
                 } else {
-                    convert_content(output)?
+                    convert_content(output, allow_images)?
                 };
                 messages.push(json!({
                     "role": "tool",
@@ -233,7 +253,7 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
                 let content = item
                     .get("content")
                     .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
-                let mut msg = json!({"role": mapped_role, "content": convert_content(content)?});
+                let mut msg = json!({"role": mapped_role, "content": convert_content(content, allow_images)?});
                 if role == "assistant" && !pending_reasoning.is_empty() {
                     msg["reasoning_content"] =
                         json!(std::mem::take(&mut pending_reasoning).join("\n"));
@@ -354,7 +374,7 @@ fn convert_text_format(value: &Value) -> Result<Option<Value>, ResponsesError> {
 /// Validate a stateless Responses API request and translate it to Chat
 /// Completions for the upstream router and GPU workers.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
+pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, ResponsesError> {
     let object = payload
         .as_object()
         .ok_or(ResponsesError::Invalid("invalid_responses_request"))?;
@@ -388,7 +408,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
         .get("input")
         .filter(|v| !v.is_null())
         .ok_or(ResponsesError::Invalid("input_required"))?;
-    let messages = convert_input(input, instructions)?;
+    let messages = convert_input(input, instructions, allow_images)?;
 
     let mut result = json!({
         "model": model,
@@ -1203,7 +1223,7 @@ mod tests {
                 {"type": "function_call_output", "call_id": "call_1", "output": "42"}
             ]
         });
-        let chat = request(&body).unwrap();
+        let chat = request(&body, false).unwrap();
         assert_eq!(
             chat["messages"][0],
             json!({"role": "system", "content": "Be brief."})
@@ -1239,22 +1259,33 @@ mod tests {
             ("xhigh", true),
             ("max", true),
         ] {
-            let chat = request(&json!({
-                "model": "public",
-                "input": "hi",
-                "reasoning": {"effort": tier}
-            }))
+            let chat = request(
+                &json!({
+                    "model": "public",
+                    "input": "hi",
+                    "reasoning": {"effort": tier}
+                }),
+                false,
+            )
             .unwrap();
             assert_eq!(chat["reasoning_effort"], tier);
             assert_eq!(chat["chat_template_kwargs"]["thinking"], expected_thinking);
         }
         // Null reasoning is ignored without setting reasoning_effort.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": null})).unwrap();
+        let chat = request(
+            &json!({"model": "public", "input": "hi", "reasoning": null}),
+            false,
+        )
+        .unwrap();
         assert!(chat.get("reasoning_effort").is_none());
         assert!(chat.get("chat_template_kwargs").is_none());
 
         // Empty reasoning object defaults effort to medium.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": {}})).unwrap();
+        let chat = request(
+            &json!({"model": "public", "input": "hi", "reasoning": {}}),
+            false,
+        )
+        .unwrap();
         assert_eq!(chat["reasoning_effort"], "medium");
         assert_eq!(chat["chat_template_kwargs"]["thinking"], true);
 
@@ -1265,7 +1296,10 @@ mod tests {
             json!({"model": "public", "input": "hi", "previous_response_id": "resp_1"}),
             json!({"model": "public", "input": "hi", "conversation": "conv_1"}),
         ] {
-            assert!(matches!(request(&bad), Err(ResponsesError::Stateful(_))));
+            assert!(matches!(
+                request(&bad, false),
+                Err(ResponsesError::Stateful(_))
+            ));
         }
     }
 
@@ -1353,5 +1387,83 @@ mod tests {
         assert!(text.contains("event: response.failed"), "{text}");
         assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
         assert!(!text.contains("server_error"), "{text}");
+    }
+
+    fn call(id: &str) -> Value {
+        json!({"type": "function_call", "call_id": id, "name": "calc", "arguments": "{}"})
+    }
+
+    fn tool(id: &str) -> Value {
+        json!({"id": id, "type": "function", "function": {"name": "calc", "arguments": "{}"}})
+    }
+
+    fn reasoning(text: &str) -> Value {
+        json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": text}]})
+    }
+
+    #[test]
+    fn reasoning_between_calls_joins_onto_one_assistant_message() {
+        let input = json!([
+            {"type": "message", "role": "user", "content": "go"},
+            reasoning("a"),
+            call("c1"),
+            reasoning(""),
+            call("c2"),
+            reasoning("b"),
+            reasoning("c"),
+            call("c3"),
+            call("c4"),
+            reasoning("d"),
+            call("c5"),
+            {"type": "message", "role": "assistant", "content": "hi"},
+            reasoning("e"),
+            call("c6"),
+            reasoning("f"),
+            call("c7")
+        ]);
+        let messages = convert_input(&input, None, false).unwrap();
+        assert_eq!(
+            serde_json::to_string(&messages).unwrap(),
+            serde_json::to_string(&json!([
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "a\nb\nc\nd",
+                    "tool_calls": [tool("c1"), tool("c2"), tool("c3"), tool("c4"), tool("c5")]
+                },
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "reasoning_content": "e\nf",
+                    "tool_calls": [tool("c6"), tool("c7")]
+                }
+            ]))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn reasoning_between_calls_accumulates_in_linear_time() {
+        // Rebuilding the joined string on every call copies about 128 GiB here;
+        // appending copies 32 MiB.
+        const PAIRS: usize = 8 * 1024;
+        let text = "r".repeat(4 * 1024);
+        let mut items = vec![json!({"type": "message", "role": "user", "content": "go"})];
+        for index in 0..PAIRS {
+            items.push(reasoning(&text));
+            items.push(call(&format!("c{index}")));
+        }
+        let input = Value::Array(items);
+        let started = std::time::Instant::now();
+        let messages = convert_input(&input, None, false).unwrap();
+        let elapsed = started.elapsed();
+        let joined = messages[1]["reasoning_content"].as_str().unwrap();
+        assert_eq!(joined.len(), PAIRS * (text.len() + 1) - 1);
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), PAIRS);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "convert_input took {elapsed:?}"
+        );
     }
 }

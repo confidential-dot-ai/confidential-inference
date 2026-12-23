@@ -43,17 +43,41 @@ fn text_blocks(value: &Value) -> Result<String, Invalid> {
     Ok(result)
 }
 
-fn content_part(block: &Value) -> Result<Value, Invalid> {
+fn content_part(block: &Value, allow_images: bool) -> Result<Value, Invalid> {
     match block["type"].as_str() {
         Some("text") => Ok(
             json!({"type":"text", "text":block["text"].as_str().ok_or("invalid_messages_content")?}),
         ),
+        Some("image") if allow_images => {
+            let source = block
+                .get("source")
+                .and_then(Value::as_object)
+                .ok_or("invalid_messages_content")?;
+            if source.get("type").and_then(Value::as_str) != Some("base64") {
+                return Err("unsupported_modality");
+            }
+            let media_type = source
+                .get("media_type")
+                .and_then(Value::as_str)
+                .ok_or("invalid_messages_content")?;
+            let data = source
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or("invalid_messages_content")?;
+            if !crate::inference_api::is_allowed_image_media_type(media_type)
+                || !crate::inference_api::is_valid_base64_payload(data)
+            {
+                return Err("unsupported_modality");
+            }
+            let url = format!("data:{};base64,{data}", media_type.to_ascii_lowercase());
+            Ok(json!({"type": "image_url", "image_url": {"url": url}}))
+        }
         Some("image") => Err("unsupported_modality"),
         _ => Err("unsupported_messages_content"),
     }
 }
 
-fn tool_content(value: &Value) -> Result<Value, Invalid> {
+fn tool_content(value: &Value, allow_images: bool) -> Result<Value, Invalid> {
     if value.is_string() {
         return Ok(value.clone());
     }
@@ -61,7 +85,7 @@ fn tool_content(value: &Value) -> Result<Value, Invalid> {
         .as_array()
         .ok_or("invalid_tool_result")?
         .iter()
-        .map(content_part)
+        .map(|part| content_part(part, allow_images))
         .collect::<Result<Vec<_>, _>>()
         .map(Value::Array)
 }
@@ -115,7 +139,7 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
+pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Invalid> {
     let _object = payload.as_object().ok_or("invalid_messages_request")?;
     // Translate only known Messages fields into a fresh upstream Chat payload.
     // Unrecognized top-level client/harness fields (such as service_tier,
@@ -178,7 +202,8 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                 }
                 Some("tool_result") if role == "user" => {
                     flush_content(&mut messages, &role, &mut parts);
-                    let mut content = tool_content(block.get("content").unwrap_or(&json!("")))?;
+                    let mut content =
+                        tool_content(block.get("content").unwrap_or(&json!("")), allow_images)?;
                     if block["is_error"] == true {
                         content = match content {
                             Value::String(s) => json!(format!("[Tool error] {s}")),
@@ -191,7 +216,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
                     }
                     messages.push(json!({"role":"tool","tool_call_id":text(block,"tool_use_id")?,"content":content}));
                 }
-                _ => parts.push(content_part(block)?),
+                _ => parts.push(content_part(block, allow_images)?),
             }
         }
         if calls.is_empty() && reasoning.is_empty() {
@@ -692,7 +717,7 @@ mod tests {
     fn tool_metadata_is_bounded_and_unknown_blocks_are_refused() {
         let mut stream = decoder();
         assert!(stream.push(&frame(&json!({"model":"public","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x".repeat(1025),"function":{"name":"first","arguments":""}}]}}]}))).is_err());
-        assert_eq!(request(&json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]})).unwrap_err(),"unsupported_messages_content");
+        assert_eq!(request(&json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]}), false).unwrap_err(),"unsupported_messages_content");
     }
 
     #[test]
@@ -703,7 +728,7 @@ mod tests {
         let mut req = base.clone();
         req["thinking"] = json!({"type":"enabled","budget_tokens":1024});
         req["output_config"] = json!({"effort":"high"});
-        let out = request(&req).unwrap();
+        let out = request(&req, false).unwrap();
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":true,"enable_thinking":true})
@@ -712,7 +737,7 @@ mod tests {
 
         let mut req = base.clone();
         req["thinking"] = json!({"type":"adaptive"});
-        let out = request(&req).unwrap();
+        let out = request(&req, false).unwrap();
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":true,"enable_thinking":true})
@@ -720,7 +745,7 @@ mod tests {
 
         let mut req = base.clone();
         req["thinking"] = json!({"type":"disabled"});
-        let out = request(&req).unwrap();
+        let out = request(&req, false).unwrap();
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":false,"enable_thinking":false})
@@ -736,18 +761,24 @@ mod tests {
         ] {
             let mut req = base.clone();
             req["thinking"] = bad;
-            assert_eq!(request(&req).unwrap_err(), "invalid_messages_thinking");
+            assert_eq!(
+                request(&req, false).unwrap_err(),
+                "invalid_messages_thinking"
+            );
         }
 
         // Invalid output_config is refused.
         let mut req = base.clone();
         req["output_config"] = json!({"effort":"extreme"});
-        assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_config");
+        assert_eq!(
+            request(&req, false).unwrap_err(),
+            "invalid_messages_output_config"
+        );
 
         // Unrecognized output_config keys (such as format) are ignored safely.
         let mut req = base.clone();
         req["output_config"] = json!({"format":{"type":"json_schema"}});
-        let translated = request(&req).unwrap();
+        let translated = request(&req, false).unwrap();
         assert!(translated.get("output_config").is_none());
         assert!(translated.get("reasoning_effort").is_none());
     }
@@ -767,7 +798,7 @@ mod tests {
                 {"role": "user", "content": "next"}
             ]
         });
-        let converted = request(&req).unwrap();
+        let converted = request(&req, false).unwrap();
         assert_eq!(converted["messages"][1]["reasoning_content"], "step 1");
         assert_eq!(
             converted["messages"][1]["content"],
