@@ -482,7 +482,28 @@ mod tests {
         for (bearer, _) in keys {
             assert_eq!(store.verify(bearer), None);
             assert_eq!(store.verify_revoked(bearer), None);
+            assert_eq!(store.verify_status(bearer), crate::BearerStatus::Invalid);
         }
+    }
+
+    #[test]
+    fn verify_status_classifies_active_revoked_and_invalid_in_one_lookup() {
+        let store = store();
+        let mut body = snapshot_with_plain_row(1, "ci_plain");
+        body["keys"][1]["revokedAt"] = serde_json::json!("2026-09-18T10:00:00Z");
+        assert!(apply(&store, &body).is_ok());
+        assert_eq!(
+            store.verify_status("ci_example"),
+            crate::BearerStatus::Active(KEY_ID.to_owned())
+        );
+        assert_eq!(
+            store.verify_status("ci_plain"),
+            crate::BearerStatus::Revoked(PLAIN_KEY_ID.to_owned())
+        );
+        assert_eq!(
+            store.verify_status("ci_unknown"),
+            crate::BearerStatus::Invalid
+        );
     }
 
     #[test]

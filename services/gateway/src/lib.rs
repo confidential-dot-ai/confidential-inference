@@ -52,8 +52,16 @@ use protection::{ProtectionConfig, ProtectionState};
 use response_metrics::ResponseMetrics;
 
 /// A key source that gave no answer: the request is refused with `503`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoAnswer;
+
+/// Outcome of classifying one bearer token against the key source.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BearerStatus {
+    Active(String),
+    Revoked(String),
+    Invalid,
+}
 
 pub trait ApiKeyVerifier: Send + Sync + 'static {
     fn verify_bearer(&self, bearer: &str) -> Option<String>;
@@ -67,6 +75,22 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
     /// Return the stable record ID only when the supplied key is revoked.
     fn verify_revoked_bearer(&self, _bearer: &str) -> Option<String> {
         None
+    }
+
+    /// Classify a bearer as active, revoked, or invalid in one step.
+    fn authenticate_bearer<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> BoxFuture<'a, Result<BearerStatus, NoAnswer>> {
+        Box::pin(async move {
+            if let Some(key_id) = self.lookup(bearer).await? {
+                Ok(BearerStatus::Active(key_id))
+            } else if let Some(key_id) = self.verify_revoked_bearer(bearer) {
+                Ok(BearerStatus::Revoked(key_id))
+            } else {
+                Ok(BearerStatus::Invalid)
+            }
+        })
     }
 
     /// Return whether this verifier can authenticate a request right now.
@@ -1249,18 +1273,17 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Authentic
     if bearer.is_empty() || bearer.len() > 256 {
         return Some(Authentication::Invalid);
     }
-    let found = state.keys.lookup(bearer).await.ok()?;
-    let authentication = if let Some(key_id) = found {
-        // A domain-specific MAC keyed by the bearer is stable across
-        // gateway replicas and changes when the credential changes.
-        let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
-        mac.update(b"confidential.ai/gateway-cache-salt/v1");
-        Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
-    } else if let Some(key_id) = state.keys.verify_revoked_bearer(bearer) {
-        Authentication::Revoked(key_id)
-    } else {
-        Authentication::Invalid
+    let authentication = match state.keys.authenticate_bearer(bearer).await.ok()? {
+        BearerStatus::Active(key_id) => {
+            // A domain-specific MAC keyed by the bearer is stable across
+            // gateway replicas and changes when the credential changes.
+            let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
+                .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+            mac.update(b"confidential.ai/gateway-cache-salt/v1");
+            Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
+        }
+        BearerStatus::Revoked(key_id) => Authentication::Revoked(key_id),
+        BearerStatus::Invalid => Authentication::Invalid,
     };
     Some(authentication)
 }

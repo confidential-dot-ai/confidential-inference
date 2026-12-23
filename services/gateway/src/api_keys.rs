@@ -42,7 +42,7 @@ use subtle::ConstantTimeEq;
 use futures_util::future::BoxFuture;
 
 use crate::{
-    ApiKeyVerifier, NoAnswer,
+    ApiKeyVerifier, BearerStatus, NoAnswer,
     cloud_keys::CloudKeys,
     key_limits::{KeyLimits, KeyPolicy, LimitRejection, ParsedTokenUsage, TokenUsage},
     key_registry::{
@@ -87,26 +87,29 @@ struct KeyIndex {
 }
 
 impl KeyIndex {
-    fn find(&self, value: &[u8], mac: &HmacSha256) -> Option<String> {
-        let peppered = if self.peppered.is_empty() {
-            None
-        } else {
-            let mut mac = mac.clone();
-            mac.update(value);
-            self.peppered
-                .get(&KeyDigest(mac.finalize().into_bytes().into()))
-        };
-        let plain = if self.plain.is_empty() {
-            None
-        } else {
-            self.plain.get(&KeyDigest(Sha256::digest(value).into()))
-        };
+    fn find_digests(
+        &self,
+        peppered_digest: Option<&KeyDigest>,
+        plain_digest: Option<&KeyDigest>,
+    ) -> Option<String> {
+        let peppered = peppered_digest.and_then(|digest| self.peppered.get(digest));
+        let plain = plain_digest.and_then(|digest| self.plain.get(digest));
         // Preserve the first matching row even during algorithm migrations.
         peppered
             .into_iter()
             .chain(plain)
             .min_by_key(|key| key.row)
             .map(|key| key.id.clone())
+    }
+
+    fn find(&self, value: &[u8], mac: &HmacSha256) -> Option<String> {
+        let peppered = (!self.peppered.is_empty()).then(|| {
+            let mut mac = mac.clone();
+            mac.update(value);
+            KeyDigest(mac.finalize().into_bytes().into())
+        });
+        let plain = (!self.plain.is_empty()).then(|| KeyDigest(Sha256::digest(value).into()));
+        self.find_digests(peppered.as_ref(), plain.as_ref())
     }
 }
 
@@ -226,56 +229,84 @@ impl KeyStore {
         validate_push(push, &self.environment)?;
         self.check_snapshot_pepper(push)?;
         let usage = push.token_usage.as_ref().map(parse_usage).transpose()?;
-        let mut guard = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = guard.as_ref().map(|snapshot| snapshot.revision);
-        match revision_decision(cached, push.revision) {
-            RevisionDecision::Refuse => Err(SnapshotError::StaleRevision),
-            RevisionDecision::AlreadyHeld => {
-                if let Some(snapshot) = guard.as_mut() {
-                    snapshot.applied_at_unix = unix_time();
+        // Parse outside the snapshot write lock so a 10k-key refresh does not
+        // pause concurrent authentication lookups.
+        let initial_decision = {
+            let guard = self.read();
+            revision_decision(guard.as_ref().map(|s| s.revision), push.revision)
+        };
+        let parsed = match initial_decision {
+            RevisionDecision::Refuse => return Err(SnapshotError::StaleRevision),
+            RevisionDecision::AlreadyHeld => None,
+            RevisionDecision::Apply => Some(self.parse(push)?),
+        };
+        let (result, old_snapshot) = {
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cached = guard.as_ref().map(|snapshot| snapshot.revision);
+            match revision_decision(cached, push.revision) {
+                RevisionDecision::Refuse => return Err(SnapshotError::StaleRevision),
+                RevisionDecision::AlreadyHeld => {
+                    if let Some(snapshot) = guard.as_mut() {
+                        snapshot.applied_at_unix = unix_time();
+                    }
+                    if let Some(usage) = &usage {
+                        self.limits.apply_usage(usage);
+                    }
+                    (
+                        SnapshotPushResult {
+                            revision: push.revision,
+                            cached_revision: push.revision,
+                            accepted: 0,
+                            skipped_pepper_mismatch: 0,
+                            applied: false,
+                        },
+                        None,
+                    )
                 }
-                if let Some(usage) = &usage {
-                    self.limits.apply_usage(usage);
+                RevisionDecision::Apply => {
+                    let (snapshot, policies) = match parsed {
+                        Some(parsed) => parsed,
+                        None => self.parse(push)?,
+                    };
+                    let accepted = i64::try_from(snapshot.row_count).unwrap_or(i64::MAX);
+                    let skipped = snapshot.pepper_mismatch_count;
+                    let old = guard.replace(snapshot);
+                    self.limits.replace_policies(policies);
+                    if let Some(usage) = &usage {
+                        self.limits.apply_usage(usage);
+                    }
+                    (
+                        SnapshotPushResult {
+                            revision: push.revision,
+                            cached_revision: push.revision,
+                            accepted,
+                            skipped_pepper_mismatch: skipped,
+                            applied: true,
+                        },
+                        old,
+                    )
                 }
-                Ok(SnapshotPushResult {
-                    revision: push.revision,
-                    cached_revision: push.revision,
-                    accepted: 0,
-                    skipped_pepper_mismatch: 0,
-                    applied: false,
-                })
             }
-            RevisionDecision::Apply => {
-                let (snapshot, policies) = self.parse(push)?;
-                let accepted = i64::try_from(snapshot.row_count).unwrap_or(i64::MAX);
-                let skipped = snapshot.pepper_mismatch_count;
-                if let Some(metrics) = &self.metrics {
-                    metrics
-                        .set_key_registry_pepper_mismatch_rows(u64::try_from(skipped).unwrap_or(0));
-                }
-                *guard = Some(snapshot);
-                self.limits.replace_policies(policies);
-                if let Some(usage) = &usage {
-                    self.limits.apply_usage(usage);
-                }
-                tracing::info!(
-                    revision = push.revision,
-                    accepted,
-                    skipped_pepper_mismatch = skipped,
-                    "applied a key registry snapshot"
+        };
+        // Drop the replaced hash maps and log outside the write lock.
+        drop(old_snapshot);
+        if result.applied {
+            if let Some(metrics) = &self.metrics {
+                metrics.set_key_registry_pepper_mismatch_rows(
+                    u64::try_from(result.skipped_pepper_mismatch).unwrap_or(0),
                 );
-                Ok(SnapshotPushResult {
-                    revision: push.revision,
-                    cached_revision: push.revision,
-                    accepted,
-                    skipped_pepper_mismatch: skipped,
-                    applied: true,
-                })
             }
+            tracing::info!(
+                revision = result.revision,
+                accepted = result.accepted,
+                skipped_pepper_mismatch = result.skipped_pepper_mismatch,
+                "applied a key registry snapshot"
+            );
         }
+        Ok(result)
     }
 
     /// Parse every row before anything is replaced, so one bad row refuses
@@ -285,8 +316,20 @@ impl KeyStore {
         &self,
         push: &SnapshotPush,
     ) -> Result<(Snapshot, HashMap<String, KeyPolicy>), SnapshotError> {
-        let mut active = KeyIndex::default();
-        let mut revoked = KeyIndex::default();
+        let active_hint = push
+            .keys
+            .iter()
+            .filter(|key| key.revoked_at.is_none())
+            .count();
+        let revoked_hint = push.keys.len().saturating_sub(active_hint);
+        let mut active = KeyIndex {
+            peppered: HashMap::with_capacity(active_hint),
+            plain: HashMap::new(),
+        };
+        let mut revoked = KeyIndex {
+            peppered: HashMap::with_capacity(revoked_hint),
+            plain: HashMap::new(),
+        };
         let mut row_count = 0;
         let mut policies = HashMap::new();
         let mut pepper_mismatch_count = 0;
@@ -325,7 +368,9 @@ impl KeyStore {
                 }
             }
             let index = if key.revoked_at.is_none() {
-                policies.insert(key.id.clone(), policy);
+                if !policy.is_unlimited() {
+                    policies.insert(key.id.clone(), policy);
+                }
                 &mut active
             } else {
                 &mut revoked
@@ -410,6 +455,39 @@ impl KeyStore {
             .find(value.as_bytes(), &self.pepper_mac)
     }
 
+    /// Classify a bearer against one snapshot under one read lock, computing
+    /// each required digest at most once.
+    #[must_use]
+    pub fn verify_status(&self, value: &str) -> BearerStatus {
+        let guard = self.read();
+        let Some(snapshot) = guard.as_ref() else {
+            return BearerStatus::Invalid;
+        };
+        let bytes = value.as_bytes();
+        let need_peppered =
+            !snapshot.active.peppered.is_empty() || !snapshot.revoked.peppered.is_empty();
+        let need_plain = !snapshot.active.plain.is_empty() || !snapshot.revoked.plain.is_empty();
+        let peppered = need_peppered.then(|| {
+            let mut mac = self.pepper_mac.clone();
+            mac.update(bytes);
+            KeyDigest(mac.finalize().into_bytes().into())
+        });
+        let plain = need_plain.then(|| KeyDigest(Sha256::digest(bytes).into()));
+        if let Some(id) = snapshot
+            .active
+            .find_digests(peppered.as_ref(), plain.as_ref())
+        {
+            return BearerStatus::Active(id);
+        }
+        if let Some(id) = snapshot
+            .revoked
+            .find_digests(peppered.as_ref(), plain.as_ref())
+        {
+            return BearerStatus::Revoked(id);
+        }
+        BearerStatus::Invalid
+    }
+
     #[must_use]
     pub fn source_status(&self) -> SourceStatus {
         let guard = self.read();
@@ -444,6 +522,21 @@ impl ApiKeyVerifier for KeyStore {
         match &self.cloud {
             Some(cloud) => Box::pin(cloud.lookup(bearer)),
             None => Box::pin(std::future::ready(Ok(self.verify(bearer)))),
+        }
+    }
+
+    fn authenticate_bearer<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> BoxFuture<'a, Result<BearerStatus, NoAnswer>> {
+        match &self.cloud {
+            Some(cloud) => Box::pin(async move {
+                Ok(match cloud.lookup(bearer).await? {
+                    Some(id) => BearerStatus::Active(id),
+                    None => BearerStatus::Invalid,
+                })
+            }),
+            None => Box::pin(std::future::ready(Ok(self.verify_status(bearer)))),
         }
     }
 
