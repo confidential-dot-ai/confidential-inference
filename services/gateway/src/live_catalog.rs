@@ -43,6 +43,10 @@ pub struct ResolvedTarget {
     pub public_model: String,
     /// Backend `--served-model-name` sent to `sglang-router`.
     pub backend_model: String,
+    /// True when selected by an authoritative endpoint catalog policy (so usage
+    /// response verification must expect `backend_model` verbatim, even when it
+    /// equals `public_model`).
+    pub from_endpoint_catalog: bool,
 }
 
 /// One weighted routing candidate for a public model ID or alias.
@@ -110,6 +114,7 @@ fn hash_affinity_roll(affinity_key: &[u8], total: u32) -> u32 {
 fn pick_weighted(
     targets: &[WeightedTarget],
     affinity_key: Option<&[u8]>,
+    from_endpoint_catalog: bool,
 ) -> Option<ResolvedTarget> {
     let total: u32 = targets.iter().map(|t| u32::from(t.weight)).sum();
     if total == 0 {
@@ -128,6 +133,7 @@ fn pick_weighted(
             return Some(ResolvedTarget {
                 public_model: target.public_model.clone(),
                 backend_model: target.backend_model.clone(),
+                from_endpoint_catalog,
             });
         }
         roll -= w;
@@ -306,14 +312,15 @@ impl LiveModelCatalog {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let from_endpoint = !self.allow_unlisted_fallback;
         if self.canary_key_ids.contains(key_id)
             && let Some(targets) = guard.canary_targets.get(requested)
-            && let Some(chosen) = pick_weighted(targets, affinity_key)
+            && let Some(chosen) = pick_weighted(targets, affinity_key, from_endpoint)
         {
             return Some(chosen);
         }
         if let Some(targets) = guard.accepted_targets.get(requested)
-            && let Some(chosen) = pick_weighted(targets, affinity_key)
+            && let Some(chosen) = pick_weighted(targets, affinity_key, from_endpoint)
         {
             return Some(chosen);
         }

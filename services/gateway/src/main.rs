@@ -320,8 +320,25 @@ async fn main() -> Result<()> {
         } else {
             std::collections::BTreeMap::new()
         };
-    let endpoint_catalog_mode = !args.pricing_url.is_empty()
-        && (admin.is_none() || explicit_catalog_token.is_some() || !canary_key_ids.is_empty());
+    let endpoint_catalog_mode = if args.pricing_url.is_empty() {
+        false
+    } else if let Ok(raw_mode) = std::env::var("GATEWAY_CATALOG_MODE") {
+        match raw_mode.trim() {
+            "endpoint" => true,
+            "legacy" => false,
+            other => bail!("GATEWAY_CATALOG_MODE must be 'endpoint' or 'legacy', got {other:?}"),
+        }
+    } else {
+        let pricing_uri: reqwest::Url = args
+            .pricing_url
+            .parse()
+            .context("parse GATEWAY_PRICING_URL")?;
+        let is_legacy_admin_pricing = admin.is_some()
+            && explicit_catalog_token.is_none()
+            && canary_key_ids.is_empty()
+            && pricing_uri.path().ends_with("/api/gateway/pricing");
+        !is_legacy_admin_pricing
+    };
     let live_catalog = Arc::new(
         live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
             catalog_model_ids.clone(),

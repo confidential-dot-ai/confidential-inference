@@ -749,7 +749,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 usage_request,
                 metrics: Arc::clone(&state.metrics),
                 model: model.to_owned(),
-                expected_backend_model: (resolved.backend_model != resolved.public_model)
+                expected_backend_model: (resolved.from_endpoint_catalog
+                    || resolved.backend_model != resolved.public_model)
                     .then_some(resolved.backend_model.clone()),
                 key_id: key_id.clone(),
                 started,
@@ -893,7 +894,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         usage_request,
         metrics: Arc::clone(&state.metrics),
         model: model.to_owned(),
-        expected_backend_model: (resolved.backend_model != resolved.public_model)
+        expected_backend_model: (resolved.from_endpoint_catalog
+            || resolved.backend_model != resolved.public_model)
             .then_some(resolved.backend_model.clone()),
         key_id: key_id.clone(),
         started,

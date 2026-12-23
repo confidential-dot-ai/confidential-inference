@@ -1013,7 +1013,8 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         self.assertNotEqual(dup.returncode, 0)
         self.assertIn("duplicate inference.additionalPairPools entry name", dup.stderr)
 
-        # Router routes map each pool's backend 1-to-1 (never expanding P -> [P, P-v2]).
+        # Router routes map each pool's backend 1-to-1 (never expanding P -> [P, P-v2])
+        # and mount CI_ROUTER_MODEL_ROUTES_FILE so the pinned sglang-router isolates pools.
         res = render(
             *VOLUME,
             "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
@@ -1021,6 +1022,20 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
             values=self.values,
         )
         found = documents(res)
+        routes_cm = next(
+            d for d in found
+            if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "sglang-router-model-routes"
+        )
+        routes_doc = json.loads(routes_cm["data"]["routes.json"])
+        self.assertEqual(routes_doc["schemaVersion"], 1)
+        self.assertEqual(routes_doc["routes"][primary_model], [primary_model])
+        self.assertEqual(routes_doc["routes"][f"{primary_model}-v2"], [f"{primary_model}-v2"])
+        router_dep = next(
+            d for d in found
+            if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "sglang-router"
+        )
+        router_env = {e["name"]: e.get("value") for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(router_env.get("CI_ROUTER_MODEL_ROUTES_FILE"), "/etc/confidential-inference/model-routes/routes.json")
         router_dep = named(found, "Deployment", "sglang-router")
         router_env = {e["name"]: e["value"] for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
         routes = json.loads(router_env["CI_ROUTER_MODEL_ROUTES"])["routes"]
