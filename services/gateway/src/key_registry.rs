@@ -456,6 +456,53 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_snapshot_invalidates_active_and_revoked_entries() {
+        let store = store();
+        let mut body = snapshot_with_plain_row(1, "ci_plain");
+        assert!(apply(&store, &body).is_ok());
+        let keys = [("ci_example", KEY_ID), ("ci_plain", PLAIN_KEY_ID)];
+        for (bearer, id) in keys {
+            assert_eq!(store.verify(bearer).as_deref(), Some(id));
+            assert_eq!(store.verify_revoked(bearer), None);
+        }
+
+        body["revision"] = serde_json::json!(2);
+        for i in 0..2 {
+            body["keys"][i]["revokedAt"] = serde_json::json!("2026-09-18T10:00:00Z");
+        }
+        assert!(apply(&store, &body).is_ok());
+        for (bearer, id) in keys {
+            assert_eq!(store.verify(bearer), None);
+            assert_eq!(store.verify_revoked(bearer).as_deref(), Some(id));
+        }
+
+        body["revision"] = serde_json::json!(3);
+        body["keys"] = serde_json::json!([]);
+        assert!(apply(&store, &body).is_ok());
+        for (bearer, _) in keys {
+            assert_eq!(store.verify(bearer), None);
+            assert_eq!(store.verify_revoked(bearer), None);
+        }
+    }
+
+    #[test]
+    fn duplicate_digests_and_mixed_algorithms_keep_the_first_matching_row() {
+        let store = store();
+        let mut body = snapshot_with_plain_row(1, "ci_example");
+        let mut duplicate = body["keys"][0].clone();
+        duplicate["id"] = serde_json::json!("other");
+        body["keys"] = serde_json::json!([body["keys"][0], duplicate, body["keys"][1]]);
+        let result = apply(&store, &body).unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(result.accepted, 3);
+        assert_eq!(store.verify("ci_example").as_deref(), Some(KEY_ID));
+
+        body["revision"] = serde_json::json!(2);
+        body["keys"] = serde_json::json!([body["keys"][2], body["keys"][0]]);
+        assert!(apply(&store, &body).is_ok());
+        assert_eq!(store.verify("ci_example").as_deref(), Some(PLAIN_KEY_ID));
+    }
+
+    #[test]
     fn a_sha256_row_admits_its_key_beside_a_peppered_row() {
         let store = store();
         let result = apply(&store, &snapshot_with_plain_row(1, "ci_plain"))
