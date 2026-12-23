@@ -8,8 +8,14 @@
 {{- if eq $perWorker 0 }}
 {{- fail "router.maxConcurrentRequests needs inference.maxRunningRequests: the chart cannot check the ceiling against the model's own value" }}
 {{- end }}
-{{- if lt (int .Values.router.maxConcurrentRequests) (mul $perWorker (int .Values.inference.replicas)) }}
-{{- fail "router.maxConcurrentRequests must be at least inference.replicas x the worker's maxRunningRequests: the router would hold requests that the workers can run" }}
+{{- $totalReplicas := int .Values.inference.replicas }}
+{{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
+{{- range (.Values.inference.additionalPairPools | default list) }}
+{{- $totalReplicas = add $totalReplicas (int .replicas) }}
+{{- end }}
+{{- end }}
+{{- if lt (int .Values.router.maxConcurrentRequests) (mul $perWorker $totalReplicas) }}
+{{- fail "router.maxConcurrentRequests must be at least total inference replicas x the worker's maxRunningRequests: the router would hold requests that the workers can run" }}
 {{- end }}
 {{- end }}
 apiVersion: v1
@@ -94,6 +100,30 @@ subjects:
   - kind: ServiceAccount
     name: sglang-router
     namespace: {{ .Release.Namespace }}
+{{- $hasExtraPools := false }}
+{{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
+{{- range (.Values.inference.additionalPairPools | default list) }}
+{{- if gt (int .replicas) 0 }}
+{{- $hasExtraPools = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $routerRoutesDoc := "" }}
+{{- if $hasExtraPools }}
+{{- $routesMap := include "confidential-inference.modelRoutes" . | fromJson }}
+{{- $routerRoutesDoc = toJson (dict "schemaVersion" 1 "revision" 1 "routes" $routesMap) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sglang-router-model-routes
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "confidential-inference.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sglang-router
+data:
+  routes.json: {{ $routerRoutesDoc | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -270,6 +300,10 @@ spec:
             # Environment, so the exact allowlist pins the routes.
             - name: CI_ROUTER_MODEL_ROUTES
               value: {{ include "confidential-inference.routerRoutes" . | quote }}
+            {{- if $hasExtraPools }}
+            - name: CI_ROUTER_MODEL_ROUTES_FILE
+              value: /etc/confidential-inference/model-routes/routes.json
+            {{- end }}
             # The confidential-sglang router builds its API client from these alone.
             - name: CI_ROUTER_KUBE_API_SERVER
               value: {{ printf "https://kubernetes-api:%d" (int $api.port) | quote }}
@@ -283,6 +317,11 @@ spec:
             - name: kubernetes
               mountPath: {{ include "confidential-inference.routerKubernetesDirectory" . }}
               readOnly: true
+            {{- if $hasExtraPools }}
+            - name: model-routes
+              mountPath: /etc/confidential-inference/model-routes
+              readOnly: true
+            {{- end }}
           ports:
             - name: openai
               containerPort: {{ .Values.router.port }}
@@ -323,6 +362,13 @@ spec:
                   name: kube-root-ca.crt
                   items:
                     - {key: ca.crt, path: ca.crt}
+        {{- if $hasExtraPools }}
+        - name: model-routes
+          configMap:
+            name: sglang-router-model-routes
+            items:
+              - {key: routes.json, path: routes.json}
+        {{- end }}
 {{- end }}
 
 {{- end -}}

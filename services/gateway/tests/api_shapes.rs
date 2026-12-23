@@ -125,6 +125,7 @@ async fn harness() -> Harness {
         PUBLIC_MODEL.to_owned(),
         Model {
             served_model: BACKEND_MODEL.into(),
+            served_models: Vec::new(),
             model_revision: "rev-1".into(),
         },
     )]);

@@ -1098,7 +1098,19 @@ def main() -> None:
     blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
     assert blocks == ["203.0.113.8/32"], blocks
     assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
-    # No org, a bad org ID, or usage events: refused.
+    cloud_catalog = Gateway(render(
+        *cloud_args,
+        "--set", "gateway.providerFeed.pricingUrl=https://api.example.com/v1/inference-deployments/dep-1/catalog",
+        "--set", "gateway.c8sSecrets.catalogToken.name=GATEWAY_CATALOG_TOKEN",
+        "--set", "gateway.c8sSecrets.catalogToken.sourcePath=/confidential-inference/gateway/catalog-token",
+    ))
+    assert cloud_catalog.env["GATEWAY_PRICING_URL"] == "https://api.example.com/v1/inference-deployments/dep-1/catalog"
+    assert cloud_catalog.env["GATEWAY_CATALOG_TOKEN_FILE"] == "/run/c8s/secrets/GATEWAY_CATALOG_TOKEN"
+    assert cloud_catalog.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
+        "GATEWAY_CATALOG_TOKEN=/confidential-inference/gateway/catalog-token"
+    )
+    # No org, a bad org ID, an off-origin pricingUrl, or usage events: refused.
     for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
                   ("--set", "gateway.providerFeed.pricingUrl=https://pricing.example.com/v1/inference-models"),
                   ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
