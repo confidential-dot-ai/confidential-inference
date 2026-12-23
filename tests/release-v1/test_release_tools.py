@@ -366,6 +366,24 @@ class MountTests(unittest.TestCase):
             {"destination": "/tmp", "kind": "emptyDir"},
         ])
 
+    def test_secret_reads_from_annotations(self):
+        obj = controller(annotations={
+            "confidential.ai/c8s-secrets": (
+                "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
+                "product-usage=/confidential-inference/gateway/product-usage,"
+                "GATEWAY_CATALOG_TOKEN=/confidential-inference/gateway/catalog-token"
+            ),
+        })
+        self.assertEqual(GEN.secret_reads_from_annotations(obj), [
+            "/confidential-inference/gateway/api-key-pepper",
+            "/confidential-inference/gateway/catalog-token",
+            "/confidential-inference/gateway/product-usage",
+        ])
+        self.assertEqual(GEN.secret_reads_from_annotations(controller(annotations={})), [])
+        bad = controller(annotations={"confidential.ai/c8s-secrets": "MISSING_PATH"})
+        with self.assertRaisesRegex(GEN.GenerationError, "malformed confidential.ai/c8s-secrets"):
+            GEN.secret_reads_from_annotations(bad)
+
     def test_data_outside_the_data_root_is_refused(self):
         container = {"name": "app", "image": IMAGE, "volumeMounts": [{"name": "config", "mountPath": "/etc/app"}]}
         obj = controller(container=container, volumes=[{"name": "config", "configMap": {"name": "c"}}])

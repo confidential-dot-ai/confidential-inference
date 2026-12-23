@@ -878,7 +878,11 @@ def generate(
             controller, accounts, image_env, policy, cdi, c8s, core_digests, errors)
         if errors:
             continue
-        reads = sorted(set(item.get("secretReads", [])) | set(volume_reads(controller)))
+        reads = sorted(
+            set(item.get("secretReads", []))
+            | set(secret_reads_from_annotations(controller))
+            | set(volume_reads(controller))
+        )
         explicit = json.loads(json.dumps(controller))
         explicit_pod = explicit["spec"]["template"]["spec"]
         for field in ("initContainers", "containers"):
@@ -982,6 +986,21 @@ def lint(executable: Path, candidate: Path, accepted: set[tuple[str, str, str, s
         problems.append("lint passed but printed findings")
     if problems:
         raise GenerationError("c8s allowlist lint --strict failed:\n  - " + "\n  - ".join(problems))
+
+
+def secret_reads_from_annotations(controller: dict[str, Any]) -> list[str]:
+    annotations = controller["spec"]["template"].get("metadata", {}).get("annotations", {})
+    encoded = annotations.get("confidential.ai/c8s-secrets", "")
+    paths: set[str] = set()
+    for raw in encoded.split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        name, sep, path = entry.partition("=")
+        if not sep or not name.strip() or not path.strip():
+            raise GenerationError(f"malformed confidential.ai/c8s-secrets entry {entry!r}")
+        paths.add(path.strip())
+    return sorted(paths)
 
 
 def volume_reads(controller: dict[str, Any]) -> list[str]:
