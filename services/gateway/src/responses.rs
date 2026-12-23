@@ -714,6 +714,37 @@ struct ResponsesStream {
     usage: Observation,
 }
 
+fn write_delta(
+    out: &mut Vec<u8>,
+    sequence: &mut u64,
+    kind: &'static str,
+    item_id: &str,
+    output_index: usize,
+    content_index: Option<usize>,
+    delta: &str,
+) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct DeltaEvent<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_index: Option<usize>,
+        delta: &'a str,
+        item_id: &'a str,
+        output_index: usize,
+        sequence_number: u64,
+        r#type: &'static str,
+    }
+    let payload = DeltaEvent {
+        content_index,
+        delta,
+        item_id,
+        output_index,
+        sequence_number: *sequence,
+        r#type: kind,
+    };
+    *sequence += 1;
+    crate::model_response::write_event(out, kind, &payload)
+}
+
 impl ResponsesStream {
     fn emit(&mut self, kind: &str, mut payload: Value) -> Vec<u8> {
         let seq = self.sequence;
@@ -871,16 +902,15 @@ impl ResponsesStream {
                 idx
             };
             self.reasoning_text.push_str(reasoning);
-            let item_id = self.reasoning_item_id.clone();
-            out.extend(self.emit(
+            write_delta(
+                &mut out,
+                &mut self.sequence,
                 "response.reasoning_text.delta",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "delta": reasoning
-                }),
-            ));
+                &self.reasoning_item_id,
+                output_index,
+                Some(0),
+                reasoning,
+            )?;
         }
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.close_reasoning(&mut out);
@@ -917,16 +947,15 @@ impl ResponsesStream {
                 idx
             };
             self.message_text.push_str(text);
-            let item_id = self.message_item_id.clone();
-            out.extend(self.emit(
+            write_delta(
+                &mut out,
+                &mut self.sequence,
                 "response.output_text.delta",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "delta": text
-                }),
-            ));
+                &self.message_item_id,
+                output_index,
+                Some(0),
+                text,
+            )?;
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             self.close_reasoning(&mut out);
@@ -991,14 +1020,15 @@ impl ResponsesStream {
                     ));
                 }
                 if let Some((idx, item_id, delta_args)) = arg_delta {
-                    out.extend(self.emit(
+                    write_delta(
+                        &mut out,
+                        &mut self.sequence,
                         "response.function_call_arguments.delta",
-                        json!({
-                            "item_id": item_id,
-                            "output_index": idx,
-                            "delta": delta_args
-                        }),
-                    ));
+                        &item_id,
+                        idx,
+                        None,
+                        delta_args,
+                    )?;
                 }
             }
         }
@@ -1272,6 +1302,41 @@ mod tests {
         ] {
             assert!(matches!(request(bad), Err(ResponsesError::Stateful(_))));
         }
+    }
+
+    #[test]
+    fn streamed_deltas_keep_sequence_numbers_and_escape_text() {
+        let mut sequence = 7;
+        let mut out = Vec::new();
+        let text = "日\n\n\"\\";
+        let mut stream = ResponsesStream {
+            sequence,
+            ..ResponsesStream::default()
+        };
+        let mut expected = Vec::new();
+        for (kind, content_index) in [
+            ("response.output_text.delta", Some(0)),
+            ("response.reasoning_text.delta", Some(0)),
+            ("response.function_call_arguments.delta", None),
+        ] {
+            write_delta(
+                &mut out,
+                &mut sequence,
+                kind,
+                "item",
+                2,
+                content_index,
+                text,
+            )
+            .unwrap();
+            let mut fields = json!({"item_id":"item","output_index":2,"delta":text});
+            if let Some(index) = content_index {
+                fields["content_index"] = json!(index);
+            }
+            expected.extend(stream.emit(kind, fields));
+        }
+        assert_eq!(out, expected);
+        assert_eq!(sequence, stream.sequence);
     }
 
     #[test]

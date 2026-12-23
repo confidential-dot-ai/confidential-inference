@@ -32,6 +32,21 @@ pub(crate) fn upstream_error_event(error: &io::Error) -> Option<&UpstreamErrorEv
     error.get_ref()?.downcast_ref()
 }
 
+/// Serialize a borrowed delta straight into the chunk being sent.
+pub(crate) fn write_event(
+    out: &mut Vec<u8>,
+    kind: &'static str,
+    payload: &impl serde::Serialize,
+) -> io::Result<()> {
+    out.reserve(256);
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(kind.as_bytes());
+    out.extend_from_slice(b"\ndata: ");
+    serde_json::to_writer(&mut *out, payload).map_err(io::Error::other)?;
+    out.extend_from_slice(b"\n\n");
+    Ok(())
+}
+
 /// Output consumes parsed values. It does not read or parse response bytes.
 pub(crate) trait Output {
     fn value(
@@ -307,11 +322,10 @@ impl<W: Output> ModelResponse<W> {
         let mut output = Vec::new();
         if self.event_stream {
             // Process lines as they arrive, including split UTF-8 and CRLF.
-            for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-                if !segment.ends_with(b"\n") {
-                    self.append(segment)?;
-                    break;
-                }
+            let mut start = 0;
+            for end in memchr::memchr_iter(b'\n', bytes) {
+                let segment = &bytes[start..=end];
+                start = end + 1;
                 // Borrow intact lines from the upstream chunk. Only a line
                 // spanning chunks needs a separate assembly buffer.
                 let rendered = if self.pending.is_empty() {
@@ -330,6 +344,9 @@ impl<W: Output> ModelResponse<W> {
                 } else {
                     output.extend(rendered);
                 }
+            }
+            if start < bytes.len() {
+                self.append(&bytes[start..])?;
             }
         } else {
             self.append(bytes)?;

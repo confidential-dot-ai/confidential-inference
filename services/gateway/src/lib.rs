@@ -1042,9 +1042,7 @@ fn relay_stream<H: Send + 'static>(
                         match model_response.push_observed(&chunk, &mut observe) {
                             Ok(output) => {
                                 if let Some(usage) = &mut usage_request { usage.observation = model_response.observation(); if model_response.stream_done() { usage.finish(usage::Outcome::Completed); } }
-                                for &byte in &output {
-                                    match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
-                                }
+                                (event_ended, line_open) = sse_boundary(&output, event_ended, line_open);
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
                             Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } let reason = if model_response::upstream_error_event(&error).is_some() { "upstream_error" } else { "interrupted" }; metrics.record_stream_error(api.metric_label(), reason); yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
@@ -1178,6 +1176,17 @@ where
         relay.metrics.record_stream_error(relay.api.metric_label(), reason);
         yield stream_failure(model_response.failure(failure), true, false);
         drop(held);
+    }
+}
+
+// CR does not affect framing. Only the last two other bytes can change
+// whether a keep-alive or error would interrupt a partially sent event.
+fn sse_boundary(bytes: &[u8], event_ended: bool, line_open: bool) -> (bool, bool) {
+    let mut tail = bytes.iter().rev().filter(|&&b| b != b'\r');
+    match tail.next() {
+        None => (event_ended, line_open),
+        Some(b'\n') => (tail.next().map_or(!line_open, |&b| b == b'\n'), false),
+        Some(_) => (false, true),
     }
 }
 
@@ -1700,6 +1709,21 @@ mod tests {
             .to_str()
             .unwrap_or_default();
         assert!(allowed.contains("x-smg-routing-key"), "{allowed}");
+    }
+
+    #[test]
+    fn sse_boundaries_survive_arbitrary_chunk_splits() {
+        for (frame, expected) in [
+            (&b"data: hello"[..], (false, true)),
+            (&b"data: hello\r\n"[..], (false, false)),
+            (&b"data: hello\r\n\r\n"[..], (true, false)),
+            (&b"data: a\n\ndata: b\n"[..], (false, false)),
+        ] {
+            for split in 0..=frame.len() {
+                let (ended, open) = sse_boundary(&frame[..split], true, false);
+                assert_eq!(sse_boundary(&frame[split..], ended, open), expected);
+            }
+        }
     }
 
     #[test]

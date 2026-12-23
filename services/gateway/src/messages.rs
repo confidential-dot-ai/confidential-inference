@@ -465,6 +465,45 @@ impl Output for MessagesOutput {
     }
 }
 
+enum Delta<'a> {
+    Text(&'a str),
+    Thinking(&'a str),
+    InputJson(&'a str),
+}
+
+impl serde::Serialize for Delta<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        // Keep the field order of the original JSON object on the wire.
+        let (field, value, kind) = match self {
+            Self::Text(text) => ("text", text, "text_delta"),
+            Self::Thinking(text) => ("thinking", text, "thinking_delta"),
+            Self::InputJson(text) => ("partial_json", text, "input_json_delta"),
+        };
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(field, value)?;
+        map.serialize_entry("type", kind)?;
+        map.end()
+    }
+}
+
+fn write_delta(out: &mut Vec<u8>, index: usize, delta: Delta<'_>) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Block<'a> {
+        delta: Delta<'a>,
+        index: usize,
+        r#type: &'static str,
+    }
+    const KIND: &str = "content_block_delta";
+    let block = Block {
+        delta,
+        index,
+        r#type: KIND,
+    };
+    crate::model_response::write_event(out, KIND, &block)
+}
+
 fn event(kind: &str, payload: &Value) -> Vec<u8> {
     format!("event: {kind}\ndata: {payload}\n\n").into_bytes()
 }
@@ -537,7 +576,7 @@ impl Stream {
                 output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}})));
                 index
             };
-            output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":reasoning}})));
+            write_delta(&mut output, index, Delta::Thinking(reasoning))?;
         }
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.close_thinking(&mut output);
@@ -550,7 +589,7 @@ impl Stream {
                 output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}})));
                 index
             };
-            output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
+            write_delta(&mut output, index, Delta::Text(text))?;
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             self.close_thinking(&mut output);
@@ -583,7 +622,7 @@ impl Stream {
                         index
                     };
                     if !arguments.is_empty() {
-                        output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}})));
+                        write_delta(&mut output, index, Delta::InputJson(arguments))?;
                     }
                 }
             }
