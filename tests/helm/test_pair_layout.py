@@ -525,6 +525,7 @@ class PairLayoutTests(unittest.TestCase):
                       "/usr/local/bin/fetch-model --endpoint=$e fetch ", script)
         self.assertIn('if wait $f; then f=; break; fi; echo "kernel cache seed: $e failed" >&2; done; '
                       '[ -z "$f" ] || echo ', script)
+        self.assertIn('[ ! -d /tmp/dsv41/kernel-cache ] || chmod -R u+w /tmp/dsv41/kernel-cache; ', script)
         self.assertTrue(script.endswith('trap - TERM INT; exec "$@"'))
         self.assertNotRegex(script, r"exit 1(?![0-9])")
 
@@ -579,6 +580,22 @@ class PairLayoutTests(unittest.TestCase):
             self.assertEqual(subprocess.run(failing, env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": ""},
                                             capture_output=True, timeout=30).returncode, 3)
             # TERM during a fetch: 143 at once, no next host, no model gate.
+            cache_dir = Path(temporary) / "kernel-cache"
+            readonly_stub = Path(temporary) / "fetch-model-ro"
+            readonly_stub.write_text(
+                f'#!/bin/sh\nmkdir -p "{cache_dir}/flashinfer"\n'
+                f'printf "log" > "{cache_dir}/flashinfer/flashinfer_jit.log"\n'
+                f'chmod 0444 "{cache_dir}/flashinfer/flashinfer_jit.log"\nexit 0\n'
+            )
+            readonly_stub.chmod(0o755)
+            ro_script = one[2].replace("/usr/local/bin/fetch-model", str(readonly_stub)).replace(
+                "/tmp/dsv41/kernel-cache", str(cache_dir)
+            )
+            ro_done = subprocess.run(
+                ["/bin/sh", "-c", ro_script, "sh", "sh", "-c", f'test -w "{cache_dir}/flashinfer/flashinfer_jit.log"'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ro_done.returncode, 0, ro_done.stderr)
             log.write_text("")
             process = subprocess.Popen(command(two), env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": "30"},
                                        stderr=subprocess.DEVNULL)
