@@ -664,7 +664,11 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }
-    let prepared = match api.prepare(&mut payload) {
+    let allow_images = config
+        .provider_feed
+        .as_ref()
+        .is_some_and(|feed| feed.allows_inline_images(&model));
+    let prepared = match api.prepare(&mut payload, allow_images) {
         Ok(prepared) => prepared,
         Err(error) => {
             state.metrics.record_key_rejection(error.code(), &key_id);

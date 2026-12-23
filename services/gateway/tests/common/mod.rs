@@ -197,6 +197,7 @@ pub async fn start(script: Script, protection: ProtectionConfig) -> TestResult<G
         "model-a".to_owned(),
         Model {
             served_model: "model-a".into(),
+            served_models: Vec::new(),
             model_revision: "revision-1".into(),
         },
     )]);

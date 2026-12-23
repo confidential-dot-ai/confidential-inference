@@ -53,8 +53,29 @@ pub struct FeedModel {
     pub pricing_usd_per_million_tokens: Pricing,
     #[serde(default)]
     pub datacenters: Vec<Datacenter>,
+    /// Allowed inline image input sources for this model (for example `["base64"]`).
+    /// Empty (the default) keeps the model text-only.
+    #[serde(default)]
+    pub image_sources: Vec<ImageSource>,
     /// `false` hides the endpoint at the router.
     pub is_ready: bool,
+}
+
+/// Supported image input source kinds in the OpenRouter V2 provider feed.
+/// Remote URLs are intentionally excluded to match the engine's inline-only
+/// media hardening (`harden_media.py`).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageSource {
+    Base64,
+}
+
+impl ImageSource {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Base64 => "base64",
+        }
+    }
 }
 
 /// Prices in US dollars per million tokens, as decimal strings. The feed
@@ -351,7 +372,14 @@ impl ProviderFeed {
                 {
                     "type": "image",
                     "supported_inputs": {
-                        "sources": {"type": "enum", "values": []}
+                        "sources": {
+                            "type": "enum",
+                            "values": model
+                                .image_sources
+                                .iter()
+                                .map(|source| source.name())
+                                .collect::<Vec<_>>()
+                        }
                     }
                 }
             ],
@@ -493,6 +521,16 @@ impl LiveProviderFeed {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Return true when `model_id` is configured to accept inline base64 images.
+    #[must_use]
+    pub fn allows_inline_images(&self, model_id: &str) -> bool {
+        self.base_feed.as_ref().is_some_and(|feed| {
+            feed.models.iter().any(|model| {
+                model.id == model_id && model.image_sources.contains(&ImageSource::Base64)
+            })
+        })
     }
 
     /// Validate a pricing payload wholesale and atomically update the rendered
