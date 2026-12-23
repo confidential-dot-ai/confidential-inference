@@ -293,6 +293,35 @@ impl LiveModelCatalog {
             .is_some_and(|targets| targets.iter().any(|t| t.weight > 0))
     }
 
+    /// Evaluate `predicate` against the canonical `public_model` of every
+    /// active/canary candidate target for `(requested, key_id)`. Returns `true`
+    /// only when at least one candidate exists and all candidates satisfy
+    /// `predicate` (fail-closed across mixed-capability aliases).
+    #[must_use]
+    pub fn allows_for_model(
+        &self,
+        requested: &str,
+        key_id: &str,
+        predicate: impl Fn(&str) -> bool,
+    ) -> bool {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.canary_key_ids.contains(key_id)
+            && let Some(targets) = guard.canary_targets.get(requested)
+            && !targets.is_empty()
+        {
+            return targets.iter().all(|target| predicate(&target.public_model));
+        }
+        if let Some(targets) = guard.accepted_targets.get(requested)
+            && !targets.is_empty()
+        {
+            return targets.iter().all(|target| predicate(&target.public_model));
+        }
+        false
+    }
+
     /// Resolve a requested model ID (or alias) to the canonical public model ID
     /// and backend `--served-model-name` for `key_id`, applying weighted traffic
     /// splitting across healthy deployments. When `affinity_key` is provided
@@ -465,14 +494,46 @@ impl LiveModelCatalog {
         if canary_backends.iter().any(|b| public_backends.contains(b)) {
             return Err("canary_backend_conflicts_with_public");
         }
-        if !self.allow_unlisted_fallback && !self.usage_bindings.is_empty() {
-            for entry in &policy {
-                let approved = self
-                    .usage_bindings
-                    .get(entry.public_model.as_str())
-                    .is_some_and(|allowed| allowed.contains(entry.backend_model.as_str()));
-                if !approved {
-                    return Err("backend_model_mismatch_with_usage_binding");
+        if !self.allow_unlisted_fallback {
+            if !self.usage_bindings.is_empty() {
+                for entry in &policy {
+                    let approved = self
+                        .usage_bindings
+                        .get(entry.public_model.as_str())
+                        .is_some_and(|allowed| allowed.contains(entry.backend_model.as_str()));
+                    if !approved {
+                        return Err("backend_model_mismatch_with_usage_binding");
+                    }
+                }
+            }
+            if !self.fallback_inference_ids.is_empty() {
+                let attested: BTreeSet<&str> = self
+                    .fallback_inference_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                for entry in &policy {
+                    if !attested.contains(entry.public_model.as_str()) {
+                        return Err("unlisted_public_model");
+                    }
+                    let backend_approved = match self.model_routes.get(entry.public_model.as_str())
+                    {
+                        Some(targets) => {
+                            targets.iter().any(|target| target == &entry.backend_model)
+                        }
+                        None => {
+                            entry.backend_model == entry.public_model
+                                || self
+                                    .usage_bindings
+                                    .get(entry.public_model.as_str())
+                                    .is_some_and(|allowed| {
+                                        allowed.contains(entry.backend_model.as_str())
+                                    })
+                        }
+                    };
+                    if !backend_approved {
+                        return Err("unapproved_backend_model");
+                    }
                 }
             }
         }
@@ -659,8 +720,16 @@ impl LiveModelCatalog {
 
         match (&snap.upstream_healthy, &effective_policy) {
             (Some(healthy), Some(policy)) => {
-                // Full intersection: Cluster Reality ∩ Business Policy.
+                // Full intersection: Attested Config ∩ Cluster Reality ∩ Business Policy.
+                let fallback: BTreeSet<&str> = self
+                    .fallback_inference_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
                 for p in policy {
+                    if !fallback.is_empty() && !fallback.contains(p.public_model.as_str()) {
+                        continue;
+                    }
                     if !self.is_healthy(&p.backend_model, &p.public_model, healthy) {
                         continue;
                     }
@@ -1005,10 +1074,19 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn canary_active_draining_and_unhealthy_intersection() {
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
-            vec!["model-1017".to_owned(), "model-1214".to_owned()],
-            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            vec![
+                "model-1017".to_owned(),
+                "model-1214".to_owned(),
+                "model-down".to_owned(),
+            ],
+            vec![
+                "model-1017".to_owned(),
+                "model-1214".to_owned(),
+                "model-down".to_owned(),
+            ],
             BTreeMap::from([("model-1214".to_owned(), vec!["backend-1214".to_owned()])]),
             BTreeSet::from(["key-canary".to_owned()]),
             true,
@@ -1122,7 +1200,10 @@ mod tests {
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1214".to_owned()],
             vec!["model-1214".to_owned()],
-            BTreeMap::new(),
+            BTreeMap::from([(
+                "model-1214".to_owned(),
+                vec!["1214-old".to_owned(), "1214-new".to_owned()],
+            )]),
             BTreeSet::from(["key-canary".to_owned()]),
             true,
             false,
@@ -1242,8 +1323,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_reads_during_live_state_flips_never_stall_or_fail() {
         let catalog = Arc::new(LiveModelCatalog::with_routes_and_canary_keys(
-            vec!["model-1017".to_owned()],
-            vec!["model-1017".to_owned()],
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
+            vec!["model-1017".to_owned(), "model-1214".to_owned()],
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
             false,
@@ -1439,14 +1520,17 @@ mod tests {
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1214".to_owned()],
             vec!["model-1214".to_owned()],
-            BTreeMap::new(),
+            BTreeMap::from([(
+                "model-1214".to_owned(),
+                vec!["model-1214-v1".to_owned(), "model-1214-v2".to_owned()],
+            )]),
             BTreeSet::from(["key-canary".to_owned()]),
             false,
             false,
             None,
         );
         catalog.apply_upstream_models(BTreeSet::from([
-            "model-1214".to_owned(),
+            "model-1214-v1".to_owned(),
             "model-1214-v2".to_owned(),
         ]));
         // Valid snapshot with distinct backends succeeds.
@@ -1456,7 +1540,7 @@ mod tests {
                     deployment_item(
                         "dep-active",
                         "model-1214",
-                        "model-1214",
+                        "model-1214-v1",
                         ModelRolloutState::Active,
                         100,
                         &[],
@@ -1481,7 +1565,7 @@ mod tests {
                     deployment_item(
                         "dep-active",
                         "model-1214",
-                        "model-1214",
+                        "model-1214-v1",
                         ModelRolloutState::Active,
                         100,
                         &[],
@@ -1489,7 +1573,7 @@ mod tests {
                     deployment_item(
                         "dep-canary",
                         "model-1214",
-                        "model-1214",
+                        "model-1214-v1",
                         ModelRolloutState::Canary,
                         0,
                         &[],
@@ -1514,7 +1598,10 @@ mod tests {
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1214".to_owned()],
             vec!["model-1214".to_owned()],
-            BTreeMap::new(),
+            BTreeMap::from([(
+                "model-1214".to_owned(),
+                vec!["model-1214-old".to_owned(), "model-1214-new".to_owned()],
+            )]),
             BTreeSet::new(),
             true,
             false,
@@ -1744,6 +1831,79 @@ mod tests {
         assert_eq!(
             healthy,
             BTreeSet::from(["model-ok".to_owned(), "model-pd-ok".to_owned()])
+        );
+    }
+
+    #[test]
+    fn endpoint_catalog_rejects_unlisted_public_model_and_unapproved_backend() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-a".to_owned()],
+            vec!["model-a".to_owned()],
+            BTreeMap::from([("model-a".to_owned(), vec!["backend-a".to_owned()])]),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from([
+            "backend-a".to_owned(),
+            "backend-b".to_owned(),
+        ]));
+        catalog
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![deployment_item(
+                    "dep-a",
+                    "model-a",
+                    "backend-a",
+                    ModelRolloutState::Active,
+                    100,
+                    &["alias-a"],
+                )],
+            })
+            .expect("approved catalog accepted");
+
+        // Alias resolves canonical public_model for capability checks (e.g. image support).
+        assert!(catalog.allows_for_model("alias-a", "key-customer", |m| m == "model-a"));
+        assert!(!catalog.allows_for_model("alias-a", "key-customer", |m| m == "other"));
+
+        // Unlisted public model is rejected and previous good snapshot stays intact.
+        assert_eq!(
+            catalog
+                .apply_catalog(&PricingFeedResponse {
+                    items: vec![deployment_item(
+                        "dep-z",
+                        "model-z",
+                        "backend-b",
+                        ModelRolloutState::Active,
+                        100,
+                        &[],
+                    )],
+                })
+                .unwrap_err(),
+            "unlisted_public_model"
+        );
+        // Unapproved backend for an attested public model is also rejected.
+        assert_eq!(
+            catalog
+                .apply_catalog(&PricingFeedResponse {
+                    items: vec![deployment_item(
+                        "dep-a-bad",
+                        "model-a",
+                        "backend-b",
+                        ModelRolloutState::Active,
+                        100,
+                        &[],
+                    )],
+                })
+                .unwrap_err(),
+            "unapproved_backend_model"
+        );
+        assert_eq!(
+            catalog
+                .resolve_inference_model("model-a", "key-customer", None)
+                .map(|r| r.backend_model)
+                .as_deref(),
+            Some("backend-a")
         );
     }
 }

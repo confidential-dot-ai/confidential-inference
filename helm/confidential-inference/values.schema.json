@@ -435,7 +435,7 @@
               "required": ["name", "sourcePath"],
               "properties": {
                 "name": {"const": "GATEWAY_CATALOG_TOKEN"},
-                "sourcePath": {"type": "string", "minLength": 1}
+                "sourcePath": {"const": "/confidential-inference/gateway/catalog-token"}
               }
             }
           }

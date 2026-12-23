@@ -664,10 +664,13 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }
-    let allow_images = config
-        .provider_feed
-        .as_ref()
-        .is_some_and(|feed| feed.allows_inline_images(&model));
+    let allow_images = config.provider_feed.as_ref().is_some_and(|feed| {
+        state
+            .live_catalog
+            .allows_for_model(&model, &key_id, |canonical| {
+                feed.allows_inline_images(canonical)
+            })
+    });
     let prepared = match api.prepare(&mut payload, allow_images) {
         Ok(prepared) => prepared,
         Err(error) => {
