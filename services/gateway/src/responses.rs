@@ -999,7 +999,7 @@ impl ResponsesStream {
                         };
                         if !arguments.is_empty() {
                             tool.arguments.push_str(arguments);
-                            arg_delta = Some((idx, tool.item_id.clone(), arguments));
+                            arg_delta = Some((idx, arguments));
                         }
                     }
                 }
@@ -1019,12 +1019,14 @@ impl ResponsesStream {
                         }),
                     ));
                 }
-                if let Some((idx, item_id, delta_args)) = arg_delta {
+                if let Some((idx, delta_args)) = arg_delta
+                    && let Some(tool) = self.tools.get(&key)
+                {
                     write_delta(
                         &mut out,
                         &mut self.sequence,
                         "response.function_call_arguments.delta",
-                        &item_id,
+                        &tool.item_id,
                         idx,
                         None,
                         delta_args,

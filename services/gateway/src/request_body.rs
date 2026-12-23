@@ -319,7 +319,31 @@ pub async fn read(body: Body, declared: Option<usize>, limit: usize) -> Result<B
             }
         });
     };
+    let Some(first) = stream.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first.map_err(|error| stream_error(&error))?;
+    if first.len() > declared {
+        return Err(if first.len() > limit {
+            ReadError::TooLarge
+        } else {
+            ReadError::Failed
+        });
+    }
+    let Some(second) = stream.next().await else {
+        return Ok(first);
+    };
+    let second = second.map_err(|error| stream_error(&error))?;
+    if first.len().saturating_add(second.len()) > declared {
+        return Err(if first.len().saturating_add(second.len()) > limit {
+            ReadError::TooLarge
+        } else {
+            ReadError::Failed
+        });
+    }
     let mut buffer = Vec::with_capacity(declared);
+    buffer.extend_from_slice(&first);
+    buffer.extend_from_slice(&second);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| stream_error(&error))?;
         // HTTP framing makes the body exactly its declared length; the check
@@ -473,6 +497,16 @@ mod tests {
         assert_eq!(
             read(body(), Some(1_024), 4_096).await,
             Err(ReadError::Failed)
+        );
+        // Empty and multi-chunk bodies with declared length.
+        assert_eq!(read(Body::empty(), Some(0), 1_024).await, Ok(Bytes::new()));
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ]);
+        assert_eq!(
+            read(Body::from_stream(chunks), Some(11), 1_024).await,
+            Ok(Bytes::from_static(b"hello world"))
         );
     }
 }

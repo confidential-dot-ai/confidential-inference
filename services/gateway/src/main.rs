@@ -560,7 +560,10 @@ impl HttpLimits {
         Ok(Self {
             header_timeout: Duration::from_secs(args.header_timeout_seconds),
             maximum_headers: args.maximum_headers,
-            maximum_buffer: args.maximum_header_bytes.max(8_192),
+            // Allow hyper's HTTP/1.1 read buffer to grow up to 128 KiB for
+            // multi-megabyte request bodies. `protection::admit` still enforces
+            // `maximum_header_bytes` on the parsed headers.
+            maximum_buffer: args.maximum_header_bytes.max(128 * 1_024),
             h2_streams: u32::try_from(args.inference_concurrency)
                 .context("convert the HTTP/2 stream limit")?,
             h2_header_bytes: u32::try_from(args.maximum_header_bytes)

@@ -34,7 +34,9 @@ const KEY_BYTES: usize = 16;
 
 /// Derives routing keys under one secret.
 pub struct RoutingKeys {
-    secret: [u8; 32],
+    /// Pre-seeded with the HMAC key and the length-prefixed `CONTEXT` so each
+    /// request clones the midstate instead of repeating key schedule setup.
+    base_mac: Hmac<Sha256>,
 }
 
 impl RoutingKeys {
@@ -46,12 +48,20 @@ impl RoutingKeys {
     pub fn generate() -> Result<Self, getrandom::Error> {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret)?;
-        Ok(Self { secret })
+        Ok(Self::from_secret(&secret))
+    }
+
+    fn from_secret(secret: &[u8; 32]) -> Self {
+        let mut base_mac = Hmac::<Sha256>::new_from_slice(secret)
+            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+        base_mac.update(&(CONTEXT.len() as u64).to_be_bytes());
+        base_mac.update(CONTEXT);
+        Self { base_mac }
     }
 
     #[cfg(test)]
     fn with_secret(secret: [u8; 32]) -> Self {
-        Self { secret }
+        Self::from_secret(&secret)
     }
 
     /// Derive the key from the conversation opening.
@@ -90,9 +100,8 @@ impl RoutingKeys {
 
     // Each prefix field carries its length, so no two inputs share an encoding.
     fn mac(&self, key_id: &str, kind: &[u8]) -> Hmac<Sha256> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret)
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
-        for field in [CONTEXT, key_id.as_bytes(), kind] {
+        let mut mac = self.base_mac.clone();
+        for field in [key_id.as_bytes(), kind] {
             mac.update(&(field.len() as u64).to_be_bytes());
             mac.update(field);
         }
