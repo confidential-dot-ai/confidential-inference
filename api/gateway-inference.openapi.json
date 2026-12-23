@@ -279,7 +279,7 @@
           "inference"
         ],
         "summary": "Create an Anthropic-compatible message",
-        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request. Text, thinking blocks, thinking controls, output_config.effort, custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Image blocks are rejected with 400 `unsupported_modality`. Thinking controls mirror Anthropic's vocabulary: `thinking.type: 'disabled'` wins over `output_config.effort`, `budget_tokens` (>= 1024) is validated but not forwarded as an upstream token cap, `display` is accepted for SDK compatibility, and thinking output is read from upstream `reasoning_content`. Set stream to true for Messages SSE events. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`). The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. Version and beta headers do not enable provider-specific features.",
+        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request. Text, thinking blocks, thinking controls, output_config.effort, output_config.format (JSON schema structured outputs), custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Image blocks are rejected with 400 `unsupported_modality`. Thinking controls mirror Anthropic's vocabulary: `thinking.type: 'disabled'` wins over `output_config.effort`, `budget_tokens` (>= 1024) is validated but not forwarded as an upstream token cap, `display` is accepted for SDK compatibility, and thinking output is read from upstream `reasoning_content`. Set stream to true for Messages SSE events. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`). The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. JSON schemas are translated to Chat Completions response_format for streaming and non-streaming requests. The deprecated output_format field is also accepted; supplying both formats or a malformed format returns 400 invalid_messages_output_format. Version and beta headers do not enable provider-specific features.",
         "security": [
           {
             "bearerAuth": []
@@ -431,9 +431,27 @@
                       "effort": {
                         "type": "string",
                         "enum": ["minimal", "low", "medium", "high", "xhigh", "max"]
+                      },
+                      "format": {
+                        "type": "object",
+                        "required": ["type", "schema"],
+                        "properties": {
+                          "type": {"const": "json_schema"},
+                          "schema": {"type": "object"}
+                        }
                       }
                     },
                     "additionalProperties": false
+                  },
+                  "output_format": {
+                    "type": "object",
+                    "deprecated": true,
+                    "description": "Legacy structured output format. Use output_config.format instead.",
+                    "required": ["type", "schema"],
+                    "properties": {
+                      "type": {"const": "json_schema"},
+                      "schema": {"type": "object"}
+                    }
                   },
                   "metadata": {
                     "type": "object"
