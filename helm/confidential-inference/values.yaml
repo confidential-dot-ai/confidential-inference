@@ -630,6 +630,13 @@ inference:
 router:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: sglang-router
+  # Upgrade slots (README.md, "Router slots"). A slot names the Deployment and
+  # its allowlist entry sglang-router-<slot>, so a new router version gets a new
+  # entry next to the serving one. previousDeployment keeps the serving
+  # Deployment (sglang-router or sglang-router-<slot>) exactly as it runs until
+  # the new slot is Ready and the old one drains.
+  slot: ""
+  previousDeployment: ""
   enabled: true
   # The router finds the Ready worker pods with Kubernetes service discovery
   # (templates/sglang-router.yaml). A C8s mesh member cannot reach the
