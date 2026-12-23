@@ -1,0 +1,77 @@
+name: Upstream images
+
+# Rebuilds the binary of each upstream image locked in upstream/ and accounts
+# for every file of its linux/amd64 image (docs/verify-images.md). The weekly
+# run finds inputs that disappear or change over time.
+on:
+  pull_request:
+    paths:
+      - upstream/**
+      - scripts/reproduce-image.sh
+      - scripts/upstream-image.py
+      - .github/workflows/upstream-images.yml
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-images-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.locks.outputs.matrix }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: list locks
+        id: locks
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, pathlib
+          locks = [json.loads(path.read_text()) for path in sorted(pathlib.Path("upstream").glob("*/source.lock"))]
+          include = [{"name": lock["image"].rsplit("/", 1)[1], "reference": f"{lock['image']}@{lock['index']}"}
+                     for lock in locks]
+          print("matrix=" + json.dumps({"include": include}, separators=(",", ":")))
+          PY
+
+  verify:
+    name: 'verify ${{ matrix.name }}'
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      # The collector build keeps about 13 GB of Go caches. The documented
+      # runner disk is 14 GB, so put the work directory on the filesystem
+      # with the most free space.
+      - name: choose work directory
+        run: |
+          df -h / /mnt || true
+          work=/tmp
+          if [[ -d /mnt ]] && (( $(df --output=avail /mnt | tail -1) > $(df --output=avail / | tail -1) )); then
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/upstream-images
+            work=/mnt/upstream-images
+          fi
+          echo "TMPDIR=$work" >> "$GITHUB_ENV"
+
+      - name: verify image
+        env:
+          REFERENCE: ${{ matrix.reference }}
+        run: scripts/reproduce-image.sh verify-upstream "$REFERENCE"
+
+      - name: report disk use
+        if: always()
+        run: df -h / "$TMPDIR"
