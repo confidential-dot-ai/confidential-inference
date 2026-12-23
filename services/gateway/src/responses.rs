@@ -253,8 +253,7 @@ fn convert_input(
                 let content = item
                     .get("content")
                     .ok_or(ResponsesError::Invalid("invalid_responses_input"))?;
-                let mut msg =
-                    json!({"role": mapped_role, "content": convert_content(content, allow_images)?});
+                let mut msg = json!({"role": mapped_role, "content": convert_content(content, allow_images)?});
                 if role == "assistant" && !pending_reasoning.is_empty() {
                     msg["reasoning_content"] =
                         json!(std::mem::take(&mut pending_reasoning).join("\n"));
@@ -1260,22 +1259,33 @@ mod tests {
             ("xhigh", true),
             ("max", true),
         ] {
-            let chat = request(&json!({
-                "model": "public",
-                "input": "hi",
-                "reasoning": {"effort": tier}
-            }), false)
+            let chat = request(
+                &json!({
+                    "model": "public",
+                    "input": "hi",
+                    "reasoning": {"effort": tier}
+                }),
+                false,
+            )
             .unwrap();
             assert_eq!(chat["reasoning_effort"], tier);
             assert_eq!(chat["chat_template_kwargs"]["thinking"], expected_thinking);
         }
         // Null reasoning is ignored without setting reasoning_effort.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": null}), false).unwrap();
+        let chat = request(
+            &json!({"model": "public", "input": "hi", "reasoning": null}),
+            false,
+        )
+        .unwrap();
         assert!(chat.get("reasoning_effort").is_none());
         assert!(chat.get("chat_template_kwargs").is_none());
 
         // Empty reasoning object defaults effort to medium.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": {}}), false).unwrap();
+        let chat = request(
+            &json!({"model": "public", "input": "hi", "reasoning": {}}),
+            false,
+        )
+        .unwrap();
         assert_eq!(chat["reasoning_effort"], "medium");
         assert_eq!(chat["chat_template_kwargs"]["thinking"], true);
 
@@ -1286,7 +1296,10 @@ mod tests {
             json!({"model": "public", "input": "hi", "previous_response_id": "resp_1"}),
             json!({"model": "public", "input": "hi", "conversation": "conv_1"}),
         ] {
-            assert!(matches!(request(&bad, false), Err(ResponsesError::Stateful(_))));
+            assert!(matches!(
+                request(&bad, false),
+                Err(ResponsesError::Stateful(_))
+            ));
         }
     }
 

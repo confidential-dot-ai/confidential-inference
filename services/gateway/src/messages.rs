@@ -761,13 +761,19 @@ mod tests {
         ] {
             let mut req = base.clone();
             req["thinking"] = bad;
-            assert_eq!(request(&req, false).unwrap_err(), "invalid_messages_thinking");
+            assert_eq!(
+                request(&req, false).unwrap_err(),
+                "invalid_messages_thinking"
+            );
         }
 
         // Invalid output_config is refused.
         let mut req = base.clone();
         req["output_config"] = json!({"effort":"extreme"});
-        assert_eq!(request(&req, false).unwrap_err(), "invalid_messages_output_config");
+        assert_eq!(
+            request(&req, false).unwrap_err(),
+            "invalid_messages_output_config"
+        );
 
         // Unrecognized output_config keys (such as format) are ignored safely.
         let mut req = base.clone();

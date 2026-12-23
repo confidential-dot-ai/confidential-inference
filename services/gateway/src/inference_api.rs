@@ -960,8 +960,16 @@ mod tests {
                 ]
             }]
         });
-        assert!(Api::ChatCompletions.prepare(&mut chat_payload.clone(), false).is_err());
-        assert!(Api::ChatCompletions.prepare(&mut chat_payload.clone(), true).is_ok());
+        assert!(
+            Api::ChatCompletions
+                .prepare(&mut chat_payload.clone(), false)
+                .is_err()
+        );
+        assert!(
+            Api::ChatCompletions
+                .prepare(&mut chat_payload.clone(), true)
+                .is_ok()
+        );
 
         // Remote URLs and non-image MIME types are always rejected even when allow_images=true.
         for bad_url in [

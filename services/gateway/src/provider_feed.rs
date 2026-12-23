@@ -61,7 +61,7 @@ pub struct FeedModel {
     pub is_ready: bool,
 }
 
-/// Supported image input source kinds in the OpenRouter V2 provider feed.
+/// Supported image input source kinds in the `OpenRouter` V2 provider feed.
 /// Remote URLs are intentionally excluded to match the engine's inline-only
 /// media hardening (`harden_media.py`).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
