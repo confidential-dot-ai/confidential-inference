@@ -283,9 +283,9 @@ fn parse_reasoning(value: &Value) -> Result<Option<(&'static str, bool)>, Respon
     Ok(Some((effort, effort != "none")))
 }
 
-fn convert_tools(value: &Value) -> Result<Vec<Value>, ResponsesError> {
+fn convert_tools(value: &mut Value) -> Result<Vec<Value>, ResponsesError> {
     let tools = value
-        .as_array()
+        .as_array_mut()
         .ok_or(ResponsesError::Invalid("invalid_responses_tools"))?;
     let mut converted = Vec::with_capacity(tools.len());
     for tool in tools {
@@ -293,13 +293,13 @@ fn convert_tools(value: &Value) -> Result<Vec<Value>, ResponsesError> {
             continue;
         }
         let name = non_empty_str(tool, "name")?;
-        let mut function = json!({"name": name});
+        let mut converted_tool = json!({"type":"function","function":{"name":name}});
         for field in ["description", "parameters", "strict"] {
-            if let Some(v) = tool.get(field).filter(|v| !v.is_null()) {
-                function[field] = v.clone();
+            if let Some(v) = tool.get_mut(field).filter(|v| !v.is_null()) {
+                converted_tool["function"][field] = v.take();
             }
         }
-        converted.push(json!({"type": "function", "function": function}));
+        converted.push(converted_tool);
     }
     Ok(converted)
 }
@@ -354,7 +354,7 @@ fn convert_text_format(value: &Value) -> Result<Option<Value>, ResponsesError> {
 /// Validate a stateless Responses API request and translate it to Chat
 /// Completions for the upstream router and GPU workers.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
+pub(crate) fn request(mut payload: Value) -> Result<Value, ResponsesError> {
     let object = payload
         .as_object()
         .ok_or(ResponsesError::Invalid("invalid_responses_request"))?;
@@ -369,7 +369,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             Some(_) => return Err(ResponsesError::Stateful(field)),
         }
     }
-    let model = non_empty_str(payload, "model")?;
+    let model = non_empty_str(&payload, "model")?;
     let stream = match object.get("stream") {
         None | Some(Value::Null) => false,
         Some(value) => value
@@ -392,9 +392,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
 
     let mut result = json!({
         "model": model,
-        "messages": messages,
         "stream": stream,
     });
+    result["messages"] = Value::Array(messages);
     if let Some(max_tokens) = object.get("max_output_tokens").filter(|v| !v.is_null()) {
         if max_tokens.as_u64().is_none_or(|n| n == 0) {
             return Err(ResponsesError::Invalid("invalid_max_output_tokens"));
@@ -451,18 +451,18 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             "enable_thinking": thinking
         });
     }
-    if let Some(tools) = object.get("tools").filter(|v| !v.is_null()) {
+    if let Some(tools) = payload.get_mut("tools").filter(|v| !v.is_null()) {
         let converted = convert_tools(tools)?;
         if !converted.is_empty() {
             result["tools"] = Value::Array(converted);
         }
     }
     if result.get("tools").is_some()
-        && let Some(choice) = object.get("tool_choice").filter(|v| !v.is_null())
+        && let Some(choice) = payload.get("tool_choice").filter(|v| !v.is_null())
     {
         result["tool_choice"] = convert_tool_choice(choice)?;
     }
-    if let Some(text) = object.get("text")
+    if let Some(text) = payload.get("text")
         && let Some(response_format) = convert_text_format(text)?
     {
         result["response_format"] = response_format;
@@ -937,7 +937,7 @@ impl ResponsesStream {
                     return Err(invalid_upstream());
                 }
                 let mut added: Option<(usize, String, String, String)> = None;
-                let mut arg_delta: Option<(usize, String, String)> = None;
+                let mut arg_delta = None;
                 {
                     let tool = self.tools.entry(key).or_default();
                     if let Some(id) = call["id"].as_str() {
@@ -970,7 +970,7 @@ impl ResponsesStream {
                         };
                         if !arguments.is_empty() {
                             tool.arguments.push_str(arguments);
-                            arg_delta = Some((idx, tool.item_id.clone(), arguments.to_owned()));
+                            arg_delta = Some((idx, tool.item_id.clone(), arguments));
                         }
                     }
                 }
@@ -1041,7 +1041,7 @@ impl ResponsesStream {
                 tool.item_id.clone(),
                 tool.call_id.clone(),
                 tool.name.clone(),
-                tool.arguments.clone(),
+                std::mem::take(&mut tool.arguments),
             ));
         }
         for (idx, item_id, call_id, name) in pending_adds {
@@ -1192,7 +1192,8 @@ mod tests {
             "reasoning": {"effort": "xhigh", "summary": "concise"},
             "max_output_tokens": 256,
             "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}},
-            "tools": [{"type": "function", "name": "calc", "parameters": {"type": "object"}}],
+            "tools": [{"type": "function", "name": "calc", "description": "Calculate",
+                "parameters": {"type": "object", "required": ["x"]}, "strict": false}],
             "tool_choice": {"type": "function", "name": "calc"},
             "input": [
                 {"type": "message", "role": "user", "content": [
@@ -1203,7 +1204,7 @@ mod tests {
                 {"type": "function_call_output", "call_id": "call_1", "output": "42"}
             ]
         });
-        let chat = request(&body).unwrap();
+        let chat = request(body).unwrap();
         assert_eq!(
             chat["messages"][0],
             json!({"role": "system", "content": "Be brief."})
@@ -1224,7 +1225,11 @@ mod tests {
         );
         assert_eq!(chat["max_tokens"], 256);
         assert_eq!(chat["response_format"]["type"], "json_schema");
-        assert_eq!(chat["tools"][0]["function"]["name"], "calc");
+        assert_eq!(
+            chat["tools"][0]["function"],
+            json!({"name":"calc","description":"Calculate","strict":false,
+                "parameters":{"type":"object","required":["x"]}})
+        );
         assert_eq!(chat["tool_choice"]["function"]["name"], "calc");
     }
 
@@ -1239,7 +1244,7 @@ mod tests {
             ("xhigh", true),
             ("max", true),
         ] {
-            let chat = request(&json!({
+            let chat = request(json!({
                 "model": "public",
                 "input": "hi",
                 "reasoning": {"effort": tier}
@@ -1249,12 +1254,12 @@ mod tests {
             assert_eq!(chat["chat_template_kwargs"]["thinking"], expected_thinking);
         }
         // Null reasoning is ignored without setting reasoning_effort.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": null})).unwrap();
+        let chat = request(json!({"model": "public", "input": "hi", "reasoning": null})).unwrap();
         assert!(chat.get("reasoning_effort").is_none());
         assert!(chat.get("chat_template_kwargs").is_none());
 
         // Empty reasoning object defaults effort to medium.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": {}})).unwrap();
+        let chat = request(json!({"model": "public", "input": "hi", "reasoning": {}})).unwrap();
         assert_eq!(chat["reasoning_effort"], "medium");
         assert_eq!(chat["chat_template_kwargs"]["thinking"], true);
 
@@ -1265,7 +1270,7 @@ mod tests {
             json!({"model": "public", "input": "hi", "previous_response_id": "resp_1"}),
             json!({"model": "public", "input": "hi", "conversation": "conv_1"}),
         ] {
-            assert!(matches!(request(&bad), Err(ResponsesError::Stateful(_))));
+            assert!(matches!(request(bad), Err(ResponsesError::Stateful(_))));
         }
     }
 

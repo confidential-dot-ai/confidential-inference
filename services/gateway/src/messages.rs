@@ -115,7 +115,7 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
+pub(crate) fn request(mut payload: Value) -> Result<Value, Invalid> {
     let _object = payload.as_object().ok_or("invalid_messages_request")?;
     // Translate only known Messages fields into a fresh upstream Chat payload.
     // Unrecognized top-level client/harness fields (such as service_tier,
@@ -199,7 +199,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         } else {
             let mut msg = json!({"role":role,"content":parts});
             if !calls.is_empty() {
-                msg["tool_calls"] = json!(calls);
+                msg["tool_calls"] = Value::Array(calls);
             }
             if !reasoning.is_empty() {
                 msg["reasoning_content"] = json!(reasoning.join("\n"));
@@ -207,7 +207,8 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
             messages.push(msg);
         }
     }
-    let mut result = json!({"model":text(payload,"model")?,"messages":messages,"max_tokens":maximum,"stream":stream});
+    let mut result = json!({"model":text(&payload,"model")?,"max_tokens":maximum,"stream":stream});
+    result["messages"] = Value::Array(messages);
     for key in ["temperature", "top_p", "top_k"] {
         if let Some(value) = payload.get(key) {
             result[key] = value.clone();
@@ -222,8 +223,8 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
         }
         result["stop"] = value.clone();
     }
-    if let Some(tools) = payload.get("tools") {
-        let tools = tools.as_array().ok_or("invalid_messages_tools")?;
+    if let Some(tools) = payload.get_mut("tools") {
+        let tools = tools.as_array_mut().ok_or("invalid_messages_tools")?;
         let mut converted = Vec::new();
         for tool in tools {
             if tool.get("type").is_some_and(|v| v != "custom") {
@@ -232,14 +233,17 @@ pub(crate) fn request(payload: &Value) -> Result<Value, Invalid> {
             if !tool["input_schema"].is_object() {
                 return Err("invalid_tool_schema");
             }
-            let mut function = json!({"name":text(tool,"name")?,"parameters":tool["input_schema"]});
-            if let Some(description) = tool.get("description") {
-                function["description"] = description.clone();
+            let mut converted_tool =
+                json!({"type":"function","function":{"name":text(tool,"name")?}});
+            let function = &mut converted_tool["function"];
+            function["parameters"] = tool["input_schema"].take();
+            if let Some(description) = tool.get_mut("description") {
+                function["description"] = description.take();
             }
-            converted.push(json!({"type":"function","function":function}));
+            converted.push(converted_tool);
         }
         if !converted.is_empty() {
-            result["tools"] = json!(converted);
+            result["tools"] = Value::Array(converted);
         }
     }
     if result.get("tools").is_some()
@@ -692,7 +696,7 @@ mod tests {
     fn tool_metadata_is_bounded_and_unknown_blocks_are_refused() {
         let mut stream = decoder();
         assert!(stream.push(&frame(&json!({"model":"public","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x".repeat(1025),"function":{"name":"first","arguments":""}}]}}]}))).is_err());
-        assert_eq!(request(&json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]})).unwrap_err(),"unsupported_messages_content");
+        assert_eq!(request(json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]})).unwrap_err(),"unsupported_messages_content");
     }
 
     #[test]
@@ -703,7 +707,7 @@ mod tests {
         let mut req = base.clone();
         req["thinking"] = json!({"type":"enabled","budget_tokens":1024});
         req["output_config"] = json!({"effort":"high"});
-        let out = request(&req).unwrap();
+        let out = request(req).unwrap();
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":true,"enable_thinking":true})
@@ -712,7 +716,7 @@ mod tests {
 
         let mut req = base.clone();
         req["thinking"] = json!({"type":"adaptive"});
-        let out = request(&req).unwrap();
+        let out = request(req).unwrap();
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":true,"enable_thinking":true})
@@ -720,7 +724,7 @@ mod tests {
 
         let mut req = base.clone();
         req["thinking"] = json!({"type":"disabled"});
-        let out = request(&req).unwrap();
+        let out = request(req).unwrap();
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":false,"enable_thinking":false})
@@ -736,18 +740,18 @@ mod tests {
         ] {
             let mut req = base.clone();
             req["thinking"] = bad;
-            assert_eq!(request(&req).unwrap_err(), "invalid_messages_thinking");
+            assert_eq!(request(req).unwrap_err(), "invalid_messages_thinking");
         }
 
         // Invalid output_config is refused.
         let mut req = base.clone();
         req["output_config"] = json!({"effort":"extreme"});
-        assert_eq!(request(&req).unwrap_err(), "invalid_messages_output_config");
+        assert_eq!(request(req).unwrap_err(), "invalid_messages_output_config");
 
         // Unrecognized output_config keys (such as format) are ignored safely.
         let mut req = base.clone();
         req["output_config"] = json!({"format":{"type":"json_schema"}});
-        let translated = request(&req).unwrap();
+        let translated = request(req).unwrap();
         assert!(translated.get("output_config").is_none());
         assert!(translated.get("reasoning_effort").is_none());
     }
@@ -767,7 +771,7 @@ mod tests {
                 {"role": "user", "content": "next"}
             ]
         });
-        let converted = request(&req).unwrap();
+        let converted = request(req).unwrap();
         assert_eq!(converted["messages"][1]["reasoning_content"], "step 1");
         assert_eq!(
             converted["messages"][1]["content"],
