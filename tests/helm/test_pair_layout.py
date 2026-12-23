@@ -1035,7 +1035,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
             if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "sglang-router"
         )
         router_env = {e["name"]: e.get("value") for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
-        self.assertEqual(router_env.get("CI_ROUTER_MODEL_ROUTES_FILE"), "/etc/confidential-inference/model-routes/routes.json")
+        self.assertEqual(router_env.get("CI_ROUTER_MODEL_ROUTES_FILE"), "/mnt/c8s-data/model-routes/routes.json")
         router_dep = named(found, "Deployment", "sglang-router")
         router_env = {e["name"]: e["value"] for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
         routes = json.loads(router_env["CI_ROUTER_MODEL_ROUTES"])["routes"]

@@ -309,7 +309,7 @@ spec:
               value: {{ include "confidential-inference.routerRoutes" . | quote }}
             {{- if $hasExtraPools }}
             - name: CI_ROUTER_MODEL_ROUTES_FILE
-              value: /etc/confidential-inference/model-routes/routes.json
+              value: /mnt/c8s-data/model-routes/routes.json
             {{- end }}
             # The confidential-sglang router builds its API client from these alone.
             - name: CI_ROUTER_KUBE_API_SERVER
@@ -326,7 +326,7 @@ spec:
               readOnly: true
             {{- if $hasExtraPools }}
             - name: model-routes
-              mountPath: /etc/confidential-inference/model-routes
+              mountPath: /mnt/c8s-data/model-routes
               readOnly: true
             {{- end }}
           ports:
