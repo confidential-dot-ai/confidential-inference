@@ -359,11 +359,13 @@ impl LiveModelCatalog {
         }
         // A canary deployment must target a distinct router destination from any
         // publicly callable (active/draining) deployment (expanding any explicit
-        // `model_routes` entries); otherwise sglang-router cannot isolate canary
-        // traffic from ordinary traffic.
+        // `model_routes` entries and including implicit legacy fallback models);
+        // otherwise sglang-router cannot isolate canary traffic from ordinary traffic.
         let mut public_backends: BTreeSet<&str> = BTreeSet::new();
         let mut canary_backends: BTreeSet<&str> = BTreeSet::new();
+        let mut explicit_public_models: BTreeSet<&str> = BTreeSet::new();
         for entry in &policy {
+            explicit_public_models.insert(entry.public_model.as_str());
             let effective_backend = if self.allow_unlisted_fallback {
                 entry.public_model.as_str()
             } else {
@@ -377,6 +379,23 @@ impl LiveModelCatalog {
             if let Some(routed) = self.model_routes.get(effective_backend) {
                 for target in routed {
                     dest.insert(target.as_str());
+                }
+            }
+        }
+        if self.allow_unlisted_fallback {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in &self.fallback_inference_ids {
+                if explicit_public_models.contains(id.as_str()) || guard.ever_canary.contains(id) {
+                    continue;
+                }
+                public_backends.insert(id.as_str());
+                if let Some(routed) = self.model_routes.get(id.as_str()) {
+                    for target in routed {
+                        public_backends.insert(target.as_str());
+                    }
                 }
             }
         }
