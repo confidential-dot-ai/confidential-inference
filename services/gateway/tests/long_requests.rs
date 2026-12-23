@@ -559,6 +559,7 @@ async fn a_slow_refusal_after_the_early_200_is_not_billed() {
     let metrics = Arc::new(GatewayMetrics::new("test"));
     let model = Model {
         served_model: "backend".into(),
+        served_models: Vec::new(),
         model_revision: "revision".into(),
     };
     let recorder = Recorder::new(

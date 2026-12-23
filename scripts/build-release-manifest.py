@@ -161,10 +161,16 @@ def validate_spec(spec: Any) -> dict[str, Any]:
     require(isinstance(spec, dict) and set(spec) == {"c8s", "images", "confidentialSglang"},
             "the release specification holds exactly c8s, images and confidentialSglang; the tag is the version")
     section = spec["confidentialSglang"]
-    require(isinstance(section, dict) and set(section) == {"record"},
-            "confidentialSglang holds exactly record")
+    require(
+        isinstance(section, dict)
+        and "record" in section
+        and set(section) <= {"record", "secondaryRecord"},
+        "confidentialSglang holds record and optional secondaryRecord",
+    )
     try:
         confidential_sglang_release.validate_name(section["record"])
+        if "secondaryRecord" in section:
+            confidential_sglang_release.validate_name(section["secondaryRecord"])
     except confidential_sglang_release.RecordError as error:
         raise ManifestError(str(error)) from error
     c8s = spec["c8s"]
@@ -203,8 +209,11 @@ def validate_spec(spec: Any) -> dict[str, Any]:
         else:
             require(OCI.fullmatch(image) is not None, f"images.{key} is not digest-pinned")
     require(images.get("c8sOperator") in core_images, "images.c8sOperator is not one of the c8s core images")
-    require(not set(images) & set(confidential_sglang_release.CHART_KEYS.values()),
-            "the confidential-sglang images come from confidentialSglang.record, not from images")
+    reserved_sglang_keys = set(confidential_sglang_release.CHART_KEYS.values()) | {
+        confidential_sglang_release.SECONDARY_ENGINE_KEY,
+    }
+    require(not set(images) & reserved_sglang_keys,
+            "the confidential-sglang images come from confidentialSglang.record/secondaryRecord, not from images")
     return spec
 
 
