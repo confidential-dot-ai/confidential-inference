@@ -129,6 +129,7 @@ fn recorder(metrics: &Arc<GatewayMetrics>) -> Arc<Recorder> {
         "model-a".to_owned(),
         Model {
             served_model: "model-a".into(),
+            served_models: Vec::new(),
             model_revision: "revision-1".into(),
         },
     )]);
