@@ -29,7 +29,7 @@ use confidential_gateway::{
     settings::GatewaySettings,
     usage::Recorder,
 };
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::TokioTimer;
 
 // The gateway must never dial the router Service directly. The c8s
 // workload-proxy client owns this loopback port and provides the authenticated
@@ -451,9 +451,9 @@ async fn main() -> Result<()> {
         confidential_gateway::end_streams();
     });
 
-    let mut public_server = axum_server::bind(args.listen).handle(shutdown_handle);
-    limits.apply(public_server.http_builder());
-    public_server
+    limits
+        .public_server(args.listen)
+        .handle(shutdown_handle)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("serve the public gateway")?;
@@ -568,7 +568,13 @@ impl HttpLimits {
         })
     }
 
-    fn apply(&self, builder: &mut hyper_util::server::conn::auto::Builder<TokioExecutor>) {
+    fn public_server(
+        &self,
+        listen: SocketAddr,
+    ) -> axum_server::Server<axum_server::accept::NoDelayAcceptor> {
+        // A small SSE delta should never wait for the previous write's ACK.
+        let mut server = axum_server::bind(listen).acceptor(axum_server::accept::NoDelayAcceptor);
+        let builder = server.http_builder();
         builder
             .http1()
             .timer(TokioTimer::new())
@@ -579,6 +585,7 @@ impl HttpLimits {
             .http2()
             .max_concurrent_streams(self.h2_streams)
             .max_header_list_size(self.h2_header_bytes);
+        server
     }
 }
 
@@ -881,6 +888,22 @@ fn wait_for_bounded_file(path: &Path, limit: usize, timeout: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_connections_disable_nagle() -> Result<()> {
+        use axum_server::accept::Accept as _;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = HttpLimits::from_args(&args())?.public_server(address);
+        let _client = TcpStream::connect(address).await?;
+        let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(false)?;
+        let (stream, ()) = server.get_ref().accept(stream, ()).await?;
+        assert!(stream.nodelay()?);
+        Ok(())
+    }
 
     fn settings_json() -> serde_json::Value {
         serde_json::json!({

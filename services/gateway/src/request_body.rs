@@ -79,38 +79,35 @@ pub fn shape(body: &[u8]) -> Shape {
         items: 1,
         ..Shape::default()
     };
-    let mut in_string = false;
-    let mut escaped = false;
-    // The current string: its raw bytes, the bytes its escapes save, and
-    // whether it has an escape.
-    let mut raw = 0usize;
-    let mut saved = 0usize;
-    let mut has_escape = false;
-    for &byte in body {
-        if in_string {
-            raw += 1;
-            if escaped {
-                escaped = false;
-                // `\uXXXX` decodes to at most 3 bytes of its 6 (a surrogate
-                // pair to 4 of 12); every other escape to 1 byte of 2.
-                saved += if byte == b'u' { 3 } else { 1 };
-            } else if byte == b'\\' {
-                escaped = true;
-                has_escape = true;
-            } else if byte == b'"' {
-                in_string = false;
-                if has_escape {
-                    shape.longest_escaped = shape.longest_escaped.max(raw.saturating_sub(saved));
-                }
-            }
-            continue;
-        }
+    let mut rest = body;
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
         match byte {
             b'"' => {
-                in_string = true;
-                raw = 0;
-                saved = 0;
-                has_escape = false;
+                let start = rest.len();
+                let mut saved = 0;
+                // Skip ordinary text in bulk. Consume escape pairs together
+                // so an escaped quote never ends a string.
+                loop {
+                    let Some(i) = memchr::memchr2(b'"', b'\\', rest) else {
+                        return shape;
+                    };
+                    let marker = rest[i];
+                    rest = &rest[i + 1..];
+                    if marker == b'"' {
+                        if saved > 0 {
+                            let decoded = (start - rest.len()).saturating_sub(saved);
+                            shape.longest_escaped = shape.longest_escaped.max(decoded);
+                        }
+                        break;
+                    }
+                    let Some((&escape, tail)) = rest.split_first() else {
+                        return shape;
+                    };
+                    // A Unicode escape saves at least three bytes, all others one.
+                    saved += if escape == b'u' { 3 } else { 1 };
+                    rest = tail;
+                }
             }
             b'{' => {
                 shape.objects += 1;
@@ -363,6 +360,22 @@ mod tests {
                 longest_escaped: 0,
             }
         );
+    }
+
+    #[test]
+    fn escaped_delimiters_after_long_text_stay_inside_the_string() {
+        for length in [15, 16, 31, 32, 63, 64, 4096] {
+            let text = format!("{}\\\"{{[:,😀\\", "x".repeat(length));
+            let body = serde_json::json!([text, {"a": 1}]).to_string();
+            assert_eq!(
+                shape(body.as_bytes()),
+                Shape {
+                    items: 5,
+                    objects: 1,
+                    longest_escaped: text.len() + 1,
+                }
+            );
+        }
     }
 
     #[test]
