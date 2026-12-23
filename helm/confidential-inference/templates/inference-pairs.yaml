@@ -33,6 +33,10 @@ differ in the pair they reach, so each claims its own entry
 {{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "servedModelName" "") }}
 {{- $seenPoolNames := dict }}
 {{- $seenWorkloads := dict .Values.inference.pair.attestedWorkload true }}
+{{- $seenServedNames := dict }}
+{{- if gt (int .Values.inference.replicas) 0 }}
+{{- $_ := set $seenServedNames .Values.inference.model.name true }}
+{{- end }}
 {{- $primaryRouterPort := int .Values.inference.pair.router.port }}
 {{- range $pool := $extraPools }}
 {{- if hasKey $seenPoolNames $pool.name }}
@@ -71,6 +75,11 @@ differ in the pair they reach, so each claims its own entry
 {{- fail (printf "duplicate attestedWorkload %q in inference.additionalPairPools entry %q" $inf.pair.attestedWorkload $pool.name) }}
 {{- end }}
 {{- $_ := set $seenWorkloads $inf.pair.attestedWorkload true }}
+{{- $effectiveServedName := $pool.servedModelName | default $inf.model.name }}
+{{- if hasKey $seenServedNames $effectiveServedName }}
+{{- fail (printf "inference.additionalPairPools entry %q effective servedModelName %q collides with another active pool; set a distinct servedModelName" $pool.name $effectiveServedName) }}
+{{- end }}
+{{- $_ := set $seenServedNames $effectiveServedName true }}
 {{- if not (and $pool.pair (hasKey $pool.pair "pdRouter") (hasKey $pool.pair.pdRouter "attestedWorkloadPrefix")) }}
 {{- $_ := set $inf.pair.pdRouter "attestedWorkloadPrefix" (printf "%s-%s" $inf.pair.pdRouter.attestedWorkloadPrefix $pool.name) }}
 {{- end }}

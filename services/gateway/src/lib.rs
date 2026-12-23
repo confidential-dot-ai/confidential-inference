@@ -612,18 +612,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     else {
         return client_error(StatusCode::BAD_REQUEST, "model_required");
     };
-    let Some(resolved) = state.live_catalog.resolve_inference_model(&model, &key_id) else {
+    if !state.live_catalog.accepts_model(&model, &key_id) {
         state
             .metrics
             .record_key_rejection("model_not_found", &key_id);
         // The served models are the same for every key: an unknown model is
         // not found, not an authorization failure of the key.
         return client_error(StatusCode::NOT_FOUND, "model_not_found");
-    };
-    if resolved.backend_model != model {
-        payload["model"] = Value::String(resolved.backend_model.clone());
     }
-    let model = resolved.public_model.as_str();
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }
@@ -650,6 +646,20 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .routing_keys
         .as_ref()
         .and_then(|keys| keys.derive(&key_id, api.upstream_route(), &payload));
+    let Some(resolved) = state.live_catalog.resolve_inference_model(
+        &model,
+        &key_id,
+        routing_key.as_ref().map(HeaderValue::as_bytes),
+    ) else {
+        state
+            .metrics
+            .record_key_rejection("model_not_found", &key_id);
+        return client_error(StatusCode::NOT_FOUND, "model_not_found");
+    };
+    if resolved.backend_model != model {
+        payload["model"] = Value::String(resolved.backend_model.clone());
+    }
+    let model = resolved.public_model.as_str();
     payload["cache_salt"] = Value::String(salt);
     let mut usage_request = match &state.usage {
         Some(recorder) => {

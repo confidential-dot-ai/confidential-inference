@@ -33,11 +33,8 @@ pub const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the gateway polls the in-cluster `SGLang` router `/v1/models`.
 pub const UPSTREAM_MODELS_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Maximum response body accepted from either catalog or upstream `/v1/models`.
+/// Maximum response body accepted from either catalog or upstream `/workers`.
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
-
-/// Maximum model IDs accepted from upstream `/v1/models`.
-const MAX_UPSTREAM_MODELS: usize = 256;
 
 /// Resolved routing target for one incoming inference request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,12 +93,32 @@ fn next_weight_roll(total: u32) -> u32 {
     v
 }
 
-fn pick_weighted(targets: &[WeightedTarget]) -> Option<ResolvedTarget> {
+fn hash_affinity_roll(affinity_key: &[u8], total: u32) -> u32 {
+    let mut z: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in affinity_key {
+        z ^= u64::from(b);
+        z = z.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    #[allow(clippy::cast_possible_truncation)]
+    let v = (z % u64::from(total)) as u32;
+    v
+}
+
+fn pick_weighted(
+    targets: &[WeightedTarget],
+    affinity_key: Option<&[u8]>,
+) -> Option<ResolvedTarget> {
     let total: u32 = targets.iter().map(|t| u32::from(t.weight)).sum();
     if total == 0 {
         return None;
     }
-    let mut roll = next_weight_roll(total);
+    let mut roll = match affinity_key {
+        Some(key) if !key.is_empty() => hash_affinity_roll(key, total),
+        _ => next_weight_roll(total),
+    };
     for target in targets {
         let w = u32::from(target.weight);
         if w == 0 {
@@ -135,10 +152,10 @@ pub struct LiveModelCatalog {
     /// `canary`. When false (rollout-aware Cloud catalog), omitted models stay
     /// inactive even on the first response after a restart.
     allow_unlisted_fallback: bool,
-    /// Optional public -> `served_model` usage bindings (when `gateway.usage.enabled`
+    /// Optional public -> approved `served_model` names (when `gateway.usage.enabled`
     /// is true). When non-empty, every catalog entry's `(public_model, backend_model)`
     /// must match an approved usage binding.
-    usage_bindings: BTreeMap<String, String>,
+    usage_bindings: BTreeMap<String, BTreeSet<String>>,
     provider_feed: Option<Arc<LiveProviderFeed>>,
     state: RwLock<CatalogSnapshot>,
 }
@@ -214,10 +231,13 @@ impl LiveModelCatalog {
         }
     }
 
-    /// Enforce that every catalog entry matches a configured `usage.models`
-    /// `(public_model -> served_model)` binding before it is accepted.
+    /// Enforce that every catalog entry matches an approved `usage.models`
+    /// `(public_model -> served_models)` binding before it is accepted.
     #[must_use]
-    pub fn with_usage_bindings(mut self, usage_bindings: BTreeMap<String, String>) -> Self {
+    pub fn with_usage_bindings(
+        mut self,
+        usage_bindings: BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
         self.usage_bindings = usage_bindings;
         self
     }
@@ -247,25 +267,53 @@ impl LiveModelCatalog {
             .clone()
     }
 
-    /// Resolve a requested model ID (or alias) to the canonical public model ID
-    /// and backend `--served-model-name` for `key_id`, applying weighted traffic
-    /// splitting across healthy deployments. For keys in `canary_key_ids`,
-    /// healthy `canary` deployments take precedence so canary keys can test a
-    /// canary deployment even when the same model also has active deployments.
+    /// Return true when `requested` has at least one healthy callable target for
+    /// `key_id` without consuming a random weight roll.
     #[must_use]
-    pub fn resolve_inference_model(&self, requested: &str, key_id: &str) -> Option<ResolvedTarget> {
+    pub fn accepts_model(&self, requested: &str, key_id: &str) -> bool {
         let guard = self
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.canary_key_ids.contains(key_id)
             && let Some(targets) = guard.canary_targets.get(requested)
-            && let Some(chosen) = pick_weighted(targets)
+            && targets.iter().any(|t| t.weight > 0)
+        {
+            return true;
+        }
+        guard
+            .accepted_targets
+            .get(requested)
+            .is_some_and(|targets| targets.iter().any(|t| t.weight > 0))
+    }
+
+    /// Resolve a requested model ID (or alias) to the canonical public model ID
+    /// and backend `--served-model-name` for `key_id`, applying weighted traffic
+    /// splitting across healthy deployments. When `affinity_key` is provided
+    /// (the gateway's conversation routing key), selection is sticky per
+    /// conversation so multi-turn prefix caches stay hot. For keys in
+    /// `canary_key_ids`, healthy `canary` deployments take precedence so canary
+    /// keys can test a canary deployment even when the same model also has
+    /// active deployments.
+    #[must_use]
+    pub fn resolve_inference_model(
+        &self,
+        requested: &str,
+        key_id: &str,
+        affinity_key: Option<&[u8]>,
+    ) -> Option<ResolvedTarget> {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.canary_key_ids.contains(key_id)
+            && let Some(targets) = guard.canary_targets.get(requested)
+            && let Some(chosen) = pick_weighted(targets, affinity_key)
         {
             return Some(chosen);
         }
         if let Some(targets) = guard.accepted_targets.get(requested)
-            && let Some(chosen) = pick_weighted(targets)
+            && let Some(chosen) = pick_weighted(targets, affinity_key)
         {
             return Some(chosen);
         }
@@ -293,6 +341,14 @@ impl LiveModelCatalog {
         for item in &response.items {
             if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
                 return Err("invalid_model_id");
+            }
+            if !endpoint_mode
+                && (item.state.is_some()
+                    || item.deployment_id.is_some()
+                    || item.backend_model.is_some()
+                    || item.traffic_percent.is_some())
+            {
+                return Err("rollout_state_requires_endpoint_catalog_mode");
             }
             if let Some(dep_id) = item.deployment_id.as_deref() {
                 if dep_id.is_empty() || dep_id.len() > 256 || dep_id.chars().any(char::is_control) {
@@ -404,9 +460,12 @@ impl LiveModelCatalog {
         }
         if !self.allow_unlisted_fallback && !self.usage_bindings.is_empty() {
             for entry in &policy {
-                match self.usage_bindings.get(entry.public_model.as_str()) {
-                    Some(expected) if expected == entry.backend_model.as_str() => {}
-                    _ => return Err("backend_model_mismatch_with_usage_binding"),
+                let approved = self
+                    .usage_bindings
+                    .get(entry.public_model.as_str())
+                    .is_some_and(|allowed| allowed.contains(entry.backend_model.as_str()));
+                if !approved {
+                    return Err("backend_model_mismatch_with_usage_binding");
                 }
             }
         }
@@ -776,17 +835,27 @@ pub async fn sync_catalog(
     }
 }
 
+/// Maximum worker entries accepted from upstream `/workers`.
+const MAX_UPSTREAM_WORKERS: usize = 1024;
+
 #[derive(Deserialize)]
-struct UpstreamModelsResponse {
-    data: Vec<UpstreamModelEntry>,
+struct UpstreamWorkersResponse {
+    workers: Vec<UpstreamWorkerEntry>,
 }
 
 #[derive(Deserialize)]
-struct UpstreamModelEntry {
-    id: String,
+struct UpstreamWorkerEntry {
+    model_id: String,
+    is_healthy: bool,
+    #[serde(default)]
+    worker_type: Option<String>,
 }
 
-/// Fetch live healthy model IDs from the in-cluster `SGLang` router `/v1/models`.
+/// Fetch live healthy model IDs from the in-cluster `SGLang` router `/workers`.
+///
+/// Unlike `/v1/models` (which lists all registered workers even when they fail
+/// `/health_generate`), `/workers` reports per-worker `is_healthy` status so
+/// failing deployments are excluded immediately.
 ///
 /// # Errors
 ///
@@ -795,7 +864,7 @@ pub async fn fetch_upstream_models(
     http: &reqwest::Client,
     upstream_base_url: &str,
 ) -> Result<BTreeSet<String>, &'static str> {
-    let url = format!("{}/v1/models", upstream_base_url.trim_end_matches('/'));
+    let url = format!("{}/workers", upstream_base_url.trim_end_matches('/'));
     let response = http
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -806,17 +875,39 @@ pub async fn fetch_upstream_models(
         return Err("http_status");
     }
     let bytes = read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
-    let parsed: UpstreamModelsResponse =
+    let parsed: UpstreamWorkersResponse =
         serde_json::from_slice(&bytes).map_err(|_| "invalid_body")?;
-    if parsed.data.len() > MAX_UPSTREAM_MODELS {
-        return Err("too_many_models");
+    if parsed.workers.len() > MAX_UPSTREAM_WORKERS {
+        return Err("too_many_workers");
     }
     let mut ids = BTreeSet::new();
-    for entry in parsed.data {
-        if !entry.id.is_empty() && entry.id.len() <= 256 && !entry.id.chars().any(char::is_control)
-        {
-            ids.insert(entry.id);
+    let mut healthy_prefill = BTreeSet::new();
+    let mut healthy_decode = BTreeSet::new();
+    for worker in parsed.workers {
+        if !worker.is_healthy {
+            continue;
         }
+        if worker.model_id.is_empty()
+            || worker.model_id.len() > 256
+            || worker.model_id.chars().any(char::is_control)
+            || worker.model_id == "unknown"
+        {
+            continue;
+        }
+        match worker.worker_type.as_deref() {
+            Some("prefill") => {
+                healthy_prefill.insert(worker.model_id);
+            }
+            Some("decode") => {
+                healthy_decode.insert(worker.model_id);
+            }
+            _ => {
+                ids.insert(worker.model_id);
+            }
+        }
+    }
+    for model_id in healthy_prefill.intersection(&healthy_decode) {
+        ids.insert(model_id.clone());
     }
     Ok(ids)
 }
@@ -924,7 +1015,7 @@ mod tests {
         ]));
         assert!(catalog.advertised_model_ids().is_empty());
         assert_eq!(
-            catalog.resolve_inference_model("model-1214", "key-customer"),
+            catalog.resolve_inference_model("model-1214", "key-customer", None),
             None
         );
         catalog
@@ -954,7 +1045,7 @@ mod tests {
         // Draining (1017) is accepted for any key.
         assert_eq!(
             catalog
-                .resolve_inference_model("model-1017", "key-customer")
+                .resolve_inference_model("model-1017", "key-customer", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
@@ -962,30 +1053,30 @@ mod tests {
         // Canary (1214 + alias "flash") is REJECTED for ordinary customer keys,
         // and ACCEPTED for entitled canary keys.
         assert_eq!(
-            catalog.resolve_inference_model("model-1214", "key-customer"),
+            catalog.resolve_inference_model("model-1214", "key-customer", None),
             None
         );
         assert_eq!(
-            catalog.resolve_inference_model("flash", "key-customer"),
+            catalog.resolve_inference_model("flash", "key-customer", None),
             None
         );
         assert_eq!(
             catalog
-                .resolve_inference_model("model-1214", "key-canary")
+                .resolve_inference_model("model-1214", "key-canary", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1214")
         );
         assert_eq!(
             catalog
-                .resolve_inference_model("flash", "key-canary")
+                .resolve_inference_model("flash", "key-canary", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1214")
         );
         // Unhealthy model is rejected even for canary keys.
         assert_eq!(
-            catalog.resolve_inference_model("model-down", "key-canary"),
+            catalog.resolve_inference_model("model-down", "key-canary", None),
             None
         );
 
@@ -1012,7 +1103,7 @@ mod tests {
         );
         assert_eq!(
             catalog
-                .resolve_inference_model("flash", "key-customer")
+                .resolve_inference_model("flash", "key-customer", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1214")
@@ -1065,7 +1156,7 @@ mod tests {
         let mut new_hits = 0usize;
         for _ in 0..1000 {
             let r = catalog
-                .resolve_inference_model("model-1214", "key-customer")
+                .resolve_inference_model("model-1214", "key-customer", None)
                 .expect("resolved");
             assert_eq!(r.public_model, "model-1214");
             match r.backend_model.as_str() {
@@ -1083,7 +1174,7 @@ mod tests {
         catalog.apply_upstream_models(BTreeSet::from(["1214-new".to_owned()]));
         for _ in 0..20 {
             let r = catalog
-                .resolve_inference_model("flash", "key-customer")
+                .resolve_inference_model("flash", "key-customer", None)
                 .expect("failover");
             assert_eq!(r.public_model, "model-1214");
             assert_eq!(r.backend_model, "1214-new");
@@ -1104,7 +1195,7 @@ mod tests {
         assert_eq!(catalog.advertised_model_ids(), vec!["model-1017"]);
         assert_eq!(
             catalog
-                .resolve_inference_model("model-1017", "key-customer")
+                .resolve_inference_model("model-1017", "key-customer", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
@@ -1113,9 +1204,13 @@ mod tests {
 
     #[test]
     fn invalid_catalog_preserves_last_good_snapshot() {
-        let catalog = LiveModelCatalog::new(
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1017".to_owned()],
             vec!["model-1017".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
             None,
         );
         catalog
@@ -1167,13 +1262,13 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 for _ in 0..200 {
                     assert_eq!(
-                        c.resolve_inference_model("model-1017", "key-customer")
+                        c.resolve_inference_model("model-1017", "key-customer", None)
                             .map(|r| r.public_model)
                             .as_deref(),
                         Some("model-1017")
                     );
                     assert_eq!(
-                        c.resolve_inference_model("flash", "key-canary")
+                        c.resolve_inference_model("flash", "key-canary", None)
                             .map(|r| r.public_model)
                             .as_deref(),
                         Some("model-1214")
@@ -1237,25 +1332,25 @@ mod tests {
             vec!["model-1017".to_owned()]
         );
         assert_eq!(
-            catalog.resolve_inference_model("model-1214", "key-customer"),
+            catalog.resolve_inference_model("model-1214", "key-customer", None),
             None
         );
         assert_eq!(
             catalog
-                .resolve_inference_model("model-1017", "key-customer")
+                .resolve_inference_model("model-1017", "key-customer", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
         );
 
-        // Legacy pricing mode: empty catalog keeps pinned fallback active, except
-        // any model explicitly marked canary.
+        // Legacy state-free pricing mode rejects rollout state fields so it can
+        // never honor canary states after failing open at startup.
         let legacy = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1017".to_owned(), "model-1214".to_owned()],
             vec!["model-1017".to_owned(), "model-1214".to_owned()],
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
-            true,
+            false,
             true,
             None,
         );
@@ -1263,24 +1358,34 @@ mod tests {
             "model-1017".to_owned(),
             "model-1214".to_owned(),
         ]));
-        legacy
-            .apply_catalog(&PricingFeedResponse {
+        assert_eq!(
+            legacy.apply_catalog(&PricingFeedResponse {
                 items: vec![
                     item("model-1017", Some(ModelRolloutState::Active), &[]),
                     item("model-1214", Some(ModelRolloutState::Canary), &[]),
                 ],
-            })
-            .expect("initial legacy policy");
-        legacy
-            .apply_catalog(&PricingFeedResponse { items: vec![] })
-            .expect("empty legacy catalog");
-        assert_eq!(
-            legacy.resolve_inference_model("model-1214", "key-customer"),
-            None
+            }),
+            Err("rollout_state_requires_endpoint_catalog_mode")
         );
+        // State-free pricing updates still work in legacy mode.
+        legacy
+            .apply_catalog(&PricingFeedResponse {
+                items: vec![PricingFeedItem {
+                    deployment_id: None,
+                    id: "model-1017".to_owned(),
+                    backend_model: None,
+                    name: None,
+                    price: sample_price(),
+                    next_price: None,
+                    state: None,
+                    traffic_percent: None,
+                    aliases: vec![],
+                }],
+            })
+            .expect("state-free legacy pricing update");
         assert_eq!(
             legacy
-                .resolve_inference_model("model-1017", "key-customer")
+                .resolve_inference_model("model-1017", "key-customer", None)
                 .map(|r| r.public_model)
                 .as_deref(),
             Some("model-1017")
@@ -1288,13 +1393,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_mode_ignores_backend_model_override() {
+    fn legacy_mode_rejects_backend_model_override() {
         let catalog = LiveModelCatalog::with_routes_and_canary_keys(
             vec!["model-1017".to_owned()],
             vec!["model-1017".to_owned()],
             BTreeMap::new(),
             BTreeSet::from(["key-canary".to_owned()]),
-            true,
+            false,
             true,
             None,
         );
@@ -1302,8 +1407,8 @@ mod tests {
             "model-1017".to_owned(),
             "canary-backend".to_owned(),
         ]));
-        catalog
-            .apply_catalog(&PricingFeedResponse {
+        assert_eq!(
+            catalog.apply_catalog(&PricingFeedResponse {
                 items: vec![deployment_item(
                     "dep-redirect",
                     "model-1017",
@@ -1312,21 +1417,14 @@ mod tests {
                     100,
                     &[],
                 )],
-            })
-            .expect("legacy catalog apply");
+            }),
+            Err("rollout_state_requires_endpoint_catalog_mode")
+        );
         let resolved = catalog
-            .resolve_inference_model("model-1017", "key-customer")
+            .resolve_inference_model("model-1017", "key-customer", None)
             .expect("resolved");
         assert_eq!(resolved.public_model, "model-1017");
         assert_eq!(resolved.backend_model, "model-1017");
-
-        // If only the attempted redirect target is healthy, traffic must not
-        // be routed to it.
-        catalog.apply_upstream_models(BTreeSet::from(["canary-backend".to_owned()]));
-        assert_eq!(
-            catalog.resolve_inference_model("model-1017", "key-customer"),
-            None
-        );
     }
 
     #[test]
@@ -1397,7 +1495,7 @@ mod tests {
         // Previous valid snapshot remains intact.
         assert_eq!(
             catalog
-                .resolve_inference_model("model-1214", "key-canary")
+                .resolve_inference_model("model-1214", "key-canary", None)
                 .map(|r| r.backend_model)
                 .as_deref(),
             Some("model-1214-v2")
@@ -1464,7 +1562,7 @@ mod tests {
         // All 100 ordinary requests must go exclusively to the healthy active target.
         for _ in 0..100 {
             let resolved = catalog
-                .resolve_inference_model("model-1214", "key-customer")
+                .resolve_inference_model("model-1214", "key-customer", None)
                 .expect("active resolved");
             assert_eq!(resolved.backend_model, "model-1214-new");
         }
@@ -1497,6 +1595,148 @@ mod tests {
                 tls_ca_pem: None,
             })
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn sticky_affinity_and_multi_backend_usage_and_forward_compat_json() {
+        // Unknown fields in Cloud's catalog JSON are ignored for forward compatibility.
+        let parsed: PricingFeedResponse = serde_json::from_str(
+            r#"{
+                "futureTopField": true,
+                "items": [
+                    {
+                        "deploymentId": "dep-1017",
+                        "id": "deepseek-v4-flash",
+                        "backendModel": "deepseek-v4-flash-1017",
+                        "state": "active",
+                        "trafficPercent": 50,
+                        "futureItemField": "ok",
+                        "price": {
+                            "currency": "USD",
+                            "inputPerMillionTokens": "0.30",
+                            "cachedInputPerMillionTokens": "0.03",
+                            "outputPerMillionTokens": "1.20",
+                            "futurePriceField": 42
+                        }
+                    },
+                    {
+                        "deploymentId": "dep-1214",
+                        "id": "deepseek-v4-flash",
+                        "backendModel": "deepseek-v4-flash-1214",
+                        "state": "active",
+                        "trafficPercent": 50,
+                        "price": {
+                            "currency": "USD",
+                            "inputPerMillionTokens": "0.30",
+                            "cachedInputPerMillionTokens": "0.03",
+                            "outputPerMillionTokens": "1.20"
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .expect("unknown fields must deserialize cleanly");
+
+        let usage_bindings = BTreeMap::from([(
+            "deepseek-v4-flash".to_owned(),
+            BTreeSet::from([
+                "deepseek-v4-flash-1017".to_owned(),
+                "deepseek-v4-flash-1214".to_owned(),
+            ]),
+        )]);
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["deepseek-v4-flash".to_owned()],
+            vec!["deepseek-v4-flash".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        )
+        .with_usage_bindings(usage_bindings);
+        catalog.apply_upstream_models(BTreeSet::from([
+            "deepseek-v4-flash-1017".to_owned(),
+            "deepseek-v4-flash-1214".to_owned(),
+        ]));
+        catalog
+            .apply_catalog(&parsed)
+            .expect("multi-backend usage binding accepted");
+
+        // Same conversation affinity key always lands on the same deployment.
+        let first = catalog
+            .resolve_inference_model("deepseek-v4-flash", "key-customer", Some(b"conv-key-abc"))
+            .expect("resolved");
+        for _ in 0..50 {
+            let next = catalog
+                .resolve_inference_model("deepseek-v4-flash", "key-customer", Some(b"conv-key-abc"))
+                .expect("resolved");
+            assert_eq!(next.backend_model, first.backend_model);
+        }
+
+        // Distinct conversations distribute across both deployments.
+        let mut seen = BTreeSet::new();
+        for i in 0..50 {
+            let key = format!("conv-key-{i}");
+            let chosen = catalog
+                .resolve_inference_model("deepseek-v4-flash", "key-customer", Some(key.as_bytes()))
+                .expect("resolved");
+            seen.insert(chosen.backend_model);
+        }
+        assert_eq!(seen.len(), 2);
+
+        // Unapproved backend is still rejected.
+        let bad = PricingFeedResponse {
+            items: vec![deployment_item(
+                "dep-evil",
+                "deepseek-v4-flash",
+                "unapproved-backend",
+                ModelRolloutState::Active,
+                100,
+                &[],
+            )],
+        };
+        assert_eq!(
+            catalog.apply_catalog(&bad),
+            Err("backend_model_mismatch_with_usage_binding")
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_upstream_models_uses_workers_health() {
+        use axum::{Router, routing::get};
+        let app = Router::new().route(
+            "/workers",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "workers": [
+                        {"id": "w1", "url": "http://10.0.0.1:8040", "model_id": "model-ok", "worker_type": "regular", "is_healthy": true, "extraField": 1},
+                        {"id": "w2", "url": "http://10.0.0.2:8040", "model_id": "model-broken", "worker_type": "regular", "is_healthy": false},
+                        {"id": "w3", "url": "http://10.0.0.3:8040", "model_id": "model-pd-ok", "worker_type": "prefill", "is_healthy": true},
+                        {"id": "w4", "url": "http://10.0.0.4:8040", "model_id": "model-pd-ok", "worker_type": "decode", "is_healthy": true},
+                        {"id": "w5", "url": "http://10.0.0.5:8040", "model_id": "model-pd-half", "worker_type": "prefill", "is_healthy": true},
+                        {"id": "w6", "url": "http://10.0.0.6:8040", "model_id": "model-pd-half", "worker_type": "decode", "is_healthy": false},
+                        {"id": "w7", "url": "http://10.0.0.7:8040", "model_id": "unknown", "worker_type": "regular", "is_healthy": true}
+                    ],
+                    "total": 7
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = reqwest::Client::new();
+        let healthy = fetch_upstream_models(&http, &format!("http://{addr}"))
+            .await
+            .expect("workers fetched");
+        server.abort();
+        assert_eq!(
+            healthy,
+            BTreeSet::from(["model-ok".to_owned(), "model-pd-ok".to_owned()])
         );
     }
 }

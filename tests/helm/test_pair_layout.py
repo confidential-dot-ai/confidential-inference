@@ -972,7 +972,35 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("must match active additionalPairPools entry", bad.stderr)
+        self.assertIn("must include active additionalPairPools entry", bad.stderr)
+
+        # Listing both backend names in served_models allows the same-model engine ramp.
+        usage_models_multi = {
+            primary_model: {
+                "served_model": primary_model,
+                "served_models": [primary_model, f"{primary_model}-v2"],
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(usage_models_multi)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+        )
+
+        # Omitting servedModelName on a same-model additional pool collides with primary.
+        colliding = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set-json", f"inference.additionalPairPools={json.dumps([{'name': 'v2', 'replicas': 1, 'engineImage': 'confidentialSglangEngineSecondary'}])}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(colliding.returncode, 0)
+        self.assertIn("collides with another active pool", colliding.stderr)
 
         # Duplicate pool names fail fast.
         dup = render(

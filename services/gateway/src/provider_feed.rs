@@ -392,7 +392,7 @@ const MAX_PRICE_USD_PER_MILLION: u64 = 1_000_000;
 /// Cloud-compatible response shape for `GATEWAY_PRICING_URL`
 /// (`GET /v1/inference-models` / `GET /api/gateway/pricing`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PricingFeedResponse {
     pub items: Vec<PricingFeedItem>,
 }
@@ -409,7 +409,7 @@ pub enum ModelRolloutState {
 /// One model pricing / catalog entry from `GATEWAY_PRICING_URL` or Cloud
 /// `GET /v1/inference-endpoints/{id}/catalog` (or legacy `/api/gateway/pricing`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PricingFeedItem {
     /// Optional deployment ID when the endpoint feed lists one entry per
     /// deployment (allowing the same public model `id` to appear in two
@@ -438,7 +438,7 @@ pub struct PricingFeedItem {
 
 /// Per-million-token USD prices, matching Confidential Cloud's `TokenPrice`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenPrice {
     pub currency: String,
     pub input_per_million_tokens: String,

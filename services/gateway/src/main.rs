@@ -308,19 +308,20 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let usage_bindings: std::collections::BTreeMap<String, String> = if args.usage_enabled {
-        let parsed: std::collections::BTreeMap<String, confidential_gateway::usage::Model> =
-            serde_json::from_str(&args.usage_models)
-                .context("parse GATEWAY_USAGE_MODELS for live catalog binding check")?;
-        parsed
-            .into_iter()
-            .map(|(public, model)| (public, model.served_model))
-            .collect()
-    } else {
-        std::collections::BTreeMap::new()
-    };
-    let endpoint_catalog_mode =
-        !args.pricing_url.is_empty() && (admin.is_none() || explicit_catalog_token.is_some());
+    let usage_bindings: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        if args.usage_enabled {
+            let parsed: std::collections::BTreeMap<String, confidential_gateway::usage::Model> =
+                serde_json::from_str(&args.usage_models)
+                    .context("parse GATEWAY_USAGE_MODELS for live catalog binding check")?;
+            parsed
+                .into_iter()
+                .map(|(public, model)| (public, model.approved_served_models()))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+    let endpoint_catalog_mode = !args.pricing_url.is_empty()
+        && (admin.is_none() || explicit_catalog_token.is_some() || !canary_key_ids.is_empty());
     let live_catalog = Arc::new(
         live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
             catalog_model_ids.clone(),
