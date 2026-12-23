@@ -876,7 +876,14 @@
         "properties": {
           "model": {"type": "string"},
           "prompt": {"type": ["string", "array"]},
-          "stream": {"type": "boolean", "default": false}
+          "stream": {"type": "boolean", "default": false},
+          "stream_options": {
+            "type": "object",
+            "properties": {
+              "include_usage": {"type": "boolean"},
+              "continuous_usage_stats": {"type": "boolean", "description": "When true, each chunk also carries the cumulative `usage` of its choice so far."}
+            }
+          }
         }
       },
       "ChatCompletionResponse": {
@@ -993,7 +1000,7 @@
       },
       "CompletionChunkStream": {
         "type": "string",
-        "description": "A `text/event-stream` body carrying `text_completion`-shaped events, ending with a literal `data: [DONE]\\n\\n` event."
+        "description": "A `text/event-stream` body carrying `text_completion`-shaped events, ending with a literal `data: [DONE]\\n\\n` event. Each content event has a `usage` field: null, or with `stream_options.continuous_usage_stats: true` and an upstream that honours it, the cumulative usage of its choice. When the request sets `stream_options.include_usage: true`, one final event carries an empty `choices` array and the request's `usage`."
       },
       "ResponsesRequest": {
         "type": "object",

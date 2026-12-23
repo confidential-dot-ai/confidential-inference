@@ -707,9 +707,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         .and_then(Value::as_f64)
         .filter(|n| n.fract() == 0.0 && *n >= 1.0)
         .map_or(1, |n| n as u64);
-    // A text completion of several prompts has `n` choices for each.
+    // A text completion of several prompts has `n` choices for each. Other
+    // APIs have one prompt, whatever their body's `prompt` field holds.
     let prompts = match payload.get("prompt").and_then(Value::as_array) {
-        Some(prompts) if !prompts.iter().all(Value::is_number) => prompts.len() as u64,
+        Some(prompts)
+            if matches!(api, Api::Completions) && !prompts.iter().all(Value::is_number) =>
+        {
+            prompts.len() as u64
+        }
         _ => 1,
     };
     let expected_choices = choices_per_prompt.saturating_mul(prompts);
