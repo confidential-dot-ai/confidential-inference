@@ -357,38 +357,36 @@ impl LiveModelCatalog {
                 return Err("alias_conflicts_with_model");
             }
         }
-        // A canary deployment must target a distinct backend model from any
-        // publicly callable (active/draining) deployment; otherwise sglang-router
-        // cannot isolate canary traffic from ordinary traffic.
-        let mut public_backends = BTreeSet::new();
-        let mut canary_backends = BTreeSet::new();
+        // A canary deployment must target a distinct router destination from any
+        // publicly callable (active/draining) deployment (expanding any explicit
+        // `model_routes` entries); otherwise sglang-router cannot isolate canary
+        // traffic from ordinary traffic.
+        let mut public_backends: BTreeSet<&str> = BTreeSet::new();
+        let mut canary_backends: BTreeSet<&str> = BTreeSet::new();
         for entry in &policy {
             let effective_backend = if self.allow_unlisted_fallback {
                 entry.public_model.as_str()
             } else {
                 entry.backend_model.as_str()
             };
-            match entry.state {
-                ModelRolloutState::Active | ModelRolloutState::Draining => {
-                    public_backends.insert(effective_backend);
-                }
-                ModelRolloutState::Canary => {
-                    canary_backends.insert(effective_backend);
+            let dest = match entry.state {
+                ModelRolloutState::Active | ModelRolloutState::Draining => &mut public_backends,
+                ModelRolloutState::Canary => &mut canary_backends,
+            };
+            dest.insert(effective_backend);
+            if let Some(routed) = self.model_routes.get(effective_backend) {
+                for target in routed {
+                    dest.insert(target.as_str());
                 }
             }
         }
         if canary_backends.iter().any(|b| public_backends.contains(b)) {
             return Err("canary_backend_conflicts_with_public");
         }
-        if !self.usage_bindings.is_empty() {
+        if !self.allow_unlisted_fallback && !self.usage_bindings.is_empty() {
             for entry in &policy {
-                let effective_backend = if self.allow_unlisted_fallback {
-                    entry.public_model.as_str()
-                } else {
-                    entry.backend_model.as_str()
-                };
                 match self.usage_bindings.get(entry.public_model.as_str()) {
-                    Some(expected) if expected == effective_backend => {}
+                    Some(expected) if expected == entry.backend_model.as_str() => {}
                     _ => return Err("backend_model_mismatch_with_usage_binding"),
                 }
             }

@@ -30,8 +30,12 @@
 {{- define "confidential-inference.gatewaySettings" -}}
 {{- $computedRoutes := include "confidential-inference.modelRoutes" . | fromJson }}
 {{- $nameSet := dict }}
-{{- range $k := keys $computedRoutes }}
+{{- if .Values.runtimeConfig.modelRoutes }}
+{{- range $k := keys .Values.runtimeConfig.modelRoutes }}
 {{- $_ := set $nameSet $k true }}
+{{- end }}
+{{- else }}
+{{- $_ := set $nameSet .Values.inference.model.name true }}
 {{- end }}
 {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
 {{- if gt (int $pool.replicas) 0 }}
