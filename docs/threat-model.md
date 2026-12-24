@@ -13,19 +13,38 @@ Public TLS terminates inside the measured confidential environment. C8s's
 `attest-lb` proof binds the exact public TLS certificate to accepted node
 measurements and the mesh identity. The gateway authenticates API keys and
 forwards inference to the router and workers. It does not forward the API key
-to the inference engine. It sends the router an opaque per-conversation
-routing key, an HMAC under a secret drawn at gateway start, so the router can
-tell which requests belong to one conversation but cannot recover the API key,
-the caller's own key value, or prompt text from it.
+to the inference engine. When it can identify a conversation from the opening
+text, the gateway derives its own opaque `X-SMG-Routing-Key` (an HMAC under a
+secret drawn at gateway start) and ignores any caller-supplied routing header,
+so the router cannot recover the API key or prompt text from it. That header
+is read by any PD router whose launch plan sets `--prefill-policy manual` (in
+the pinned release, `dsv41-b300-4x-ced`, `dsv41-b200-1m`, `dsv41-b300-1m`, and
+`dsv41-b300-1m-ced`); the aggregated `sglang-router` (`cache_aware`) and plans
+without `--prefill-policy manual` do not use it.
 
-The gateway sets a per-API-key cache salt on every inference request. The
-worker keys its prefix cache by the salt, so a request can only hit the cache
-of the same key's earlier requests. Responses therefore report cache hits:
+The gateway sets a per-API-key cache salt on every inference request, refined
+by `prompt_cache_key` (Chat Completions, Completions, and Responses) or
+`metadata.user_id` (Messages) when supplied as a non-empty string of at most
+256 bytes; empty, non-string, or longer values are ignored and silently fall
+back to the API key's shared salt. The worker
+keys its prefix cache by the salt, so prefix-cache isolation is per API key,
+and per `prompt_cache_key` (`metadata.user_id` on Messages) when the caller
+sets a valid bounded identifier. End users sharing one API key without supplying that field (for
+example, customers behind a reseller or model router) share one cache
+namespace and can confirm each other's prompt prefixes from `cached_tokens` or
+response timing. Responses report cache hits:
 `usage.prompt_tokens_details.cached_tokens` (Chat Completions and
 Completions), `usage.input_tokens_details.cached_tokens` (Responses) and
 `usage.cache_read_input_tokens` (Messages, where `input_tokens` leaves the
 cache reads out). A worker reports them with `--enable-cache-report`; the
 chart sets it on the aggregated worker, and a pair's launch plan must set it.
+
+The aggregated `sglang-router` (`--policy=cache_aware`) holds raw prompt text
+in a prefix tree in TEE memory to pick a worker. That tree is not partitioned
+by API key or `cache_salt`, and it retains prompt text until entries are
+displaced by `--max-tree-size` (67,108,864 characters, i.e., 64M chars, in the
+chart) or the router restarts; `--eviction-interval-secs=60` is only the
+interval between eviction checks, not a 60-second retention bound.
 
 Trust the CPU and GPU hardware security mechanisms, their vendor attestation
 chains, the accepted measured node image, and the software and policies that
@@ -58,6 +77,13 @@ allowlisted workload other than the gateway.
 From C8s v0.99.29, the image tuple does not identify the Trust Authority. Pin the RTMR[3]
 seed of the worker's reviewed launch file too: the launch file selects the Trust Authority
 image and configuration that admit workers and issue their identities.
+
+The inference hop is HTTP carried by the attested mesh; its key exchange is
+the mesh's. Inner hops authenticate any member of the deployment's mesh, not a
+named workload. The control plane chooses which mesh member receives a
+connection; the Trust Authority decides who is a member. The post-quantum
+claim applies to the client-to-router tunnel and to the gateway's outbound TLS
+clients.
 
 The gateway's outbound TLS clients (admin, inference and, with
 `gateway.keySource: cloud`, the Confidential Cloud key check) offer an
@@ -135,9 +161,10 @@ A deployment can instead download the model at each start
 and `wait-for-model` check every byte against the byte manifest that the
 release pins. The model source is untrusted: a changed byte stops the start.
 The scratch disk has no integrity protection, so after the start the host can
-change model blocks to random data. That can corrupt output or stop the
-worker. It cannot put chosen bytes in the model, and it cannot read the
-model. The C8s model volume checks every read with dm-verity.
+replace a block with random data or with an earlier content of that block.
+That can corrupt output or stop the worker. It cannot put chosen bytes in the
+model, and it cannot read the model. The C8s model volume checks every read
+with dm-verity.
 
 Hardware memory protection excludes host reads of guest and GPU memory. It
 does not stop approved application code from deliberately exposing data.
@@ -195,8 +222,9 @@ control plane as untrusted. The measured worker's kubelet serves no exec,
 attach, or port-forward handler, and its runtime wrapper `c8s-runc` refuses
 the `exec` verb.
 
-The operator role can read pod logs, Kubernetes Secrets, and ConfigMaps.
-Protect request data and confidential keys from those readable resources.
+The operator role can read Kubernetes Secrets and ConfigMaps. From C8s
+v0.99.29 the worker's kubelet serves no log handler. Protect request data and
+confidential keys from those readable resources.
 The gateway's admin credentials are Kubernetes Secrets: the admin signer
 certificate (`gateway-admin-mtls`) and the SHA-256 of each admin API key
 (`gateway-admin-api-key`). Reading the hashes does not give a usable key, but
@@ -206,12 +234,16 @@ a lower revision than the one it holds, so that channel cannot roll the key
 set back through the snapshot route; it can still remove keys, which is a
 denial of service, not a loss of confidentiality.
 The gateway keeps its keys in memory only. It pulls them from the admin over
-HTTPS: the gateway's admin token is a Trust Authority application secret, so
-only the attested gateway reads it, and the admin URL is a pinned environment
-value. A restarted
-gateway holds no revision, so it accepts the admin's current snapshot at any
-revision; the admin that owns the registry is trusted for the key set either
-way.
+HTTPS: the admin URL is pinned environment, the gateway's admin token is a
+Trust Authority application secret (so only the attested gateway reads it),
+and the gateway trusts public roots for the admin host unless
+`GATEWAY_ADMIN_CA_PEM` is set. A restarted gateway holds no revision, so it
+accepts the admin's current snapshot at any revision; the admin that owns the
+registry is trusted for the key set either way. To bound how long a revoked
+key can remain accepted when key-snapshot pulls fail, the gateway stops
+serving inference once the held snapshot exceeds
+`GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`; as a trade-off, an admin outage longer
+than that bound stops inference for every key.
 With `gateway.keySource: cloud` there is no admin channel and no key
 snapshot: Confidential Cloud is trusted for the key set. The gateway sends only
 a string of an inference key's form (`ci_` and 43 characters), as the bearer
@@ -304,18 +336,21 @@ destinations), or a CA, certificate or credential.
 ## Request media
 
 The gateway rejects non-text content parts (images, audio, video and files) and
-non-text output modalities with HTTP `400` (`unsupported_modality`) across
-`/v1/chat/completions`, `/v1/messages` and `/v1/responses` before requests
-reach the inference router or workers. As defense-in-depth, the worker also
-accepts request images, audio and video only as inline data and refuses media
-URLs, `file://` URLs and paths before any network or file access; Pillow
+non-text output modalities with HTTP `400` (`unsupported_modality`,
+`unsupported_messages_content` for other unsupported Messages content blocks,
+or `unsupported_responses_content` for other unsupported Responses content
+blocks) across `/v1/chat/completions`, `/v1/messages` and `/v1/responses` before
+requests reach the inference router or workers. As defense-in-depth, the worker
+also accepts request images, audio and video only as inline data and refuses
+media URLs, `file://` URLs and paths before any network or file access; Pillow
 decodes only JPEG, PNG, WEBP and GIF, and FFmpeg receives only bytes that start
 with an allowlisted binary container and contain no playlist or manifest marker.
 
 ## Worker listeners
 
 A single-node worker listens off loopback only on its HTTP serving port and
-the metrics port. The image binds the `torch.distributed` store, Gloo and
+the metrics port. A pair pod also serves each worker port and the supervisor
+status port off loopback. The image binds the `torch.distributed` store, Gloo and
 NCCL bootstrap sockets, the prefill/decode KV bootstrap server and other
 internal SGLang listeners to `127.0.0.1`, and the launcher refuses
 multi-node and other options that open further rendezvous, control or

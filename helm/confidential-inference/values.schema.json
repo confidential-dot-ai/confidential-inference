@@ -499,7 +499,9 @@
           "required": ["url", "address"],
           "properties": {
             "url": {"type": "string", "pattern": "^https://[a-z0-9.-]+/[^?#]*$"},
-            "address": {"type": "string", "format": "ipv4"}
+            "address": {"type": "string", "format": "ipv4"},
+            "keySnapshotMaxAgeSeconds": {"type": "integer", "minimum": 60, "maximum": 86400},
+            "caPem": {"type": "string", "maxLength": 65536}
           }
         },
         "keySource": {"enum": ["admin", "cloud"]},

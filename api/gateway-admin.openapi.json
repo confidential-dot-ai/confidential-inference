@@ -83,7 +83,7 @@
       "put": {
         "operationId": "putApiKeySnapshot",
         "summary": "Push the key registry snapshot (fast path)",
-        "description": "Optional fast path. The gateway also pulls the same snapshot from the admin (GET /api/gateway/key-snapshot) at startup and every 30 seconds. A push and a pull follow the same checks: schema, environment, revision rule, envelope and per-row pepper check, at most 10000 rows. The gateway applies a strictly higher revision, acknowledges an equal one, and refuses a lower one. It keeps the snapshot in memory only. The snapshot carries no signature of its own: the admin authentication of the request is the only check.",
+        "description": "Optional fast path. The gateway also pulls the same snapshot from the admin (GET /api/gateway/key-snapshot) at startup and every 30 seconds (retrying every 5 seconds after any failed or refused pull). A push and a pull follow the same checks: schema, environment, revision rule, envelope and per-row pepper check, at most 10000 rows. On cold start the gateway applies any revision >= 1; once a revision is held, it applies a strictly higher revision within 2^32 of the held revision, acknowledges an equal one, refuses a lower one (409 `stale_revision`), and refuses a jump exceeding 2^32 (400 `invalid_request`). It keeps the snapshot in memory only. The snapshot carries no signature of its own: the admin authentication of the request is the only check.",
         "requestBody": {
           "required": true,
           "content": {
@@ -121,13 +121,13 @@
       "servers": [
         {
           "url": "https://admin.example.invalid",
-          "description": "The admin origin: the origin of `endpoint` in the gateway's Trust Authority secret /confidential-inference/gateway/product-usage. Its host is the TLS name the gateway checks."
+          "description": "The admin origin: the origin of pinned environment `GATEWAY_ADMIN_ENDPOINT` (`gateway.admin.url`). Its host is the TLS name the gateway checks; the Trust Authority secret `/confidential-inference/gateway/product-usage` supplies only `token`."
         }
       ],
       "get": {
         "operationId": "getGatewayKeySnapshot",
         "summary": "Pull the key registry snapshot (served by the admin)",
-        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token. The gateway pulls at startup, every 5 seconds until the first snapshot is applied, then every 30 seconds. It follows no redirect, reads at most 4 MiB, and checks the admin's certificate against the image's public roots. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Until the first snapshot is applied, the gateway's `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
+        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token (supplied by the Trust Authority secret `/confidential-inference/gateway/product-usage`, which holds only `token`). The gateway pulls at startup, every 5 seconds until the first snapshot is applied and after any failed or refused pull, and every 30 seconds otherwise. It follows no redirect, reads at most 4 MiB, and trusts system public roots unless `GATEWAY_ADMIN_CA_PEM` (`gateway.admin.caPem`, PEM bundle, fail-closed) is set, in which case it trusts only that CA. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Once a held snapshot exceeds `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS` (default 300 s, range 60..=86400) without a confirmed pull, inference answers 503 `key_registry_stale` (`Retry-After: 5`) before authentication while `/ready` and `/health` stay 200. Until the first snapshot is applied, `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
         "security": [
           {
             "gatewayBearerToken": []
@@ -279,7 +279,8 @@
             "type": [
               "integer",
               "null"
-            ]
+            ],
+            "description": "Seconds since the last confirmed pull (pushes update `lastSuccessUnix` without resetting `staleSeconds`)."
           },
           "rowCount": {
             "type": "integer",
@@ -441,7 +442,7 @@
           "revision": {
             "type": "integer",
             "minimum": 1,
-            "description": "The registry revision. The gateway applies a strictly higher revision, acknowledges an equal one, and refuses a lower one (`stale_revision`). A restarted gateway holds no revision and applies any revision of at least 1."
+            "description": "The registry revision. A restarted gateway holds no revision and applies any revision of at least 1. Once a revision is held, the gateway applies a strictly higher revision within 2^32 of the held revision, acknowledges an equal one, refuses a lower one (409 `stale_revision`), and refuses a forward jump above 2^32 (400 `invalid_request`)."
           },
           "generatedAt": {
             "type": "string",
@@ -606,7 +607,7 @@
     },
     "responses": {
       "InvalidRequest": {
-        "description": "The snapshot is invalid (`invalid_request`): wrong schema version or environment, a revision below 1, more than 10000 rows, or a bad field value.",
+        "description": "The snapshot is invalid (`invalid_request`): wrong schema version or environment, a revision below 1 or more than 2^32 above the held revision, more than 10000 rows, or a bad field value.",
         "content": {
           "application/json": {
             "schema": {

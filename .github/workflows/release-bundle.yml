@@ -103,6 +103,21 @@ jobs:
           python3 scripts/image-publication-manifest.py check \
             dist/image-publication-manifest.json
 
+      - name: verify c8s source lock
+        run: |
+          c8s_commit="$(python3 -c 'import yaml; print(yaml.safe_load(open("release/spec.yaml"))["c8s"]["sourceCommit"])')"
+          [[ "$c8s_commit" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "release/spec.yaml c8s.sourceCommit is invalid." >&2; exit 1; }
+          c8s_dir="$RUNNER_TEMP/c8s-source"
+          rm -rf "$c8s_dir"
+          git init -q "$c8s_dir"
+          git -C "$c8s_dir" fetch --depth 1 --no-tags \
+            https://github.com/confidential-dot-ai/confidential-kubernetes.git "$c8s_commit"
+          python3 scripts/verify-c8s-admission-source.py \
+            --repository "$c8s_dir" \
+            --lock release/inputs/c8s-source-lock.json \
+            --commit "$c8s_commit"
+
       - name: build release
         env:
           GH_TOKEN: ${{ github.token }}

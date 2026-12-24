@@ -139,6 +139,24 @@ async fn a_close_after_the_error_event_keeps_the_outcome() -> TestResult {
 /// A `prompt` array in a chat request does not add choices: the one choice's
 /// per-chunk usage completes the request, so a close drops it at once.
 #[tokio::test]
+async fn a_revoked_key_ends_the_read_after_a_close() -> TestResult {
+    let steps = vec![content(""), finish(), Step::Hang];
+    let protection = ProtectionConfig {
+        stream_idle_timeout: Duration::from_secs(30),
+        ..protection()
+    };
+    let gateway = start(script(steps), protection).await?;
+    gateway
+        .read(CHAT, &request(CHAT, &json!({})), Some(STOP))
+        .await?;
+    until("the read after the close", || async { gateway.reading() }).await?;
+    gateway.keys.revoke();
+    // Before the gateway's own 10 s limit on the read.
+    tokio::time::timeout(Duration::from_secs(5), gateway.event(Outcome::Cancelled)).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_prompt_field_of_a_chat_request_adds_no_choices() -> TestResult {
     let steps = vec![content(PER_CHUNK_USAGE), Step::Pings];
     let gateway = start(script(steps), protection()).await?;

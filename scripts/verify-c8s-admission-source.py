@@ -169,16 +169,14 @@ def git(repository: Path, arguments: list[str]) -> bytes:
     return result.stdout
 
 
-def select_entry(lock: dict[str, Any], commit: str | None) -> dict[str, Any]:
+def select_entry(lock: dict[str, Any], commit: str) -> dict[str, Any]:
     """Return the pinned entry to verify against.
 
-    With no `--commit`, the top-level entry is used (unchanged behavior for
-    every existing caller). With `--commit`, the top-level entry or one entry
-    of the `commits` list whose `commit` field matches is used; an unlisted
-    commit fails closed rather than silently falling back.
+    `commit` is required and must match the top-level entry or one entry of
+    the `commits` list; an empty or unlisted commit fails closed.
     """
-    if commit is None:
-        return lock
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+        raise SourceError("a valid 40-character c8s commit is required")
     if lock["commit"] == commit:
         return lock
     for entry in lock.get("commits", []):
@@ -187,7 +185,7 @@ def select_entry(lock: dict[str, Any], commit: str | None) -> dict[str, Any]:
     raise SourceError("the requested c8s commit is not pinned in the source lock")
 
 
-def verify(repository: Path, lock_path: Path, commit: str | None = None) -> dict[str, Any]:
+def verify(repository: Path, lock_path: Path, commit: str) -> dict[str, Any]:
     if not repository.is_dir() or repository.is_symlink():
         raise SourceError("the c8s repository is invalid")
     lock = select_entry(read_lock(lock_path), commit)
@@ -240,8 +238,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--commit",
-        default=None,
-        help="the pinned c8s commit to verify; defaults to the lock's top-level commit",
+        required=True,
+        help="the pinned c8s commit to verify",
     )
     try:
         args = parser.parse_args()
