@@ -290,17 +290,8 @@ async fn main() -> Result<()> {
         }
     }
     let (keys, admin) = if let Some(config) = cloud_keys {
-        if config.all_orgs && !args.usage_enabled {
-            bail!(
-                "gateway.cloud allOrgs needs GATEWAY_USAGE_ENABLED: every org's keys are served only where each org is billed for its own"
-            );
-        }
         let cloud = CloudKeys::new(&config, None, None).map_err(anyhow::Error::msg)?;
-        let usage = if args.usage_enabled {
-            Some(cloud_usage(&args, &config, &metrics, secret_wait)?)
-        } else {
-            None
-        };
+        let usage = cloud_usage_source(&args, &config, &metrics, secret_wait)?;
         (Arc::new(keys.with_cloud(cloud, config.policy())), usage)
     } else {
         let keys = Arc::new(keys);
@@ -553,6 +544,26 @@ fn admin_source(
 
 /// Usage reports to Confidential Cloud, and the route that serves the
 /// reporter's public key for its binding (`confidential_gateway::cloud_usage`).
+/// The usage reports of a Cloud key source, if `GATEWAY_USAGE_ENABLED`.
+/// `allOrgs` refuses to start without them: every org's keys are served only
+/// where each org is billed for its own.
+fn cloud_usage_source(
+    args: &Args,
+    config: &CloudConfig,
+    metrics: &Arc<GatewayMetrics>,
+    secret_wait: Duration,
+) -> Result<Option<SourceParts>> {
+    if !args.usage_enabled {
+        if config.all_orgs {
+            bail!(
+                "gateway.cloud allOrgs needs GATEWAY_USAGE_ENABLED: every org's keys are served only where each org is billed for its own"
+            );
+        }
+        return Ok(None);
+    }
+    cloud_usage(args, config, metrics, secret_wait).map(Some)
+}
+
 fn cloud_usage(
     args: &Args,
     config: &CloudConfig,
@@ -1082,6 +1093,39 @@ mod tests {
         config.location = Some("us-southwest-1".into());
         fs::write(&value.usage_reporter_file, [7_u8; 31]).unwrap_or_else(|_| unreachable!());
         assert!(cloud_usage(&value, &config, &metrics, Duration::ZERO).is_err());
+    }
+
+    #[tokio::test]
+    async fn all_orgs_refuses_to_start_without_usage_reports() {
+        let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let mut value = args();
+        value.usage_reporter_file = directory.path().join("GATEWAY_USAGE_REPORTER");
+        fs::write(&value.usage_reporter_file, [7_u8; 32]).unwrap_or_else(|_| unreachable!());
+        let metrics = Arc::new(GatewayMetrics::new("test".to_owned()));
+        let mut config = CloudConfig {
+            origin: "https://api.example.com".into(),
+            allowed_orgs: Vec::new(),
+            all_orgs: true,
+            monitoring_key_ids: Vec::new(),
+            rate_limit: None,
+            concurrency: None,
+            usage_url: Some("https://usage.example.com".into()),
+            location: Some("us-southwest-1".into()),
+        };
+        value.usage_enabled = false;
+        assert!(cloud_usage_source(&value, &config, &metrics, Duration::ZERO).is_err());
+        value.usage_enabled = true;
+        assert!(matches!(
+            cloud_usage_source(&value, &config, &metrics, Duration::ZERO),
+            Ok(Some(_))
+        ));
+        // A deployment of listed orgs may run without them.
+        (config.all_orgs, config.allowed_orgs) = (false, vec!["org-tenant".into()]);
+        value.usage_enabled = false;
+        assert!(matches!(
+            cloud_usage_source(&value, &config, &metrics, Duration::ZERO),
+            Ok(None)
+        ));
     }
 
     #[test]
