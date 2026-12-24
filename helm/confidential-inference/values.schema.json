@@ -116,6 +116,7 @@
           "type": "array", "uniqueItems": true, "items": {"enum": ["HOPPER", "BLACKWELL", "LS10"]}
         },
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+        "servedModelName": {"type": "string", "pattern": "^(|[A-Za-z0-9][A-Za-z0-9._/-]{0,254})$"},
         "attestedWorkloads": {
           "type": "array",
           "uniqueItems": true,

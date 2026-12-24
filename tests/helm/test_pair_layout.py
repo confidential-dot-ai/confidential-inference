@@ -235,6 +235,10 @@ class PairLayoutTests(unittest.TestCase):
             self.assertIn("MC_INTRANODE_NVLINK", worker["env"])
             self.assertNotIn("CUDA_VISIBLE_DEVICES", worker["env"])
 
+    def test_the_workers_serve_the_model_under_the_name_the_values_give(self):
+        for worker in pair_config(documents(render("--set", "inference.servedModelName=deployment-1")))["workers"]:
+            self.assertIn("--served-model-name=deployment-1", worker["command"])
+
     def test_each_pd_router_reaches_only_its_own_pair(self):
         router = self.values["inference"]["pair"]["router"]
         for index in range(2):

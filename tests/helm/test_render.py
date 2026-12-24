@@ -1412,6 +1412,7 @@ def main() -> None:
     check_model_download_sources()
     check_model_verity_root()
     check_worker_placement()
+    check_served_model_name()
     check_gateway_placement()
     check_router_exit_ranges()
     check_front_door_namespace()
@@ -1823,6 +1824,11 @@ def check_worker_placement() -> None:
     (term,) = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
     assert term == {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In",
                                            "values": ["node-a", "node-b"]}]}
+    # A pool of nodes that all have the volume: by its label, not by name.
+    pool = {"cloud.confidential.ai/node-pool": "gpu"}
+    pod = worker_pod("--set-json", 'scheduling.inferenceNodeNames=["node-a"]',
+                     "--set-json", f"scheduling.inferencePoolSelector={json.dumps(pool)}")
+    assert pod["nodeSelector"] == pool and "affinity" not in pod
     # Model download: no hostname, only the optional node labels.
     download = download_values()
     pod = worker_pod(values=download)
@@ -1831,6 +1837,20 @@ def check_worker_placement() -> None:
                               "inferenceNodeSelector": {"inference.confidential.ai/role": "gpu"}}
     pod = worker_pod(values=download)
     assert pod["nodeSelector"] == {"inference.confidential.ai/role": "gpu"} and "affinity" not in pod
+
+
+def check_served_model_name() -> None:
+    """The gateway sends the model's requests to the name its workers serve it under."""
+    def rendered(*arguments):
+        documents = render(*arguments)
+        worker = next(item for item in documents if item["kind"] == "StatefulSet")["spec"]["template"]["spec"]["containers"][0]
+        (served,) = [arg.split("=", 1)[1] for arg in worker["args"] if arg.startswith("--served-model-name=")]
+        return served, json.loads(Gateway(documents).env["GATEWAY_RUNTIME_CONFIG"])
+    model, settings = rendered()
+    assert settings["inferenceModelIds"] == [model] and "modelRoutes" not in settings
+    served, settings = rendered("--set", "inference.servedModelName=deployment-1")
+    assert served == "deployment-1" and settings["inferenceModelIds"] == [model]
+    assert settings["modelRoutes"] == {model: [served], served: [served]}
 
 
 def check_worker_probes(production: list[dict]) -> None:

@@ -30,11 +30,13 @@ scheduling:
   # for example {inference.confidential.ai/role: gpu}. Empty: any node with
   # a free GPU (inference.gpusPerReplica).
   inferenceNodeSelector: {}
-  # The node labels that place the prefill/decode pairs, for example
+  # The node labels that place the prefill/decode pairs or the workers, for example
   # {cloud.confidential.ai/node-pool: gpu}. When set, it replaces
   # inferenceNodeName, inferenceNodeNames and inferenceNodeSelector for the
   # pairs, so a pair can move to another node of the pool. Use it with
   # inference.model.download, or with a C8s model volume on every pool node.
+  # The aggregated workers take it in place of inferenceNodeName and
+  # inferenceNodeNames, with a C8s model volume on every pool node.
   inferencePoolSelector: {}
   # The router node. Empty uses inferenceNodeName.
   routerNodeName: ""
@@ -405,6 +407,10 @@ inference:
   autoscaling:
     enabled: false
     maxReplicas: 0
+  # The name the workers serve the model under (--served-model-name). Empty:
+  # model.name. With another name here, the gateway and the router take it as
+  # the backend of model.name, unless runtimeConfig.modelRoutes says otherwise.
+  servedModelName: ""
   model:
     name: example/model
     revision: "0000000000000000000000000000000000000000"

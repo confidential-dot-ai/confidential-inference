@@ -280,15 +280,21 @@ The scheduler places a worker that downloads its model
 with the labels of `scheduling.inferenceNodeSelector`. A worker that reads a
 C8s model volume runs only on the nodes of `scheduling.inferenceNodeNames`
 (or on `scheduling.inferenceNodeName`), because the volume is node-local;
-for the pairs, `scheduling.inferencePoolSelector` below replaces that pin.
+`scheduling.inferencePoolSelector` below replaces that pin.
 Every worker uses the first name of `inference.model.volumeNames`.
+
+`inference.servedModelName` is the name the workers serve the model under
+(`--served-model-name`), and `inference.model.name` when it is empty. Callers
+use `inference.model.name` either way: the gateway settings then map it to
+the served name, unless `runtimeConfig.modelRoutes` gives other routes.
 
 `scheduling.inferencePoolSelector` places the prefill/decode pairs by node
 labels instead, for example `cloud.confidential.ai/node-pool: gpu`: it
 replaces `inferenceNodeName`, `inferenceNodeNames` and
 `inferenceNodeSelector` for the pairs, so a pair can move within a managed
 node pool. Use it with a model download, or with a C8s model volume that
-every node of the pool holds. `inferenceNodeName` stays required by the
+every node of the pool holds. It places an `inference-worker` that reads a C8s
+model volume in the same way. `inferenceNodeName` stays required by the
 schema and is not used for the pairs then. The pair StatefulSet rolls
 `OnDelete`: a running pair does not move to a newly matching node by itself.
 After setting or changing the selector, delete each `inference-pair-<i>` pod
