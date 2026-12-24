@@ -194,6 +194,7 @@ exit; like every pod it reaches DNS and the Trust Authority.
 | `key_id` | `kp_0123...` | The keyed pseudonym of the API key record (`kp_` + the first 96 bits / 24 hex digits of `HMAC-SHA256(HMAC-SHA256(pepper, "confidential.ai/gateway-log-key-pseudonym/v1"), key_id)`, matching `key_ref` in audit logs). The raw key record ID does not leave in metrics. Only a holder of the API key pepper can link the pseudonym back to a key record; dashboards and admin queries filtering by `key_id` must compute this pseudonym rather than matching raw key record IDs. |
 | `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`, `key_revoked`). |
 | Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
+| Metric name | `gateway_usage_model_mismatch_total` | Requests whose upstream response named a model other than the approved served model of the usage configuration. Their usage events carry no token counts (`api/product-usage.md`). Labels: `env` only. It is a raw counter for an alert: any increase means the router serves an unapproved model. It has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
 | Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. On router scrapes, `path` and `endpoint` are restricted by `metric_relabel_configs` to fixed inference and health routes before `labelkeep` so arbitrary request targets never leave while distinct fixed routes do not collide. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
 
@@ -392,8 +393,8 @@ names and these labels.
   the pepper, or plain SHA-256 rows) and, when enabled, the pricing feed.
 - **Data out** (only with `gateway.usage.enabled`): one event for each
   inference request that gets past the request checks, including one refused
-  with `inference_capacity`, with the limits that `api/product-usage.md`
-  gives.
+  with `inference_capacity` by a full inference queue, with the limits that
+  `api/product-usage.md` gives.
   Note: the admin chooses each `key_id` in the key snapshot; the gateway does
   not check its form.
 

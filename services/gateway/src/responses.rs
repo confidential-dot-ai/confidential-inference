@@ -1369,6 +1369,7 @@ mod tests {
                 cached: Some(4),
                 reasoning: Some(2),
                 final_usage: true,
+                model_mismatch: false,
             },
         )
         .unwrap();

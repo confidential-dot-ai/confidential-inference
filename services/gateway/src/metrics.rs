@@ -72,6 +72,7 @@ pub struct GatewayMetrics {
     key_registry_fetch_failures: IntCounterVec,
     pricing_fetch_failures: IntCounterVec,
     usage_events_dropped: IntCounter,
+    usage_model_mismatches: IntCounter,
     usage_events_pending: IntGauge,
     usage_send_failures: IntCounterVec,
     usage_events_rejected: IntCounterVec,
@@ -314,6 +315,13 @@ impl GatewayMetrics {
                 IntCounter::new(
                     "gateway_usage_events_dropped_total",
                     "Usage events dropped because the in-memory queue was full",
+                ),
+            ),
+            usage_model_mismatches: register(
+                r,
+                IntCounter::new(
+                    "gateway_usage_model_mismatch_total",
+                    "Requests whose upstream named a model other than the approved served model",
                 ),
             ),
             usage_events_pending: gauge(
@@ -566,6 +574,11 @@ impl GatewayMetrics {
     /// Count one usage event dropped from a full queue.
     pub fn record_usage_event_dropped(&self) {
         self.usage_events_dropped.inc();
+    }
+
+    /// Count one request whose upstream named an unapproved model.
+    pub fn record_usage_model_mismatch(&self) {
+        self.usage_model_mismatches.inc();
     }
 
     pub fn set_usage_events_pending(&self, pending: usize) {
