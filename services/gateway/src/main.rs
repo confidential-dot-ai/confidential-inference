@@ -374,36 +374,15 @@ async fn main() -> Result<()> {
         live_catalog.clone(),
     ));
     if !args.pricing_url.is_empty() {
-        let catalog_token = if let Some(tok) = explicit_catalog_token {
-            Some(tok)
-        } else if let Some(a) = admin.as_ref() {
-            let pricing_uri: reqwest::Url = args
-                .pricing_url
-                .parse()
-                .context("parse GATEWAY_PRICING_URL")?;
-            let admin_uri: reqwest::Url = args
-                .admin_endpoint
-                .parse()
-                .context("parse GATEWAY_ADMIN_ENDPOINT")?;
-            if pricing_uri.origin() != admin_uri.origin() {
-                bail!(
-                    "GATEWAY_PRICING_URL must share the GATEWAY_ADMIN_ENDPOINT origin when no explicit catalog token is configured"
-                );
-            }
-            Some(a.token.clone())
-        } else {
-            None
-        };
+        let config = catalog_config(
+            &args,
+            explicit_catalog_token,
+            admin.as_ref().map(|source| source.token.as_str()),
+        )?;
         let catalog_client = Arc::new(
-            live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
-                url: args.pricing_url.clone(),
-                token: catalog_token,
-                api_version: Some("2026-10-15".to_owned()),
-                connect_address: None,
-                tls_ca_pem: None,
-            })
-            .map_err(anyhow::Error::msg)
-            .context("configure the live model catalog client")?,
+            live_catalog::CatalogClient::new(&config)
+                .map_err(anyhow::Error::msg)
+                .context("configure the live model catalog client")?,
         );
         tokio::spawn(live_catalog::sync_catalog(
             catalog_client,
@@ -631,17 +610,53 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn admin_ca_pem(args: &Args) -> Option<String> {
+    args.admin_ca_pem.clone().filter(|pem| !pem.is_empty())
+}
+
+/// The live catalog client's settings. Without its own token it sends the
+/// admin token, so it then polls the admin origin only and trusts the same CA
+/// as the admin client.
+fn catalog_config(
+    args: &Args,
+    catalog_token: Option<String>,
+    admin_token: Option<&str>,
+) -> Result<live_catalog::CatalogClientConfig> {
+    let (token, tls_ca_pem) = match (catalog_token, admin_token) {
+        (Some(token), _) => (Some(token), None),
+        (None, Some(token)) => {
+            let pricing_uri: reqwest::Url = args
+                .pricing_url
+                .parse()
+                .context("parse GATEWAY_PRICING_URL")?;
+            let admin_uri: reqwest::Url = args
+                .admin_endpoint
+                .parse()
+                .context("parse GATEWAY_ADMIN_ENDPOINT")?;
+            if pricing_uri.origin() != admin_uri.origin() {
+                bail!(
+                    "GATEWAY_PRICING_URL must share the GATEWAY_ADMIN_ENDPOINT origin when no explicit catalog token is configured"
+                );
+            }
+            (Some(token.to_owned()), admin_ca_pem(args))
+        }
+        (None, None) => (None, None),
+    };
+    Ok(live_catalog::CatalogClientConfig {
+        url: args.pricing_url.clone(),
+        token,
+        api_version: Some("2026-10-15".to_owned()),
+        connect_address: None,
+        tls_ca_pem,
+    })
+}
+
 fn build_admin_config(args: &Args, token: String) -> Result<admin_client::Config> {
-    let tls_ca_pem = args
-        .admin_ca_pem
-        .as_deref()
-        .filter(|pem| !pem.is_empty())
-        .map(str::to_owned);
     Ok(admin_client::Config {
         endpoint: args.admin_endpoint.clone(),
         token,
         pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
-        tls_ca_pem,
+        tls_ca_pem: admin_ca_pem(args),
         connect_address: None,
         models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
     })
@@ -1253,6 +1268,32 @@ mod tests {
         assert!(validate_args(&value).is_err());
         value.key_snapshot_max_age_seconds = 86_401;
         assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn catalog_client_pins_the_admin_ca_only_with_the_admin_token() -> Result<()> {
+        let ca = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_owned()])?;
+        let pem = ca.cert.pem();
+        let mut value = args();
+        value.admin_endpoint = "https://admin.example.com".to_owned();
+        value.pricing_url = "https://admin.example.com/pricing".to_owned();
+        value.admin_ca_pem = Some(pem.clone());
+
+        let config = catalog_config(&value, None, Some("admin-token"))?;
+        assert_eq!(config.token.as_deref(), Some("admin-token"));
+        assert_eq!(config.tls_ca_pem.as_deref(), Some(pem.as_str()));
+
+        let config = catalog_config(
+            &value,
+            Some("catalog-token".to_owned()),
+            Some("admin-token"),
+        )?;
+        assert_eq!(config.token.as_deref(), Some("catalog-token"));
+        assert!(config.tls_ca_pem.is_none());
+
+        value.pricing_url = "https://catalog.example.com/pricing".to_owned();
+        assert!(catalog_config(&value, None, Some("admin-token")).is_err());
+        Ok(())
     }
 
     #[test]
