@@ -1,7 +1,7 @@
 //! API selection and request policy. Transport and admission stay shared.
 use crate::{
     messages,
-    model_response::{OpenAiOutput, Output},
+    model_response::{IntermediateUsage, OpenAiOutput, Output},
     responses::{self, ResponsesError},
     settings::{DEFAULT_SUPPORTED_PARAMETER_NAMES, SupportedParameter},
 };
@@ -133,6 +133,20 @@ impl Api {
         !matches!(self, Self::Messages | Self::Responses)
             && added
             && payload["stream_options"]["include_usage"] != true
+    }
+
+    /// What the client gets of the per-chunk usage the gateway asks for
+    /// (`added`). Read before the gateway sets `continuous_usage_stats`.
+    pub(crate) fn intermediate_usage(self, payload: &Value, added: bool) -> IntermediateUsage {
+        if !added || payload["stream_options"]["continuous_usage_stats"] == true {
+            return IntermediateUsage::Pass;
+        }
+        match self {
+            Self::Completions => IntermediateUsage::Null,
+            Self::ChatCompletions => IntermediateUsage::Remove,
+            // Their converted events never carry an upstream `usage` object.
+            Self::Messages | Self::Responses => IntermediateUsage::Pass,
+        }
     }
 }
 
