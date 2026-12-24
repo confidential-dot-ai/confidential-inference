@@ -136,15 +136,15 @@ METRICS = (
 )
 
 
-def rendered_documents() -> list[dict]:
-    arguments = [item for key, value in VALUES.items() for item in ("--set", f"{key}={value}")]
+def rendered_documents(values: dict = VALUES) -> list[dict]:
+    arguments = [item for key, value in values.items() for item in ("--set", f"{key}={value}")]
     output = subprocess.run(["helm", "template", "example", str(CHART), *arguments],
                             check=True, text=True, capture_output=True).stdout
     return [item for item in yaml.safe_load_all(output) if item]
 
 
-def render() -> tuple[str, dict]:
-    collector = next(item for item in rendered_documents()
+def render(values: dict = VALUES) -> tuple[str, dict]:
+    collector = next(item for item in rendered_documents(values)
                      if item["kind"] == "Deployment" and item["metadata"]["name"] == "telemetry-collector")
     container = collector["spec"]["template"]["spec"]["containers"][0]
     (argument,) = container["args"]
@@ -233,6 +233,17 @@ def forged(now: str) -> list[dict]:
 
 
 class CollectorTests(unittest.TestCase):
+    def test_the_ingest_exporter_is_valid(self) -> None:
+        image, config = render({**VALUES, "telemetry.metrics.ingest.serverName": "ingest.example.com",
+                                "telemetry.metrics.ingest.address": "203.0.113.9"})
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = Path(directory) / "secrets"
+            secrets.mkdir()
+            for name in ("ingest-tls.crt", "ingest-tls.key", "loki-password"):
+                (secrets / name).write_text("test")
+            subprocess.run([RUNTIME, "run", "--rm", "-v", f"{secrets}:/mnt/c8s-data/telemetry-relay:ro", image,
+                            "validate", "--config=yaml:" + json.dumps(config)], check=True)
+
     def test_only_the_pinned_labels_and_attributes_leave(self) -> None:
         image, config = render()
         with tempfile.TemporaryDirectory() as directory:

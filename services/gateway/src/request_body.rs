@@ -79,38 +79,35 @@ pub fn shape(body: &[u8]) -> Shape {
         items: 1,
         ..Shape::default()
     };
-    let mut in_string = false;
-    let mut escaped = false;
-    // The current string: its raw bytes, the bytes its escapes save, and
-    // whether it has an escape.
-    let mut raw = 0usize;
-    let mut saved = 0usize;
-    let mut has_escape = false;
-    for &byte in body {
-        if in_string {
-            raw += 1;
-            if escaped {
-                escaped = false;
-                // `\uXXXX` decodes to at most 3 bytes of its 6 (a surrogate
-                // pair to 4 of 12); every other escape to 1 byte of 2.
-                saved += if byte == b'u' { 3 } else { 1 };
-            } else if byte == b'\\' {
-                escaped = true;
-                has_escape = true;
-            } else if byte == b'"' {
-                in_string = false;
-                if has_escape {
-                    shape.longest_escaped = shape.longest_escaped.max(raw.saturating_sub(saved));
-                }
-            }
-            continue;
-        }
+    let mut rest = body;
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
         match byte {
             b'"' => {
-                in_string = true;
-                raw = 0;
-                saved = 0;
-                has_escape = false;
+                let start = rest.len();
+                let mut saved = 0;
+                // Skip ordinary text in bulk. Consume escape pairs together
+                // so an escaped quote never ends a string.
+                loop {
+                    let Some(i) = memchr::memchr2(b'"', b'\\', rest) else {
+                        return shape;
+                    };
+                    let marker = rest[i];
+                    rest = &rest[i + 1..];
+                    if marker == b'"' {
+                        if saved > 0 {
+                            let decoded = (start - rest.len()).saturating_sub(saved);
+                            shape.longest_escaped = shape.longest_escaped.max(decoded);
+                        }
+                        break;
+                    }
+                    let Some((&escape, tail)) = rest.split_first() else {
+                        return shape;
+                    };
+                    // A Unicode escape saves at least three bytes, all others one.
+                    saved += if escape == b'u' { 3 } else { 1 };
+                    rest = tail;
+                }
             }
             b'{' => {
                 shape.objects += 1;
@@ -288,6 +285,11 @@ fn stream_error(error: &axum::Error) -> ReadError {
 /// Read a whole body of at most `limit` bytes. With a declared length the
 /// buffer has that size from the start, so the read never holds two copies.
 ///
+/// Without one, each stream item is copied into one buffer and dropped. The
+/// buffer doubles, capped at `limit`, so a growth or the final shrink holds
+/// at most 2 x `limit` (the old and the new buffer) plus the current item,
+/// inside `read_cost`. The returned `Bytes` has no spare capacity.
+///
 /// # Errors
 ///
 /// Returns `TooLarge` above the limit, and `Failed` when the body stream
@@ -298,31 +300,39 @@ pub async fn read(body: Body, declared: Option<usize>, limit: usize) -> Result<B
     }
     let mut stream = body.into_data_stream();
     let Some(declared) = declared else {
-        // No declared length: keep the chunks, and copy them into one buffer
-        // of the exact size at the end (at most 2 x the body at one time).
-        let mut chunks = Vec::new();
-        let mut total = 0usize;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| stream_error(&error))?;
-            total = total.saturating_add(chunk.len());
-            if total > limit {
-                return Err(ReadError::TooLarge);
-            }
-            chunks.push(chunk);
+        let mut buffer = Vec::new();
+        while let Some(item) = stream.next().await {
+            let item = item.map_err(|error| stream_error(&error))?;
+            append(&mut buffer, &item, limit)?;
         }
-        return Ok(match chunks.len() {
-            0 => Bytes::new(),
-            1 => chunks.pop().unwrap_or_default(),
-            _ => {
-                let mut buffer = Vec::with_capacity(total);
-                for chunk in chunks.drain(..) {
-                    buffer.extend_from_slice(&chunk);
-                }
-                Bytes::from(buffer)
-            }
-        });
+        buffer.shrink_to_fit();
+        return Ok(Bytes::from(buffer));
     };
+    let Some(first) = stream.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first.map_err(|error| stream_error(&error))?;
+    if first.len() > declared {
+        return Err(if first.len() > limit {
+            ReadError::TooLarge
+        } else {
+            ReadError::Failed
+        });
+    }
+    let Some(second) = stream.next().await else {
+        return Ok(first);
+    };
+    let second = second.map_err(|error| stream_error(&error))?;
+    if first.len().saturating_add(second.len()) > declared {
+        return Err(if first.len().saturating_add(second.len()) > limit {
+            ReadError::TooLarge
+        } else {
+            ReadError::Failed
+        });
+    }
     let mut buffer = Vec::with_capacity(declared);
+    buffer.extend_from_slice(&first);
+    buffer.extend_from_slice(&second);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| stream_error(&error))?;
         // HTTP framing makes the body exactly its declared length; the check
@@ -337,6 +347,21 @@ pub async fn read(body: Body, declared: Option<usize>, limit: usize) -> Result<B
         buffer.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(buffer))
+}
+
+/// Copy `item` to the end of `buffer`, whose capacity never exceeds `limit`.
+/// An item that would cross the limit is refused before the copy.
+fn append(buffer: &mut Vec<u8>, item: &[u8], limit: usize) -> Result<(), ReadError> {
+    let length = buffer.len().saturating_add(item.len());
+    if length > limit {
+        return Err(ReadError::TooLarge);
+    }
+    if length > buffer.capacity() {
+        let capacity = buffer.capacity().saturating_mul(2).clamp(length, limit);
+        buffer.reserve_exact(capacity - buffer.len());
+    }
+    buffer.extend_from_slice(item);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,6 +388,22 @@ mod tests {
                 longest_escaped: 0,
             }
         );
+    }
+
+    #[test]
+    fn escaped_delimiters_after_long_text_stay_inside_the_string() {
+        for length in [15, 16, 31, 32, 63, 64, 4096] {
+            let text = format!("{}\\\"{{[:,😀\\", "x".repeat(length));
+            let body = serde_json::json!([text, {"a": 1}]).to_string();
+            assert_eq!(
+                shape(body.as_bytes()),
+                Shape {
+                    items: 5,
+                    objects: 1,
+                    longest_escaped: text.len() + 1,
+                }
+            );
+        }
     }
 
     #[test]
@@ -461,5 +502,119 @@ mod tests {
             read(body(), Some(1_024), 4_096).await,
             Err(ReadError::Failed)
         );
+        // Empty and multi-chunk bodies with declared length.
+        assert_eq!(read(Body::empty(), Some(0), 1_024).await, Ok(Bytes::new()));
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ]);
+        assert_eq!(
+            read(Body::from_stream(chunks), Some(11), 1_024).await,
+            Ok(Bytes::from_static(b"hello world"))
+        );
+    }
+
+    /// An item that holds a clone of `live` while it exists.
+    struct Tracked {
+        _live: Arc<()>,
+        bytes: &'static [u8],
+    }
+
+    impl AsRef<[u8]> for Tracked {
+        fn as_ref(&self) -> &[u8] {
+            self.bytes
+        }
+    }
+
+    /// A body of `items`, and the most items alive when the reader asked for
+    /// the next one.
+    fn tracked_body(items: Vec<&'static [u8]>) -> (Body, Arc<std::sync::atomic::AtomicUsize>) {
+        let live = Arc::new(());
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = most.clone();
+        let stream = futures_util::stream::iter(items).map(move |item| {
+            recorded.fetch_max(
+                Arc::strong_count(&live) - 1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            Ok::<_, std::io::Error>(Bytes::from_owner(Tracked {
+                _live: live.clone(),
+                bytes: item,
+            }))
+        });
+        (Body::from_stream(stream), most)
+    }
+
+    static BYTES: [u8; 256] = {
+        let mut bytes = [0u8; 256];
+        let mut index = 0;
+        while index < 256 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                bytes[index] = index as u8;
+            }
+            index += 1;
+        }
+        bytes
+    };
+
+    #[tokio::test]
+    async fn read_copies_one_byte_items_without_keeping_them() {
+        let items: Vec<&'static [u8]> = (0..4_096)
+            .map(|index| &BYTES[index % 256..=index % 256])
+            .collect();
+        let expected: Vec<u8> = items.concat();
+        let (body, most) = tracked_body(items);
+        let read = read(body, None, expected.len()).await;
+        assert_eq!(read.as_deref(), Ok(&expected[..]));
+        let most = most.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(most <= 1, "{most} items alive at once");
+    }
+
+    #[test]
+    fn append_refuses_the_item_that_crosses_the_limit_before_the_copy() {
+        let mut buffer = Vec::new();
+        for _ in 0..5 {
+            assert_eq!(append(&mut buffer, b"ab", 11), Ok(()));
+            assert!(buffer.capacity() <= 11, "{}", buffer.capacity());
+        }
+        assert_eq!(append(&mut buffer, b"ab", 11), Err(ReadError::TooLarge));
+        assert_eq!(buffer, b"ababababab");
+        assert_eq!(append(&mut buffer, b"", 11), Ok(()));
+        assert_eq!(append(&mut buffer, b"a", 11), Ok(()));
+        assert_eq!(buffer.capacity(), 11);
+    }
+
+    #[tokio::test]
+    async fn read_returns_no_spare_capacity() {
+        let (body, _) = tracked_body(vec![b"a", b"b", b"c"]);
+        let read = read(body, None, 1_024)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(Vec::from(read).capacity(), 3);
+    }
+
+    #[tokio::test]
+    async fn read_stops_at_the_item_that_crosses_the_limit() {
+        let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = pulled.clone();
+        let items: [&'static [u8]; 4] = [b"ab", b"ab", b"abc", b"a"];
+        let stream = futures_util::stream::iter(items).map(move |item| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok::<_, std::io::Error>(Bytes::from_static(item))
+        });
+        assert_eq!(
+            read(Body::from_stream(stream), None, 6).await,
+            Err(ReadError::TooLarge)
+        );
+        assert_eq!(pulled.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn read_ignores_empty_items() {
+        let (body, _) = tracked_body(vec![b"", b"ab", b"", b"", b"c", b""]);
+        assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b"abc"[..]));
+        let (body, _) = tracked_body(vec![b"", b""]);
+        assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b""[..]));
     }
 }

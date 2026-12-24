@@ -712,6 +712,7 @@ async fn canaries_across_all_routes_leave_nowhere() {
         usage::Model {
             served_model: "deepseek".to_owned(),
             model_revision: "0".repeat(40),
+            served_models: Vec::new(),
         },
     );
     let recorder = usage::Recorder::new("gateway-test", usage_models, 64, metrics.clone());

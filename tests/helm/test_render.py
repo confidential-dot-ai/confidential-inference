@@ -79,6 +79,34 @@ def check_override_replaces_strategy() -> None:
     assert router["spec"]["strategy"] == {"type": "Recreate"}
 
 
+def check_front_door_load_balancer() -> None:
+    """The chart's LoadBalancer for the C8s front door is off by default and selects the router pod when on."""
+    assert not any(item["kind"] == "Service" and (item["spec"].get("type") == "LoadBalancer"
+                   or item["metadata"].get("namespace") == "c8s-system") for item in render())
+    (default,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true")
+                  if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert default["metadata"]["namespace"] == "c8s-system"
+    assert default["spec"]["selector"] == {"app.kubernetes.io/name": "tls-lb", "app.kubernetes.io/instance": "c8s"}
+    (service,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
+                                          "--set", "c8s.frontDoorNamespace=c8s-router",
+                                          "--set", "c8s.frontDoorPodLabelName=router")
+                  if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert service["metadata"]["namespace"] == "c8s-router"
+    assert service["spec"]["selector"] == {"app.kubernetes.io/name": "router", "app.kubernetes.io/instance": "c8s"}
+    assert [(port["port"], port["targetPort"]) for port in service["spec"]["ports"]] == [(443, 8443), (80, 8080)]
+    assert service["spec"]["externalTrafficPolicy"] == "Cluster"
+    assert service["spec"]["publishNotReadyAddresses"] is True
+    (local,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true",
+                                        "--set", "c8s.frontDoorLoadBalancer.externalTrafficPolicy=Local")
+                if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert local["spec"]["externalTrafficPolicy"] == "Local"
+    assert "annotations" not in local["metadata"]
+    (annotated,) = [item for item in render("--set", "c8s.frontDoorLoadBalancer.enabled=true", "--set-json",
+                                            'c8s.frontDoorLoadBalancer.annotations={"example.com/idle-timeout": "3600"}')
+                    if item["kind"] == "Service" and item["spec"].get("type") == "LoadBalancer"]
+    assert annotated["metadata"]["annotations"] == {"example.com/idle-timeout": "3600"}
+
+
 def check_gateway_slot() -> None:
     """A slot names the gateway Deployment and its allowlist entry, and keeps overrides of Deployment/gateway."""
     with tempfile.TemporaryDirectory() as directory:
@@ -103,6 +131,39 @@ def check_gateway_slot() -> None:
                              (("--set", "gateway.previousDeployment=gateway-b"), "names the Deployment of gateway.slot"),
                              (("--is-upgrade",), "router.discovery.apiServer.address"),
                              (("--is-upgrade", "--set", "router.discovery.apiServer.address=10.48.80.136"), "c8s.ta.cidrs still contains")):
+        result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
+                                cwd=ROOT, text=True, capture_output=True, check=False)
+        assert result.returncode and error in result.stderr, result.stderr
+
+
+def check_router_slot() -> None:
+    """router.slot names a second sglang-router Deployment and C8s entry next
+    to the serving one; router.previousDeployment keeps the serving one during
+    upgrade."""
+    with tempfile.TemporaryDirectory() as directory:
+        values = Path(directory) / "values.yaml"
+        values.write_text(json.dumps({"router": {"slot": "b"}, "workloadOverridesEnabled": True, "workloadOverrides": {
+            "Deployment/sglang-router": {"spec": {"template": {"metadata": {"annotations": {"example": "kept"}}}}}}}))
+        documents = render("-f", str(values))
+    deployments = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Deployment"}
+    assert "sglang-router" not in deployments
+    slot = deployments["sglang-router-b"]
+    assert slot["spec"]["selector"]["matchLabels"]["confidential.ai/router-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["labels"]["confidential.ai/router-slot"] == "b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"] == "sglang-router-b"
+    assert slot["spec"]["template"]["metadata"]["annotations"]["example"] == "kept"
+    # Services keep selecting both slots (no router-slot label in Service selector).
+    services = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Service"}
+    for svc_name in ("sglang-router", "router-headless"):
+        assert "confidential.ai/router-slot" not in services[svc_name]["spec"]["selector"]
+    # Outside a cluster (helm template, scripts/render-allowlist.py) the kept
+    # Deployment is not rendered; an upgrade fails when it does not run.
+    kept = ("--set", "router.slot=b", "--set", "router.previousDeployment=sglang-router")
+    assert [item["metadata"]["name"] for item in render(*kept) if item["kind"] == "Deployment" and
+            item["metadata"]["name"].startswith("sglang-router")] == ["sglang-router-b"]
+    live_ips = ("--set", "c8s.ta.cidrs={10.48.80.134/32}", "--set", "router.discovery.apiServer.address=10.48.80.136")
+    for arguments, error in ((("--is-upgrade", *live_ips), "does not run"),
+                             (("--set", "router.previousDeployment=sglang-router-b"), "names the Deployment of router.slot")):
         result = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *kept, *arguments],
                                 cwd=ROOT, text=True, capture_output=True, check=False)
         assert result.returncode and error in result.stderr, result.stderr
@@ -375,6 +436,29 @@ def check_model_download_scheme() -> None:
             ("scheme", {"scheme": "ftp"}, "scheme"),
             ("port", {"port": 70000}, "port")):
         assert error in render_values(download_values(**download), success=False), name
+
+
+def check_model_verity_root() -> None:
+    """mountVerification.check root: wait-for-model checks the pinned verity root hash of the C8s volume."""
+    root = "c" * 64
+    model = ("--set", "inference.mode=model", "--set", "inference.gpusPerReplica=1",
+             "--set", "inference.gpuArchitectures={BLACKWELL}")
+
+    def gate(check: str) -> list[str]:
+        values = {"inference": {"replicas": 1, "model": {"mountVerification": {"check": check, "verityRootHash": root}}}}
+        (worker,) = [item for item in render_values(values, *model) if item["kind"] == "StatefulSet"]
+        return worker["spec"]["template"]["spec"]["containers"][0]["args"]
+
+    assert not any(arg.startswith("--expected-verity-root") for arg in gate("bytes"))
+    args = gate("root")
+    assert f"--expected-verity-root={root}" in args[:args.index("--")], args
+    no_hash = {"inference": {"replicas": 1, "model": {"mountVerification": {"check": "root"}}}}
+    assert "needs verityRootHash" in render_values(no_hash, *model, success=False)
+    download = download_values()
+    download["inference"]["model"]["mountVerification"].update({"check": "root", "verityRootHash": root})
+    assert "not inference.model.download" in render_values(download, *model, success=False)
+    assert "check" in render_values({"inference": {"model": {"mountVerification": {"check": "none"}}}}, *model,
+                                    success=False)
 
 
 def check_front_door_namespace() -> None:
@@ -737,6 +821,45 @@ def check_telemetry_collector() -> None:
     assert {"ports": [{"protocol": "TCP", "port": 30809}]} in egress
     assert not next(item for item in with_ksm if item["kind"] == "Deployment"
                     and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]["hostAliases"][1:]
+
+    # A client-certificate metrics endpoint: metrics go there with the client
+    # certificate, logs still to the relay, and its address is a second exit.
+    ingest_base = (*TELEMETRY[:8], "--set", "deployment=staging-0123456789ab")
+    ingest = render(*ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+                    "--set", "telemetry.metrics.ingest.address=203.0.113.9")
+    config = collector_config(ingest)
+    exporter = config["exporters"]["prometheusremotewrite"]
+    assert exporter["endpoint"] == "https://e-test.ingest.example.com/api/v1/write" and "auth" not in exporter
+    assert exporter["tls"] == {"cert_file": "/mnt/c8s-data/telemetry-relay/ingest-tls.crt",
+                               "key_file": "/mnt/c8s-data/telemetry-relay/ingest-tls.key", "min_version": "1.3"}
+    assert "oauth2client" not in config["extensions"] and "oauth2client" not in config["service"]["extensions"]
+    # The receiver binds deployment_name to the certificate, so ingest mode needs `deployment`.
+    assert exporter["external_labels"]["deployment_name"] == "staging-0123456789ab"
+    # So a swapped certificate cannot reattribute metrics, and the threat model must say so.
+    relay_row = next(line for line in (ROOT / "docs/threat-model.md").read_text().splitlines()
+                     if line.startswith("| Secret `telemetry-relay`"))
+    assert "receiver refuses the series" in relay_row and "stored under" not in relay_row, relay_row
+    assert config["exporters"]["otlphttp/loki"]["logs_endpoint"] == "https://relay.example.com/otlp/v1/logs"
+    pod = next(item for item in ingest if item["kind"] == "Deployment"
+               and item["metadata"]["name"] == "telemetry-collector")["spec"]["template"]["spec"]
+    assert pod["hostAliases"] == [{"ip": "203.0.113.7", "hostnames": ["relay.example.com"]},
+                                  {"ip": "203.0.113.9", "hostnames": ["e-test.ingest.example.com"]}]
+    blocks = [peer["ipBlock"]["cidr"] for item in ingest if item["kind"] == "NetworkPolicy"
+              for rule in item["spec"].get("egress", []) if {"protocol": "TCP", "port": 8443} not in rule.get("ports", [])
+              for peer in rule.get("to", []) if "ipBlock" in peer]
+    assert {"203.0.113.7/32", "203.0.113.9/32"} <= set(blocks), blocks
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8],
+         "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com", success=False)
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.metrics.ingest.address=203.0.113.9",
+         success=False)
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.7", success=False)
+    # One host name for both exits would let /etc/hosts send either stream to either address.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=RELAY.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
+    # Without `deployment`, no series would carry deployment_name.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8], "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", success=False)
     gateway = Gateway(documents)
     # The gateway writes its records to stdout; the node log agent ships them.
     assert not any(name.startswith("OTEL_") for name in gateway.env)
@@ -1003,6 +1126,51 @@ def main() -> None:
              "--set", f"gateway.admin.keySnapshotMaxAgeSeconds={bad_age}", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE,
          "--set", "gateway.admin.url=http://relay.example.com/x", success=False)
+    # Confidential Cloud keys: the orgs and default limits are settings (so
+    # allowlist input), Cloud's address is the one exit, only the pepper.
+    cloud_args = ("--namespace", "inference", "--set", "gateway.keySource=cloud",
+                  "--set", "gateway.cloud.url=https://api.example.com",
+                  "--set", "gateway.cloud.address=203.0.113.8",
+                  "--set", "gateway.cloud.allowedOrgs[0]=org-tenant",
+                  "--set", "gateway.cloud.keyDefaults.concurrency=8")
+    with_cloud = render(*cloud_args)
+    cloud = Gateway(with_cloud)
+    assert json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"] == {
+        "origin": "https://api.example.com", "allowedOrgs": ["org-tenant"], "monitoringKeyIds": [],
+        "concurrency": 8}
+    monitored = Gateway(render(*cloud_args, "--set", "gateway.cloud.monitoringKeyIds[0]=ik-monitor"))
+    assert json.loads(monitored.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]["monitoringKeyIds"] == ["ik-monitor"]
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args,
+         "--set", "gateway.cloud.monitoringKeyIds[0]=key-monitor", success=False)
+    assert not [name for name in cloud.env if name.startswith("GATEWAY_ADMIN_")], cloud.env
+    cloud_pod = cloud.deployment["spec"]["template"]["spec"]
+    assert cloud_pod["hostAliases"] == [{"ip": "203.0.113.8", "hostnames": ["api.example.com"]}]
+    assert not any(volume["name"].startswith("admin-") for volume in cloud_pod["volumes"])
+    assert cloud.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper")
+    egress = next(item for item in with_cloud if item["kind"] == "NetworkPolicy"
+                  and item["metadata"]["name"] == "gateway-to-router")["spec"]["egress"]
+    blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
+    assert blocks == ["203.0.113.8/32"], blocks
+    assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
+    cloud_catalog = Gateway(render(
+        *cloud_args,
+        "--set", "gateway.providerFeed.pricingUrl=https://api.example.com/v1/inference-deployments/dep-1/catalog",
+        "--set", "gateway.c8sSecrets.catalogToken.name=GATEWAY_CATALOG_TOKEN",
+        "--set", "gateway.c8sSecrets.catalogToken.sourcePath=/confidential-inference/gateway/catalog-token",
+    ))
+    assert cloud_catalog.env["GATEWAY_PRICING_URL"] == "https://api.example.com/v1/inference-deployments/dep-1/catalog"
+    assert cloud_catalog.env["GATEWAY_CATALOG_TOKEN_FILE"] == "/run/c8s/secrets/GATEWAY_CATALOG_TOKEN"
+    assert cloud_catalog.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
+        "GATEWAY_CATALOG_TOKEN=/confidential-inference/gateway/catalog-token"
+    )
+    # No org, a bad org ID, an off-origin pricingUrl, or usage events: refused.
+    for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
+                  ("--set", "gateway.providerFeed.pricingUrl=https://pricing.example.com/v1/inference-models"),
+                  ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
+                  ("--set", "gateway.usage.enabled=true")):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *extra, success=False)
     helm(
         "lint", str(CHART), *NEUTRAL_MODE, "--set-string",
         "images.gateway=example.invalid/gateway:latest", success=False,
@@ -1041,6 +1209,7 @@ def main() -> None:
         for container in router["spec"]["template"]["spec"]["containers"]
         if container["name"] == "sglang-router"
     )
+    check_router_policy()
     check_router_discovery(inference_documents)
     assert router["spec"]["strategy"]["rollingUpdate"] == {
         "maxUnavailable": 0,
@@ -1206,11 +1375,15 @@ def main() -> None:
     check_plain_http_behind_the_mesh()
     check_override_replaces_strategy()
     check_gateway_slot()
+    check_router_slot()
+    check_front_door_load_balancer()
     check_model_cache()
     check_model_download()
     check_model_download_scheme()
     check_model_download_sources()
+    check_model_verity_root()
     check_worker_placement()
+    check_gateway_placement()
     check_router_exit_ranges()
     check_front_door_namespace()
     check_c8s_admission()
@@ -1422,6 +1595,28 @@ def check_flashinfer_disable_jit(production: list[dict]) -> None:
     assert rejected.returncode != 0 and 'flashinferDisableJit' in rejected.stderr, rejected.stderr
 
 
+def check_router_policy() -> None:
+    """Routing knobs reach the cluster router; invalid types and ranges fail early."""
+    router = next(item for item in render("--set", "router.policy=power_of_two",
+                                        "--set-json", 'router.cacheThreshold=0.6',
+                                        "--set", "router.balanceAbsThreshold=8",
+                                        "--set-json", 'router.balanceRelThreshold=1.2')
+                  if item["kind"] == "Deployment" and item["metadata"]["name"] == "sglang-router")
+    args = router["spec"]["template"]["spec"]["containers"][0]["args"]
+    for flag in ("--policy=power_of_two", "--cache-threshold=0.6",
+                 "--balance-abs-threshold=8", "--balance-rel-threshold=1.2"):
+        assert flag in args, args
+    for key, values in {
+        "policy": ('"unknown"', '0', 'null'),
+        "cacheThreshold": ('-0.1', '1.1', '"0.3"', 'null'),
+        "balanceAbsThreshold": ('-1', '1.5', '"8"', 'null', '65537', '1000000'),
+        "balanceRelThreshold": ('0.9', '"1.5"', 'null'),
+    }.items():
+        for value in values:
+            helm("template", "example", str(CHART), *NEUTRAL_MODE,
+                 "--set-json", f"router.{key}={value}", success=False)
+
+
 def check_router_discovery(documents: list[dict]) -> None:
     """The router finds the workers with Kubernetes service discovery.
 
@@ -1558,6 +1753,28 @@ def check_router_exit_ranges() -> None:
                   [f"10.{i}.0.0/16" for i in range(9)]):
         error = render_values({"router": {"discovery": {"apiServer": {"cidrs": cidrs}}}}, success=False)
         assert "cidrs" in error, error
+
+
+def check_gateway_placement() -> None:
+    """The gateway's pods run on scheduling.gatewayNodeName, or on any node with the gatewayNodeSelector labels."""
+    staging = ("--values", "tests/fixtures/deployments/production-values.yaml",
+               "--values", "tests/fixtures/deployments/staging-values.yaml",
+               "--values", "tests/release-v1/fixtures/release-values.yaml")
+    def selectors(*arguments):
+        found = {}
+        for profile, names in ((TELEMETRY, {"gateway", "telemetry-collector"}), (staging, {"gateway-update-agent"})):
+            for item in render(*profile, *arguments):
+                if item["kind"] == "Deployment" and item["metadata"]["name"] in names:
+                    found[item["metadata"]["name"]] = item["spec"]["template"]["spec"]["nodeSelector"]
+        assert set(found) == {"gateway", "telemetry-collector", "gateway-update-agent"}, found
+        return found
+    default = selectors()
+    assert default["gateway"] == default["telemetry-collector"] == {"kubernetes.io/hostname": "gateway-node"}
+    assert default["gateway-update-agent"] == {"kubernetes.io/hostname": "gateway-node-1"}
+    for pool in ({"cloud.confidential.ai/node-pool": "gateway"},
+                 {"cloud.confidential.ai/node-pool": "gateway", "kubernetes.io/os": "linux"}):
+        assert all(selector == pool for selector in
+                   selectors("--set-json", f"scheduling.gatewayNodeSelector={json.dumps(pool)}").values())
 
 
 def check_worker_placement() -> None:

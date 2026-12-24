@@ -32,6 +32,21 @@ pub(crate) fn upstream_error_event(error: &io::Error) -> Option<&UpstreamErrorEv
     error.get_ref()?.downcast_ref()
 }
 
+/// Serialize a borrowed delta straight into the chunk being sent.
+pub(crate) fn write_event(
+    out: &mut Vec<u8>,
+    kind: &'static str,
+    payload: &impl serde::Serialize,
+) -> io::Result<()> {
+    out.reserve(256);
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(kind.as_bytes());
+    out.extend_from_slice(b"\ndata: ");
+    serde_json::to_writer(&mut *out, payload).map_err(io::Error::other)?;
+    out.extend_from_slice(b"\n\n");
+    Ok(())
+}
+
 /// Output consumes parsed values. It does not read or parse response bytes.
 pub(crate) trait Output {
     fn value(
@@ -95,11 +110,11 @@ impl Output for OpenAiOutput {
         if self.exclude_reasoning {
             strip_reasoning_fields(&mut value);
         }
-        let mut output = if streaming {
-            b"data: ".to_vec()
-        } else {
-            Vec::new()
-        };
+        // Leave room for a typical delta and its event separator.
+        let mut output = Vec::with_capacity(256);
+        if streaming {
+            output.extend_from_slice(b"data: ");
+        }
         serde_json::to_writer(&mut output, &value).map_err(io::Error::other)?;
         output.extend_from_slice(ending);
         Ok(output)
@@ -145,7 +160,11 @@ impl Output for OpenAiOutput {
 // so a cache hit can only come from the same key's earlier requests.
 fn rewrite_value(value: &mut Value, model: &str) {
     if let Some(name) = value.get_mut("model") {
-        *name = Value::String(model.to_owned());
+        if let Value::String(name) = name {
+            model.clone_into(name);
+        } else {
+            *name = Value::String(model.to_owned());
+        }
     }
 }
 
@@ -234,10 +253,7 @@ impl<W: Output> ModelResponse<W> {
             }
             self.model_mismatch = true;
         }
-        if self.model_mismatch {
-            self.observation = Observation::default();
-            return;
-        }
+        self.observation.model_mismatch = self.model_mismatch;
         if let Some(usage) = value.get("usage").filter(|v| v.is_object()) {
             let number = |field: &str| {
                 usage
@@ -270,6 +286,7 @@ impl<W: Output> ModelResponse<W> {
                     })
                     .filter(|n| *n <= MAXIMUM_TOKENS),
                 final_usage,
+                model_mismatch: self.model_mismatch,
             };
             if self
                 .observation
@@ -309,12 +326,31 @@ impl<W: Output> ModelResponse<W> {
         let mut output = Vec::new();
         if self.event_stream {
             // Process lines as they arrive, including split UTF-8 and CRLF.
-            for segment in bytes.split_inclusive(|byte| *byte == b'\n') {
-                self.append(segment)?;
-                if self.pending.last() == Some(&b'\n') {
-                    output.extend(self.line(observe)?);
-                    self.pending.clear();
+            let mut start = 0;
+            for end in memchr::memchr_iter(b'\n', bytes) {
+                let segment = &bytes[start..=end];
+                start = end + 1;
+                // Borrow intact lines from the upstream chunk. Only a line
+                // spanning chunks needs a separate assembly buffer.
+                let rendered = if self.pending.is_empty() {
+                    Self::check_size(segment.len())?;
+                    self.line(segment, observe)?
+                } else {
+                    self.append(segment)?;
+                    let mut line = std::mem::take(&mut self.pending);
+                    let rendered = self.line(&line, observe)?;
+                    line.clear();
+                    self.pending = line;
+                    rendered
+                };
+                if output.is_empty() {
+                    output = rendered;
+                } else {
+                    output.extend(rendered);
                 }
+            }
+            if start < bytes.len() {
+                self.append(&bytes[start..])?;
             }
         } else {
             self.append(bytes)?;
@@ -322,30 +358,39 @@ impl<W: Output> ModelResponse<W> {
         Ok(output)
     }
 
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if self.pending.len().saturating_add(bytes.len()) > MAXIMUM_PENDING_BYTES {
+    fn check_size(size: usize) -> io::Result<()> {
+        if size > MAXIMUM_PENDING_BYTES {
             return Err(io::Error::other(
                 "upstream completion exceeds response limit",
             ));
         }
+        Ok(())
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        Self::check_size(self.pending.len().saturating_add(bytes.len()))?;
         self.pending.extend_from_slice(bytes);
         Ok(())
     }
 
-    fn line(&mut self, observe: &mut impl FnMut(&Value, Observation)) -> io::Result<Vec<u8>> {
-        let Some(data) = self.pending.strip_prefix(b"data:") else {
-            return self.output.raw(&self.pending);
+    fn line(
+        &mut self,
+        line: &[u8],
+        observe: &mut impl FnMut(&Value, Observation),
+    ) -> io::Result<Vec<u8>> {
+        let Some(data) = line.strip_prefix(b"data:") else {
+            return self.output.raw(line);
         };
         let data = data.strip_prefix(b" ").unwrap_or(data);
         let payload = data.strip_suffix(b"\n").unwrap_or(data);
         let payload = payload.strip_suffix(b"\r").unwrap_or(payload);
         if payload == b"[DONE]" {
-            let output = self.output.done(&self.pending)?;
+            let output = self.output.done(line)?;
             self.stream_done = true;
             return Ok(output);
         }
         if payload.is_empty() {
-            return self.output.raw(&self.pending);
+            return self.output.raw(line);
         }
         let mut value: Value = serde_json::from_slice(payload)
             .map_err(|_| io::Error::other("invalid upstream completion JSON"))?;
@@ -369,9 +414,9 @@ impl<W: Output> ModelResponse<W> {
             return Ok(Vec::new());
         }
         rewrite_value(&mut value, &self.model);
-        let ending: &[u8] = if self.pending.ends_with(b"\r\n") {
+        let ending: &[u8] = if line.ends_with(b"\r\n") {
             b"\r\n"
-        } else if self.pending.ends_with(b"\n") {
+        } else if line.ends_with(b"\n") {
             b"\n"
         } else {
             b""
@@ -390,8 +435,8 @@ impl<W: Output> ModelResponse<W> {
     ) -> io::Result<Vec<u8>> {
         let mut output = if self.event_stream {
             // Consume the final pending line only once.
-            let result = self.line(observe)?;
-            self.pending.clear();
+            let line = std::mem::take(&mut self.pending);
+            let result = self.line(&line, observe)?;
             // A stream that ends before `[DONE]` was cut upstream; the
             // caller turns this into the API's error event.
             if !self.stream_done {
@@ -489,6 +534,29 @@ mod tests {
     }
 
     #[test]
+    fn split_and_intact_lines_share_one_chunk_in_order() {
+        let mut response = ModelResponse::new("public".into(), true);
+        assert!(response.push(b"data: {\"model\":").unwrap().is_empty());
+        let chunk = b"\"backend\"}\r\n\r\ndata: {\"model\":\"b\"}\n\ndata: [DO";
+        assert_eq!(
+            response.push(chunk).unwrap(),
+            b"data: {\"model\":\"public\"}\r\n\r\ndata: {\"model\":\"public\"}\n\n"
+        );
+        assert!(response.push(b"NE]").unwrap().is_empty());
+        assert_eq!(response.finish().unwrap(), b"data: [DONE]");
+    }
+
+    #[test]
+    fn complete_and_fragmented_stream_lines_obey_the_same_limit() {
+        let mut line = vec![b' '; MAXIMUM_PENDING_BYTES + 1];
+        line[MAXIMUM_PENDING_BYTES] = b'\n';
+        let mut response = ModelResponse::new("public".into(), true);
+        assert!(response.push(&line).is_err());
+        assert!(response.push(&line[..1]).unwrap().is_empty());
+        assert!(response.push(&line[1..]).is_err());
+    }
+
+    #[test]
     fn messages_and_responses_streams_pass_upstream_comments() {
         let input = b": keep-alive\n\n";
         let mut messages = ModelResponse::new("public".into(), true)
@@ -543,13 +611,25 @@ mod tests {
     }
 
     #[test]
-    fn an_unapproved_backend_model_cannot_supply_attributed_usage() {
+    fn an_unapproved_backend_model_keeps_its_counts_and_is_marked() {
         let mut response = ModelResponse::new("public".into(), false)
             .expected_model(Some("approved-backend".into()));
         response.push(br#"{"model":"unapproved-backend","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#).unwrap();
         response.finish().unwrap();
-        assert!(response.observation().input.is_none());
-        assert!(!response.observation().final_usage);
+        assert_eq!(response.observation().input, Some(10));
+        assert_eq!(response.observation().output, Some(5));
+        assert!(response.observation().model_mismatch);
+    }
+
+    #[test]
+    fn a_mismatch_in_one_stream_frame_marks_the_whole_response() {
+        let data = "data: {\"model\":\"other\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"model\":\"approved\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+        let mut response =
+            ModelResponse::new("public".into(), true).expected_model(Some("approved".into()));
+        response.push(data.as_bytes()).unwrap();
+        response.finish().unwrap();
+        assert_eq!(response.observation().input, Some(7));
+        assert!(response.observation().model_mismatch);
     }
 
     #[test]

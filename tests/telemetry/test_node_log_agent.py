@@ -130,6 +130,9 @@ FILES = {
         j(event="model_fetch_complete", role="pair", host="models.example.invalid", downloaded=83, kept=0,
           size_bytes=510299999999, duration_ms=900000),
         j(event="model_verified", role="pair", files=83, size_bytes=510299999999, duration_ms=120000),
+        # confidential-sglang #110: the root-mode prefetch, and a root hash mismatch.
+        j(event="model_prefetched", role="pair", files=83, size_bytes=510299999999, duration_ms=215000),
+        j(event="model_check_failed", role="pair", error_class="root_mismatch"),
         j(event=f"pair_{MARK}", role="pair"),
         f"Traceback (most recent call last): {MARK}",
     ],
@@ -145,6 +148,7 @@ FILES = {
         j(event="jit_compile", cache=f"/tmp/.cache/{MARK}", files=1, path=f"/tmp/{MARK}.so"),
         j(event="jit_compile", cache="triton", files=3, kernels="_fwd_kernel,fused_gdn_gating"),
         j(event="jit_compile", cache="triton", files=1, kernels=f"/tmp/{MARK}/x.cubin"),
+        j(event="model_prefetched", files=83, size_bytes=510299999999, duration_ms=215000),
         f"[2026-11-16 10:00:00 TP0] Prefill batch. prompt={MARK} Authorization: Bearer {TOKEN}",
     ],
     (f"{NAMESPACE}_inference-worker-0_{UID}3", "c8s-cert"): [
@@ -289,7 +293,9 @@ EXPECTED = {
                          # Kernel names are identifiers; anything else (a path) is dropped.
                          {"event": "jit_compile", "cache": "triton", "files": 3,
                           "kernels": "_fwd_kernel,fused_gdn_gating"},
-                         {"event": "jit_compile", "cache": "triton", "files": 1}],
+                         {"event": "jit_compile", "cache": "triton", "files": 1},
+                         {"event": "model_prefetched", "files": 83, "size_bytes": 510299999999,
+                          "duration_ms": 215000}],
     "inference-pair": [
         {"timestamp_ns": 1795279754000000000, "run_id": "0123456789abcdef0123456789abcdef",
          "source_revision": REVISION, "event": "rank_progress_failed", "role": "decode", "rank": 1, "code": 2,
@@ -322,6 +328,9 @@ EXPECTED = {
          "kept": 0, "size_bytes": 510299999999, "duration_ms": 900000},
         {"event": "model_verified", "role": "pair", "files": 83, "size_bytes": 510299999999,
          "duration_ms": 120000},
+        {"event": "model_prefetched", "role": "pair", "files": 83, "size_bytes": 510299999999,
+         "duration_ms": 215000},
+        {"event": "model_check_failed", "role": "pair", "error_class": "root_mismatch"},
     ],
     "c8s": [{"msg": "certificate issued", "level": "info"},
             {"msg": "backend request failed", "level": "warn",

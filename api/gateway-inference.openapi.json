@@ -73,10 +73,10 @@
         "operationId": "getReady",
         "tags": ["health"],
         "summary": "Report whether the gateway holds a key snapshot",
-        "description": "The gateway reports 503 until it has applied its first key snapshot from the admin, then 200. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
+        "description": "With `gateway.keySource: admin` (the default) the gateway reports 503 until it has applied its first key snapshot from the admin, then 200. With Confidential Cloud keys (chart `gateway.keySource: cloud`) there is no snapshot and it reports 200 at once; a key that Confidential Cloud does not answer for gets 503 `key_registry_not_ready`. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
         "responses": {
           "200": {
-            "description": "The gateway holds a key snapshot.",
+            "description": "Ready: the gateway holds a key snapshot, or (cloud mode) needs none.",
             "content": {
               "application/json": {
                 "schema": {
@@ -456,7 +456,7 @@
         },
         "responses": {
           "200": {
-            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `rate_limit_error` for a late 429, `invalid_request_error` for a 4xx refusal other than 429, `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event.",
+            "description": "A Messages JSON object, or message_start, content_block_start/delta/stop, message_delta, and message_stop SSE events. An interrupted or invalid upstream stream ends with an error event. When the router has not answered within the gateway's `streamHeaderWaitSeconds` (5 s), the stream starts with HTTP 200 and SSE keep-alive comments, and a refusal after that is an `error` event, not an HTTP status: `rate_limit_error` for a late 429, `invalid_request_error` for a 4xx refusal other than 429, `api_error` otherwise. A stream still open 10 s before the gateway's shutdown deadline also ends with an `api_error` event, and a stream whose key is revoked ends with an `authentication_error` event.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1121,7 +1121,7 @@
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
+        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). With chart `gateway.keySource: cloud`, a key that Confidential Cloud refuses (unknown, revoked, out of credits, which is Cloud's 402) or whose org is outside `cloudKeys.allowedOrgs` (and not in `monitoringKeyIds`) gets the same `invalid_api_key`. A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
@@ -1157,10 +1157,10 @@
         }
       },
       "InferenceCapacity": {
-        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
+        "description": "The gateway rejected the request because a concurrency, queue, or per-key limit was full (`inference_capacity`), or because the gateway's global request limit was full (`request_capacity`), or because the usage configuration does not name the requested model (`usage_capacity`), or because a limit the admin set on the API key refused it: the request rate limit (`rate_limit_exceeded`) or the token budget of the current UTC day or month (`insufficient_quota`), or because the key has a token budget and the gateway records no usage, so it cannot count the spend (`token_budget_unavailable`). The gateway refuses a key limit before it forwards the request. The body never names the key, a limit value, or the spend. The status for `insufficient_quota` is 429, as in the OpenAI API, so OpenAI clients handle it.",
         "headers": {
           "Retry-After": {
-            "description": "The number of seconds to wait before a retry: `1` for capacity, the time until the next request is allowed for `rate_limit_exceeded`, and the time until the budget window ends for `insufficient_quota`.",
+            "description": "The number of seconds to wait before a retry: `1` for capacity, the time until the next request is allowed for `rate_limit_exceeded`, and the time until the budget window ends for `insufficient_quota`. Absent for `token_budget_unavailable`: a retry does not succeed until the deployment records usage or the admin removes the budget.",
             "schema": {"type": "string", "pattern": "^[1-9][0-9]*$"}
           }
         },
@@ -1172,7 +1172,8 @@
               "requestCapacity": {"value": {"error": {"code": "request_capacity", "message": "Too Many Requests"}}},
               "usageCapacity": {"value": {"error": {"code": "usage_capacity", "message": "Too Many Requests"}}},
               "rateLimitExceeded": {"value": {"error": {"code": "rate_limit_exceeded", "message": "The API key sent too many requests. Wait, then try again."}}},
-              "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "The API key used its token budget for this period."}}}
+              "insufficientQuota": {"value": {"error": {"code": "insufficient_quota", "message": "The API key used its token budget for this period."}}},
+              "tokenBudgetUnavailable": {"value": {"error": {"code": "token_budget_unavailable", "message": "The API key has a token budget that this gateway cannot count."}}}
             }
           }
         }
@@ -1187,7 +1188,7 @@
         }
       },
       "InferenceUnavailable": {
-        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). A gateway that has not yet applied its first key snapshot from the admin answers `key_registry_not_ready` without `Retry-After`. Once a held key snapshot has not been confirmed by a pull within `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS` (default 300 s), all four inference routes fail closed before authentication with `key_registry_stale` (`Retry-After: 5`) while `/ready`, `/health`, `/v1/models`, and `/v1/provider/models` stay 200. Inference responses carry `Cache-Control: no-store`.",
+        "description": "The gateway could not reach the inference router, or the router reported that inference was unavailable (`inference_unavailable`, `Retry-After: 2`). A gateway that has not yet applied its first key snapshot from the admin, or (chart `gateway.keySource: cloud`) whose check of the key got no answer from Confidential Cloud, answers `key_registry_not_ready` without `Retry-After`; the cloud case is transient, and a retry may succeed. Once a held key snapshot has not been confirmed by a pull within `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS` (default 300 s), all four inference routes fail closed before authentication with `key_registry_stale` (`Retry-After: 5`) while `/ready`, `/health`, `/v1/models`, and `/v1/provider/models` stay 200. Inference responses carry `Cache-Control: no-store`.",
         "headers": {
           "Retry-After": {
             "description": "The number of seconds to wait before a retry (`2` for `inference_unavailable`, `5` for `key_registry_stale`; absent for `key_registry_not_ready`).",

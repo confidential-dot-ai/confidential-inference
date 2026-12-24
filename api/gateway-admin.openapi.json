@@ -127,7 +127,7 @@
       "get": {
         "operationId": "getGatewayKeySnapshot",
         "summary": "Pull the key registry snapshot (served by the admin)",
-        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token (supplied by the Trust Authority secret `/confidential-inference/gateway/product-usage`, which holds only `token`). The gateway pulls at startup, every 5 seconds until the first snapshot is applied and after any failed or refused pull, and every 30 seconds otherwise. It follows no redirect, reads at most 4 MiB, and trusts system public roots unless `GATEWAY_ADMIN_CA_PEM` (`gateway.admin.caPem`, PEM bundle, fail-closed) is set, in which case it trusts only that CA. It applies the body like a push (same checks and revision rule). Once a held snapshot exceeds `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS` (default 300 s, range 60..=86400) without a confirmed pull, inference answers 503 `key_registry_stale` (`Retry-After: 5`) before authentication while `/ready` and `/health` stay 200. Until the first snapshot is applied, `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
+        "description": "The admin serves this route; the gateway calls it. The admin answers with the snapshot of the key realm and environment bound to the bearer token (supplied by the Trust Authority secret `/confidential-inference/gateway/product-usage`, which holds only `token`). The gateway pulls at startup, every 5 seconds until the first snapshot is applied and after any failed or refused pull, and every 30 seconds otherwise. It follows no redirect, reads at most 4 MiB, and trusts system public roots unless `GATEWAY_ADMIN_CA_PEM` (`gateway.admin.caPem`, PEM bundle, fail-closed) is set, in which case it trusts only that CA. It applies the body like a push (same checks and revision rule). A failed pull keeps the snapshot the gateway already holds. Once a held snapshot exceeds `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS` (default 300 s, range 60..=86400) without a confirmed pull, inference answers 503 `key_registry_stale` (`Retry-After: 5`) before authentication while `/ready` and `/health` stay 200. Until the first snapshot is applied, `/ready` answers 503 and inference answers 503 `key_registry_not_ready`.",
         "security": [
           {
             "gatewayBearerToken": []
@@ -544,7 +544,7 @@
           "tokens",
           "window"
         ],
-        "description": "The largest number of tokens (input tokens plus output tokens of the usage events) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`).",
+        "description": "The largest number of tokens (input tokens plus output tokens) one key may use in one UTC calendar window. The gateway refuses a new request when the spend is at or above `tokens` (`429 insufficient_quota`, `Retry-After` until the window ends). It does not stop a request in flight, so the spend can go over the budget by the requests in flight and by the spend the gateway does not see yet (see `tokenUsage`). A gateway that records no usage events cannot count the spend, so it refuses every request of a key with a budget (`429 token_budget_unavailable`).",
         "properties": {
           "tokens": {
             "type": "integer",
@@ -567,7 +567,7 @@
           "asOf",
           "keys"
         ],
-        "description": "The spend the admin measured from the stored usage events of all gateways. The gateway applies it from every snapshot it does not refuse, also from one that repeats the held revision, when `asOf` is newer than the spend it holds. The gateway adds the tokens it counted itself after `asOf` minus 30 seconds. A key with a budget and no entry has a spend of 0 from the admin. An entry for another window counts nothing.",
+        "description": "The spend the admin measured from the stored usage events of all gateways. The gateway applies it from every snapshot it does not refuse, also from one that repeats the held revision, when `asOf` is newer than the spend it holds. The gateway adds the tokens it counted itself after `asOf` minus 30 seconds. It also adds, for the rest of the budget window, the tokens of its responses from an unapproved upstream model: no usage event carries them, so they never appear here, and a key can get `429 insufficient_quota` while `tokens` is below its budget. Each replica holds its own in memory; they end with the window, a restart, or a snapshot that removes the budget or gives it a window with another start. A key with a budget and no entry has a spend of 0 from the admin. An entry for another window counts nothing.",
         "properties": {
           "asOf": {
             "type": "string",

@@ -254,14 +254,28 @@ async fn live_pricing_updates_feed_and_rejects_invalid_payloads()
             {"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}},
             {"id": "example/model", "price": {"currency": "USD", "inputPerMillionTokens": "0.50", "outputPerMillionTokens": "2.0"}}
         ]}),
-        // Unknown field (rejected by deny_unknown_fields)
-        json!({"items": [{"id": "example/model", "injected": true, "price": {"currency": "USD", "inputPerMillionTokens": "0.25", "outputPerMillionTokens": "1.0"}}]}),
     ] {
         let rejected = serde_json::from_value::<PricingFeedResponse>(bad)
             .map_or(true, |parsed| live.apply_pricing(&parsed).is_err());
         assert!(rejected);
         assert_eq!(live.document(), before_bad);
     }
+
+    // Unknown fields are ignored so Cloud can add fields without breaking gateways.
+    let forward_compat: PricingFeedResponse = serde_json::from_value(json!({
+        "futureField": "ignored",
+        "items": [{
+            "id": "example/model",
+            "futureItemField": true,
+            "price": {
+                "currency": "USD",
+                "inputPerMillionTokens": "0.25",
+                "outputPerMillionTokens": "1.0",
+                "futurePriceField": 1
+            }
+        }]
+    }))?;
+    assert_eq!(live.apply_pricing(&forward_compat), Ok(1));
 
     // Missing served model falls back to pinned deploy defaults.
     let empty: PricingFeedResponse = serde_json::from_value(json!({"items": []}))?;

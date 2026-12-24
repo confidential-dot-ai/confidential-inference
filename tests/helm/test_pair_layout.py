@@ -106,6 +106,32 @@ class PairLayoutTests(unittest.TestCase):
         cls.documents = documents(render())
         cls.two = documents(render("--set", "inference.replicas=2"))
 
+    def test_cluster_routing_overrides_leave_pd_router_args_unchanged(self):
+        changed = documents(render("--set", "router.policy=power_of_two",
+                                   "--set-json", "router.cacheThreshold=0.6",
+                                   "--set-json", "router.balanceAbsThreshold=65536",
+                                   "--set-json", "router.balanceRelThreshold=1.2"))
+        def args(found, name):
+            return named(found, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]["args"]
+        pd_names = [item["metadata"]["name"] for item in self.documents
+                    if item["kind"] == "Deployment" and item["metadata"]["name"].startswith("pd-router-")]
+        self.assertTrue(pd_names)
+        for name in pd_names:
+            self.assertEqual(args(changed, name), args(self.documents, name))
+        for flag in ("--policy=power_of_two", "--cache-threshold=0.6",
+                     "--balance-abs-threshold=65536", "--balance-rel-threshold=1.2"):
+            self.assertIn(flag, args(changed, "sglang-router"))
+
+    def test_cluster_and_pd_routers_share_the_pair_startup_budget(self):
+        for budget in (10800, 21600):
+            with self.subTest(budget=budget):
+                found = documents(render("--set", f"inference.pair.startupTimeoutSeconds={budget}",
+                                         "--set", "inference.replicas=2"))
+                self.assertEqual(pair_config(found)["startupTimeoutSeconds"], budget)
+                for name in ("sglang-router", "pd-router-0", "pd-router-1"):
+                    container = named(found, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]
+                    self.assertIn(f"--worker-startup-timeout-secs={budget}", container["args"])
+
     def test_one_statefulset_of_identical_pairs_and_no_worker(self):
         for found, replicas in ((self.documents, 1), (self.two, 2)):
             pairs = named(found, "StatefulSet", "inference-pair")
@@ -244,6 +270,26 @@ class PairLayoutTests(unittest.TestCase):
                     and item["metadata"]["name"] == "inference-pair")
         self.assertEqual(pair["spec"]["template"]["spec"]["terminationGracePeriodSeconds"],
                          config["shutdownTimeoutSeconds"] + 15)
+
+    def test_pool_selectors_place_the_pairs_and_the_router_by_node_labels(self):
+        pair = named(self.two, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        router = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]
+        self.assertNotIn("nodeSelector", pair)
+        self.assertEqual(list(router["nodeSelector"]), ["kubernetes.io/hostname"])
+        gpu, cpu = {"cloud.confidential.ai/node-pool": "gpu"}, {"cloud.confidential.ai/node-pool": "cpu"}
+        found = documents(render("--set", "inference.replicas=2",
+                                 "--set-json", f"scheduling.inferencePoolSelector={json.dumps(gpu)}",
+                                 "--set-json", f"scheduling.routerNodeSelector={json.dumps(cpu)}"))
+        pair = named(found, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+        self.assertEqual(pair["nodeSelector"], gpu)
+        self.assertNotIn("affinity", pair)
+        self.assertEqual(named(found, "Deployment", "sglang-router")["spec"]["template"]["spec"]["nodeSelector"], cpu)
+        # The pool selector replaces the volume's node pin and inferenceNodeSelector.
+        for extra in (VOLUME, ("--set-json", 'scheduling.inferenceNodeSelector={"role": "other"}')):
+            pair = named(documents(render(*extra, "--set-json", f"scheduling.inferencePoolSelector={json.dumps(gpu)}")),
+                         "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+            self.assertEqual(pair["nodeSelector"], gpu)
+            self.assertNotIn("affinity", pair)
 
     def test_the_cache_aware_router_routes_between_the_pd_routers(self):
         container = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]["containers"][0]
@@ -602,6 +648,22 @@ class PairLayoutTests(unittest.TestCase):
         admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
         self.assertEqual(admission["refusals"](found), [])
 
+    def test_the_gate_checks_the_pinned_verity_root_only_with_check_root(self):
+        root = "c" * 64
+        pin = ("--set-string", f"inference.model.mountVerification.verityRootHash={root}")
+        gate = pair_config(documents(render(*VOLUME, *pin)))["modelGate"]
+        self.assertFalse([arg for arg in gate if arg.startswith("--expected-verity-root")])
+        gate = pair_config(documents(render(*VOLUME, *pin, "--set", "inference.model.mountVerification.check=root")))[
+            "modelGate"]
+        self.assertIn(f"--expected-verity-root={root}", gate[:gate.index("--")])
+        result = render(*VOLUME, "--set", "inference.model.mountVerification.check=root", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("needs verityRootHash", result.stderr)
+        # The environment turns the download on.
+        result = render(*pin, "--set", "inference.model.mountVerification.check=root", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not inference.model.download", result.stderr)
+
     def test_the_volume_consumer_allowlist_rules(self):
         """The allowlist generator gives the pair the volume's `data` mount rule and `secrets` grant,
         and one exit per seed address (C8s v0.101.9 docs/volumes.md "The mount policy")."""
@@ -817,6 +879,176 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                 result = render(values=changed, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
+
+    def test_additional_pair_pool_renders_1214_alongside_1017(self):
+        engine_1214 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        extra_pool = [{
+            "name": "1214",
+            "replicas": 2,
+            "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-1214"},
+            "engineImage": "confidentialSglangEngineSecondary",
+            "servedModelName": "deepseek-ai/DeepSeek-V4.1-Flash-1214-v2",
+            "model": {
+                "name": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+            },
+            "pair": {
+                "plan": "dsv41-b300-4x-ced-1214",
+                "decode": {"port": 8044},
+            },
+        }]
+        res = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_1214}",
+            "--set-json", 'scheduling.inferencePoolSelector={"cloud.confidential.ai/node-pool":"gpu"}',
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            "--set", "router.maxConcurrentRequests=1024",
+            values=self.values,
+        )
+        found = documents(res)
+        primary_sts = named(found, "StatefulSet", "inference-pair")
+        pool_sts = named(found, "StatefulSet", "inference-pair-1214")
+        self.assertEqual(
+            primary_sts["spec"]["template"]["spec"]["nodeSelector"],
+            {"cloud.confidential.ai/node-pool": "gpu"},
+        )
+        self.assertEqual(
+            pool_sts["spec"]["template"]["spec"]["nodeSelector"],
+            {"cloud.confidential.ai/node-pool": "gpu-1214"},
+        )
+        self.assertEqual(
+            pool_sts["spec"]["template"]["spec"]["containers"][0]["image"],
+            engine_1214,
+        )
+        self.assertEqual(pool_sts["spec"]["replicas"], 2)
+        self.assertEqual(
+            pool_sts["spec"]["template"]["metadata"]["annotations"]["confidential.ai/cw"],
+            "inference-pair-1214",
+        )
+        # Both primary and 1214 PD routers carry sglang-router discovery labels,
+        # and additional pool replica labels are disjoint from primary.
+        for pd_name, expected_replica in (
+            ("pd-router-0", "0"),
+            ("pd-router-1214-0", "1214-0"),
+            ("pd-router-1214-1", "1214-1"),
+        ):
+            dep = named(found, "Deployment", pd_name)
+            labels = dep["spec"]["template"]["metadata"]["labels"]
+            self.assertEqual(labels["app.kubernetes.io/component"], "pd-router")
+            self.assertEqual(labels["confidential.ai/traffic-eligible"], "true")
+            self.assertEqual(labels["confidential.ai/replica"], expected_replica)
+        # Per-pool NetworkPolicies allow the 1214 pool's decode port 8044.
+        pool_pd_np = named(found, "NetworkPolicy", "pd-router-paths-1214")
+        pool_pair_np = named(found, "NetworkPolicy", "pair-ingress-1214")
+        pd_ports = {p["port"] for rule in pool_pd_np["spec"]["egress"] for p in rule["ports"]}
+        pair_ports = {p["port"] for p in pool_pair_np["spec"]["ingress"][0]["ports"]}
+        self.assertIn(8044, pd_ports)
+        self.assertIn(8044, pair_ports)
+        # Both primary and additional pool models are wired into gateway & router routes.
+        gw = named(found, "Deployment", "gateway")
+        gw_env = {e["name"]: e["value"] for e in gw["spec"]["template"]["spec"]["containers"][0]["env"]}
+        gw_cfg = json.loads(gw_env["GATEWAY_RUNTIME_CONFIG"])
+        self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
+        self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
+
+    def test_additional_pair_pool_usage_rejects_ambiguous_admin_engine_ramp(self):
+        primary_model = self.values["inference"]["model"]["name"]
+        engine_v2 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        extra_pool = [{
+            "name": "v2",
+            "replicas": 1,
+            "engineImage": "confidentialSglangEngineSecondary",
+            "servedModelName": f"{primary_model}-v2",
+        }]
+        usage_models = {
+            primary_model: {
+                "served_model": primary_model,
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        # Legacy admin usage mode rejects same-public-model servedModelName ramp
+        # so unbilled usage mismatch cannot occur.
+        bad = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(usage_models)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must include active additionalPairPools entry", bad.stderr)
+
+        # Listing both backend names in served_models allows the same-model engine ramp.
+        usage_models_multi = {
+            primary_model: {
+                "served_model": primary_model,
+                "served_models": [primary_model, f"{primary_model}-v2"],
+                "model_revision": self.values["inference"]["model"]["revision"],
+            }
+        }
+        render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set", "gateway.usage.enabled=true",
+            "--set-json", f"gateway.usage.models={json.dumps(usage_models_multi)}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+        )
+
+        # Omitting servedModelName on a same-model additional pool collides with primary.
+        colliding = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set-json", f"inference.additionalPairPools={json.dumps([{'name': 'v2', 'replicas': 1, 'engineImage': 'confidentialSglangEngineSecondary'}])}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(colliding.returncode, 0)
+        self.assertIn("collides with another active pool", colliding.stderr)
+
+        # Duplicate pool names fail fast.
+        dup = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set-json", f"inference.additionalPairPools={json.dumps([extra_pool[0], extra_pool[0]])}",
+            values=self.values,
+            check=False,
+        )
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertIn("duplicate inference.additionalPairPools entry name", dup.stderr)
+
+        # Router routes map each pool's backend 1-to-1 (never expanding P -> [P, P-v2])
+        # and mount CI_ROUTER_MODEL_ROUTES_FILE so the pinned sglang-router isolates pools.
+        res = render(
+            *VOLUME,
+            "--set", f"images.confidentialSglangEngineSecondary={engine_v2}",
+            "--set-json", f"inference.additionalPairPools={json.dumps(extra_pool)}",
+            values=self.values,
+        )
+        found = documents(res)
+        routes_cm = next(
+            d for d in found
+            if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "sglang-router-model-routes"
+        )
+        routes_doc = json.loads(routes_cm["data"]["routes.json"])
+        self.assertEqual(routes_doc["schemaVersion"], 1)
+        self.assertEqual(routes_doc["routes"][primary_model], [primary_model])
+        self.assertEqual(routes_doc["routes"][f"{primary_model}-v2"], [f"{primary_model}-v2"])
+        router_dep = next(
+            d for d in found
+            if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "sglang-router"
+        )
+        router_env = {e["name"]: e.get("value") for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(router_env.get("CI_ROUTER_MODEL_ROUTES_FILE"), "/mnt/c8s-data/model-routes/routes.json")
+        router_dep = named(found, "Deployment", "sglang-router")
+        router_env = {e["name"]: e["value"] for e in router_dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        routes = json.loads(router_env["CI_ROUTER_MODEL_ROUTES"])["routes"]
+        self.assertEqual(routes[f"{primary_model}-v2"], [f"{primary_model}-v2"])
+        for k, backends in routes.items():
+            if k != f"{primary_model}-v2":
+                self.assertNotIn(f"{primary_model}-v2", backends)
 
 
 if __name__ == "__main__":

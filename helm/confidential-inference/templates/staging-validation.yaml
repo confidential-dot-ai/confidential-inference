@@ -62,7 +62,7 @@ spec:
       imagePullSecrets:
         - name: {{ .Values.imagePullSecret.name }}
       nodeSelector:
-        kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName }}
+        {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
       securityContext:
         fsGroup: 65532
         seccompProfile:
