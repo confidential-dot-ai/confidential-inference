@@ -26,6 +26,10 @@ collection:
   sensitiveLabelsForbidden:
     - authorization
     - api_key
+    - api_key_id
+    # Gateway Prometheus metrics export a keyed pseudonym under the `key_id`
+    # label (`kp_...` from `KeyPseudonyms::pseudonym`), never the raw key record ID;
+    # see `docs/telemetry-egress.md`.
     - api_key_hash
     - client_secret
     - access_token
@@ -34,8 +38,8 @@ collection:
     - response
   # Labels only the gateway job may ship, and only gatewayOnly rules may use.
   gatewayOnlyBoundedLabels:
-    # key_id ships: the gateway's key record identifier (key_...), never key
-    # material. Its values come only from the key registry, and
+    # key_id ships: the keyed pseudonym (kp_...) of the gateway's key record,
+    # never the record identifier or key material, and
     # docs/telemetry-egress.md (section 3.1) gives the reason it leaves.
     - key_id
     - api_key_name

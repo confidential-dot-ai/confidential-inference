@@ -170,6 +170,9 @@ def check(recipe: Any, directory_name: str) -> None:
         text(replica["plan"], "replica.plan", NAME)
         require(engine["image"] == "confidentialSglangEngine",
                 "a pair replica needs engine.image confidentialSglangEngine, the image that bakes its plan")
+    # Descriptive metadata kept for recipe and chart schema compatibility;
+    # nothing verifies these values as pod annotations (the GPU models a node
+    # accepts are configured in the worker launch file's nvidiaGPUModels).
     architectures = replica["gpuArchitectures"]
     require(isinstance(architectures, list) and architectures and len(set(architectures)) == len(architectures)
             and all(item in GPU_ARCHITECTURES for item in architectures),

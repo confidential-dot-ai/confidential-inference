@@ -500,7 +500,9 @@
           "properties": {
             "url": {"type": "string", "pattern": "^https://[a-z0-9.-]+/[^?#]*$"},
             "address": {"type": "string", "format": "ipv4"},
-            "allowedCidrs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^([0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/[0-9]{1,3})$"}}
+            "allowedCidrs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^([0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:.]*:[0-9a-fA-F:.]*/[0-9]{1,3})$"}},
+            "keySnapshotMaxAgeSeconds": {"type": "integer", "minimum": 60, "maximum": 86400},
+            "caPem": {"type": "string", "maxLength": 65536}
           }
         },
         "keySource": {"enum": ["admin", "cloud"]},

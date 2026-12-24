@@ -403,6 +403,8 @@ pub(crate) fn request(mut payload: Value) -> Result<Value, ResponsesError> {
         }
         result["max_tokens"] = max_tokens.clone();
     }
+    // `prompt_cache_key` is read by `proxy_inference` before translation to
+    // partition the prefix-cache salt and is intentionally not forwarded.
     for key in [
         "temperature",
         "top_p",
@@ -670,7 +672,9 @@ impl Output for ResponsesOutput {
 
     fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            let code = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+            let code = if failure.kind() == io::ErrorKind::PermissionDenied {
+                "invalid_api_key"
+            } else if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
                 "rate_limited"
             } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
                 "invalid_request"
@@ -1198,10 +1202,10 @@ impl ResponsesStream {
             &[],
             &Value::Null,
         );
-        let message = if code == "rate_limited" {
-            "The service is busy. Wait, then retry the request."
-        } else {
-            "The response failed before it was complete."
+        let message = match code {
+            "rate_limited" => "The service is busy. Wait, then retry the request.",
+            "invalid_api_key" => "The API key is no longer active.",
+            _ => "The response failed before it was complete.",
         };
         failed["error"] = json!({"code": code, "message": message});
         self.emit("response.failed", json!({"response": failed}))

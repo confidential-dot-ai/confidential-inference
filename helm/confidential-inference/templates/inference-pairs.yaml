@@ -357,8 +357,6 @@ spec:
         confidential.ai/c8s-volumes: {{ printf "%s=%s" $volumeName .Values.inference.model.c8sVolumeSource | quote }}
         confidential.ai/c8s-volume-dir: {{ .Values.inference.model.volumeDirectory | quote }}
         {{- end }}
-        confidential.ai/gpu-architectures: {{ join "," .Values.inference.gpuArchitectures | quote }}
-        confidential.ai/attested-gpu-count: {{ gt (int .Values.inference.attestedGpuCount) 0 | ternary (int .Values.inference.attestedGpuCount) (int .Values.inference.gpusPerReplica) | quote }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $decode.port | quote }}
     spec:

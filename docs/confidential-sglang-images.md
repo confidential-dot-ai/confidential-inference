@@ -52,10 +52,12 @@ is the first 12 hex digits of the source commit, with one asset,
   `image` is that component's exact untagged name below
   `ghcr.io/confidential-dot-ai/confidential-sglang/`; its `reference` and
   `tag` must match its digest and source commit.
-- `builds` are the digests of the two clean builds. Both must equal
-  `digest`. They replace this repository's own two-build image audit.
-- `run` is a run of the images workflow **on `main`** in confidential-sglang
-  itself. Records from any other repository are refused, including those of
+- `builds` are the digests of the two clean builds run by confidential-sglang's
+  own workflow. Both must equal `digest`. The release record is not signed;
+  this repository checks the record's schema and field consistency rather than
+  verifying a signature or rebuilding the engine and router images itself.
+- `run` names a run of the images workflow **on `main`** in confidential-sglang
+  itself. Records naming any other repository are refused, including those of
   the archived `confidential-sglang-ci`, which built the first record
   (`images-d0169679925d`) while Actions were off in confidential-sglang.
 - The run ID and attempt are positive integers. Its URL names that

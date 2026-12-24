@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "<http::uri::Uri as std::fmt::Debug>::fmt", reason = "URIs can carry client paths and queries; never debug-format them into logs" },
+    { path = "<http::header::HeaderMap as std::fmt::Debug>::fmt", reason = "HeaderMaps carry client headers and credentials; never debug-format them into logs" },
+    { path = "<http::request::Request as std::fmt::Debug>::fmt", reason = "Requests carry client URIs and headers; never debug-format them into logs" },
+]

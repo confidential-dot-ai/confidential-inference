@@ -59,6 +59,11 @@ no limits.
   gets `429 insufficient_quota` and `Retry-After` until the window ends.
   We use 429, not 402, because the OpenAI API uses 429 with this code, and
   OpenAI clients know it.
+  A request counts with the tokens the gateway observed: those of its usage
+  event, and for an unapproved upstream model the tokens its event leaves
+  out. For a stream that the client closes early, this includes the usage
+  that arrives while the gateway reads the stream on after the close
+  (`product-usage.md`, "Cancelled streams"), and can be none.
 - `concurrency` (1 to 65536): the requests of the key in flight on each
   gateway replica. It replaces the chart's `perKeyConcurrency` for this key,
   so one high-volume key can run more requests at once than the others,
@@ -77,7 +82,9 @@ events in the current window at time `asOf`. This count includes all
 replicas and all earlier gateway processes, so it stays correct after a
 restart. The gateway pulls a snapshot every 30 s and applies a newer
 `asOf` also when the revision does not change. Between two pulls, each
-replica adds the tokens of the requests it finished itself. A response
+replica adds the tokens of the requests it finished itself. A stream that
+the client closes early adds the tokens observed until the gateway stops
+reading it, including usage that arrives after the close. A response
 from an unapproved upstream model has a usage event without token counts
 (`product-usage.md`), so the admin never counts it. Only the replica that
 served it counts its tokens, in memory, until the window ends, the process

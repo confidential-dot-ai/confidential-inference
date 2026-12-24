@@ -783,9 +783,12 @@ impl CatalogClient {
             builder = builder.resolve(&host, std::net::SocketAddr::new(address, port));
         }
         if let Some(pem) = &config.tls_ca_pem {
-            let cert =
-                reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|_| "invalid_ca_pem")?;
-            builder = builder.tls_certs_only([cert]);
+            let certificates = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+                .map_err(|_| "invalid_ca_pem")?;
+            if certificates.is_empty() {
+                return Err("invalid_ca_pem");
+            }
+            builder = builder.tls_certs_only(certificates);
         }
         let http = builder.build().map_err(|_| "client_build_failed")?;
         Ok(Self {
@@ -1603,6 +1606,20 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn catalog_client_refuses_a_ca_without_certificates() {
+        for bad in ["not-a-pem", "   "] {
+            let client = CatalogClient::new(&CatalogClientConfig {
+                url: "https://admin.example.com/pricing".to_owned(),
+                token: None,
+                api_version: None,
+                connect_address: None,
+                tls_ca_pem: Some(bad.to_owned()),
+            });
+            assert_eq!(client.err(), Some("invalid_ca_pem"), "CA {bad:?}");
+        }
     }
 
     #[test]

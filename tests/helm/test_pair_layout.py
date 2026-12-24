@@ -162,8 +162,8 @@ class PairLayoutTests(unittest.TestCase):
                          ("32", "400Gi"))
         annotations = template["metadata"]["annotations"]
         self.assertEqual(annotations["confidential.ai/cw"], "inference-pair")
-        self.assertEqual(annotations["confidential.ai/attested-gpu-count"], "4")
-        self.assertEqual(annotations["confidential.ai/gpu-architectures"], "BLACKWELL")
+        self.assertNotIn("confidential.ai/attested-gpu-count", annotations)
+        self.assertNotIn("confidential.ai/gpu-architectures", annotations)
         self.assertNotIn("confidential.ai/c8s-volumes", annotations)
         # The model download: one emptyDir and the manifest, no per-pair model disk.
         volumes = {volume["name"]: volume for volume in template["spec"]["volumes"]}
@@ -408,11 +408,17 @@ class PairLayoutTests(unittest.TestCase):
                 config["receivers"]["prometheus"]["config"]["scrape_configs"]}
         for name in ("sglang-router", "pd-router"):
             job = jobs[name]
-            for rule in job.get("metric_relabel_configs", []):
-                # Only label filters: no rule keeps or drops series by name.
-                self.assertEqual(rule["action"], "labelkeep", (name, rule))
-                for label in ("__name__", "job", "instance", "component"):
-                    self.assertRegex(label, f"^(?:{rule['regex']})$", (name, rule))
+            relabels = job.get("metric_relabel_configs", [])
+            # No rule filters by metric name; path/endpoint filters accept empty labels
+            # so unlabeled router memory gauges always leave, followed by labelkeep.
+            for rule in relabels[:-1]:
+                self.assertNotIn("__name__", rule.get("source_labels", []), (name, rule))
+                if rule.get("source_labels") in (["path"], ["endpoint"]):
+                    self.assertRegex("", rule["regex"], (name, rule))
+            keep = relabels[-1]
+            self.assertEqual(keep["action"], "labelkeep", (name, keep))
+            for label in ("__name__", "job", "instance", "component"):
+                self.assertRegex(label, f"^(?:{keep['regex']})$", (name, keep))
         # The second gate keeps labels only; it never removes a series.
         statements = config["processors"]["transform/metrics"]["metric_statements"]
         self.assertTrue(all(item.startswith("keep_keys(datapoint.attributes, ") for item in statements), statements)

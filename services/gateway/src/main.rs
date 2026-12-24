@@ -75,6 +75,18 @@ struct Args {
     /// (`GET /v1/inference-models` / `GET /api/gateway/pricing` JSON shape).
     #[arg(long, env = "GATEWAY_PRICING_URL", default_value = "")]
     pricing_url: String,
+    /// Optional PEM-encoded CA certificate (or bundle) pinning the admin HTTPS
+    /// endpoint. When unset or empty, the client trusts the default public roots.
+    #[arg(long, env = "GATEWAY_ADMIN_CA_PEM")]
+    admin_ca_pem: Option<String>,
+    /// Maximum monotonic age in seconds of a pulled key snapshot before
+    /// inference routes answer 503 `key_registry_stale`.
+    #[arg(
+        long,
+        env = "GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS",
+        default_value_t = confidential_gateway::api_keys::DEFAULT_SNAPSHOT_MAX_AGE_SECONDS
+    )]
+    key_snapshot_max_age_seconds: u64,
     #[arg(long, env = "GATEWAY_USAGE_MODELS", default_value = "{}")]
     usage_models: String,
     #[arg(long, env = "GATEWAY_USAGE_ENABLED", default_value_t = false)]
@@ -251,11 +263,15 @@ async fn main() -> Result<()> {
     tracing::info!("gateway configuration validated");
 
     let secret_wait = Duration::from_secs(args.secret_wait_seconds);
-    let metrics = Arc::new(GatewayMetrics::new(args.environment.clone()));
     let pepper = wait_for_bounded_file(&args.api_key_pepper_file, 4_096, secret_wait)?;
     let key_pseudonyms = log_privacy::KeyPseudonyms::from_pepper(&pepper);
+    let metrics = Arc::new(GatewayMetrics::with_key_pseudonyms(
+        args.environment.clone(),
+        key_pseudonyms.clone(),
+    ));
     let keys = KeyStore::new(pepper, &args.environment)
         .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
+        .with_max_age(Duration::from_secs(args.key_snapshot_max_age_seconds))
         .with_metrics(metrics.clone());
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
     let http = confidential_gateway::inference_client(timeout, &args.inference_url)
@@ -361,36 +377,15 @@ async fn main() -> Result<()> {
         live_catalog.clone(),
     ));
     if !args.pricing_url.is_empty() {
-        let catalog_token = if let Some(tok) = explicit_catalog_token {
-            Some(tok)
-        } else if let Some(a) = admin.as_ref() {
-            let pricing_uri: reqwest::Url = args
-                .pricing_url
-                .parse()
-                .context("parse GATEWAY_PRICING_URL")?;
-            let admin_uri: reqwest::Url = args
-                .admin_endpoint
-                .parse()
-                .context("parse GATEWAY_ADMIN_ENDPOINT")?;
-            if pricing_uri.origin() != admin_uri.origin() {
-                bail!(
-                    "GATEWAY_PRICING_URL must share the GATEWAY_ADMIN_ENDPOINT origin when no explicit catalog token is configured"
-                );
-            }
-            Some(a.token.clone())
-        } else {
-            None
-        };
+        let config = catalog_config(
+            &args,
+            explicit_catalog_token,
+            admin.as_ref().map(|source| source.token.as_str()),
+        )?;
         let catalog_client = Arc::new(
-            live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
-                url: args.pricing_url.clone(),
-                token: catalog_token,
-                api_version: Some("2026-10-15".to_owned()),
-                connect_address: None,
-                tls_ca_pem: None,
-            })
-            .map_err(anyhow::Error::msg)
-            .context("configure the live model catalog client")?,
+            live_catalog::CatalogClient::new(&config)
+                .map_err(anyhow::Error::msg)
+                .context("configure the live model catalog client")?,
         );
         tokio::spawn(live_catalog::sync_catalog(
             catalog_client,
@@ -421,6 +416,8 @@ async fn main() -> Result<()> {
     );
     let app = with_instance_header(app, args.gateway_instance_id.as_deref())?;
 
+    // Scraped over the attested mesh by telemetry-collector; the gateway-ingress
+    // NetworkPolicy restricts this port to telemetry-collector pods only.
     let metrics_listener = tokio::net::TcpListener::bind(args.metrics_listen)
         .await
         .context("bind the private metrics listener")?;
@@ -460,13 +457,15 @@ async fn main() -> Result<()> {
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("serve the public gateway")?;
-    // Every request has finished, so every usage event is queued.
     if let Some(AdminSource {
         client,
         usage: Some(usage),
         ..
     }) = &admin
     {
+        // A stream read on after its client closed outlives its connection.
+        // `end_streams` ends it before the graceful shutdown deadline.
+        usage.records_closed().await;
         usage.flush(client, USAGE_FLUSH_TIMEOUT).await;
     }
     Ok(())
@@ -495,14 +494,9 @@ fn admin_source(
     )?)
     .context("invalid admin client secret")?;
     let admin_token = secret.token.clone();
-    let admin_config = admin_client::Config {
-        endpoint: args.admin_endpoint.clone(),
-        token: secret.token,
-        pricing_url: None,
-        tls_ca_pem: None,
-        connect_address: None,
-        models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
-    };
+    let mut admin_config = build_admin_config(args, secret.token)?;
+    // The live catalog client polls the pricing URL.
+    admin_config.pricing_url = None;
     let admin = Arc::new(AdminClient::new(&admin_config).map_err(anyhow::Error::msg)?);
     tokio::spawn(admin_client::sync_keys(
         admin.clone(),
@@ -624,6 +618,58 @@ async fn wait_for_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+fn admin_ca_pem(args: &Args) -> Option<String> {
+    args.admin_ca_pem.clone().filter(|pem| !pem.is_empty())
+}
+
+/// The live catalog client's settings. Without its own token it sends the
+/// admin token, so it then polls the admin origin only and trusts the same CA
+/// as the admin client.
+fn catalog_config(
+    args: &Args,
+    catalog_token: Option<String>,
+    admin_token: Option<&str>,
+) -> Result<live_catalog::CatalogClientConfig> {
+    let (token, tls_ca_pem) = match (catalog_token, admin_token) {
+        (Some(token), _) => (Some(token), None),
+        (None, Some(token)) => {
+            let pricing_uri: reqwest::Url = args
+                .pricing_url
+                .parse()
+                .context("parse GATEWAY_PRICING_URL")?;
+            let admin_uri: reqwest::Url = args
+                .admin_endpoint
+                .parse()
+                .context("parse GATEWAY_ADMIN_ENDPOINT")?;
+            if pricing_uri.origin() != admin_uri.origin() {
+                bail!(
+                    "GATEWAY_PRICING_URL must share the GATEWAY_ADMIN_ENDPOINT origin when no explicit catalog token is configured"
+                );
+            }
+            (Some(token.to_owned()), admin_ca_pem(args))
+        }
+        (None, None) => (None, None),
+    };
+    Ok(live_catalog::CatalogClientConfig {
+        url: args.pricing_url.clone(),
+        token,
+        api_version: Some("2026-10-15".to_owned()),
+        connect_address: None,
+        tls_ca_pem,
+    })
+}
+
+fn build_admin_config(args: &Args, token: String) -> Result<admin_client::Config> {
+    Ok(admin_client::Config {
+        endpoint: args.admin_endpoint.clone(),
+        token,
+        pricing_url: (!args.pricing_url.is_empty()).then(|| args.pricing_url.clone()),
+        tls_ca_pem: admin_ca_pem(args),
+        connect_address: None,
+        models: serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?,
+    })
 }
 
 fn protection_config(args: &Args) -> ProtectionConfig {
@@ -766,6 +812,12 @@ fn validate_args(args: &Args) -> Result<()> {
     }
     if !(1..=600).contains(&args.secret_wait_seconds) {
         bail!("GATEWAY_SECRET_WAIT_SECONDS is outside the safe range");
+    }
+    if !(confidential_gateway::api_keys::MIN_SNAPSHOT_MAX_AGE_SECONDS
+        ..=confidential_gateway::api_keys::MAX_SNAPSHOT_MAX_AGE_SECONDS)
+        .contains(&args.key_snapshot_max_age_seconds)
+    {
+        bail!("GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS is outside the safe range");
     }
     if args.model.is_empty() || args.model.len() > 256 {
         bail!("GATEWAY_MODEL must identify one configured model");
@@ -1025,6 +1077,9 @@ mod tests {
             admin_config_file: PathBuf::from("/run/c8s/secrets/product-usage"),
             admin_endpoint: "https://admin.example.com/api/usage/ingest".into(),
             pricing_url: String::new(),
+            admin_ca_pem: None,
+            key_snapshot_max_age_seconds:
+                confidential_gateway::api_keys::DEFAULT_SNAPSHOT_MAX_AGE_SECONDS,
             usage_models: "{}".into(),
             usage_enabled: false,
             router_namespace: None,
@@ -1226,6 +1281,82 @@ mod tests {
         let mut value = args();
         value.secret_wait_seconds = 0;
         assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn key_snapshot_max_age_is_bounded() {
+        let mut value = args();
+        assert_eq!(value.key_snapshot_max_age_seconds, 300);
+        assert!(validate_args(&value).is_ok());
+        value.key_snapshot_max_age_seconds = 60;
+        assert!(validate_args(&value).is_ok());
+        value.key_snapshot_max_age_seconds = 86_400;
+        assert!(validate_args(&value).is_ok());
+        value.key_snapshot_max_age_seconds = 59;
+        assert!(validate_args(&value).is_err());
+        value.key_snapshot_max_age_seconds = 86_401;
+        assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn catalog_client_pins_the_admin_ca_only_with_the_admin_token() -> Result<()> {
+        let ca = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_owned()])?;
+        let pem = ca.cert.pem();
+        let mut value = args();
+        value.admin_endpoint = "https://admin.example.com".to_owned();
+        value.pricing_url = "https://admin.example.com/pricing".to_owned();
+        value.admin_ca_pem = Some(pem.clone());
+
+        let config = catalog_config(&value, None, Some("admin-token"))?;
+        assert_eq!(config.token.as_deref(), Some("admin-token"));
+        assert_eq!(config.tls_ca_pem.as_deref(), Some(pem.as_str()));
+
+        let config = catalog_config(
+            &value,
+            Some("catalog-token".to_owned()),
+            Some("admin-token"),
+        )?;
+        assert_eq!(config.token.as_deref(), Some("catalog-token"));
+        assert!(config.tls_ca_pem.is_none());
+
+        value.pricing_url = "https://catalog.example.com/pricing".to_owned();
+        assert!(catalog_config(&value, None, Some("admin-token")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn admin_ca_pem_pins_or_defaults_cleanly() -> Result<()> {
+        let token = "a".repeat(40);
+        let mut value = args();
+        // Unset -> None, preserves default public roots.
+        let config = build_admin_config(&value, token.clone())?;
+        assert!(config.tls_ca_pem.is_none());
+        assert!(AdminClient::new(&config).is_ok());
+
+        // Empty string -> None, preserves default public roots.
+        value.admin_ca_pem = Some(String::new());
+        let config = build_admin_config(&value, token.clone())?;
+        assert!(config.tls_ca_pem.is_none());
+        assert!(AdminClient::new(&config).is_ok());
+
+        // Valid PEM -> pinned in AdminClient.
+        let cert = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_owned()])?;
+        let pem = cert.cert.pem();
+        value.admin_ca_pem = Some(pem.clone());
+        let config = build_admin_config(&value, token.clone())?;
+        assert_eq!(config.tls_ca_pem.as_deref(), Some(pem.as_str()));
+        assert!(AdminClient::new(&config).is_ok());
+
+        // Non-empty invalid or whitespace PEM -> rejected (fails closed).
+        for bad in ["not-a-pem", "   "] {
+            value.admin_ca_pem = Some(bad.to_owned());
+            let config = build_admin_config(&value, token.clone())?;
+            assert!(
+                AdminClient::new(&config).is_err(),
+                "accepted invalid admin CA PEM: {bad:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

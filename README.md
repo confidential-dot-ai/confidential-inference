@@ -81,8 +81,9 @@ but does not enforce those pins on each inference connection.
 Production uses an operator-managed policy. Current production and its client
 configuration stay unchanged. A client of a Confidential Cloud deployment
 verifies it with the signed framework release, the exact reviewed allowlist,
-and an approved route digest. It does not require trust in an operator key.
-Release manifests do not pin a deployment's mesh CA. Clients can add that pin.
+and an approved route digest. It needs no operator public key as input;
+operator keys still admit worker nodes and write policy.
+Release manifests do not pin a deployment's mesh CA. Clients must pin it.
 Do not use historical static-mode instructions for a new release.
 
 See [the threat model](docs/threat-model.md) for enforcement, update authority,
@@ -91,9 +92,11 @@ and verification limits.
 ## Review build evidence
 
 Current publication requires clean rebuild comparisons before an image can
-be published. Deployment consumes the verified artifacts. It does not build
-application images locally. Review the image publication record bound by the
-signed release. See [release publication](release/README.md).
+be published for the images this repository builds. The engine and router
+images are pinned from confidential-sglang's own release record (not signed).
+Deployment consumes the verified artifacts. It does not build application
+images locally. Review the image publication record bound by the signed
+release. See [release publication](release/README.md).
 
 ## Attestation trust inputs
 

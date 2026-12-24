@@ -205,7 +205,8 @@ To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
    Keep the serving entry. Wait for the node delay (90 s).
 2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
    Wait until `gateway-b` is Ready (it has its key snapshot).
-3. Move the route: `c8s routes add --host <host> --path / --workload gateway-b
+3. Publish the new route digest before moving the gateway slot, then move the
+   route: `c8s routes add --host <host> --path / --workload gateway-b
    --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
    To roll back, move the route back to the serving Deployment.
 4. `helm upgrade` without `gateway.previousDeployment`. Helm deletes the old
@@ -385,7 +386,9 @@ each boot. The chart does this:
    the `mountVerification` pin of `revisionMetadata`, or the render fails.
 3. Then `wait-for-model --plain-cache` checks every file again on a read-only
    mount of the same volume, at the model path
-   (`volumeDirectory/<volume name>`). Then it starts SGLang. The model path is
+   (`volumeDirectory/<volume name>`). The serving container keeps a writable
+   mount of the same volume; the read-only mount protects against the engine's
+   own writes to the model path only. Then it starts SGLang. The model path is
    the same as with the C8s model volume, so the worker argv does not change.
 
 From C8s v0.99.29 a worker drops all outbound traffic of a pod, except to the
@@ -612,9 +615,9 @@ manifest pin does.
 
 A host or mirror that changes a seed byte cannot make the pair run it:
 fetch-model refuses the file, and the worker compiles that kernel itself. A
-host that withholds the seed only makes the start cold. A wrong seed that
-matches its manifest (for example one made from another image) is refused at
-render time by the revision check below, not at run time.
+host that withholds the seed only makes the start cold. A seed whose manifest
+names another image or plan is refused at render time by the revision check
+below, not at run time.
 
 Without the seed, the workers compile at start inside the TEE with the
 compilers of the measured image; those kernels are not pinned either, but they

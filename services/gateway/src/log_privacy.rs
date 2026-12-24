@@ -46,7 +46,7 @@ const HTTP_TARGETS: &[&str] = &[
     "rustls",
 ];
 
-/// Keyed pseudonyms for key record IDs in log records.
+/// Keyed pseudonyms for key record IDs in log records and metrics.
 ///
 /// The key comes from the API key pepper, the per-environment secret that the
 /// gateway and the admin already hold. Only a holder of the pepper can map a

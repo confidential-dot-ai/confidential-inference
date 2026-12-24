@@ -54,6 +54,11 @@ pub const SNAPSHOT_SCHEMA: &str = "confidential.ai/key-registry-snapshot/v1";
 /// The largest number of keys one snapshot may carry.
 pub const MAX_SNAPSHOT_KEYS: usize = 10_000;
 
+/// The largest forward revision jump accepted above the currently held
+/// revision (or 0 on cold start). Refusing larger jumps prevents a malformed
+/// snapshot from pinning the cache at an unreachable revision.
+pub const MAX_REVISION_JUMP: i64 = 1_i64 << 32;
+
 /// How a row's `keyHash` was made from the plaintext key.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -169,10 +174,11 @@ impl SnapshotError {
 
 /// What the gateway does with one snapshot revision.
 ///
-/// A strictly higher revision is applied. An equal revision is an
-/// acknowledgement and changes nothing. A lower revision is refused, which
-/// blocks a rollback of the key set. A restarted gateway holds no revision,
-/// so its first snapshot may have any revision of at least 1.
+/// A strictly higher revision within [`MAX_REVISION_JUMP`] of the held
+/// revision is applied. An equal revision is an acknowledgement and changes
+/// nothing. A lower revision or an excessive forward jump above a held
+/// revision is refused. A restarted gateway holds no revision, so its first
+/// snapshot may have any revision of at least 1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RevisionDecision {
     Apply,
@@ -182,11 +188,20 @@ pub enum RevisionDecision {
 
 #[must_use]
 pub fn revision_decision(cached_revision: Option<i64>, revision: i64) -> RevisionDecision {
-    let cached = cached_revision.unwrap_or(0);
-    if revision > cached {
-        RevisionDecision::Apply
-    } else if revision == cached && cached_revision.is_some() {
+    if revision < 1 || revision == i64::MAX {
+        return RevisionDecision::Refuse;
+    }
+    let Some(cached) = cached_revision else {
+        return RevisionDecision::Apply;
+    };
+    if revision == cached {
         RevisionDecision::AlreadyHeld
+    } else if revision > cached
+        && revision
+            .checked_sub(cached)
+            .is_some_and(|delta| delta <= MAX_REVISION_JUMP)
+    {
+        RevisionDecision::Apply
     } else {
         RevisionDecision::Refuse
     }
@@ -679,9 +694,56 @@ mod tests {
     fn the_revision_decision_separates_apply_hold_and_refuse() {
         assert_eq!(revision_decision(None, 1), RevisionDecision::Apply);
         assert_eq!(revision_decision(None, 0), RevisionDecision::Refuse);
+        assert_eq!(
+            revision_decision(None, MAX_REVISION_JUMP),
+            RevisionDecision::Apply
+        );
+        assert_eq!(
+            revision_decision(None, MAX_REVISION_JUMP + 1),
+            RevisionDecision::Apply
+        );
+        assert_eq!(revision_decision(None, i64::MAX), RevisionDecision::Refuse);
         assert_eq!(revision_decision(Some(4), 5), RevisionDecision::Apply);
         assert_eq!(revision_decision(Some(4), 4), RevisionDecision::AlreadyHeld);
         assert_eq!(revision_decision(Some(4), 3), RevisionDecision::Refuse);
+        assert_eq!(
+            revision_decision(Some(4), 4 + MAX_REVISION_JUMP),
+            RevisionDecision::Apply
+        );
+        assert_eq!(
+            revision_decision(Some(4), 4 + MAX_REVISION_JUMP + 1),
+            RevisionDecision::Refuse
+        );
+        assert_eq!(
+            revision_decision(Some(4), i64::MAX),
+            RevisionDecision::Refuse
+        );
+    }
+
+    #[test]
+    fn an_excessive_revision_jump_is_refused_and_leaves_the_cache_unchanged() {
+        let store = store();
+        assert_eq!(
+            apply(&store, &snapshot(i64::MAX)),
+            Err(SnapshotError::Invalid)
+        );
+        assert_eq!(store.cached_revision(), None);
+
+        apply(&store, &snapshot(5)).unwrap_or_else(|error| panic!("{error:?}"));
+        assert_eq!(
+            apply(&store, &snapshot(5 + MAX_REVISION_JUMP + 1)),
+            Err(SnapshotError::Invalid)
+        );
+        assert_eq!(
+            apply(&store, &snapshot(i64::MAX)),
+            Err(SnapshotError::Invalid)
+        );
+        assert_eq!(store.cached_revision(), Some(5));
+
+        let result = apply(&store, &snapshot(5 + MAX_REVISION_JUMP))
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        assert!(result.applied);
+        assert_eq!(store.cached_revision(), Some(5 + MAX_REVISION_JUMP));
     }
 
     #[test]
