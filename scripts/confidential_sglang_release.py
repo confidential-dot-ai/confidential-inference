@@ -417,6 +417,8 @@ def main() -> int:
         section = yaml.safe_load(SPEC.read_text(encoding="utf-8")).get("confidentialSglang")
         if args.command == "check-image":
             check_image(validate_name(section["record"]))
+            if "secondaryRecord" in section:
+                check_image(validate_name(section["secondaryRecord"]))
         print(json.dumps(release_pin(section), indent=2, sort_keys=True))
     except (RecordError, OSError) as error:
         print(f"confidential_sglang_release: {error}", file=sys.stderr)

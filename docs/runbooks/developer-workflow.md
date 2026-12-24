@@ -170,7 +170,8 @@ artifacts.
 
 Example for a patch on 0.26. Start in a clean public repository clone with
 GitHub CLI access. Confirm the line's changes, CI, review and test evidence
-before creating the tag. Freeze merges on the line until signing finishes.
+before creating the tag. Freeze merges on the line and changes to the signing policy on `main`
+until signing finishes.
 Use the same tag and commit in both commands below.
 
 ```sh
@@ -192,19 +193,22 @@ the lookup with `--proposed-run RUN_ID`. If an image input changed, use
 without valid evidence. Record the selected run ID and the commit.
 
 Only the authorized tag creator runs this next block, in the same shell.
-Set `run_id` to the verified numeric `run_id` from the lookup.
+Set `run_id` to the verified numeric `run_id` from the lookup. Use Git, the
+GitHub CLI, Cosign and the dependencies in `scripts/requirements-release-signing.txt`.
+The preflight checks the exact commit in a temporary clone. It checks the
+C8s source lock, verifies image evidence, rebuilds the unsigned bundle twice
+and checks public image access. Save the output and compare the bundle and
+chart hashes with the published files. Stop on any failure.
 
 ```sh
 : "${run_id:?set run_id to the verified image publication run}"
-python3 -I scripts/release_line.py --tag "$tag" --commit "$commit"
-python3 scripts/find-image-publication-run.py \
-  --repository confidential-dot-ai/confidential-inference \
-  --release-commit "$commit" --proposed-tag "$tag" --proposed-run "$run_id"
+scripts/preflight-release.sh "$tag" "$commit" "$run_id"
 git tag -a "$tag" "$commit" -m "Release $tag" -m "Image-Publication-Run: $run_id"
 git push origin "refs/tags/$tag"
 ```
 
-Wait for `Signed release bundle`. Verify its signature, source commit, image
+Wait for `Signed release bundle`. If a runner fails, recheck the branch
+and policy and rerun all jobs. Verify its signature, source commit, image
 evidence and chart digest before selecting the release in the deployment
 repository. A tag has no effect on a running cluster.
 

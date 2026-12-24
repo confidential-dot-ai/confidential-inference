@@ -144,6 +144,18 @@ class ReleaseSignatureTests(unittest.TestCase):
         self.assertIn("contents: write", publishing_job)
         self.assertNotIn("id-token: write", publishing_job)
 
+    def test_maintenance_release_cannot_replace_the_latest_newer_minor(self) -> None:
+        workflow = WORKFLOW.read_text()
+        decision = workflow[workflow.index("          latest=()"):workflow.index("          if ! check_tag;", workflow.index("          latest=()"))]
+        self.assertIn('--verify-tag "${latest[@]}"', workflow)
+        for current, tag, expected in (("v1.10.0", "v1.9.9", "--latest=false"),
+                                       ("v1.10.0", "v1.10.1", ""), ("v1.9.9", "v1.10.0", "")):
+            with self.subTest(current=current, tag=tag):
+                result = subprocess.run(["bash", "-eu", "-c",
+                                         'current=$1; RELEASE_TAG=$2\n' + decision + 'printf "%s" "${latest[*]}"',
+                                         "_", current, tag], capture_output=True, check=True, text=True)
+                self.assertEqual(result.stdout, expected)
+
     def test_release_signing_dependencies_are_exact_and_hash_locked(self) -> None:
         lock = LOCK.read_text()
         entries = [
