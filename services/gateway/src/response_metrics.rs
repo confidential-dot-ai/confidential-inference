@@ -89,23 +89,33 @@ fn record_finish_reasons(metrics: &GatewayMetrics, model: &str, value: &Value) {
     }
 }
 
+fn nonempty(value: &Value, field: &str) -> bool {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
 fn has_output_delta(value: &Value) -> bool {
     value
         .get("choices")
         .and_then(Value::as_array)
         .is_some_and(|choices| {
             choices.iter().any(|choice| {
-                choice
-                    .get("delta")
-                    .and_then(Value::as_object)
-                    .is_some_and(|delta| {
-                        ["content", "reasoning_content"].iter().any(|field| {
-                            delta
-                                .get(*field)
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.is_empty())
+                let delta = &choice["delta"];
+                nonempty(delta, "content")
+                    || nonempty(delta, "reasoning_content")
+                    || delta
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| {
+                            // IDs and indices are framing. Count generated names and
+                            // argument fragments once per chunk, even for parallel calls.
+                            calls.iter().any(|call| {
+                                let function = &call["function"];
+                                nonempty(function, "name") || nonempty(function, "arguments")
+                            })
                         })
-                    })
             })
         })
 }
@@ -148,6 +158,8 @@ mod tests {
         response.finish_observed(&mut observe).unwrap();
         facts.finish(&metrics, "public", "key");
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
+        assert!(!text.contains("key_id=\"key\""));
         assert_eq!(
             sample(&text, "gen_ai_client_token_usage{", "type=\"input\""),
             10
@@ -157,27 +169,19 @@ mod tests {
             2
         );
         assert_eq!(
-            sample(
-                &text,
-                "gateway_input_tokens_per_request_count{",
-                "key_id=\"key\""
-            ),
+            sample(&text, "gateway_input_tokens_per_request_count{", &key_label),
             1
         );
         assert_eq!(
             sample(
                 &text,
                 "gen_ai_server_time_to_first_token_count{",
-                "key_id=\"key\""
+                &key_label
             ),
             1
         );
         assert_eq!(
-            sample(
-                &text,
-                "gen_ai_usage_cache_read_input_tokens{",
-                "key_id=\"key\""
-            ),
+            sample(&text, "gen_ai_usage_cache_read_input_tokens{", &key_label),
             4
         );
         assert!(!text.contains("private"));
@@ -228,18 +232,48 @@ mod tests {
             .unwrap();
         facts.finish(&metrics, "public", "key");
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
         assert_eq!(
             sample(&text, "gen_ai_client_token_usage{", "type=\"input\""),
             10
         );
         assert_eq!(
-            sample(
-                &text,
-                "gen_ai_usage_cache_read_input_tokens{",
-                "key_id=\"key\""
-            ),
+            sample(&text, "gen_ai_usage_cache_read_input_tokens{", &key_label),
             0
         );
+    }
+
+    #[test]
+    fn tool_only_stream_times_generated_deltas_once_per_chunk() {
+        let metrics = GatewayMetrics::new("test");
+        let mut facts = ResponseMetrics::new();
+        let started = Instant::now();
+        for calls in [
+            json!([{"index":0,"id":"private_id","function":{"arguments":""}}]),
+            json!([{"index":0,"function":{"name":"private_tool"}}]),
+            json!([{"index":0,"function":{"arguments":"{"}},
+                {"index":1,"function":{"name":"parallel"}}]),
+            json!([{"index":0,"function":{"arguments":"}"}}]),
+        ] {
+            let frame = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+            facts.observe(
+                &frame,
+                Observation::default(),
+                &metrics,
+                "public",
+                "key",
+                started,
+            );
+        }
+        let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
+        for (metric, count) in [
+            ("gen_ai_server_time_to_first_token_count{", 1),
+            ("gen_ai_server_time_per_output_token_count{", 2),
+        ] {
+            assert_eq!(sample(&text, metric, &key_label), count);
+        }
+        assert!(!text.contains("private"));
     }
 
     #[test]
@@ -263,11 +297,12 @@ mod tests {
         facts.finish(&metrics, "public", "key");
         assert_eq!(response.observation().reasoning, Some(4));
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
         assert_eq!(
             sample(
                 &text,
                 "gen_ai_server_time_to_first_token_count{",
-                "key_id=\"key\""
+                &key_label
             ),
             1
         );

@@ -78,10 +78,16 @@ def sq(value: str) -> str:
 UID = "0b5f3c9e-7a1d-4e2b-9c8f-00000000000"
 AUDIT = ('{"event":"gateway_request_completed","key_ref":null,'
          '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0009","route":"/v1/chat/completions","status":200}')
+AUDIT_MESSAGES = ('{"event":"gateway_request_completed","key_ref":"kp_0123456789abcdef01234567",'
+                  '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0010","route":"/v1/messages","status":200}')
+AUDIT_PROVIDER_MODELS = ('{"event":"gateway_request_completed","key_ref":null,'
+                         '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0011","route":"/v1/provider/models","status":200}')
 FILES = {
     (f"{NAMESPACE}_gateway-6d8f-abcde_{UID}1", "gateway"): [
         j(timestamp="t", level="INFO", message="the gateway is ready", listen="0.0.0.0:9443"),
         j(timestamp="t", level="INFO", message=AUDIT),
+        j(timestamp="t", level="INFO", message=AUDIT_MESSAGES),
+        j(timestamp="t", level="INFO", message=AUDIT_PROVIDER_MODELS),
         j(timestamp="t", level="INFO", message=AUDIT.replace("null", f'"{MARK}"')),
         j(timestamp="t", level="ERROR", message=f"upstream said {MARK}"),
         j(level="INFO", message="the gateway is ready", client=CLIENT, user_agent=AGENT),
@@ -146,7 +152,10 @@ FILES = {
         f"[2026-11-16 10:00:00 TP0] Prefill batch. prompt={MARK} Authorization: Bearer {TOKEN}",
     ],
     (f"{NAMESPACE}_inference-worker-0_{UID}3", "c8s-cert"): [
+        # Unlisted c8s message: dropped by c8sMessages allowlist.
         f'time=2026-11-16T10:00:00Z level=INFO msg="certificate issued to {CLIENT}" workload={MARK}',
+        # Reviewed c8s message: kept without extra fields.
+        f'time=2026-11-16T10:00:00Z level=INFO msg="certificate issued" workload={MARK}',
     ],
     (f"c8s-router_c8s-router-5f6-ta_{UID}7", "ta-attest"): [
         # The router backend-failure warn (confidential-kubernetes#2115): backend
@@ -206,24 +215,55 @@ FILES = {
          f'backend=agent.c8s.svc:8443 error='
          + sq(f'Get "https://agent.c8s.svc:8443/v1/chat/completions": '
               f'net/http: transport connection anomaly')),
+        # Staged backend failure message from C8s routing proxy.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed: dial" '
+         f'host=agent.c8s.svc path=/v1/chat/completions '
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'dial tcp {CLIENT}:8443: connect: connection refused')),
+        # Legacy raw context-canceled error classifies to canceled.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=/v1/chat/completions '
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'Post "https://agent.c8s.svc:8443/v1/chat/completions": context canceled')),
+        # Pre-classified router error/request lines keep integer status, backend, and error_class.
+        ('time=2026-11-16T10:00:00Z level=WARN msg="backend forward failed" '
+         'status=502 backend=agent.c8s.svc:8443 stage=exchange error_class=canceled'),
+        ('time=2026-11-16T10:00:00Z level=WARN msg="tunnel response error" '
+         'status=502 code=routes_stale stage=forward error_class=timeout'),
+        ('time=2026-11-16T10:00:00Z level=INFO msg=request route=unmatched status=404 duration=1.2ms'),
+        ('time=2026-11-16T10:00:00Z level=WARN msg="allowlist proxy request failed" '
+         'status=502 error_class=connection_refused'),
+        # Unanchored slog-like text inside a Go default-logger request line:
+        # anchored ^time=\S+ parser and c8sMessages allowlist both drop it.
+        f'2026/11/16 10:00:00 INFO request method=GET path="/.well-known/c8s/level=INFO msg={TOKEN}" status=404',
+        f'2026/11/16 10:00:00 INFO request method=GET path="/.well-known/c8s/level=INFO%20msg={TOKEN}" status=404',
         'time=2026-11-16T10:00:00Z level=INFO msg="certificate obtained"',
     ],
     (f"c8s-router_router-5f6-q1w2e_{UID}4", "router"): [
+        # Unlisted c8s JSON message: dropped by c8sMessages allowlist.
         j(time="t", level="WARN", msg=f"upstream {CLIENT} slow; Authorization: Bearer {TOKEN}", path=f"/{MARK}"),
         f'{CLIENT} - - [16/Nov/2026:10:00:00 +0000] "POST /v1/chat/completions?q={MARK} HTTP/1.1" 200 5 "-" "{AGENT}"',
     ],
     # The front door nginx: its access log line (a 429 or 5xx, the status
-    # alone) leaves with the status; an added field and its error log do not.
+    # alone) leaves with the status; an added field and its error log do not,
+    # even when client-chosen request or referrer values carry level=/msg=.
     (f"c8s-router_c8s-router-5f6-ta_{UID}7", "nginx"): [
         j(level="info", msg="front door response", status=502),
         j(level="info", msg="front door response", status=429, uri=f"/{MARK}"),
         j(level="info", msg="front door response", status=f"x {MARK}"),
         (f'2026/11/16 10:00:00 [error] 29#29: *7 limiting requests, excess: 40.5 by zone "allowlist_read_per_client", '
          f'client: {CLIENT}, server: _, request: "GET /allowlist?q={MARK} HTTP/1.1", host: "{MARK}.example.com"'),
+        (f'2026/11/16 10:00:00 [warn] 29#29: *8 a client request body is buffered to a temporary file, '
+         f'client: {CLIENT}, server: _, request: "POST /level=INFO msg={TOKEN} HTTP/1.1", '
+         f'host: "example.com", referrer: "level=INFO msg={TOKEN}"'),
     ],
     (f"{NAMESPACE}_telemetry-collector-5b7-abc12_{UID}5", "otelcol"): [
         j(level="warn", ts=1.0, caller="x.go:1", msg="Exporting failed. Will retry the request after interval.",
           error=f"Post {MARK}"),
+        j(level="warn", ts=1.0, caller="x.go:1",
+          msg=f"peer {CLIENT} and ::1 and ::ffff:{CLIENT} and 2001:db8:: failed; Authorization: Bearer {TOKEN}"),
+        j(level="warn", ts=1.0, caller="x.go:1",
+          msg=f"header User-Agent: {AGENT}"),
     ],
     (f"kube-system_coredns-n-1-2-3-4_{UID}6", "coredns"): [
         f"[INFO] {CLIENT}:53 - 1 \"A IN {MARK}.example. udp\" NOERROR",
@@ -233,6 +273,8 @@ FILES = {
 EXPECTED = {
     "gateway": [{"event": "the gateway is ready", "level": "info"},
                 {**json.loads(AUDIT), "level": "info"},
+                {**json.loads(AUDIT_MESSAGES), "level": "info"},
+                {**json.loads(AUDIT_PROVIDER_MODELS), "level": "info"},
                 {"event": "the gateway is ready", "level": "info"}],
     "sglang-router": [{"event": "router_started", "role": "router", "source_revision": "unknown",
                        "timestamp": "2026-11-16T10:00:00+00:00"},
@@ -290,8 +332,7 @@ EXPECTED = {
          "duration_ms": 215000},
         {"event": "model_check_failed", "role": "pair", "error_class": "root_mismatch"},
     ],
-    "c8s": [{"msg": "certificate issued to [ip]", "level": "info"},
-            {"msg": "upstream [ip] slow; Authorization=[REDACTED]", "level": "warn"},
+    "c8s": [{"msg": "certificate issued", "level": "info"},
             {"msg": "backend request failed", "level": "warn",
              "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
             {"msg": "backend request failed", "level": "warn",
@@ -307,11 +348,26 @@ EXPECTED = {
              "backend": "agent.c8s.svc:8443", "error_class": "timeout"},
             # truncated unclosed quoted path: no backend/error_class, marker dropped.
             {"msg": "backend request failed", "level": "warn"},
+            {"msg": "backend request failed: dial", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "canceled"},
+            {"msg": "backend forward failed", "level": "warn",
+             "status": 502, "backend": "agent.c8s.svc:8443", "error_class": "canceled"},
+            {"msg": "tunnel response error", "level": "warn",
+             "status": 502, "error_class": "timeout"},
+            {"msg": "request", "level": "info", "status": 404},
+            {"msg": "allowlist proxy request failed", "level": "warn",
+             "status": 502, "error_class": "connection_refused"},
             {"msg": "certificate obtained", "level": "info"},
             {"msg": "front door response", "level": "info", "status": 502},
             {"msg": "front door response", "level": "info", "status": 429},
             {"msg": "front door response", "level": "info"}],
-    "telemetry-collector": [{"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"}],
+    "telemetry-collector": [
+        {"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"},
+        {"msg": "peer [ip] and [ip] and [ip] and [ip] failed; Authorization=[REDACTED]", "level": "warn"},
+        {"msg": "header User-Agent=[REDACTED]", "level": "warn"},
+    ],
 }
 IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "framework_release": "v0.0.0",
             "node": "n-10-0-0-5"}
@@ -362,7 +418,7 @@ class NodeLogAgentTests(unittest.TestCase):
             outputs = {path.name: path.read_text() for path in out.iterdir()}
             self.assertIn("logs.json", outputs, logs)
             for name, text in outputs.items():
-                for value in (MARK, CLIENT, AGENT, TOKEN):
+                for value in (MARK, CLIENT, AGENT, TOKEN, "::1", "::ffff:", "2001:db8::"):
                     self.assertNotIn(value, text, f"{name} carries {value}")
             self.check_logs(outputs["logs.json"])
             self.check_counts(outputs.get("metrics.json", ""))

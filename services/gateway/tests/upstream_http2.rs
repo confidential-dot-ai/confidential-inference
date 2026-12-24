@@ -12,31 +12,61 @@ use tokio::{
     net::TcpListener,
 };
 
-/// A cleartext HTTP/2 (h2c) router stand-in that answers one request with 200.
+/// A cleartext HTTP/2 router that identifies each accepted TCP connection.
 async fn h2c_ok_upstream() -> String {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
     tokio::spawn(async move {
+        let mut connection_id = 0_u64;
         while let Ok((tcp, _)) = listener.accept().await {
+            connection_id += 1;
             tokio::spawn(async move {
                 let Ok(mut connection) = h2::server::handshake(tcp).await else {
                     return;
                 };
-                while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                let mut held = None;
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
                     let response = http::Response::builder()
                         .status(200)
+                        .header("x-connection-id", connection_id)
                         .body(())
                         .unwrap_or_else(|_| unreachable!());
-                    if let Ok(mut stream) = respond.send_response(response, false) {
-                        let _ = stream.send_data(bytes::Bytes::from_static(b"{}"), true);
+                    if let Ok(stream) = respond.send_response(response, false) {
+                        // Keep this response open until another request arrives
+                        // on the same connection. No timing assumptions needed.
+                        if request.uri().path() == "/stream" {
+                            held = Some(stream);
+                            continue;
+                        }
+                        for mut body in held.take().into_iter().chain([stream]) {
+                            let _ = body.send_data(bytes::Bytes::from_static(b"{}"), true);
+                        }
                     }
                 }
             });
         }
     });
     format!("http://{address}")
+}
+
+#[tokio::test]
+async fn inference_reuses_one_connection_during_and_after_a_stream() -> Result<(), reqwest::Error> {
+    let upstream = h2c_ok_upstream().await;
+    let client = inference_client(Duration::from_secs(10), &upstream)?;
+    let stream = client.post(format!("{upstream}/stream")).send().await?;
+    let connection = stream.headers()["x-connection-id"].clone();
+    let url = format!("{upstream}/v1/chat/completions");
+    let concurrent = client.post(&url).send().await?;
+    assert_eq!(concurrent.headers()["x-connection-id"], connection);
+    assert_eq!(concurrent.bytes().await?, "{}");
+    assert_eq!(stream.bytes().await?, "{}");
+
+    let next = client.post(&url).send().await?;
+    assert_eq!(next.headers()["x-connection-id"], connection);
+    assert_eq!(next.bytes().await?, "{}");
+    Ok(())
 }
 
 /// A cleartext HTTP/2 peer that completes the handshake and then goes silent:

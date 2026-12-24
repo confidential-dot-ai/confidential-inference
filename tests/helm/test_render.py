@@ -686,7 +686,7 @@ def check_node_log_agent() -> None:
                   if 'set(log.cache["out"]["error_class"]' in s and "IsMatch" in s]
     codes = [re.search(r'"error_class"\], "([a-z_]+)"', s).group(1) for s in error_sets]
     assert codes == ["connection_refused", "connection_reset", "timeout", "dns",
-                     "tls", "eof", "protocol", "response_too_large"], codes
+                     "tls", "eof", "protocol", "response_too_large", "canceled"], codes
     for statement in error_sets:
         pattern = re.search(r'IsMatch\(log\.cache\["r"\]\["error"\], (".*")\)\s*$', statement)
         re.compile(json.loads(pattern.group(1)))  # raises on an invalid RE2 pattern
@@ -784,8 +784,14 @@ def check_telemetry_collector() -> None:
     named = collector_config(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab"))
     assert named["exporters"]["prometheusremotewrite"]["external_labels"]["deployment_name"] == "staging-0123456789ab"
     for job in jobs:
-        (keep,) = job["metric_relabel_configs"]
-        assert keep["action"] == "labelkeep"
+        relabels = job["metric_relabel_configs"]
+        if job["job_name"] in ("sglang-router", "pd-router"):
+            assert len(relabels) == 5 and relabels[-1]["action"] == "labelkeep"
+            assert relabels[0]["source_labels"] == ["path"] and relabels[2]["source_labels"] == ["endpoint"]
+            keep = relabels[-1]
+        else:
+            (keep,) = relabels
+            assert keep["action"] == "labelkeep"
         assert "__name__" in keep["regex"] and "prompt" not in keep["regex"]
     targets = [target for job in jobs[:-1] for static in job.get("static_configs", []) for target in static["targets"]]
     targets += [name for job in jobs for sd in job.get("dns_sd_configs", []) for name in sd["names"]]
@@ -1106,6 +1112,18 @@ def main() -> None:
     blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
     assert blocks == ["203.0.113.7/32"], blocks
     assert "GATEWAY_USAGE_ENABLED" not in Gateway(render("--namespace", "inference")).env
+    assert "GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS" not in admin.env
+    assert "GATEWAY_ADMIN_CA_PEM" not in admin.env
+    with_admin_opts = Gateway(render(
+        "--namespace", "inference",
+        "--set", "gateway.admin.keySnapshotMaxAgeSeconds=180",
+        "--set-string", "gateway.admin.caPem=-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+    ))
+    assert with_admin_opts.env["GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS"] == "180"
+    assert "BEGIN CERTIFICATE" in with_admin_opts.env["GATEWAY_ADMIN_CA_PEM"]
+    for bad_age in ("59", "86401"):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE,
+             "--set", f"gateway.admin.keySnapshotMaxAgeSeconds={bad_age}", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE,
          "--set", "gateway.admin.url=http://relay.example.com/x", success=False)
     # Confidential Cloud keys: the orgs and default limits are settings (so
@@ -1203,15 +1221,16 @@ def main() -> None:
     )
     assert "publishNotReadyAddresses" not in router_service["spec"]
 
-    # The attested GPU count annotation defaults to the per-pod allocation and
-    # can be overridden when several workers share one node's GPUs.
+    # No rendered pod carries the removed GPU verifier annotations; GPU models
+    # are enforced by the node launch file (nvidiaGPUModels).
     worker = next(
         item for item in inference_documents
         if item["metadata"]["name"] == "inference-worker"
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     worker_annotations = worker["spec"]["template"]["metadata"]["annotations"]
-    assert worker_annotations["confidential.ai/attested-gpu-count"] == "4"
+    assert "confidential.ai/gpu-architectures" not in worker_annotations
+    assert "confidential.ai/attested-gpu-count" not in worker_annotations
     override_documents = [
         item for item in yaml.safe_load_all(
             helm(
@@ -1227,7 +1246,8 @@ def main() -> None:
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     override_annotations = override_worker["spec"]["template"]["metadata"]["annotations"]
-    assert override_annotations["confidential.ai/attested-gpu-count"] == "8"
+    assert "confidential.ai/gpu-architectures" not in override_annotations
+    assert "confidential.ai/attested-gpu-count" not in override_annotations
     router_network_policy = next(
         item for item in inference_documents
         if item["kind"] == "NetworkPolicy" and item["metadata"]["name"] == "router-paths"

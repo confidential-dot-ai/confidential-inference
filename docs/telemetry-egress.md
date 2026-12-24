@@ -247,10 +247,10 @@ Gateway bodies. The log policy lets only these leave:
   while the feed is off, and for an admin request.
 
   The log policy lets a record leave only for `/v1/models`,
-  `/v1/chat/completions`, `/v1/completions` and `/v1/responses`
-  (`auditRecord` in `helm/confidential-inference/templates/_log-policy.tpl`).
-  The node log agent drops the records of `/v1/messages` and
-  `/v1/provider/models`, and counts them under
+  `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`
+  and `/v1/provider/models` (`auditRecord` in
+  `helm/confidential-inference/templates/_log-policy.tpl`).
+  The node log agent drops the records of any other route, and counts them under
   `node_log_agent.records{kept="false"}`. A record looks like this:
 
   ```json

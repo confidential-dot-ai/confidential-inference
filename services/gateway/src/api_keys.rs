@@ -20,9 +20,10 @@
 //! (`crate::cloud_keys`), and every key gets one default policy.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -37,11 +38,12 @@ use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
 
 use futures_util::future::BoxFuture;
 
 use crate::{
-    ApiKeyVerifier, NoAnswer,
+    ApiKeyVerifier, BearerStatus, NoAnswer,
     cloud_keys::CloudKeys,
     key_limits::{KeyLimits, KeyPolicy, LimitRejection, ParsedTokenUsage, TokenUsage},
     key_registry::{
@@ -56,28 +58,92 @@ const MINIMUM_PEPPER_BYTES: usize = 32;
 const PEPPER_FINGERPRINT_CONTEXT: &[u8] = b"confidential.ai/gateway-pepper-fingerprint/v1";
 /// How many characters of a pepper fingerprint an error detail prints.
 const FINGERPRINT_PREFIX_CHARACTERS: usize = 12;
+/// Default maximum age in seconds of a pulled key snapshot before inference
+/// answers 503 `key_registry_stale`.
+pub const DEFAULT_SNAPSHOT_MAX_AGE_SECONDS: u64 = 300;
+/// Lower bound for `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`.
+pub const MIN_SNAPSHOT_MAX_AGE_SECONDS: u64 = 60;
+/// Upper bound for `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`.
+pub const MAX_SNAPSHOT_MAX_AGE_SECONDS: u64 = 86_400;
+
+// Keep comparisons of candidate digests constant-time. The hash table
+// itself uses the standard randomized hasher and has expected O(1) lookup.
+#[derive(Eq)]
+struct KeyDigest([u8; 32]);
+
+impl PartialEq for KeyDigest {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.0.ct_eq(&other.0))
+    }
+}
+
+impl Hash for KeyDigest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 struct CachedKey {
+    row: usize,
     id: String,
-    algorithm: KeyHashAlgorithm,
-    hash: Vec<u8>,
-    revoked: bool,
+}
+
+#[derive(Default)]
+struct KeyIndex {
+    peppered: HashMap<KeyDigest, CachedKey>,
+    plain: HashMap<KeyDigest, CachedKey>,
+}
+
+impl KeyIndex {
+    fn find_digests(
+        &self,
+        peppered_digest: Option<&KeyDigest>,
+        plain_digest: Option<&KeyDigest>,
+    ) -> Option<String> {
+        let peppered = peppered_digest.and_then(|digest| self.peppered.get(digest));
+        let plain = plain_digest.and_then(|digest| self.plain.get(digest));
+        // Preserve the first matching row even during algorithm migrations.
+        peppered
+            .into_iter()
+            .chain(plain)
+            .min_by_key(|key| key.row)
+            .map(|key| key.id.clone())
+    }
+
+    fn find(&self, value: &[u8], mac: &HmacSha256) -> Option<String> {
+        let peppered = (!self.peppered.is_empty()).then(|| {
+            let mut mac = mac.clone();
+            mac.update(value);
+            KeyDigest(mac.finalize().into_bytes().into())
+        });
+        let plain = (!self.plain.is_empty()).then(|| KeyDigest(Sha256::digest(value).into()));
+        self.find_digests(peppered.as_ref(), plain.as_ref())
+    }
 }
 
 struct Snapshot {
     revision: i64,
     applied_at_unix: i64,
-    keys: Vec<CachedKey>,
+    /// Monotonic time of the last confirmed admin pull (or of the initial
+    /// snapshot before a pull completes). Pushes carry this value forward so
+    /// only a successful pull refreshes snapshot freshness.
+    pulled_at: tokio::time::Instant,
+    active: KeyIndex,
+    revoked: KeyIndex,
+    active_key_ids: HashSet<String>,
+    row_count: usize,
     pepper_mismatch_count: i64,
 }
 
 /// The key snapshot this gateway serves from.
 pub struct KeyStore {
-    pepper: Vec<u8>,
+    pepper_mac: HmacSha256,
     pepper_fingerprint: String,
     environment: String,
+    max_age: Duration,
     metrics: Option<Arc<GatewayMetrics>>,
     snapshot: RwLock<Option<Snapshot>>,
+    snapshot_version: watch::Sender<u64>,
     limits: KeyLimits,
     cloud: Option<CloudKeys>,
 }
@@ -105,16 +171,19 @@ impl KeyStore {
     /// # Errors
     ///
     /// Returns `SnapshotError::Invalid` for a pepper shorter than 32 bytes.
+    #[allow(clippy::needless_pass_by_value)] // Preserve the public constructor and consume the secret.
     pub fn new(pepper: Vec<u8>, environment: &str) -> Result<Self, SnapshotError> {
         if pepper.len() < MINIMUM_PEPPER_BYTES {
             return Err(SnapshotError::Invalid);
         }
         Ok(Self {
             pepper_fingerprint: pepper_fingerprint(&pepper),
-            pepper,
+            pepper_mac: HmacSha256::new_from_slice(&pepper).map_err(|_| SnapshotError::Invalid)?,
             environment: environment.to_owned(),
+            max_age: Duration::from_secs(DEFAULT_SNAPSHOT_MAX_AGE_SECONDS),
             metrics: None,
             snapshot: RwLock::new(None),
+            snapshot_version: watch::Sender::new(0),
             limits: KeyLimits::new(),
             cloud: None,
         })
@@ -135,18 +204,69 @@ impl KeyStore {
         self
     }
 
+    /// Set the maximum monotonic age allowed since the last confirmed pull
+    /// before inference refuses requests with 503 `key_registry_stale`.
+    #[must_use]
+    pub fn with_max_age(mut self, max_age: Duration) -> Self {
+        self.max_age = max_age;
+        self
+    }
+
     /// The revision this gateway holds, if any snapshot was applied.
     #[must_use]
     pub fn cached_revision(&self) -> Option<i64> {
         self.read().as_ref().map(|snapshot| snapshot.revision)
     }
 
-    /// Seconds since the last applied or acknowledged snapshot.
+    /// Monotonic seconds since the last confirmed pull (or initial snapshot).
     #[must_use]
     pub fn stale_seconds(&self) -> Option<i64> {
+        self.read().as_ref().map(|snapshot| {
+            i64::try_from(snapshot.pulled_at.elapsed().as_secs()).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// Mark the currently held snapshot as freshly confirmed by a pull from
+    /// the admin service. Called by [`crate::admin_client::sync_keys_once`]
+    /// only when [`Self::apply`] succeeds.
+    pub fn confirm_pull(&self) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = guard.as_mut() {
+            snapshot.pulled_at = tokio::time::Instant::now();
+            snapshot.applied_at_unix = unix_time();
+        }
+        drop(guard);
+        if let Some(metrics) = &self.metrics {
+            metrics.set_key_registry_stale_seconds(0.0);
+        }
+    }
+
+    /// True when a snapshot is held and its monotonic age since the last
+    /// confirmed pull exceeds `max_age`.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
         self.read()
             .as_ref()
-            .map(|snapshot| (unix_time() - snapshot.applied_at_unix).max(0))
+            .is_some_and(|snapshot| snapshot.pulled_at.elapsed() > self.max_age)
+    }
+
+    /// True when `key_id` is currently active (present and not revoked) in the
+    /// held snapshot.
+    #[must_use]
+    pub fn is_key_active(&self, key_id: &str) -> bool {
+        self.read()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.active_key_ids.contains(key_id))
+    }
+
+    /// Subscribe to notifications emitted whenever a new snapshot replaces the
+    /// key set.
+    #[must_use]
+    pub fn subscribe_key_updates(&self) -> watch::Receiver<u64> {
+        self.snapshot_version.subscribe()
     }
 
     /// Apply one snapshot, pulled or pushed, after the contract check, the
@@ -154,7 +274,7 @@ impl KeyStore {
     ///
     /// A strictly higher revision replaces the whole cache. The revision
     /// the gateway already holds is an acknowledgement and changes nothing.
-    /// A lower revision is refused.
+    /// A lower revision or excessive forward jump is refused.
     ///
     /// # Errors
     ///
@@ -165,7 +285,10 @@ impl KeyStore {
             match &result {
                 Ok(_) => {
                     metrics.set_key_registry_revision(push.revision);
-                    metrics.set_key_registry_stale_seconds(0.0);
+                    if let Some(seconds) = self.stale_seconds() {
+                        #[allow(clippy::cast_precision_loss)]
+                        metrics.set_key_registry_stale_seconds(seconds as f64);
+                    }
                 }
                 Err(error) => metrics.record_key_registry_push_rejection(error.code()),
             }
@@ -177,56 +300,105 @@ impl KeyStore {
         validate_push(push, &self.environment)?;
         self.check_snapshot_pepper(push)?;
         let usage = push.token_usage.as_ref().map(parse_usage).transpose()?;
-        let mut guard = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cached = guard.as_ref().map(|snapshot| snapshot.revision);
-        match revision_decision(cached, push.revision) {
-            RevisionDecision::Refuse => Err(SnapshotError::StaleRevision),
-            RevisionDecision::AlreadyHeld => {
-                if let Some(snapshot) = guard.as_mut() {
-                    snapshot.applied_at_unix = unix_time();
+        // Parse outside the snapshot write lock so a 10k-key refresh does not
+        // pause concurrent authentication lookups.
+        let initial_decision = {
+            let guard = self.read();
+            let cached = guard.as_ref().map(|s| s.revision);
+            match revision_decision(cached, push.revision) {
+                RevisionDecision::Refuse => {
+                    return if cached.is_some_and(|current| push.revision < current) {
+                        Err(SnapshotError::StaleRevision)
+                    } else {
+                        Err(SnapshotError::Invalid)
+                    };
                 }
-                if let Some(usage) = &usage {
-                    self.limits.apply_usage(usage);
-                }
-                Ok(SnapshotPushResult {
-                    revision: push.revision,
-                    cached_revision: push.revision,
-                    accepted: 0,
-                    skipped_pepper_mismatch: 0,
-                    applied: false,
-                })
+                other => other,
             }
-            RevisionDecision::Apply => {
-                let (snapshot, policies) = self.parse(push)?;
-                let accepted = i64::try_from(snapshot.keys.len()).unwrap_or(i64::MAX);
-                let skipped = snapshot.pepper_mismatch_count;
-                if let Some(metrics) = &self.metrics {
-                    metrics
-                        .set_key_registry_pepper_mismatch_rows(u64::try_from(skipped).unwrap_or(0));
+        };
+        let parsed = match initial_decision {
+            RevisionDecision::Refuse => unreachable!(),
+            RevisionDecision::AlreadyHeld => None,
+            RevisionDecision::Apply => Some(self.parse(push)?),
+        };
+        let (result, old_snapshot) = {
+            let mut guard = self
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cached = guard.as_ref().map(|snapshot| snapshot.revision);
+            match revision_decision(cached, push.revision) {
+                RevisionDecision::Refuse => {
+                    return if cached.is_some_and(|current| push.revision < current) {
+                        Err(SnapshotError::StaleRevision)
+                    } else {
+                        Err(SnapshotError::Invalid)
+                    };
                 }
-                *guard = Some(snapshot);
-                self.limits.replace_policies(policies);
-                if let Some(usage) = &usage {
-                    self.limits.apply_usage(usage);
+                RevisionDecision::AlreadyHeld => {
+                    if let Some(snapshot) = guard.as_mut() {
+                        snapshot.applied_at_unix = unix_time();
+                    }
+                    if let Some(usage) = &usage {
+                        self.limits.apply_usage(usage);
+                    }
+                    (
+                        SnapshotPushResult {
+                            revision: push.revision,
+                            cached_revision: push.revision,
+                            accepted: 0,
+                            skipped_pepper_mismatch: 0,
+                            applied: false,
+                        },
+                        None,
+                    )
                 }
-                tracing::info!(
-                    revision = push.revision,
-                    accepted,
-                    skipped_pepper_mismatch = skipped,
-                    "applied a key registry snapshot"
+                RevisionDecision::Apply => {
+                    let (mut snapshot, policies) = match parsed {
+                        Some(parsed) => parsed,
+                        None => self.parse(push)?,
+                    };
+                    if let Some(previous) = guard.as_ref() {
+                        snapshot.pulled_at = previous.pulled_at;
+                    }
+                    let accepted = i64::try_from(snapshot.row_count).unwrap_or(i64::MAX);
+                    let skipped = snapshot.pepper_mismatch_count;
+                    let old = guard.replace(snapshot);
+                    self.limits.replace_policies(policies);
+                    if let Some(usage) = &usage {
+                        self.limits.apply_usage(usage);
+                    }
+                    (
+                        SnapshotPushResult {
+                            revision: push.revision,
+                            cached_revision: push.revision,
+                            accepted,
+                            skipped_pepper_mismatch: skipped,
+                            applied: true,
+                        },
+                        old,
+                    )
+                }
+            }
+        };
+        // Drop the replaced hash maps and notify subscribers outside the write lock.
+        drop(old_snapshot);
+        if result.applied {
+            self.snapshot_version
+                .send_modify(|version| *version = version.wrapping_add(1));
+            if let Some(metrics) = &self.metrics {
+                metrics.set_key_registry_pepper_mismatch_rows(
+                    u64::try_from(result.skipped_pepper_mismatch).unwrap_or(0),
                 );
-                Ok(SnapshotPushResult {
-                    revision: push.revision,
-                    cached_revision: push.revision,
-                    accepted,
-                    skipped_pepper_mismatch: skipped,
-                    applied: true,
-                })
             }
+            tracing::info!(
+                revision = result.revision,
+                accepted = result.accepted,
+                skipped_pepper_mismatch = result.skipped_pepper_mismatch,
+                "applied a key registry snapshot"
+            );
         }
+        Ok(result)
     }
 
     /// Parse every row before anything is replaced, so one bad row refuses
@@ -236,7 +408,22 @@ impl KeyStore {
         &self,
         push: &SnapshotPush,
     ) -> Result<(Snapshot, HashMap<String, KeyPolicy>), SnapshotError> {
-        let mut keys = Vec::with_capacity(push.keys.len());
+        let active_hint = push
+            .keys
+            .iter()
+            .filter(|key| key.revoked_at.is_none())
+            .count();
+        let revoked_hint = push.keys.len().saturating_sub(active_hint);
+        let mut active = KeyIndex {
+            peppered: HashMap::with_capacity(active_hint),
+            plain: HashMap::new(),
+        };
+        let mut revoked = KeyIndex {
+            peppered: HashMap::with_capacity(revoked_hint),
+            plain: HashMap::new(),
+        };
+        let mut active_key_ids = HashSet::with_capacity(active_hint);
+        let mut row_count = 0;
         let mut policies = HashMap::new();
         let mut pepper_mismatch_count = 0;
         for key in &push.keys {
@@ -273,21 +460,38 @@ impl KeyStore {
                     }
                 }
             }
-            if key.revoked_at.is_none() {
-                policies.insert(key.id.clone(), policy);
+            let index = if key.revoked_at.is_none() {
+                if !policy.is_unlimited() {
+                    policies.insert(key.id.clone(), policy);
+                }
+                active_key_ids.insert(key.id.clone());
+                &mut active
+            } else {
+                &mut revoked
+            };
+            row_count += 1;
+            // Keep counting duplicate and wrong-length rows as before. Only
+            // a full digest could ever match a presented key.
+            if let Ok(bytes) = hash.try_into() {
+                let table = match key.hash_algorithm {
+                    KeyHashAlgorithm::HmacSha256 => &mut index.peppered,
+                    KeyHashAlgorithm::Sha256 => &mut index.plain,
+                };
+                table.entry(KeyDigest(bytes)).or_insert_with(|| CachedKey {
+                    row: row_count,
+                    id: key.id.clone(),
+                });
             }
-            keys.push(CachedKey {
-                id: key.id.clone(),
-                algorithm: key.hash_algorithm,
-                hash,
-                revoked: key.revoked_at.is_some(),
-            });
         }
         Ok((
             Snapshot {
                 revision: push.revision,
                 applied_at_unix: unix_time(),
-                keys,
+                pulled_at: tokio::time::Instant::now(),
+                active,
+                revoked,
+                active_key_ids,
+                row_count,
                 pepper_mismatch_count,
             },
             policies,
@@ -333,31 +537,51 @@ impl KeyStore {
 
     #[must_use]
     pub fn verify(&self, value: &str) -> Option<String> {
-        self.find(value, false)
+        self.read()
+            .as_ref()?
+            .active
+            .find(value.as_bytes(), &self.pepper_mac)
     }
 
     #[must_use]
     pub fn verify_revoked(&self, value: &str) -> Option<String> {
-        self.find(value, true)
+        self.read()
+            .as_ref()?
+            .revoked
+            .find(value.as_bytes(), &self.pepper_mac)
     }
 
-    fn find(&self, value: &str, revoked: bool) -> Option<String> {
-        let mut mac = HmacSha256::new_from_slice(&self.pepper).ok()?;
-        mac.update(value.as_bytes());
-        let peppered = mac.finalize().into_bytes();
-        let plain = Sha256::digest(value.as_bytes());
+    /// Classify a bearer against one snapshot under one read lock, computing
+    /// each required digest at most once.
+    #[must_use]
+    pub fn verify_status(&self, value: &str) -> BearerStatus {
         let guard = self.read();
-        guard.as_ref()?.keys.iter().find_map(|key| {
-            // Each row is compared only with the digest of its own algorithm.
-            let hash = match key.algorithm {
-                KeyHashAlgorithm::HmacSha256 => &peppered,
-                KeyHashAlgorithm::Sha256 => &plain,
-            };
-            (key.revoked == revoked
-                && key.hash.len() == hash.len()
-                && bool::from(key.hash.ct_eq(hash)))
-            .then(|| key.id.clone())
-        })
+        let Some(snapshot) = guard.as_ref() else {
+            return BearerStatus::Invalid;
+        };
+        let bytes = value.as_bytes();
+        let need_peppered =
+            !snapshot.active.peppered.is_empty() || !snapshot.revoked.peppered.is_empty();
+        let need_plain = !snapshot.active.plain.is_empty() || !snapshot.revoked.plain.is_empty();
+        let peppered = need_peppered.then(|| {
+            let mut mac = self.pepper_mac.clone();
+            mac.update(bytes);
+            KeyDigest(mac.finalize().into_bytes().into())
+        });
+        let plain = need_plain.then(|| KeyDigest(Sha256::digest(bytes).into()));
+        if let Some(id) = snapshot
+            .active
+            .find_digests(peppered.as_ref(), plain.as_ref())
+        {
+            return BearerStatus::Active(id);
+        }
+        if let Some(id) = snapshot
+            .revoked
+            .find_digests(peppered.as_ref(), plain.as_ref())
+        {
+            return BearerStatus::Revoked(id);
+        }
+        BearerStatus::Invalid
     }
 
     #[must_use]
@@ -367,8 +591,10 @@ impl KeyStore {
         SourceStatus {
             cached_revision: snapshot.map(|snapshot| snapshot.revision),
             last_success_unix: snapshot.map(|snapshot| snapshot.applied_at_unix),
-            stale_seconds: snapshot.map(|snapshot| (unix_time() - snapshot.applied_at_unix).max(0)),
-            row_count: snapshot.map_or(0, |snapshot| snapshot.keys.len()),
+            stale_seconds: snapshot.map(|snapshot| {
+                i64::try_from(snapshot.pulled_at.elapsed().as_secs()).unwrap_or(i64::MAX)
+            }),
+            row_count: snapshot.map_or(0, |snapshot| snapshot.row_count),
             pepper_mismatch_count: snapshot.map_or(0, |snapshot| snapshot.pepper_mismatch_count),
             pepper_fingerprint: self.pepper_fingerprint.clone(),
         }
@@ -397,8 +623,35 @@ impl ApiKeyVerifier for KeyStore {
         }
     }
 
+    fn authenticate_bearer<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> BoxFuture<'a, Result<BearerStatus, NoAnswer>> {
+        match &self.cloud {
+            Some(cloud) => Box::pin(async move {
+                Ok(match cloud.lookup(bearer).await? {
+                    Some(id) => BearerStatus::Active(id),
+                    None => BearerStatus::Invalid,
+                })
+            }),
+            None => Box::pin(std::future::ready(Ok(self.verify_status(bearer)))),
+        }
+    }
+
     fn is_ready(&self) -> bool {
         self.cloud.is_some() || self.cached_revision().is_some()
+    }
+
+    fn is_stale(&self) -> bool {
+        KeyStore::is_stale(self)
+    }
+
+    fn subscribe_key_updates(&self) -> Option<watch::Receiver<u64>> {
+        Some(KeyStore::subscribe_key_updates(self))
+    }
+
+    fn is_key_active(&self, key_id: &str) -> bool {
+        KeyStore::is_key_active(self, key_id)
     }
 
     fn admit(&self, key_id: &str) -> Result<(), LimitRejection> {

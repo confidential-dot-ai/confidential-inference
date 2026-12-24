@@ -105,15 +105,15 @@ impl Api {
     ) -> Result<PreparedRequest, RequestError> {
         let prepared = match self {
             Self::Messages => {
-                *payload =
-                    messages::request(payload, allow_images).map_err(RequestError::Messages)?;
+                *payload = messages::request(payload.take(), allow_images)
+                    .map_err(RequestError::Messages)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
             }
             Self::Responses => {
-                *payload =
-                    responses::request(payload, allow_images).map_err(RequestError::Responses)?;
+                *payload = responses::request(payload.take(), allow_images)
+                    .map_err(RequestError::Responses)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
@@ -600,6 +600,9 @@ const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
     "bootstrap_pair_key",
     "bootstrap_port",
     "bootstrap_room",
+    // `proxy_inference` strips any client-supplied `cache_salt` before
+    // `sanitize_parameters` runs and replaces it with the gateway-derived
+    // salt; kept here as defense in depth for direct callers.
     "cache_salt",
     "chat_template",
     "custom_logit_processor",

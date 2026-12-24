@@ -57,7 +57,7 @@ class SourceLockTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
-    def run_tool(self, commit: str | None = None) -> subprocess.CompletedProcess[str]:
+    def run_tool(self, commit: str | None = None, *, include_commit: bool = True) -> subprocess.CompletedProcess[str]:
         arguments = [
             "python3",
             str(SCRIPT),
@@ -66,8 +66,8 @@ class SourceLockTests(unittest.TestCase):
             "--lock",
             str(self.lock),
         ]
-        if commit is not None:
-            arguments.extend(["--commit", commit])
+        if include_commit:
+            arguments.extend(["--commit", self.commit if commit is None else commit])
         return subprocess.run(arguments, text=True, capture_output=True)
 
     def add_second_commit(self) -> str:
@@ -237,6 +237,17 @@ class SourceLockTests(unittest.TestCase):
         result = self.run_tool()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("same commit twice", result.stderr)
+
+    def test_commit_flag_is_required(self) -> None:
+        result = self.run_tool(include_commit=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--commit", result.stderr)
+
+    def test_release_bundle_workflow_verifies_c8s_source_lock(self) -> None:
+        workflow = (ROOT / ".github/workflows/release-bundle.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/verify-c8s-admission-source.py", workflow)
+        self.assertIn("--lock release/inputs/c8s-source-lock.json", workflow)
+        self.assertIn('--commit "$c8s_commit"', workflow)
 
 
 if __name__ == "__main__":

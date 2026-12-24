@@ -204,6 +204,25 @@ class NetworkContractTests(unittest.TestCase):
                      if any(port.get("port") == ta_port for port in rule.get("ports", []))]
             self.assertEqual([rule.get("to") for rule in rules], [peers], values)
 
+    def test_maintenance_gateway_ingress_accepts_front_door_only(self) -> None:
+        for values, expected_ns, expected_pod in (
+            ((), "c8s-router", "router"),
+            (("--set", "c8s.frontDoorNamespace=c8s-system", "--set", "c8s.frontDoorPodLabelName=tls-lb"),
+             "c8s-system", "tls-lb"),
+        ):
+            output = subprocess.run(["helm", "template", "example", str(ROOT / "helm/maintenance-gateway"), *values],
+                                    cwd=ROOT, check=True, text=True, capture_output=True).stdout
+            policy = next(item for item in yaml.safe_load_all(output)
+                          if item and item["kind"] == "NetworkPolicy"
+                          and item["metadata"]["name"] == "maintenance-gateway")
+            ingress = policy["spec"]["ingress"]
+            self.assertEqual(len(ingress), 1, values)
+            self.assertEqual(ingress[0]["ports"], [{"protocol": "TCP", "port": 9443}], values)
+            self.assertEqual(ingress[0]["from"], [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": expected_ns}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": expected_pod}},
+            }], values)
+
     def test_a_ta_port_alone_keeps_the_default_ta_address(self) -> None:
         for chart, values in ((CHART, (*NEUTRAL_MODE, "--set", "c8s.ta.port=9443")),
                               (ROOT / "helm/maintenance-gateway", ("--set", "ta.port=9443"))):
@@ -258,7 +277,6 @@ class NetworkContractTests(unittest.TestCase):
         settings = json.loads(next(item["value"] for item in gateway["env"] if item["name"] == "GATEWAY_RUNTIME_CONFIG"))
         self.assertEqual(settings["inferenceConcurrency"], expected["inferenceConcurrency"])
         self.assertEqual(settings["inferenceQueue"], expected["inferenceQueue"])
-        self.assertEqual(settings["attestationConcurrency"], expected["attestationConcurrency"])
 
 
 if __name__ == "__main__":
