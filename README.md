@@ -38,7 +38,7 @@ receipts in a separate private deployment repository.
 
 ## Build and publish
 
-Use the approved `Release images` workflow on public `main`. It selects
+Use `Release images` on `main` or the protected `release/X.Y` branch. It selects
 images changed since a reviewed prior release or commit. Publication requires
 clean rebuild comparisons and recorded evidence. The signed release binds
 each Linux AMD64 platform digest and the selected publication record.
@@ -134,7 +134,8 @@ changes do not start documentation checks.
 `.github/workflows/release-images.yml` is manual. It selects affected images for
 an intended release candidate. It does not run on pull requests or pushes to
 `main`. `.github/workflows/release-bundle.yml` runs only for protected release
-tags.
+tags. Each new `vX.Y.Z` must point at the reviewed tip of `release/X.Y`.
+See [how to cut a release and backport a fix](docs/runbooks/developer-workflow.md#2-branch-model).
 
 ## Project policy
 

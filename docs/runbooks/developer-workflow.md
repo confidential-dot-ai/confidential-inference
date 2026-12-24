@@ -24,40 +24,103 @@ cluster receives that release or when that cluster receives production traffic.
 
 ## 2. Branch model
 
-Use `main` as the only long-lived branch. Use a short-lived branch for each
-change, and merge the change into `main` when it is ready.
+Start work on a short-lived branch from `main`. Review and merge it there.
+Cut a branch for a minor version only when it is ready to stabilize.
+Keep the branch while that version needs fixes.
 
-Do not create permanent staging, candidate, or production branches. A commit on
-`main` can become a release. The same release can then go into deployments
-of different environments without another source branch.
+| Name | What goes there | Example |
+| --- | --- | --- |
+| `main` | New development and fixes for future versions | The next feature |
+| `release/X.Y` | Selected fixes for one supported version, each in a reviewed PR | `release/0.26` |
+| `vX.Y.Z` | A permanent tag on the exact tip of the matching release branch | `v0.26.6` |
+| `staging`, `candidate`, `production` | Deployment aliases in the deployment repository | Promote the same verified release |
+
+A fix for 0.26 does not bring newer features from `main` into 0.26. Leave
+other lines alone unless they need the fix. Never merge all of `main` into
+a release branch. Never merge an entire maintenance branch back into `main`.
+
+### Start a release line
+
+1. Choose a reviewed commit on `main` for a new minor. To resume maintenance
+   of an older version, verify its latest signed release and use the exact
+   commit from `release-tag-commit.txt`. Check the tag resolves to it.
+2. A repository administrator checks that the `release-line-creation` and
+   `release-line-protection` rules cover the numeric branch. Only an
+   administrator can create the ref. Do this once per line, before any PRs.
+3. Create `release/X.Y` at that commit. For example, to start maintenance
+   from an already verified `v0.26.5`, run the following **only if the
+   branch does not exist**. Never reset an existing line.
+
+   ```sh
+   git fetch --tags origin
+   git push origin "$(git rev-parse 'refs/tags/v0.26.5^{commit}'):refs/heads/release/0.26"
+   ```
+
+4. Add the exact branch to the active `release-line-linear-history` ruleset.
+   Keep the other lines in the rule. Older releases can contain historical
+   merges, so apply this additional rule after creation. Create the label
+   `backport/X.Y` for this line. Confirm the branch tip and all six protections
+   before accepting work. From the current `main` checkout, run
+
+   ```sh
+   git fetch origin
+   python3 -I scripts/release_line.py --image-ref refs/heads/release/0.26 \
+     --commit "$(git rev-parse origin/release/0.26)"
+   ```
+
+Each change requires a PR, a new independent approval after the last push,
+resolved threads and up-to-date GitHub Actions checks `pr` and `tests`.
+Squash or rebase. Direct pushes, force pushes and deletion are blocked.
+Keep admin creation rights separate from the protection rules. Retire a
+line by stopping backports and locking updates. Keep the release history.
+
+### Backport a fix
+
+A backport applies one fix from `main` to an older version. Label the source
+PR `backport/X.Y` only if that version needs the fix. After it merges, a
+maintainer can use Git, Python and an authenticated GitHub CLI. For example,
+replace 123 with the merged PR number.
+
+```sh
+python3 -I scripts/backport.py 123 0.26          # preview in a temporary clone
+python3 -I scripts/backport.py 123 0.26 --open   # open the PR against release/0.26
+```
+
+The label records intent. The command uses the maintainer's credentials,
+checks the full patch and runs `git cherry-pick -x`. It never merges.
+Review the diff, run the tests on that line and get independent approval.
+If the pick conflicts or the source spans multiple commits, start a topic
+branch at `origin/release/X.Y`, port the full fix by hand and link the
+source PR. Include the regression test.
+
+For an urgent production fix, start from the affected release line. Open
+a linked PR for the equivalent change on `main` immediately. Track both
+through review so the next minor keeps the fix. A live override also needs
+a record in the deployment repository and a test that removes it safely.
 
 ## 3. Release model
 
-A release starts from one commit on `main`. It identifies the exact application
-images, workload definitions, contracts, and dependency versions for that
-commit. Published artifact digests do not change.
+The tag supplies the version. The workflow signs the release manifest. It
+binds image digests, the chart, C8s and node image pins to the source commit.
+No version bump commit or deployment setting is needed. Use a major version
+for an incompatible change, a minor for compatible features, and a patch
+for compatible fixes. Check the HTTP and streaming APIs, tools, authentication,
+attestation evidence, release schemas and operator interfaces.
 
-Use semantic versions such as `v0.14.3`:
+Only the release administrator or authorized release app may push a protected
+version tag. GitHub loads the workflow from the tagged tree. The tag creator
+must run the check in section 5 before the push. In the new workflow a
+read-only job checks the live tag, branch tip and active protection rules
+again. It runs the check from `main` and compares the signing controls
+listed in `scripts/release_line.py` with that commit. If they differ, review
+a policy backport before tagging. Never add a special case for one tag.
+Only the signing job can request the signing token. Keep the existing
+signature identity, C8s checks, image checks and publication checks.
 
-- A **major** change requires an existing client, verifier, or operator to
-  change.
-- A **minor** change adds compatible behavior or capability.
-- A **patch** change fixes or changes behavior without breaking an existing
-  interface.
-
-Compatibility includes the HTTP API, streaming events, tool calls,
-authentication, attestation evidence, release schemas, and operator interfaces.
-Internal implementation changes do not require a major version when these
-interfaces remain compatible.
-
-A release tag is `vX.Y.Z`. It releases the framework: the image digests, the
-chart, and the C8s and node image pins. It holds no environment value. A fix
-uses a new patch version. The tag is the version: no commit changes a
-version. The tag must point to a commit on `main`. After publication, the
-tag must never move or be deleted. Earlier releases also used `-staging` and
-`-transition` tags; the tools still read them as base releases.
-The runtime release selection changes after the enforced policy changes.
-Clients still verify the release and its build evidence.
+Published tags and assets are permanent. If the code needs a fix or the
+version is taken, use a higher patch number. The tools can still read older
+`-staging` and `-transition` base releases. Clients verify the signed release
+and its build evidence.
 
 C8s and other release dependencies are exact release inputs. TEErminator is
 pinned by version in `docs/verification.md`.
@@ -70,7 +133,8 @@ operators, not by the dependency's own version number.
 
 ### Image build requests
 
-`Release images` builds the exact public `main` commit selected by a dispatch.
+`Release images` can publish audited builds from `main` or the protected
+release line. The signer accepts evidence only from `main` or its own line.
 Staging and production release tools can request these builds. A request does
 not deploy a cluster, and it does not require a staging deployment first.
 
@@ -78,7 +142,7 @@ Each request runs independently. Do not add a shared workflow or job
 concurrency group. GitHub can cancel a running request with
 `cancel-in-progress: true`. A shared group with that option set to `false`
 can still replace an older pending request. Staging must not stop a public
-`main` build in either state.
+release build in either state.
 
 Each audit uses isolated runners. Builder names include the run ID. Keep the
 clean rebuild audit, digest checks, and publication evidence. If several
@@ -102,15 +166,60 @@ allowlist of each deployment with `scripts/render-allowlist.py --environment
 <name>`. It does not rebuild product
 artifacts.
 
-## 5. Example workflow
+## 5. Check and tag a release
 
-1. Create `feature/better-streaming` from `main`.
-2. Make the change and merge it into `main`.
-3. Run `release-images` on that commit, then push the tag `v0.14.3`.
-4. The release workflow builds and signs the framework release.
-5. `confidential-inference-internal` selects `v0.14.3` and renders the
-   allowlist of each new deployment.
-6. Validate the deployment that the `staging` alias points to, then the one
-   that the `candidate` alias points to.
-7. Move the `production` alias to a deployment of the same release.
-8. If code or an artifact changes, return to `main` and increase the patch version.
+Example for a patch on 0.26. Start in a clean public repository clone with
+GitHub CLI access. Confirm the line's changes, CI, review and test evidence
+before creating the tag. Freeze merges on the line until signing finishes.
+Use the same tag and commit in both commands below.
+
+```sh
+set -eu
+git fetch --tags origin
+git switch --detach origin/main
+tag=v0.26.6
+commit=$(git rev-parse 'refs/remotes/origin/release/0.26^{commit}')
+git log --oneline v0.26.5.."$commit"
+python3 -I scripts/release_line.py --tag "$tag" --commit "$commit"
+python3 scripts/find-image-publication-run.py \
+  --repository confidential-dot-ai/confidential-inference \
+  --release-commit "$commit" --proposed-tag "$tag"
+```
+
+If the lookup finds more than one eligible run, inspect them, then rerun
+the lookup with `--proposed-run RUN_ID`. If an image input changed, use
+[the audited build procedure](../../release/README.md#order). Do not tag
+without valid evidence. Record the selected run ID and the commit.
+
+Only the authorized tag creator runs this next block, in the same shell.
+Set `run_id` to the verified numeric `run_id` from the lookup.
+
+```sh
+: "${run_id:?set run_id to the verified image publication run}"
+python3 -I scripts/release_line.py --tag "$tag" --commit "$commit"
+python3 scripts/find-image-publication-run.py \
+  --repository confidential-dot-ai/confidential-inference \
+  --release-commit "$commit" --proposed-tag "$tag" --proposed-run "$run_id"
+git tag -a "$tag" "$commit" -m "Release $tag" -m "Image-Publication-Run: $run_id"
+git push origin "refs/tags/$tag"
+```
+
+Wait for `Signed release bundle`. Verify its signature, source commit, image
+evidence and chart digest before selecting the release in the deployment
+repository. A tag has no effect on a running cluster.
+
+## 6. Rehearse a patch upgrade
+
+Start from the running version with the same overrides on an isolated
+deployment. Record the workloads, image digests, active sources and a sample
+of successful requests. Render the new version without the superseded
+overrides and review the diff. Keep unrelated overrides. Check that the
+new chart supplies each behavior that an override provided.
+
+Run streaming and non-streaming requests throughout the upgrade. Check
+current application logs, fresh worker metrics for each model and replica,
+and router health before and after the change. Verify the per-model dashboard.
+Exercise worker drain and resume where the layout supports them. Rehearse
+rollback with the previous version and overrides. Record any gaps the test
+environment cannot cover. A smoke pass alone does not establish telemetry
+coverage. Promote the same verified artifacts only after deployment checks pass.

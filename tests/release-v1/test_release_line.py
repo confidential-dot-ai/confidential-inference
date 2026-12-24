@@ -1,0 +1,147 @@
+"""Exercise the same release policy before and after a tag push, using real local Git refs."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("release_line", ROOT / "scripts/release_line.py")
+policy = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(policy)
+
+RULES = [
+    {"type": kind} for kind in ("creation", "deletion", "non_fast_forward", "required_linear_history")
+] + [
+    {"type": "pull_request", "parameters": {
+        "required_approving_review_count": 1,
+        "dismiss_stale_reviews_on_push": True,
+        "require_last_push_approval": True,
+        "required_review_thread_resolution": True,
+    }},
+    {"type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": True,
+        "required_status_checks": [{"context": name, "integration_id": 15368} for name in ("pr", "tests")],
+    }},
+]
+
+
+class ProtectionTests(unittest.TestCase):
+    def test_only_canonical_versions(self):
+        for tag, branch in (("v0.0.0", "release/0.0"), ("v12.34.56", "release/12.34")):
+            self.assertEqual(policy.branch_for(tag), branch)
+        for tag in ("v01.1.1", "v1.02.1", "v0.2.03", "v1.0", "v1.0.0-rc.1", "v1.0.0-staging",
+                    "v1.0.0\n", "v１.2.3", "v1x0x1", "v1.0.0/../main"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                policy.branch_for(tag)
+
+    def test_missing_or_weakened_protection_fails(self):
+        policy.require_protection(RULES)
+        for pos in range(len(RULES)):
+            with self.subTest(rule=RULES[pos]["type"]), self.assertRaises(ValueError):
+                policy.require_protection(RULES[:pos] + RULES[pos+1:])
+        for index in (-1, -2):
+            for key in RULES[index]["parameters"]:
+                rules = copy.deepcopy(RULES)
+                rules[index]["parameters"][key] = [] if key == "required_status_checks" else False
+                with self.subTest(parameter=key), self.assertRaises(ValueError):
+                    policy.require_protection(rules)
+        for check in (0, 1):
+            rules = copy.deepcopy(RULES)
+            rules[-1]["parameters"]["required_status_checks"][check]["integration_id"] = 123
+            with self.assertRaises(ValueError):
+                policy.require_protection(rules)
+
+    def test_image_dispatch_filters(self):
+        for ref in ("refs/tags/main", "refs/heads/feature", "refs/heads/release/1.x",
+                    "refs/tags/release/1.2", "refs/heads/release/1.2-extra", "refs/heads/release/01.2"):
+            with self.subTest(ref=ref), patch.object(sys, "argv", ["check", "--commit", "a"*40, "--image-ref", ref]), \
+                    patch.object(policy, "api", side_effect=AssertionError), patch("sys.stderr"):
+                self.assertEqual(policy.main(), 1)
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        old = os.getcwd()
+        os.chdir(temporary.name)
+        self.addCleanup(os.chdir, old)
+        env = patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.start()
+        self.addCleanup(env.stop)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "Test")
+        self.git("config", f"url.{Path.cwd()}.insteadOf", f"https://github.com/{policy.REPOSITORY}.git")
+        self.main = self.save("scripts/release_line.py")
+        self.git("switch", "-qc", "release/12.34")
+        self.tip = self.save("chart")
+        self.git("switch", "-q", "main")
+        self.rules = copy.deepcopy(RULES)
+
+        def lookup(path):
+            if path == "git/ref/heads/main":
+                return {"object": {"sha": self.main}}
+            if path == "git/ref/heads/release/12.34":
+                return {"ref": "refs/heads/release/12.34", "object": {"type": "commit", "sha": self.tip}}
+            if path == "rules/branches/release%2F12.34":
+                return self.rules
+            raise ValueError("unknown ref")
+
+        mock = patch.object(policy, "api", side_effect=lookup)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    def save(self, filename):
+        path = Path(filename)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("test\n")
+        self.git("add", filename)
+        self.git("commit", "-qm", filename)
+        return self.git("rev-parse", "HEAD")
+
+    def test_accepts_protected_branch_ahead_of_main_and_annotated_tag(self):
+        policy.authorize("v12.34.5", self.tip, pushed=False)
+        self.git("tag", "-a", "v12.34.5", "-m", "signed bundle", self.tip)
+        policy.authorize("v12.34.5", self.tip, pushed=True)
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            policy.authorize("v12.34.5", self.tip, pushed=False)
+
+    def test_rejects_another_line_stale_tip_or_tag_on_main(self):
+        for tag, commit in (("v12.35.5", self.tip), ("v12.34.5", self.main), ("v12.34.5", "HEAD")):
+            with self.subTest(tag=tag, commit=commit), self.assertRaises(ValueError):
+                policy.authorize(tag, commit, pushed=False)
+        self.git("tag", "v12.34.5", self.main)
+        with self.assertRaisesRegex(ValueError, "pushed tag"):
+            policy.authorize("v12.34.5", self.tip, pushed=True)
+
+    def test_old_staging_chart_version_is_reserved(self):
+        self.git("tag", "v12.34.5-staging", self.tip)
+        with self.assertRaisesRegex(ValueError, "staging tag"):
+            policy.authorize("v12.34.5", self.tip, pushed=False)
+
+    def test_no_signing_under_stale_policy_or_mismatched_workflow(self):
+        self.save(".github/workflows/release-bundle.yml")
+        with self.assertRaisesRegex(ValueError, "clean checkout"):
+            policy.authorize("v12.34.5", self.tip, pushed=False)
+        self.main = self.git("rev-parse", "HEAD")
+        with self.assertRaisesRegex(ValueError, "release-bundle.yml"):
+            policy.authorize("v12.34.5", self.tip, pushed=False)
+
+    def test_protection_is_checked_again_after_a_push(self):
+        policy.authorize("v12.34.5", self.tip, pushed=False)
+        self.git("tag", "v12.34.5", self.tip)
+        self.rules.pop()
+        with self.assertRaisesRegex(ValueError, "independent PR"):
+            policy.authorize("v12.34.5", self.tip, pushed=True)

@@ -16,7 +16,7 @@ environment with `scripts/render-allowlist.py`. See the terms in
 The repository holds no digest of an image that it builds. The release build
 takes each one from the publication evidence and base release manifest, so a
 release needs no commit that pins image digests. The image source commit is
-the release commit, or the nearest earlier `main` commit with the same build
+the release commit, or the nearest trusted first-parent ancestor with the same build
 inputs.
 
 ## Files
@@ -56,11 +56,11 @@ check on a downloaded release: `python3 scripts/check-public-images.py
 release-bundle.json`.
 
 The build takes the image digests from two sources — the publication artifact
-of a `release-images` run on `main`, and the signed manifest of its base
-release:
+of a `release-images` run on `main` or the matching protected `release/X.Y`
+branch, and the signed manifest of its base release.
 
 1. The image publication evidence. The workflow takes the artifact
-   `release-image-publication-<commit>` of the nearest main commit at or
+   `release-image-publication-<commit>` of the nearest trusted commit at or
    before the tag commit that a successful `release-images` run published
    (`find-image-publication-run.py`). No image build input may change between
    that commit and the tag commit. Each image has one digest: the publish job
@@ -84,19 +84,17 @@ so the build does not use it.
 
 ## Order
 
-1. Merge the change to main. A release needs no other commit.
-2. Run `release-images` on main with `publish` and `rebuild_audit` enabled and
-   the newest release tag as `base_ref`. The workflow selects every changed
-   repository image. It builds each selected image twice and requires equal
-   platform digests. It then pushes the first audited OCI archive, so the
-   pushed digest is the audited digest. The run writes one publication
-   artifact, `release-image-publication-<commit>`. When no image changed
-   since the newest image run, skip this step. A package that the run
-   creates is private: make it public before you tag, or the release
-   workflow refuses to sign.
-3. Tag the commit `vX.Y.Z` and push the tag. The release workflow builds,
-   signs, and publishes the release. A fix is a new patch version. Tags never
-   move, so a failed release uses the next patch number.
+1. Follow [the developer workflow](../docs/runbooks/developer-workflow.md#2-branch-model).
+   Cut `release/X.Y` at stabilization or review a patch on an existing line.
+2. Check for audited image evidence. Reuse an eligible run when no image
+   input changed. Otherwise run `Release images` on the protected line
+   with `publish` and `rebuild_audit` enabled. Use a reviewed ancestor
+   release as `base_ref` and its full commit as `base_ref_commit`. Verify
+   both clean builds agree and each published digest is public.
+3. [Check and tag the exact tip](../docs/runbooks/developer-workflow.md#5-check-and-tag-a-release).
+   A read-only job checks the line and policy before signing. The tag
+   workflow signs and publishes the release. Use the next patch number
+   for a fix. Keep all existing tags and published assets intact.
 
 To build the release again from the tagged tree and compare it:
 

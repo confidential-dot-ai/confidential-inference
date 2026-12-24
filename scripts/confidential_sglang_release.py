@@ -138,7 +138,7 @@ def validate_record(record: Any, name: str) -> dict[str, Any]:
     require(type(attempt) is int and attempt > 0, "record run.attempt is not a positive integer")
     require(run["url"] == f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}",
             "record run.url does not name its repository, run ID and attempt")
-    # Like this repository's own rule (find-image-publication-run.py): trust only runs on main.
+    # The upstream engine repository publishes its records only from main.
     require(run["workflow"] == f"{repository}/.github/workflows/images.yml@refs/heads/main",
             "record run.workflow is not its repository's images workflow on main")
     images = record["images"]

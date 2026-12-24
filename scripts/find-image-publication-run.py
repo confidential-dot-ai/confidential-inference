@@ -3,8 +3,8 @@
 
 The evidence of a release is the publication artifact of the nearest
 first-parent ancestor of the release commit, the commit itself included,
-that a successful release-images run on main published. A signed release
-trusts main only. The walk stops at a
+that a successful release-images run on main or the matching protected
+release branch published. The walk stops at a
 commit that changes an image build input: older evidence cannot hold the
 images of the release. build-release-manifest.py checks the same boundary.
 The selector of the release commit decides what an input is, so a change of
@@ -47,6 +47,7 @@ RUN_TRAILER = re.compile(r"^Image-Publication-Run: *([0-9]+) *$", re.MULTILINE)
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = "scripts/affected-release-images.py"
 IMAGE_SELECTOR = runpy.run_path(str(ROOT / SELECTOR))
+branch_for = runpy.run_path(str(ROOT / "scripts/release_line.py"))["branch_for"]
 # The walk gives up after this many commits without evidence.
 MAX_COMMITS = 200
 
@@ -161,14 +162,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--release-commit", required=True)
-    parser.add_argument("--tag", help="The release tag, whose annotation can name the run")
+    tags = parser.add_mutually_exclusive_group()
+    tags.add_argument("--tag", help="The release tag, whose annotation can name the run")
+    tags.add_argument("--proposed-tag", help="Check evidence before pushing this release tag")
+    parser.add_argument("--proposed-run", type=int, help="Preview the Image-Publication-Run trailer")
     args = parser.parse_args()
+    if args.proposed_run is not None and not args.proposed_tag:
+        parser.error("--proposed-run requires --proposed-tag")
     try:
-        selected = named_run(args.repository, args.tag) if args.tag else None
+        tag = args.tag or args.proposed_tag
+        branches = ("main", branch_for(tag)) if tag else ("main",)
+        selected = named_run(args.repository, args.tag) if args.tag else args.proposed_run
         commit, run_id = find_nearest(
-            args.repository, args.release_commit, selected_run=selected,
+            args.repository, args.release_commit, selected_run=selected, branches=branches,
         )
-    except LookupError as error:
+    except ValueError as error:
         print(f"find-image-publication-run: {error}", file=sys.stderr)
         return 1
     print(f"image_source_commit={commit}")
