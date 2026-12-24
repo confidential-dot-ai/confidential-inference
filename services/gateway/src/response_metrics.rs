@@ -266,11 +266,12 @@ mod tests {
             );
         }
         let text = metrics.render_prometheus();
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key"));
         for (metric, count) in [
             ("gen_ai_server_time_to_first_token_count{", 1),
             ("gen_ai_server_time_per_output_token_count{", 2),
         ] {
-            assert_eq!(sample(&text, metric, "key_id=\"key\""), count);
+            assert_eq!(sample(&text, metric, &key_label), count);
         }
         assert!(!text.contains("private"));
     }
