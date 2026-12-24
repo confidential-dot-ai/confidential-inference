@@ -498,10 +498,9 @@ impl CloudKeysInner {
         {
             return Err(Unanswered::Down);
         }
-        let allowed = whoami
-            .org_id
-            .is_some_and(|org| self.all_orgs || self.allowed_orgs.contains(&org))
-            || self.monitoring_key_ids.contains(&whoami.key_id);
+        let allowed = whoami.org_id.is_some_and(|org| {
+            !org.is_empty() && (self.all_orgs || self.allowed_orgs.contains(&org))
+        }) || self.monitoring_key_ids.contains(&whoami.key_id);
         let expires_at = match whoami.expires_at {
             Some(at) => Some(SystemTime::from(
                 time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)

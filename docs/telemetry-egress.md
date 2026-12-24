@@ -46,7 +46,8 @@ Terms:
    Confidential Cloud as the bearer of the key check (section 3.4).
 4. Gateway audit log records and Prometheus metrics name an API key only by its
    pseudonym (`kp_...`). Usage events sent to the admin service carry the raw
-   `key_id` for billing (section 3.3).
+   `key_id` for billing (section 3.3), and Confidential Cloud usage reports
+   carry the Cloud key record ID (`ik-...`) for billing (section 3.4).
 5. No log record, metric label, trace attribute, or usage event holds a
    request's path parameters, query, header value, or body; a `c8s` message
    leaves only if it is on the reviewed list (`c8sMessages`).
@@ -416,8 +417,11 @@ names and these labels.
 - **Sender**: the gateway, directly, with `gateway.keySource: cloud`.
 - **Destination**: `cloudKeys.origin` (`gateway.cloud.url`) at
   `/inference/whoami` and, with `gateway.usage.enabled`,
-  `gateway.cloud.usageUrl` (a bare origin) at `/inference/usage`. The pod's `hostAliases` pin
-  both hosts to `gateway.cloud.address`, TCP 443, the one exit.
+  `gateway.cloud.usageUrl` (a bare origin) at `/inference/usage`, and with
+  `gateway.providerFeed.pricingUrl` and `gateway.c8sSecrets.catalogToken` set,
+  the catalog poll at that URL, every 30 s, with the catalog token as its
+  bearer (it receives the model list and prices). The pod's `hostAliases` pin
+  those hosts to `gateway.cloud.address`, TCP 443, the one exit.
 - **Key checks, data out**: the caller's API key, only of the inference-key
   form (also one Cloud then refuses or places in another org), as the bearer
   token, over TLS checked against the image's public

@@ -182,8 +182,13 @@ async fn cloud_decides_for_the_allowed_orgs_and_answers_are_kept()
 #[tokio::test]
 async fn with_all_orgs_every_org_s_live_key_is_served() -> Result<(), Box<dyn std::error::Error>> {
     let cloud = Arc::new(Cloud::default());
-    let keys: Vec<String> = "abcd".chars().map(key).collect();
+    let keys: Vec<String> = "abcde".chars().map(key).collect();
     cloud.answer(&keys[0], StatusCode::OK, LIVE);
+    cloud.answer(
+        &keys[4],
+        StatusCode::OK,
+        r#"{"keyId":"ik-empty-org","orgId":""}"#,
+    );
     cloud.answer(
         &keys[1],
         StatusCode::OK,
@@ -195,8 +200,10 @@ async fn with_all_orgs_every_org_s_live_key_is_served() -> Result<(), Box<dyn st
     let store = store_of(cloud, ttl, ttl, KeyPolicy::default(), true).await?;
     assert_eq!(store.lookup(&keys[0]).await, Ok(Some("ik-live".into())));
     assert_eq!(store.lookup(&keys[1]).await, Ok(Some("ik-other".into())));
-    // A key Cloud places in no org is still refused, as is one out of credits.
+    // A key Cloud places in no org (or an empty one) is still refused, as is
+    // one out of credits.
     assert_eq!(store.lookup(&keys[2]).await, Ok(None));
+    assert_eq!(store.lookup(&keys[4]).await, Ok(None));
     assert_eq!(store.lookup(&keys[3]).await, Ok(None));
     Ok(())
 }

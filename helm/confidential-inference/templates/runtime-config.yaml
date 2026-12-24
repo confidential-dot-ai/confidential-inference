@@ -71,6 +71,9 @@
 {{- $cloud := .Values.gateway.cloud }}
 {{- $keys := merge (dict "origin" $cloud.url "allowedOrgs" $cloud.allowedOrgs) $cloud.keyDefaults }}
 {{- if $cloud.allOrgs }}
+{{- if not .Values.gateway.usage.enabled }}
+{{- fail "gateway.cloud.allOrgs needs gateway.usage.enabled: every org's keys are served only where each org is billed for its own" }}
+{{- end }}
 {{- $_ := set $keys "allOrgs" true }}
 {{- end }}
 {{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}

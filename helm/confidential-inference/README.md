@@ -92,11 +92,12 @@ reference for that contract.
   TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
   volumes (`hostname: gateway` and `enableServiceLinks: false` as in admin
   mode). A verifier reads the mode from these.
-- The `confidential.ai/c8s-secrets` annotation releases only the pepper (and
-  the usage reporter secret with usage events on), the secrets grant that C8s
-  enforces.
-- The pod reads only the pepper secret (and the usage reporter secret with
-  usage events on). What leaves it: each new presented key of the
+- The `confidential.ai/c8s-secrets` annotation releases only the pepper, the
+  catalog token when `gateway.providerFeed.pricingUrl` and
+  `gateway.c8sSecrets.catalogToken` are set, and the usage reporter secret with
+  usage events on: the secrets grant that C8s enforces.
+- The pod reads only those secrets (the catalog token through
+  `GATEWAY_CATALOG_TOKEN_FILE`). What leaves it: each new presented key of the
   inference-key form (also one Cloud then refuses or places in another org), as
   the bearer token of one whoami over TLS checked against the image's public
   roots (the address is pinned, the certificate is not), no prompt, and with
@@ -107,7 +108,7 @@ reference for that contract.
 ### Limits
 
 - Every key gets `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`; no
-  token budget, which needs usage events), per gateway replica like the
+  token budget, with or without usage events), per gateway replica like the
   admin's key limits. `keyDefaults.concurrency` replaces
   `gateway.protection.perKeyConcurrency` when set.
 - With `keyDefaults: {}` (the default) a key has no request rate limit of its
@@ -134,8 +135,10 @@ reference for that contract.
   `gateway.cloud.location`, times and token counts. The report format is in
   [api/product-usage.md](../../api/product-usage.md#confidential-cloud-usage-reports).
 - `gateway.cloud.usageUrl`, `gateway.cloud.location` and a non-empty `gateway.usage.models`
-  (every requested model; another is refused `usage_capacity`; its
-  `served_model` and `model_revision` are not sent to Cloud) are required.
+  (every requested model; another is refused `usage_capacity`) are required.
+  Each `served_model` must be the model the backend serves, as upstream names
+  it (and the catalog's `backendModel` with an endpoint catalog), as with the
+  admin; it and `model_revision` are not sent to Cloud.
   The chart refuses the example usage url. `hostAliases` pins the usage host to
   `gateway.cloud.address` with the API host, so the gateway keeps one exit;
   Cloud must serve the usage host there.
@@ -150,7 +153,10 @@ reference for that contract.
   answers `401` and the events wait in the usage queue.
 - The queue holds 100,000 events (about 25 MiB) per pod: enough for an outage
   of 100,000 requests per replica if delivery (batches of 500, after up to
-  60 s of backoff) then catches up faster than new traffic arrives. Usage is lost when it overflows
+  60 s of backoff) then catches up faster than new traffic arrives, and only
+  within Cloud's window: Cloud accepts a request until shortly after its hour
+  ends (the hour plus its grace, 15 minutes today) and refuses it for good after
+  (`closed_hour`), so bind the reporter key before the roll. Usage is lost when it overflows
   (`gateway_usage_events_dropped_total`), when a `2xx` answer cannot be read
   (`gateway_usage_send_failed_total{reason="unreadable_answer"}`), and when a pod stops with events still
   queued (the log line "usage events were not delivered before shutdown"; the
