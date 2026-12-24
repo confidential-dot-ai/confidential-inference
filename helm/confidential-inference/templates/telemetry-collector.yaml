@@ -7,8 +7,26 @@ allowlist pins what is scraped, what is dropped, and where it is sent.
 Credentials come from the telemetry.secretName Secret; they cannot change the
 destination.
 */ -}}
+{{- /* Admit only the expected StatefulSet, Service, namespace and port.
+The primary Service can also select additional pods with IP-based SRV names.
+Prometheus anchors each expression and uses the first capture for replica. */ -}}
+{{- define "confidential-inference.telemetry.replicas" -}}
+{{- $address := printf "(%s-[0-9]+)[.]%s[.]%s[.]svc[.]cluster[.]local[.]?:%d" .pod .service .namespace (int .number) -}}
+{{- if not (regexMatch "^[A-Za-z0-9_./:+-]+$" .model) }}{{ fail "invalid served model name for telemetry" }}{{ end -}}
+dns_sd_configs:
+  - names: [{{ printf "_%s._tcp.%s.%s.svc.cluster.local" .port .service .namespace | quote }}]
+    type: SRV
+relabel_configs:
+  - {source_labels: [__address__], regex: {{ $address | quote }}, action: keep}
+  - {source_labels: [__address__], regex: {{ $address | quote }}, target_label: replica}
+  - {target_label: component, replacement: {{ .component | quote }}}
+  - {target_label: model_name, replacement: {{ .model | quote }}}
+{{- end -}}
+
 {{- define "confidential-inference.telemetry.config" -}}
 {{- $t := .Values.telemetry -}}
+{{- $environment := $t.identity.environment | default .Values.environment -}}
+{{- $deployment := $t.identity.deploymentName | default .Values.deployment -}}
 {{- $relay := printf "https://%s" $t.relay.serverName -}}
 {{- $ns := .Release.Namespace -}}
 {{- $auth := "/mnt/c8s-data/telemetry-relay" -}}
@@ -70,27 +88,21 @@ receivers:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
         {{- $p := .Values.inference.pair }}
-        {{- range $index := until (int .Values.inference.replicas) }}
-        {{- $host := printf "inference-pair-%d.inference-pairs.%s.svc.cluster.local" $index $ns }}
-        {{- $workers := list }}
-        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
-        {{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) }}
-        {{- end }}
-        {{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $p.decode.port)) }}
-        {{- range $workers }}
-        - job_name: {{ printf "inference-pair-%d-%s" $index .name }}
-          static_configs:
-            - targets: [{{ printf "%s:%d" $host .port | quote }}]
-              labels: {component: {{ printf "inference-%s" .role | quote }}, replica: {{ printf "inference-pair-%d" $index | quote }}}
+        {{- range $pool := include "confidential-inference.pairPools" . | fromJsonArray }}
+        {{- $pod := printf "inference-pair%s" $pool.suffix }}
+        {{- $service := printf "inference-pairs%s" $pool.suffix }}
+        {{- range $pool.workers }}
+        - job_name: {{ printf "%s-%s" $pod .name }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" .name "number" .port "service" $service "pod" $pod "component" (printf "inference-%s" .role) "namespace" $ns "model" $pool.model) | nindent 10 }}
           metric_relabel_configs:
-            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker (list "model_name") | uniq)) | quote }}}
         {{- end }}
-        - job_name: {{ printf "inference-gpu-%d" $index }}
-          static_configs:
-            - targets: [{{ printf "%s:%v" $host $.Values.inference.metricsPort | quote }}]
-              labels: {component: inference-gpu, replica: {{ printf "inference-pair-%d" $index | quote }}}
+        {{- if $.Values.inference.gpuMetricsEnabled }}
+        - job_name: {{ printf "inference-gpu%s" $pool.suffix }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "number" $.Values.inference.metricsPort "service" $service "pod" $pod "component" "inference-gpu" "namespace" $ns "model" $pool.model) | nindent 10 }}
           metric_relabel_configs:
-            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu (list "model_name") | uniq)) | quote }}}
+        {{- end }}
         {{- end }}
         - job_name: pd-router
           dns_sd_configs:
@@ -102,22 +114,16 @@ receivers:
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- else if .Values.inference.enabled }}
-        {{- range $index := until (int .Values.inference.replicas) }}
-        {{- $host := printf "inference-worker-%d.inference-workers.%s.svc.cluster.local" $index $ns }}
-        - job_name: {{ printf "inference-worker-%d" $index }}
-          static_configs:
-            - targets: [{{ printf "%s:%v" $host $.Values.inference.port | quote }}]
-              labels: {component: inference-worker, replica: {{ printf "inference-worker-%d" $index | quote }}}
+        {{- $inf := .Values.inference }}
+        - job_name: inference-worker
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "inference" "number" $inf.port "service" "inference-workers" "pod" "inference-worker" "component" "inference-worker" "namespace" $ns "model" $inf.model.name) | nindent 10 }}
           metric_relabel_configs:
-            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
-        {{- if gt (int $.Values.inference.gpusPerReplica) 0 }}
-        - job_name: {{ printf "inference-gpu-%d" $index }}
-          static_configs:
-            - targets: [{{ printf "%s:%v" $host $.Values.inference.metricsPort | quote }}]
-              labels: {component: inference-gpu, replica: {{ printf "inference-worker-%d" $index | quote }}}
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker (list "model_name") | uniq)) | quote }}}
+        {{- if and $inf.gpuMetricsEnabled (gt (int $inf.gpusPerReplica) 0) }}
+        - job_name: inference-gpu
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "number" $inf.metricsPort "service" "inference-workers" "pod" "inference-worker" "component" "inference-gpu" "namespace" $ns "model" $inf.model.name) | nindent 10 }}
           metric_relabel_configs:
-            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
-        {{- end }}
+            - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu (list "model_name") | uniq)) | quote }}}
         {{- end }}
         {{- end }}
         # The collector's own otelcol_* metrics (service.telemetry below).
@@ -165,10 +171,10 @@ processors:
   transform/metrics:
     error_mode: ignore
     metric_statements:
-      - {{ printf "keep_keys(datapoint.attributes, %s)" (toJson (concat $t.commonLabels $t.labels.gateway $t.labels.router $t.labels.worker $t.labels.gpu $t.labels.kubeStateMetrics $t.labels.collector | uniq | sortAlpha)) | quote }}
+      - {{ printf "keep_keys(datapoint.attributes, %s)" (toJson (concat $t.commonLabels $t.labels.gateway $t.labels.router $t.labels.worker $t.labels.gpu $t.labels.kubeStateMetrics $t.labels.collector (list "model_name") | uniq | sortAlpha)) | quote }}
   resource/identity:
     attributes:
-      - {key: deployment.environment, value: {{ .Values.environment | quote }}, action: upsert}
+      - {key: deployment.environment, value: {{ $environment | quote }}, action: upsert}
       - {key: service.namespace, value: {{ $t.deployment | quote }}, action: upsert}
   # SGLang spans carry no prompt or response text, but a request id from the
   # client, a matched stop string on abort, and event attributes. Keep only
@@ -250,8 +256,8 @@ processors:
       - {{ printf "delete_key(%s, %s) where IsMap(%s)" $b (toJson $key) $b | toJson }}
       - {{ printf "set(%s[%s], %s) where log.cache[\"keep\"] == true and %s != nil" $b (toJson $key) $attribute $attribute | toJson }}
       {{- end }}
-      - {{ printf "set(%s[\"environment\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.environment) | toJson }}
-      - {{ printf "set(%s[\"deployment\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.deployment) | toJson }}
+      - {{ printf "set(%s[\"environment\"], %s) where log.cache[\"keep\"] == true" $b (toJson $environment) | toJson }}
+      - {{ printf "set(%s[\"deployment\"], %s) where log.cache[\"keep\"] == true" $b (toJson $deployment) | toJson }}
       - {{ printf "set(%s[\"framework_release\"], %s) where log.cache[\"keep\"] == true" $b (toJson .Values.frameworkRelease.name) | toJson }}
       - {{ printf "set(log.body, String(%s)) where log.cache[\"keep\"] == true" $b | toJson }}
       - 'set(log.body, "[body dropped: not a reviewed record]") where log.cache["keep"] != true'
@@ -264,7 +270,7 @@ processors:
   # and service.namespace (telemetry.deployment, as for the metrics).
   resource/logs:
     attributes:
-      - {key: k8s.cluster.name, value: {{ .Values.deployment | quote }}, action: upsert}
+      - {key: k8s.cluster.name, value: {{ $deployment | quote }}, action: upsert}
   # The node log agents' metrics: their record counts and their own process
   # and export metrics, with fixed labels only.
   filter/agent-metrics:
@@ -300,7 +306,7 @@ exporters:
     auth: {authenticator: oauth2client}
     {{- end }}
     external_labels:
-      environment: {{ .Values.environment | quote }}
+      environment: {{ $environment | quote }}
       # `cluster`, not `deployment`: kube-state-metrics series carry their own
       # `deployment` label, and the Azure and mixin dashboards select `cluster`.
       cluster: {{ $t.deployment | quote }}
@@ -308,8 +314,8 @@ exporters:
       # render sets), so a validation reads the series of one deployment when two
       # run at once. `deployment_name`, because kube-state-metrics series carry
       # their own `deployment` label.
-      {{- if .Values.deployment }}
-      deployment_name: {{ .Values.deployment | quote }}
+      {{- if $deployment }}
+      deployment_name: {{ $deployment | quote }}
       {{- end }}
     target_info: {enabled: false}
     resource_to_telemetry_conversion: {enabled: false}
@@ -357,6 +363,9 @@ service:
 {{- $_ := required "telemetry.relay.address is required" $t.relay.address }}
 {{- $_ := required "telemetry.deployment is required" $t.deployment }}
 {{- if $t.metrics.ingest.serverName }}
+{{- if and $t.identity.deploymentName (ne $t.identity.deploymentName .Values.deployment) }}
+{{- fail "telemetry.identity.deploymentName must match the certificate-bound deployment with telemetry.metrics.ingest" }}
+{{- end }}
 {{- $_ := required "telemetry.metrics.ingest.address is required" $t.metrics.ingest.address }}
 {{- $_ := required "deployment is required with telemetry.metrics.ingest: the receiver binds deployment_name to the certificate" .Values.deployment }}
 {{- if eq $t.metrics.ingest.address $t.relay.address }}{{ fail "telemetry.metrics.ingest.address must differ from telemetry.relay.address" }}{{ end }}

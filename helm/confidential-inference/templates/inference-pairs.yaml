@@ -57,14 +57,8 @@ differ in the pair they reach, so each claims its own entry
 {{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills (hasKey $pool.pair "prefill") $pool.pair.prefill }}
 {{- fail (printf "inference.additionalPairPools entry %q sets both pair.prefill and pair.prefills" $pool.name) }}
 {{- end }}
-{{- $mergedPair := mergeOverwrite (deepCopy $inf.pair) (deepCopy $pool.pair) }}
-{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
-{{- $_ := unset $mergedPair "prefill" }}
-{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
-{{- $_ := unset $mergedPair "prefills" }}
 {{- end }}
-{{- $_ := set $inf "pair" $mergedPair }}
-{{- end }}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $inf "pool" $pool) }}
 {{- if ne (int $inf.pair.router.port) $primaryRouterPort }}
 {{- fail (printf "inference.additionalPairPools entry %q pair.router.port (%d) must match primary inference.pair.router.port (%d) for shared sglang-router discovery" $pool.name (int $inf.pair.router.port) $primaryRouterPort) }}
 {{- end }}
@@ -80,9 +74,6 @@ differ in the pair they reach, so each claims its own entry
 {{- fail (printf "inference.additionalPairPools entry %q effective servedModelName %q collides with another active pool; set a distinct servedModelName" $pool.name $effectiveServedName) }}
 {{- end }}
 {{- $_ := set $seenServedNames $effectiveServedName true }}
-{{- if not (and $pool.pair (hasKey $pool.pair "pdRouter") (hasKey $pool.pair.pdRouter "attestedWorkloadPrefix")) }}
-{{- $_ := set $inf.pair.pdRouter "attestedWorkloadPrefix" (printf "%s-%s" $inf.pair.pdRouter.attestedWorkloadPrefix $pool.name) }}
-{{- end }}
 {{- $_ := set $vals "inference" $inf }}
 {{- if $pool.poolSelector }}
 {{- $sched := deepCopy $vals.scheduling }}
@@ -326,6 +317,7 @@ spec:
     - {name: {{ .name }}, port: {{ int .port }}, targetPort: {{ .name }}}
     {{- end }}
     - {name: decode, port: {{ $decode.port }}, targetPort: decode}
+    - {name: gpu-metrics, port: {{ .Values.inference.metricsPort }}}
 ---
 # The pairs: pods inference-pair{{ $suffix }}-0 to inference-pair{{ $suffix }}-<replicas - 1>, one per
 # replica, all the same. Plan {{ $pair.plan }} ({{ $pair.layoutSha256 }}).

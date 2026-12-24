@@ -766,12 +766,11 @@ def check_telemetry_collector() -> None:
     assert config["exporters"]["otlphttp/loki"]["logs_endpoint"] == relay + "otlp/v1/logs"
     assert config["extensions"]["oauth2client"]["token_url"].startswith(relay + "entra/")
     jobs = config["receivers"]["prometheus"]["config"]["scrape_configs"]
-    assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker-0", "inference-worker-1",
-                                                 "otelcol"]
-    # The StatefulSet's pods have stable names in the headless Service.
-    assert [job["static_configs"][0]["targets"] for job in jobs[2:4]] == [
-        ["inference-worker-0.inference-workers.default.svc.cluster.local:30000"],
-        ["inference-worker-1.inference-workers.default.svc.cluster.local:30000"]]
+    assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker", "otelcol"]
+    assert jobs[2]["dns_sd_configs"] == [
+        {"names": ["_inference._tcp.inference-workers.default.svc.cluster.local"], "type": "SRV"}]
+    more = render(*TELEMETRY, "--set", "telemetry.traces.enabled=true", "--set", "inference.replicas=5")
+    assert collector_config(more) == config
     # The collector scrapes its own otelcol_* metrics on loopback; every
     # series carries `cluster` (kube-state-metrics has its own `deployment`).
     assert jobs[-1]["static_configs"][0]["targets"] == ["127.0.0.1:8888"]
@@ -783,6 +782,16 @@ def check_telemetry_collector() -> None:
     assert "deployment_name" not in labels
     named = collector_config(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab"))
     assert named["exporters"]["prometheusremotewrite"]["external_labels"]["deployment_name"] == "staging-0123456789ab"
+    override = render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a",
+                      "--set", "telemetry.identity.environment=production,telemetry.identity.deploymentName=prod-a")
+    expected = render(*TELEMETRY, "--set", "environment=production,deployment=prod-a")
+    assert collector_config(override) == collector_config(expected)
+    assert node_log_agent(override)[1] == node_log_agent(expected)[1]
+    assert Gateway(override).env == Gateway(render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a")).env
+    for bad in ("telemetry.identity.environment=bad/name", "telemetry.identity.deploymentName=UPPER",
+                "telemetry.metrics.ingest.serverName=e-test.ingest.example.com,telemetry.metrics.ingest.address=203.0.113.9,"
+                "deployment=real,telemetry.identity.deploymentName=other"):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", bad, success=False)
     for job in jobs:
         (keep,) = job["metric_relabel_configs"]
         assert keep["action"] == "labelkeep"
@@ -793,7 +802,7 @@ def check_telemetry_collector() -> None:
     # The mesh connects pods: every target is a pod address of a headless Service.
     for target in targets:
         host = target.split(":")[0].split(".")
-        service = services[host[1] if host[0].startswith("inference-worker-") else host[0]]
+        service = services[host[2] if host[0].startswith("_") else host[0]]
         assert service["spec"]["clusterIP"] == "None", target
     processors = config["processors"]
     assert "keep_keys(spanevent.attributes, [])" in processors["transform/traces"]["trace_statements"]
@@ -859,8 +868,8 @@ def check_telemetry_collector() -> None:
         *TELEMETRY, "--set", "telemetry.traces.enabled=true")) if item]
     # GPU metrics: dcgm-exporter in the worker image (wait-for-model --gpu-metrics-port).
     gpu_jobs = [job["job_name"] for job in collector_config(model)["receivers"]["prometheus"]["config"]["scrape_configs"]
-                if job["job_name"].startswith("inference-gpu-")]
-    assert gpu_jobs == ["inference-gpu-0", "inference-gpu-1"], gpu_jobs
+                if job["job_name"].startswith("inference-gpu")]
+    assert gpu_jobs == ["inference-gpu"], gpu_jobs
     worker = next(item for item in model if item["kind"] == "StatefulSet")["spec"]["template"]["spec"]["containers"][0]
     assert "--enable-trace" in worker["args"] and "--otlp-traces-endpoint=telemetry-collector.default.svc.cluster.local:4317" in worker["args"]
     assert not any(arg.startswith("--log-requests") for arg in worker["args"])

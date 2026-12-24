@@ -21,10 +21,11 @@ internal release runbook describes:
    version in release/inputs/cdi/.
 
 The script never learns a value from a running container. A value that no
-pinned source can give (for example a node IP) is an error. Two exceptions:
+pinned source can give (for example a node IP) is an error. Exceptions:
 a DaemonSet container may read its node name (`spec.nodeName`), and the pods
 of a StatefulSet differ in HOSTNAME (and a `metadata.name` variable), whatever
-its replica count, so that a scale needs no new allowlist. An entry with such
+its replica count, so that a scale needs no new allowlist. Only the replica-control
+client accepts a per-Job request from its designated Pod annotation. An entry with such
 a variable is `env: match`, with that variable `present` and every other
 variable `exact`. A container that sets its own HOSTNAME has that value.
 
@@ -169,11 +170,16 @@ def render_chart(
 
 
 def controllers(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {
+    result = {
         f"{item['kind']}/{item['metadata']['name']}": item
         for item in documents
         if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet"}
     }
+    for item in documents:
+        if item.get("kind") == "PodTemplate" and item["metadata"]["name"] == "replica-control":
+            # Use the same template path for policy calculations as other controllers.
+            result["PodTemplate/replica-control"] = {**item, "spec": {"template": item["template"]}}
+    return result
 
 
 def slot_workloads(workloads: list[dict[str, Any]], rendered: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -326,6 +332,10 @@ def container_env(
                 value = pod_name(controller)
             elif field == "metadata.namespace":
                 value = policy["chart"]["namespace"]
+            elif (controller["kind"] == "PodTemplate" and controller["metadata"]["name"] == "replica-control"
+                  and container["name"] == "client" and name == "REPLICA_REQUEST"
+                  and field == "metadata.annotations['confidential.ai/replica-request']"):
+                value = OPEN_VALUE
             elif field == "spec.nodeName" and controller["kind"] == "DaemonSet":
                 # A DaemonSet pod runs once on each node, so the node name
                 # differs per pod: the entry requires the variable and admits
@@ -641,6 +651,9 @@ def derive(
     mount_policies: dict[str, Any],
     secret_reads: list[str],
 ) -> dict[str, Any]:
+    if controller["kind"] == "PodTemplate":
+        # c8s derives from a Pod. Job metadata is never part of the command.
+        controller = {"apiVersion": "v1", "kind": "Pod", **controller["spec"]["template"]}
     with tempfile.TemporaryDirectory(prefix="release-allowlist-") as directory:
         base = Path(directory)
         (base / "object.json").write_text(json.dumps(controller))
