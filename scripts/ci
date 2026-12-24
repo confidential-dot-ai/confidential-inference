@@ -126,7 +126,16 @@ class Control:
         if action == "resume" and hold:
             self.launch(identity, "resume", worker)
             self.eligibility(identity, "true")
-            result = self.launch(identity, "status")
+            # Discovery is asynchronous. Retry only an absent registration.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    result = self.launch(identity, "status")
+                    break
+                except RuntimeError as error:
+                    if str(error) != "route_not_healthy" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(2)
             require(result["state"] == "serving", "registration not confirmed. Retry resume")
             self.kube("delete", "--raw", f"/apis/batch/v1/namespaces/{self.namespace}/jobs/{HOLD}",
                       "-f", "-", data={"kind": "DeleteOptions", "apiVersion": "v1",
@@ -154,7 +163,7 @@ class Control:
                 print(f"Waiting for {result['active']} active requests", file=sys.stderr)
             remaining = max(0, int(deadline - time.monotonic()))
             result = self.launch(identity, "status", worker, min(60, remaining))
-            require(result["peer"], "lost the healthy peer. Inspect immediately and resume if safe")
+            require(result["peer"], "lost the healthy peer. Keep the target up. Resume requires zero active requests")
             if result["state"] == "drained":
                 require(self.check(identity)["metadata"]["labels"][ELIGIBLE] == "false", "eligibility changed")
                 return result

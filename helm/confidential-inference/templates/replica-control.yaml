@@ -29,6 +29,10 @@ template:
     automountServiceAccountToken: false
     enableServiceLinks: false
     restartPolicy: Never
+    {{- with .Values.imagePullSecret.name }}
+    imagePullSecrets:
+      - name: {{ . | quote }}
+    {{- end }}
     nodeSelector:
       {{- include "confidential-inference.gatewayNodeSelector" . | nindent 6 }}
     securityContext:

@@ -2,12 +2,17 @@
 import json
 import os
 import runpy
+import sys
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
 from test_pair_layout import ROOT, VOLUME, documents, load, named, render
 
-CLIENT = load("replica_control", ROOT / "helm/confidential-inference/files/replica-control.py")
+# The release builder packages every chart file. Never add a .pyc to its inputs.
+with patch.object(sys, "dont_write_bytecode", True):
+    CLIENT = load("replica_control", ROOT / "helm/confidential-inference/files/replica-control.py")
 GEN = load("control_allowlist", ROOT / "scripts/generate-release-allowlist.py")
 ADMIT = load("control_admission", ROOT / "scripts/check-c8s-admission.py")
 CLI = runpy.run_path(str(ROOT / "scripts/ci"))
@@ -49,6 +54,41 @@ class TemplateTests(unittest.TestCase):
         client["env"][-1]["name"] = "PYTHONPATH"
         with self.assertRaises(GEN.GenerationError):
             env()
+
+    def test_optional_pull_secret_without_a_service_account_token(self):
+        for secret in ("", "ghcr-pull"):
+            found = documents(render(*VOLUME, "--set", "replicaControl.enabled=true",
+                                     "--set-string", "imagePullSecret.name=" + secret))
+            pod = named(found, "PodTemplate", "replica-control")["template"]["spec"]
+            self.assertEqual(pod.get("imagePullSecrets"), [{"name": secret}] if secret else None)
+            self.assertFalse(pod["automountServiceAccountToken"])
+
+    @unittest.skipUnless(os.environ.get("C8S_RELEASE_CLI"), "set C8S_RELEASE_CLI to verify the signed seed online")
+    def test_pinned_cli_derives_and_lints_the_control_entry(self):
+        release = runpy.run_path(str(ROOT / "tests/release-v1/test_release_tools.py"))
+        cli = Path(os.environ["C8S_RELEASE_CLI"]).resolve()
+        staging = json.loads(release["staging_allowlist"](cli))
+        docs = documents(render(*VOLUME, "--set", "replicaControl.enabled=true,imagePullSecret.name=pull"))
+        controller = GEN.controllers(docs)["PodTemplate/replica-control"]
+        errors = []
+        env, mounts = GEN.container_policies(controller, {}, release["REPOSITORY_CONFIGS"],
+                                              json.loads(release["STAGING"].policy.read_bytes()), None,
+                                              release["SPEC"].read_spec()["c8s"], set(), errors)
+        self.assertEqual(errors, [])
+        entry = GEN.derive(cli, "replica-control", controller, env, mounts, [])
+        self.assertFalse(entry.get("egress") or entry.get("secretReads"))
+        client, = entry["containers"]
+        for field in ("command", "args"):
+            self.assertEqual(client[field]["policy"], "exact")
+            self.assertEqual(client[field]["argv"], controller["template"]["spec"]["containers"][0][field])
+        self.assertEqual(client["mounts"]["policy"], "deny")
+        variables = client["env"]["variables"]
+        self.assertEqual([key for key, rule in variables.items() if rule.get("present")], ["REPLICA_REQUEST"])
+        staging["workloads"]["replica-control"] = entry
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "allowlist.json"
+            candidate.write_bytes(GEN.canonicalize(staging, None))
+            GEN.lint(cli, candidate, set())
 
     def test_multiple_routers_fail_closed(self):
         result = render(*VOLUME, "--set", "replicaControl.enabled=true,router.replicas=2", check=False)
@@ -196,6 +236,15 @@ class OperatorTests(unittest.TestCase):
             self.control.operate("drain", 0)
         self.control.eligibility.assert_called_once_with(self.identity, "false")
         self.assertEqual(self.control.kube.call_count, 1)
+
+    def test_resume_retries_only_transient_registration_delay(self):
+        self.record()
+        self.control.launch.side_effect = [{"state": "verify_registration"}, RuntimeError("route_not_healthy"),
+                                           {"state": "serving"}]
+        with patch.object(CLI["time"], "sleep") as pause:
+            self.assertEqual(self.control.operate("resume", 1)["state"], "serving")
+            pause.assert_called_once_with(2)
+        self.assertEqual([call.args[1] for call in self.control.launch.call_args_list], ["resume", "status", "status"])
 
     def test_release_preserves_lock_until_new_registration_confirmed(self):
         self.record()
