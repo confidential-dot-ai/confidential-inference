@@ -681,6 +681,13 @@ class ProcessTests(unittest.TestCase):
                                                                     "sha256": hashlib.sha256(invalid).hexdigest()}}},
                           {"allowlist-seed-tdx.json": invalid})
 
+    def test_manifest_build_rejects_an_unverified_seed(self):
+        spec = {"release": "v0.120.5", "sourceCommit": "a" * 40}
+        with mock.patch.object(C8S_RELEASE, "signed_allowlist_seed",
+                               side_effect=C8S_RELEASE.ReleaseError("unverified statement")):
+            with self.assertRaisesRegex(MAN.ManifestError, "unverified statement"):
+                MAN.seed_images(spec)
+
     def test_one_render_reads_the_signed_c8s_release_once(self):
         spec = {"release": "v0.120.5", "sourceCommit": "a" * 40, "coreImages": [CORE]}
         seed = {"schema": "c8s.allowlist/v1", "workloads": {}}

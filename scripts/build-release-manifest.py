@@ -91,6 +91,7 @@ import jsonschema
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import c8s_release
 import confidential_sglang_release
 import release_signature
 import release_spec
@@ -108,7 +109,6 @@ TRUST_POLICY = release_signature.POLICY_PATH
 REPOSITORY = "https://github.com/confidential-dot-ai/confidential-inference"
 IMAGE_SELECTOR = runpy.run_path(str(ROOT / "scripts/affected-release-images.py"))
 PUBLICATION = runpy.run_path(str(ROOT / "scripts/image-publication-manifest.py"))
-ALLOWLIST_GENERATOR = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
 RECIPES = runpy.run_path(str(ROOT / "scripts/recipe-values.py"))
 RECIPES_FILE = "recipes.json"
 RECIPES_SCHEMA = "confidential.ai/recipes/v1"
@@ -554,8 +554,8 @@ def publication_binding(
 def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
     """The component set every deployment allowlist carries, as the manifest names it."""
     try:
-        return ALLOWLIST_GENERATOR["component_set_pin"](c8s)
-    except ALLOWLIST_GENERATOR["GenerationError"] as error:
+        return c8s_release.component_set_pin(c8s, ROOT)
+    except c8s_release.ReleaseError as error:
         raise ManifestError(f"C8s component set: {error}") from error
 
 
@@ -568,12 +568,12 @@ def seed_images(c8s: dict[str, Any]) -> list[str]:
     C8s core images, for example kube-state-metrics.
     """
     try:
-        seed = ALLOWLIST_GENERATOR["core_seed"](c8s)
-    except ALLOWLIST_GENERATOR["GenerationError"] as error:
+        _statement, seed = c8s_release.verified_seed(c8s)
+    except c8s_release.ReleaseError as error:
         raise ManifestError(f"C8s seed: {error}") from error
     images = set()
-    for name, entry in seed.items():
-        for container in ALLOWLIST_GENERATOR["entry_containers"](entry):
+    for name, entry in seed["workloads"].items():
+        for container in (entry.get("initContainers") or []) + (entry.get("containers") or []):
             image = container.get("image")
             match = OCI.fullmatch(image) if isinstance(image, str) else None
             require(match is not None and match.group(2) == container.get("digest"),

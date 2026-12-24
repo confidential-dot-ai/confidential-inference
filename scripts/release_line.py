@@ -26,6 +26,8 @@ POLICY = (
     "scripts/build-release-manifest.py",
     "scripts/release_spec.py",
     "scripts/confidential_sglang_release.py",
+    "scripts/recipe-values.py",
+    "api/image-publication-manifest.schema.json",
     "api/release-manifest.schema.json",
     "api/release-manifest-v2.schema.json",
     "scripts/verify-c8s-admission-source.py",

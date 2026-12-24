@@ -211,6 +211,33 @@ def signed_allowlist_seed(tag: str, commit: str, directory: Path,
     return signed, download_signed_asset(tag, entry, directory, run)
 
 
+def verified_seed(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read the seed only after verifying its release, commit and asset digest."""
+    with tempfile.TemporaryDirectory(prefix="c8s-release-") as directory:
+        try:
+            statement, path = signed_allowlist_seed(
+                c8s["release"], c8s["sourceCommit"], Path(directory), allow_beta="-beta." in c8s["release"])
+            seed = json.loads(path.read_text(encoding="utf-8"))
+        except (ReleaseError, OSError, ValueError) as error:
+            raise ReleaseError(f"no signed C8s allowlist seed for {c8s['release']}: {error}") from error
+    if (not isinstance(seed, dict) or seed.get("schema") != "c8s.allowlist/v1"
+            or not isinstance(seed.get("workloads"), dict)):
+        raise ReleaseError("the C8s node seed has no valid allowlist")
+    return statement, seed
+
+
+def component_set_file(c8s: dict[str, Any], root: Path) -> bytes:
+    path = root / "release/inputs/c8s-component-sets" / (c8s["sourceCommit"] + ".json")
+    if not path.exists():
+        raise ReleaseError(f"no C8s component set file for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
+    return path.read_bytes()
+
+
+def component_set_pin(c8s: dict[str, Any], root: Path) -> dict[str, str]:
+    return {"version": c8s["release"].removeprefix("v"), "asset": f"component-set-{PLATFORM}.json",
+            "sha256": "sha256:" + hashlib.sha256(component_set_file(c8s, root)).hexdigest()}
+
+
 def host_platform() -> str:
     """The C8s release platform name of this host, for example linux-amd64."""
     machine = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(
