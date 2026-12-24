@@ -706,7 +706,7 @@ No public admin endpoint is needed.
 Include the exact `replica-control` workload in the signed C8s policy. Check
 the allowed model and replica list after a scale or a pool change. Before
 installing over a manual control, check its Helm ownership and rollback
-plan. Grant Job creation and PD pod label changes only to trusted operators.
+plan. Grant Job creation and PD router pod label changes only to trusted operators.
 
 For example, set `CTX` and `NS` for the reviewed cluster and namespace.
 Replica `0` is the primary pool's first pair. For a named pool `blue`, use
@@ -720,15 +720,16 @@ scripts/ci replica status blue-1 --context "$CTX" -n "$NS"
 Check that another replica of the same model can carry the load. Stop if
 another operation holds `Job/replica-drain`. The control probes a peer,
 asks the router to stop new requests to the selected pair, disables its
-discovery label and waits for active requests to finish.
+discovery label and waits for active requests to finish. Set the drain
+timeout above the maximum router request time for the deployment.
 
 ```sh
-scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 300
+scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 3900
 scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
 ```
 
 Only `drained` with zero active requests and a healthy peer permits planned
-maintenance. The command never deletes a worker. Keep the PD pod and the
+maintenance. The command never deletes a worker. Keep the PD router pod and the
 discovery router stable. Keep both engine policies through the rollback
 window. After the worker is Ready, or to cancel a completed drain, run
 
@@ -741,8 +742,46 @@ The client verifies the pair before restoring traffic. Confirm `serving`,
 ordinary and streaming requests, logs and metrics before any other drain.
 On a timeout or incomplete drain, keep the worker up. Inspect status and
 the retained Job. It preserves the worker ID and excludes another drain.
-If the router or PD identity has changed, stop and reconcile the live
+If the router or PD router identity has changed, stop and reconcile the live
 registration and eligibility label. Never clear a stale Job just to retry.
+
+Before any Helm upgrade or rollback, finish or resume every drain. A
+rollback can remove the PodTemplate while a live PD router pod still has
+`confidential.ai/traffic-eligible=false`. In that case the CLI cannot
+launch its resume Job. Check that the retained Job is absent and every
+PD router pod is eligible. Stop on any error.
+
+```bash
+set -euo pipefail
+k=(kubectl --context "$CTX" -n "$NS")
+hold=$("${k[@]}" get job replica-drain --ignore-not-found -o name)
+test -z "$hold"
+"${k[@]}" get pod -l app.kubernetes.io/component=pd-router -o json |
+  jq -e '(.items | length) > 0 and all(.items[];
+    .metadata.labels["confidential.ai/traffic-eligible"] == "true")'
+```
+
+If the check fails, keep the current control and its signed policy.
+Read the saved target, pod UIDs and router process ID. Compare them with
+the live pods. These commands do not change discovery.
+
+```bash
+"${k[@]}" get job replica-drain -o json |
+  jq -er '.spec.template.metadata.annotations["confidential.ai/replica-request"] |
+          fromjson | {replica,worker,pd_uid,router_uid,router_start}'
+"${k[@]}" get pods -l 'app.kubernetes.io/component in (pd-router,sglang-router)' -o json |
+  jq '.items[] | {name:.metadata.name,uid:.metadata.uid,
+      eligible:.metadata.labels["confidential.ai/traffic-eligible"],
+      processes:[.status.containerStatuses[] | {name,containerID,ready}]}'
+```
+
+With matching identities, use `status` and then `resume` as shown above.
+If the template was removed, restore the reviewed control and policy
+before using those commands. If identities differ, the old registration
+cannot establish the state of a new process. Verify the current router
+registry and the target's readiness under the incident procedure before
+any manual change. Do not delete the hold or force eligibility to make
+the preflight pass.
 
 ## C8s front door load balancer
 
