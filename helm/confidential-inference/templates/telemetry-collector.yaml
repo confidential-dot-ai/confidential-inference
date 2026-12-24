@@ -74,27 +74,25 @@ receivers:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
         {{- $p := .Values.inference.pair }}
-        {{- range $index := until (int .Values.inference.replicas) }}
-        {{- $host := printf "inference-pair-%d.inference-pairs.%s.svc.cluster.local" $index $ns }}
-        {{- $workers := list }}
-        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
-        {{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) }}
-        {{- end }}
-        {{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $p.decode.port)) }}
-        {{- range $workers }}
-        - job_name: {{ printf "inference-pair-%d-%s" $index .name }}
+        {{- range $pool := include "confidential-inference.pairPools" . | fromJsonArray }}
+        {{- range $index := until (int $pool.replicas) }}
+        {{- $replica := printf "inference-pair%s-%d" $pool.suffix $index }}
+        {{- $host := include "confidential-inference.pairHost" (dict "root" $ "suffix" $pool.suffix "index" $index) }}
+        {{- range $pool.workers }}
+        - job_name: {{ printf "%s-%s" $replica .name }}
           static_configs:
-            - targets: [{{ printf "%s:%d" $host .port | quote }}]
-              labels: {component: {{ printf "inference-%s" .role | quote }}, replica: {{ printf "inference-pair-%d" $index | quote }}}
+            - targets: [{{ printf "%s:%d" $host (int .port) | quote }}]
+              labels: {component: {{ printf "inference-%s" .role | quote }}, replica: {{ $replica | quote }}}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
         {{- end }}
-        - job_name: {{ printf "inference-gpu-%d" $index }}
+        - job_name: {{ printf "inference-gpu%s-%d" $pool.suffix $index }}
           static_configs:
             - targets: [{{ printf "%s:%v" $host $.Values.inference.metricsPort | quote }}]
-              labels: {component: inference-gpu, replica: {{ printf "inference-pair-%d" $index | quote }}}
+              labels: {component: inference-gpu, replica: {{ $replica | quote }}}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
+        {{- end }}
         {{- end }}
         - job_name: pd-router
           dns_sd_configs:
