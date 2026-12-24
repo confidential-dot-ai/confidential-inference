@@ -24,6 +24,8 @@ Terms:
   `telemetry.relay.address`. The collector sends all telemetry to this host
   over TLS (Transport Layer Security), except metrics when
   `telemetry.metrics.ingest` is set: those go to that endpoint (section 3.1).
+  With `telemetry.metrics.ingest` and no relay, only metrics leave: the chart
+  runs no node log agent, and the collector takes and sends no log.
 - **Pseudonym**: a keyed hash (HMAC-SHA256, Hash-based Message
   Authentication Code with SHA-256) of an identifier. Only a holder of the key
   can link the pseudonym to the identifier.
@@ -87,6 +89,12 @@ output against the worker log policy.
 | Collector | Sends spans only as span metrics. Span attributes and span event attributes are removed first. | `transform/traces` |
 | Tests | Run the real agent and collector with the rendered configuration on log files with a canary marker, a client address, a user agent and a Bearer token, and check the output. | `tests/telemetry/test_node_log_agent.py`, `tests/telemetry/test_collector.py`, `tests/helm/test_render.py` |
 
+The collector finds the SGLang workers by DNS: the SRV records of their
+headless Service, one for each pod by its name. Its argument names the Service
+and not the pods, so a change of `inference.replicas` changes neither the
+argument nor its allowlist entry. A record that is no pod name of the
+StatefulSet is not scraped.
+
 ## 3. Destinations
 
 The collector has two exporters and no others. The gateway has one more
@@ -106,7 +114,8 @@ Cloud (3.4). The maintenance gateway has no exit.
   remote-write endpoint at its own fixed address (a second exit) on port 443
   (there is no port setting) that authenticates the collector by client
   certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
-  host name must differ from the relay's. Logs still go to the relay.
+  host name must differ from the relay's. Logs still go to the relay, when
+  there is one.
   What leaves the cluster is the same in both modes: `telemetry.labels` and
   the table below bind the collector. The receiver must accept at least
   the series the acceptance checks read (`gateway_requests`,

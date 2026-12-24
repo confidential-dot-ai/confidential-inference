@@ -725,6 +725,8 @@ router:
 # reads the container output under /var/log/pods, keeps only the reviewed
 # records of templates/_log-policy.tpl, and sends them to the collector over
 # the mesh. It has no exit and no secret.
+# With metrics.ingest and no relay (serverName and address empty), only metrics
+# leave: no log is read, and the node log agent doesn't run.
 telemetry:
   enabled: false
   attestedWorkload: telemetry-collector

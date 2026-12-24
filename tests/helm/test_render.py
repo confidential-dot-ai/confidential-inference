@@ -726,6 +726,36 @@ def check_node_log_agent() -> None:
     assert neutral(logs) == neutral(json.dumps(collector_config(other)["processors"]["transform/logs"]))
 
 
+def check_replica_scrapes(documents: list[dict], jobs: list[dict]) -> dict[str, str]:
+    """The component of every job that finds replicas by SRV records, by port.
+
+    Each reads a named port of a headless Service, and takes the pods of the
+    StatefulSet that the Service governs.
+    """
+    components = {}
+    sets = {item["spec"]["serviceName"]: item for item in documents if item["kind"] == "StatefulSet"}
+    services = {item["metadata"]["name"]: item["spec"] for item in documents if item["kind"] == "Service"}
+    for job in jobs:
+        for sd in job.get("dns_sd_configs", []):
+            if sd["type"] != "SRV":
+                continue
+            (name,) = sd["names"]
+            port, _, service, rest = name.split(".", 3)
+            assert port.removeprefix("_") in {item["name"] for item in services[service]["ports"]}, name
+            pod = sets[service]["metadata"]["name"]
+            keep, replica, component = job["relabel_configs"]
+            assert keep["action"] == "keep" and keep["regex"] == replica["regex"] and replica["target_label"] == "replica"
+            assert "replacement" not in replica
+            pattern = re.compile(keep["regex"])
+            for host, expected in ((f"{pod}-12.{service}.{rest}.", f"{pod}-12"), (f"{pod}-extra-0.{service}.{rest}.", None),
+                                   (f"203-0-113-1.{service}.{rest}.", None)):
+                found = pattern.fullmatch(host)
+                assert (found and found[1]) == expected, host
+            assert component["target_label"] == "component"
+            components[port.removeprefix("_")] = component["replacement"]
+    return components
+
+
 def check_telemetry_collector() -> None:
     """One stock collector is the only pod with an exit, and its argument pins what leaves."""
     assert not any(item["metadata"]["name"].startswith("telemetry-") for item in render())
@@ -766,12 +796,15 @@ def check_telemetry_collector() -> None:
     assert config["exporters"]["otlphttp/loki"]["logs_endpoint"] == relay + "otlp/v1/logs"
     assert config["extensions"]["oauth2client"]["token_url"].startswith(relay + "entra/")
     jobs = config["receivers"]["prometheus"]["config"]["scrape_configs"]
-    assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker-0", "inference-worker-1",
-                                                 "otelcol"]
-    # The StatefulSet's pods have stable names in the headless Service.
-    assert [job["static_configs"][0]["targets"] for job in jobs[2:4]] == [
-        ["inference-worker-0.inference-workers.default.svc.cluster.local:30000"],
-        ["inference-worker-1.inference-workers.default.svc.cluster.local:30000"]]
+    assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker", "otelcol"]
+    # The StatefulSet's pods have stable names in the headless Service, whose
+    # SRV records name each of them.
+    assert jobs[2]["dns_sd_configs"] == [
+        {"names": ["_inference._tcp.inference-workers.default.svc.cluster.local"], "type": "SRV"}]
+    check_replica_scrapes(documents, jobs)
+    # So the argument, and the allowlist entry that pins it, serve any number of them.
+    more = render(*TELEMETRY, "--set", "telemetry.traces.enabled=true", "--set", "inference.replicas=5")
+    assert collector_config(more) == config
     # The collector scrapes its own otelcol_* metrics on loopback; every
     # series carries `cluster` (kube-state-metrics has its own `deployment`).
     assert jobs[-1]["static_configs"][0]["targets"] == ["127.0.0.1:8888"]
@@ -787,13 +820,11 @@ def check_telemetry_collector() -> None:
         (keep,) = job["metric_relabel_configs"]
         assert keep["action"] == "labelkeep"
         assert "__name__" in keep["regex"] and "prompt" not in keep["regex"]
-    targets = [target for job in jobs[:-1] for static in job.get("static_configs", []) for target in static["targets"]]
-    targets += [name for job in jobs for sd in job.get("dns_sd_configs", []) for name in sd["names"]]
+    targets = [name for job in jobs for sd in job.get("dns_sd_configs", []) for name in sd["names"]]
     services = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Service"}
     # The mesh connects pods: every target is a pod address of a headless Service.
     for target in targets:
-        host = target.split(":")[0].split(".")
-        service = services[host[1] if host[0].startswith("inference-worker-") else host[0]]
+        service = services[re.sub(r"^_[^.]+[.]_tcp[.]", "", target).split(".")[0]]
         assert service["spec"]["clusterIP"] == "None", target
     processors = config["processors"]
     assert "keep_keys(spanevent.attributes, [])" in processors["transform/traces"]["trace_statements"]
@@ -844,6 +875,25 @@ def check_telemetry_collector() -> None:
     assert {"203.0.113.7/32", "203.0.113.9/32"} <= set(blocks), blocks
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8],
          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com", success=False)
+
+    # Without a relay only metrics leave: no log agent, no port that takes
+    # logs, no log credential, and the ingest is the only exit.
+    metrics_only = render(*TELEMETRY[:4], "--set", "deployment=staging-0123456789ab", "--set", "telemetry.traces.enabled=true",
+                          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+                          "--set", "telemetry.metrics.ingest.address=203.0.113.9")
+    config = collector_config(metrics_only)
+    assert set(config["exporters"]) == {"prometheusremotewrite"} and config["service"]["extensions"] == ["health_check"]
+    assert set(config["receivers"]) == {"prometheus", "otlp/traces"}
+    assert set(config["service"]["pipelines"]) == {"metrics", "metrics/spans", "traces"}
+    assert "loki" not in json.dumps(config) and "relay.example" not in json.dumps(metrics_only)
+    names = [{(item["kind"], item["metadata"]["name"]) for item in found} for found in (documents, metrics_only)]
+    assert names[0] - names[1] == {("DaemonSet", "node-log-agent"), ("NetworkPolicy", "node-log-agent-paths")}
+    pod = next(item for item in metrics_only if (item["kind"], item["metadata"]["name"]) == ("Deployment", "telemetry-collector"))
+    assert pod["spec"]["template"]["spec"]["hostAliases"] == [{"ip": "203.0.113.9", "hostnames": ["e-test.ingest.example.com"]}]
+    # Half a relay is a mistake, not a wish for metrics alone.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:4], "--set", "deployment=staging-0123456789ab",
+         "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", "--set", "telemetry.relay.address=203.0.113.7", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.metrics.ingest.address=203.0.113.9",
          success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
@@ -862,9 +912,8 @@ def check_telemetry_collector() -> None:
         "template", "example", str(CHART), "--values", str(ROOT / "tests/api/values-sglang.yaml"),
         *TELEMETRY, "--set", "telemetry.traces.enabled=true")) if item]
     # GPU metrics: dcgm-exporter in the worker image (wait-for-model --gpu-metrics-port).
-    gpu_jobs = [job["job_name"] for job in collector_config(model)["receivers"]["prometheus"]["config"]["scrape_configs"]
-                if job["job_name"].startswith("inference-gpu-")]
-    assert gpu_jobs == ["inference-gpu-0", "inference-gpu-1"], gpu_jobs
+    jobs = collector_config(model)["receivers"]["prometheus"]["config"]["scrape_configs"]
+    assert check_replica_scrapes(model, jobs) == {"inference": "inference-worker", "gpu-metrics": "inference-gpu"}
     worker = next(item for item in model if item["kind"] == "StatefulSet")["spec"]["template"]["spec"]["containers"][0]
     assert "--enable-trace" in worker["args"] and "--otlp-traces-endpoint=telemetry-collector.default.svc.cluster.local:4317" in worker["args"]
     assert not any(arg.startswith("--log-requests") for arg in worker["args"])
