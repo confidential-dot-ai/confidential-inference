@@ -1008,10 +1008,19 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                            if any(peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
                                   == "telemetry-collector" for peer in rule["from"])}
         self.assertTrue({8041, 8042, 8044, 29000} <= collector_ports, collector_ports)
+
+        def collector_egress(found: list[dict]) -> set[int]:
+            spec = named(found, "NetworkPolicy", "telemetry-collector-paths")["spec"]
+            return {p["port"] for rule in spec["egress"] for p in rule.get("ports", [])
+                    if any("inference-pair" in str(peer.get("podSelector")) for peer in rule.get("to", []))}
+
+        self.assertTrue({8041, 8042, 8043, 8044, 29000} <= collector_egress(found))
         # A pool's replicas leave the collector's argument, and its allowlist entry, as they are.
         self.assertEqual(scrapes(rendered(pools(4))), jobs)
         # A pool that runs one prefill of its own has one prefill job.
-        one = scrapes(rendered(pools(2, prefill={**prefill, "gpus": 2})))
+        single = rendered(pools(2, prefill={**prefill, "gpus": 2}))
+        one = scrapes(single)
+        self.assertIn(8051, collector_egress(single))
         self.assertEqual([name for name in one if name.startswith("inference-pair-1214-")],
                          ["inference-pair-1214-prefill", "inference-pair-1214-decode"])
 

@@ -96,7 +96,9 @@ argument nor its allowlist entry. A record that is no pod name of the
 StatefulSet is not scraped. Each active entry of
 `inference.additionalPairPools` has its own jobs on its own Service
 (`inference-pair-<pool>-<worker>`, `inference-gpu-<pool>`): adding or removing
-a pool changes the argument, its `replicas` do not.
+an active pool (one with `replicas` above 0), or moving a pool between 0 and
+more replicas, changes the argument and its allowlist entry; a change between
+counts above 0 does not.
 
 ## 3. Destinations
 

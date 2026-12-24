@@ -306,15 +306,9 @@ spec:
 {{- if gt (int $pool.replicas) 0 }}
 {{- $poolVals := deepCopy $.Values }}
 {{- $poolInf := deepCopy $poolVals.inference }}
-{{- if $pool.pair }}
-{{- $mergedPair := mergeOverwrite (deepCopy $poolInf.pair) (deepCopy $pool.pair) }}
-{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
-{{- $_ := unset $mergedPair "prefill" }}
-{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
-{{- $_ := unset $mergedPair "prefills" }}
-{{- end }}
-{{- $_ := set $poolInf "pair" $mergedPair }}
-{{- end }}
+{{- $merged := dict }}
+{{- include "confidential-inference.poolPair" (dict "pair" $poolInf.pair "pool" $pool "out" $merged) }}
+{{- $_ := set $poolInf "pair" $merged.pair }}
 {{- $_ := set $poolVals "inference" $poolInf }}
 {{- $poolCtx := dict "Values" $poolVals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
 {{- $poolPrefills := include "confidential-inference.pairPrefills" $poolCtx | fromJsonArray }}
@@ -441,10 +435,21 @@ spec:
                 operator: In
                 values: [inference-pair, pd-router]
       ports:
-        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
-        - {protocol: TCP, port: {{ int .port }}}
+        {{- /* The workers of the primary pairs, then those of each active additional pool. */}}
+        {{- $workerPorts := list }}
+        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}{{ $workerPorts = append $workerPorts (int .port) }}{{ end }}
+        {{- $workerPorts = append $workerPorts (int .Values.inference.pair.decode.port) }}
+        {{- range $pool := .Values.inference.additionalPairPools | default list }}
+        {{- if gt (int $pool.replicas) 0 }}
+        {{- $merged := dict }}
+        {{- include "confidential-inference.poolPair" (dict "pair" $.Values.inference.pair "pool" $pool "out" $merged) }}
+        {{- range (include "confidential-inference.pairPrefills" (dict "Values" (dict "inference" (dict "pair" $merged.pair))) | fromJsonArray) }}{{ $workerPorts = append $workerPorts (int .port) }}{{ end }}
+        {{- $workerPorts = append $workerPorts (int $merged.pair.decode.port) }}
         {{- end }}
-        - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
+        {{- end }}
+        {{- range $workerPorts | uniq }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
         - {protocol: TCP, port: {{ .Values.inference.pair.router.metricsPort }}}
     {{- end }}
