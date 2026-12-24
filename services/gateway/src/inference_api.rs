@@ -101,13 +101,13 @@ impl Api {
     pub(crate) fn prepare(self, payload: &mut Value) -> Result<PreparedRequest, RequestError> {
         let prepared = match self {
             Self::Messages => {
-                *payload = messages::request(payload).map_err(RequestError::Messages)?;
+                *payload = messages::request(payload.take()).map_err(RequestError::Messages)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
             }
             Self::Responses => {
-                *payload = responses::request(payload).map_err(RequestError::Responses)?;
+                *payload = responses::request(payload.take()).map_err(RequestError::Responses)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
