@@ -139,6 +139,16 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release-bundle.yml"):
             policy.authorize("v12.34.5", self.tip, pushed=False)
 
+    def test_cannot_change_which_application_inputs_require_new_images(self):
+        for path in ("scripts/affected-release-images.py", "scripts/build-release-manifest.py",
+                     "scripts/release_spec.py", "scripts/confidential_sglang_release.py"):
+            with self.subTest(path=path):
+                self.git("switch", "-q", "release/12.34")
+                self.tip = self.save(path)
+                self.git("switch", "-q", "main")
+                with self.assertRaisesRegex(ValueError, path):
+                    policy.authorize("v12.34.5", self.tip, pushed=False)
+
     def test_protection_is_checked_again_after_a_push(self):
         policy.authorize("v12.34.5", self.tip, pushed=False)
         self.git("tag", "v12.34.5", self.tip)
