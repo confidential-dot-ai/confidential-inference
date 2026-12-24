@@ -25,7 +25,7 @@ with a /tmp tmpfs, as the chart runs it. They check:
   nor stderr holds the server output;
 - the CPU simulator: the worker command that the chart renders for
   inference.mode=simulator starts in the image, answers /health and
-  completes one chat request.
+  completes one chat request and emits the approved worker readiness event.
 
 confidential-dot-ai/confidential-sglang builds the image and tests its
 helpers (`confidential/helpers`, `confidential/tests/helpers`) before it
@@ -157,13 +157,13 @@ server.shutdown()
 
 # Runs the chart's simulator worker command (argv and env from the rendered
 # StatefulSet) and sends it one health check and one chat request over
-# loopback. Prints one result line; the server's own output is discarded.
+# loopback. Check the real public events. Never print raw simulator output.
 SIMULATOR = r'''
 import json, os, subprocess, sys, tempfile, time, urllib.request
 spec = json.loads(sys.argv[1])
-stderr_file = tempfile.TemporaryFile()
+events_file = tempfile.TemporaryFile()
 server = subprocess.Popen(spec["argv"], env={**os.environ, **spec["env"]},
-                          stdout=subprocess.DEVNULL, stderr=stderr_file)
+                          stdout=events_file, stderr=subprocess.DEVNULL)
 base = "http://127.0.0.1:%d" % spec["port"]
 result = {"health": None, "chat": None}
 deadline = time.monotonic() + spec["timeout"]
@@ -184,6 +184,15 @@ try:
             reply = json.loads(response.read())
         result["chat"] = {"status": response.status, "choices": len(reply.get("choices") or []),
                           "content": isinstance(reply["choices"][0]["message"].get("content"), str)}
+        # The supervisor polls /health every two seconds. Read without
+        # disturbing the child's shared file offset.
+        for _ in range(100):
+            # Other approved events can precede readiness during startup.
+            snapshot = os.pread(events_file.fileno(), 1024 * 1024, 0)
+            if any(json.loads(row).get("event") == "worker_ready"
+                   for row in snapshot.split(b"\n")[:-1] if row.strip()):
+                break
+            time.sleep(0.1)
 finally:
     result["exit"] = server.poll()
     server.terminate()
@@ -192,10 +201,14 @@ finally:
     except subprocess.TimeoutExpired:
         server.kill()
         server.wait()
-    if result["chat"] is None:
-        stderr_file.seek(0)
-        result["stderr"] = stderr_file.read().decode(errors="replace")[-4000:]
-    stderr_file.close()
+    events_file.seek(0)
+    events = [json.loads(line) for line in events_file if line.strip()]
+    events_file.close()
+    ready = [event for event in events if event.get("event") == "worker_ready"]
+    result["ready"] = (len(ready) == 1 and ready[0].get("gpus") == 0
+                       and ready[0].get("model_revision") == os.environ["CI_DIAGNOSTIC_SOURCE_REVISION"]
+                       and set(ready[0]) == {"event", "gpus", "model_revision", "load_seconds"})
+    result["events"] = [event.get("event") for event in events]
     print("ENGINE-CONTRACT-RESULT " + json.dumps(result), flush=True)
 '''
 
@@ -375,6 +388,8 @@ class EngineContractTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, result.stderr[-4000:])
         outcome = json.loads(lines[0].removeprefix(MARKER))
         self.assertEqual(outcome["health"], 200, outcome)
+        self.assertTrue(outcome["ready"], outcome)
+        self.assertIn("worker_exit", outcome["events"])
         self.assertEqual(outcome["chat"], {"status": 200, "choices": 1, "content": True}, outcome)
 
 

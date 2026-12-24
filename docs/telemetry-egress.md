@@ -30,6 +30,24 @@ Terms:
   events sent to the admin service carry the raw `key_id` for billing (§3.3).
 - **GDPR**: the EU General Data Protection Regulation.
 
+## Discovery and identity
+
+Each configured pair pool supplies its own worker, GPU and log sources.
+The collector reads the named ports of the headless Services through DNS
+SRV records. It accepts only the expected pod name, service, namespace
+and port. The job name stays fixed as replicas change. The pod name is
+the `replica` label. The chart sets `model_name` to the served model
+for both workers and GPUs. The GPU hardware label stays `modelName`.
+A pool with zero replicas has no active targets. Removing a pool removes
+its discovery rules. A new model or port needs a new signed render.
+
+The collector uses `telemetry.identity.environment` and
+`telemetry.identity.deploymentName` for log and metric identity. Empty
+values inherit `environment` and `deployment`. The cluster label remains
+`telemetry.deployment`. These settings leave other workloads unchanged.
+The ingest certificate still binds the deployment name. Keep the generated
+collector and agent arguments intact when setting these labels.
+
 ## 1. Rules
 
 1. No request body, response body, path parameters, or query leaves the cluster
@@ -187,7 +205,7 @@ exit; like every pod it reaches DNS and the Trust Authority.
 | Metric name | `gateway_requests` | The metric contract (`docs/observability-metrics.yaml`). |
 | Value and sample time | `3`, scrape time | Counts and latencies for operations and alerts. |
 | `environment`, `cluster`, `env` | `production` | Select the deployment (with `telemetry.metrics.ingest`, informational: select by `deployment_name`). |
-| `deployment_name` | `staging-0123456789ab` | The chart value `deployment`: selects one deployment when two share `telemetry.deployment`. |
+| `deployment_name` | `staging-0123456789ab` | The telemetry deployment name selects one deployment when two share `telemetry.deployment`. |
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
@@ -215,13 +233,19 @@ exit; like every pod it reaches DNS and the Trust Authority.
   records of every other container (for example kube-system pods) and counts
   them.
 
+The CPU simulator without a model mount uses the image's existing private
+output supervisor. It reports `worker_ready` after the local health endpoint
+returns 200. Its fixture files ship in the engine image, so `model_revision`
+is the image's source revision. A simulator with a mounted model keeps the
+model verification path. The same worker event and field rules apply to both.
+
 Labels of each stream (Loki index labels):
 
 | Label | Example | Reason |
 |---|---|---|
 | `service.name` | `inference-worker` | The source. |
 | `deployment.environment` | `production` | The environment. |
-| `k8s.cluster.name` | `production-fedcba987654` | The deployment (chart value `deployment`, which only `scripts/render-allowlist.py --deployment` sets). |
+| `k8s.cluster.name` | `production-fedcba987654` | The telemetry deployment name. |
 | `service.namespace` | `production` | `telemetry.deployment`, the `cluster` label of the metrics. |
 | `k8s.namespace.name`, `k8s.pod.name`, `k8s.container.name` | `inference-worker-0` | The container. From the log file path. |
 

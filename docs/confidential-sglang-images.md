@@ -102,6 +102,20 @@ image on a pull request that changes the pin.
 its first record. The release build refuses it, so no framework release is
 built until the record is pinned.
 
+## Keep two engine versions during an upgrade
+
+Use `confidentialSglang.secondaryRecord` when a pool still needs a different
+engine. Commit its published record and layouts alongside the primary record.
+Keep `record` unchanged when the existing router, CPU image and primary engine
+must stay in service. Only the engine from the second record becomes
+`images.confidentialSglangEngineSecondary`. A pool selects it with
+`engineImage: confidentialSglangEngineSecondary`.
+
+Check both records with `python3 scripts/confidential_sglang_release.py check-image`.
+The engine contract runs separately for each pin. Verify the digest and
+launch plan of each live replica before removing an old record. An OnDelete
+StatefulSet can still have pods with the earlier image.
+
 ## In a framework release
 
 The release build reads the record file and adds its images to the release

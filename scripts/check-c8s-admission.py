@@ -73,6 +73,9 @@ def pods(documents: list[dict]):
         kind, name = item.get("kind"), f"{item.get('kind')}/{item.get('metadata', {}).get('name')}"
         if kind == "Pod":
             yield name, item.get("metadata", {}), item.get("spec", {})
+        elif kind == "PodTemplate":
+            template = item["template"]
+            yield name, template.get("metadata", {}), template.get("spec", {})
         elif kind in POD_TEMPLATE_KINDS:
             template = item["spec"]["template"]
             yield name, template.get("metadata", {}), template.get("spec", {})
