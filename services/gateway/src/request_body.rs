@@ -79,38 +79,35 @@ pub fn shape(body: &[u8]) -> Shape {
         items: 1,
         ..Shape::default()
     };
-    let mut in_string = false;
-    let mut escaped = false;
-    // The current string: its raw bytes, the bytes its escapes save, and
-    // whether it has an escape.
-    let mut raw = 0usize;
-    let mut saved = 0usize;
-    let mut has_escape = false;
-    for &byte in body {
-        if in_string {
-            raw += 1;
-            if escaped {
-                escaped = false;
-                // `\uXXXX` decodes to at most 3 bytes of its 6 (a surrogate
-                // pair to 4 of 12); every other escape to 1 byte of 2.
-                saved += if byte == b'u' { 3 } else { 1 };
-            } else if byte == b'\\' {
-                escaped = true;
-                has_escape = true;
-            } else if byte == b'"' {
-                in_string = false;
-                if has_escape {
-                    shape.longest_escaped = shape.longest_escaped.max(raw.saturating_sub(saved));
-                }
-            }
-            continue;
-        }
+    let mut rest = body;
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
         match byte {
             b'"' => {
-                in_string = true;
-                raw = 0;
-                saved = 0;
-                has_escape = false;
+                let start = rest.len();
+                let mut saved = 0;
+                // Skip ordinary text in bulk. Consume escape pairs together
+                // so an escaped quote never ends a string.
+                loop {
+                    let Some(i) = memchr::memchr2(b'"', b'\\', rest) else {
+                        return shape;
+                    };
+                    let marker = rest[i];
+                    rest = &rest[i + 1..];
+                    if marker == b'"' {
+                        if saved > 0 {
+                            let decoded = (start - rest.len()).saturating_sub(saved);
+                            shape.longest_escaped = shape.longest_escaped.max(decoded);
+                        }
+                        break;
+                    }
+                    let Some((&escape, tail)) = rest.split_first() else {
+                        return shape;
+                    };
+                    // A Unicode escape saves at least three bytes, all others one.
+                    saved += if escape == b'u' { 3 } else { 1 };
+                    rest = tail;
+                }
             }
             b'{' => {
                 shape.objects += 1;
@@ -311,7 +308,31 @@ pub async fn read(body: Body, declared: Option<usize>, limit: usize) -> Result<B
         buffer.shrink_to_fit();
         return Ok(Bytes::from(buffer));
     };
+    let Some(first) = stream.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first.map_err(|error| stream_error(&error))?;
+    if first.len() > declared {
+        return Err(if first.len() > limit {
+            ReadError::TooLarge
+        } else {
+            ReadError::Failed
+        });
+    }
+    let Some(second) = stream.next().await else {
+        return Ok(first);
+    };
+    let second = second.map_err(|error| stream_error(&error))?;
+    if first.len().saturating_add(second.len()) > declared {
+        return Err(if first.len().saturating_add(second.len()) > limit {
+            ReadError::TooLarge
+        } else {
+            ReadError::Failed
+        });
+    }
     let mut buffer = Vec::with_capacity(declared);
+    buffer.extend_from_slice(&first);
+    buffer.extend_from_slice(&second);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| stream_error(&error))?;
         // HTTP framing makes the body exactly its declared length; the check
@@ -367,6 +388,22 @@ mod tests {
                 longest_escaped: 0,
             }
         );
+    }
+
+    #[test]
+    fn escaped_delimiters_after_long_text_stay_inside_the_string() {
+        for length in [15, 16, 31, 32, 63, 64, 4096] {
+            let text = format!("{}\\\"{{[:,😀\\", "x".repeat(length));
+            let body = serde_json::json!([text, {"a": 1}]).to_string();
+            assert_eq!(
+                shape(body.as_bytes()),
+                Shape {
+                    items: 5,
+                    objects: 1,
+                    longest_escaped: text.len() + 1,
+                }
+            );
+        }
     }
 
     #[test]
@@ -464,6 +501,16 @@ mod tests {
         assert_eq!(
             read(body(), Some(1_024), 4_096).await,
             Err(ReadError::Failed)
+        );
+        // Empty and multi-chunk bodies with declared length.
+        assert_eq!(read(Body::empty(), Some(0), 1_024).await, Ok(Bytes::new()));
+        let chunks = futures_util::stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ]);
+        assert_eq!(
+            read(Body::from_stream(chunks), Some(11), 1_024).await,
+            Ok(Bytes::from_static(b"hello world"))
         );
     }
 

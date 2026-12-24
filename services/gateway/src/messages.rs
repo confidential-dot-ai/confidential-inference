@@ -139,7 +139,7 @@ fn parse_output_effort(value: &Value) -> Result<Option<&'static str>, Invalid> {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Invalid> {
+pub(crate) fn request(mut payload: Value, allow_images: bool) -> Result<Value, Invalid> {
     let _object = payload.as_object().ok_or("invalid_messages_request")?;
     // Translate only known Messages fields into a fresh upstream Chat payload.
     // Unrecognized top-level client/harness fields (such as service_tier,
@@ -224,7 +224,7 @@ pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Inva
         } else {
             let mut msg = json!({"role":role,"content":parts});
             if !calls.is_empty() {
-                msg["tool_calls"] = json!(calls);
+                msg["tool_calls"] = Value::Array(calls);
             }
             if !reasoning.is_empty() {
                 msg["reasoning_content"] = json!(reasoning.join("\n"));
@@ -232,7 +232,8 @@ pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Inva
             messages.push(msg);
         }
     }
-    let mut result = json!({"model":text(payload,"model")?,"messages":messages,"max_tokens":maximum,"stream":stream});
+    let mut result = json!({"model":text(&payload,"model")?,"max_tokens":maximum,"stream":stream});
+    result["messages"] = Value::Array(messages);
     for key in ["temperature", "top_p", "top_k"] {
         if let Some(value) = payload.get(key) {
             result[key] = value.clone();
@@ -247,8 +248,8 @@ pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Inva
         }
         result["stop"] = value.clone();
     }
-    if let Some(tools) = payload.get("tools") {
-        let tools = tools.as_array().ok_or("invalid_messages_tools")?;
+    if let Some(tools) = payload.get_mut("tools") {
+        let tools = tools.as_array_mut().ok_or("invalid_messages_tools")?;
         let mut converted = Vec::new();
         for tool in tools {
             if tool.get("type").is_some_and(|v| v != "custom") {
@@ -257,14 +258,17 @@ pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Inva
             if !tool["input_schema"].is_object() {
                 return Err("invalid_tool_schema");
             }
-            let mut function = json!({"name":text(tool,"name")?,"parameters":tool["input_schema"]});
-            if let Some(description) = tool.get("description") {
-                function["description"] = description.clone();
+            let mut converted_tool =
+                json!({"type":"function","function":{"name":text(tool,"name")?}});
+            let function = &mut converted_tool["function"];
+            function["parameters"] = tool["input_schema"].take();
+            if let Some(description) = tool.get_mut("description") {
+                function["description"] = description.take();
             }
-            converted.push(json!({"type":"function","function":function}));
+            converted.push(converted_tool);
         }
         if !converted.is_empty() {
-            result["tools"] = json!(converted);
+            result["tools"] = Value::Array(converted);
         }
     }
     if result.get("tools").is_some()
@@ -490,6 +494,45 @@ impl Output for MessagesOutput {
     }
 }
 
+enum Delta<'a> {
+    Text(&'a str),
+    Thinking(&'a str),
+    InputJson(&'a str),
+}
+
+impl serde::Serialize for Delta<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+
+        // Keep the field order of the original JSON object on the wire.
+        let (field, value, kind) = match self {
+            Self::Text(text) => ("text", text, "text_delta"),
+            Self::Thinking(text) => ("thinking", text, "thinking_delta"),
+            Self::InputJson(text) => ("partial_json", text, "input_json_delta"),
+        };
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(field, value)?;
+        map.serialize_entry("type", kind)?;
+        map.end()
+    }
+}
+
+fn write_delta(out: &mut Vec<u8>, index: usize, delta: Delta<'_>) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Block<'a> {
+        delta: Delta<'a>,
+        index: usize,
+        r#type: &'static str,
+    }
+    const KIND: &str = "content_block_delta";
+    let block = Block {
+        delta,
+        index,
+        r#type: KIND,
+    };
+    crate::model_response::write_event(out, KIND, &block)
+}
+
 fn event(kind: &str, payload: &Value) -> Vec<u8> {
     format!("event: {kind}\ndata: {payload}\n\n").into_bytes()
 }
@@ -562,7 +605,7 @@ impl Stream {
                 output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":""}})));
                 index
             };
-            output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":reasoning}})));
+            write_delta(&mut output, index, Delta::Thinking(reasoning))?;
         }
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.close_thinking(&mut output);
@@ -575,7 +618,7 @@ impl Stream {
                 output.extend(event("content_block_start", &json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}})));
                 index
             };
-            output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})));
+            write_delta(&mut output, index, Delta::Text(text))?;
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             self.close_thinking(&mut output);
@@ -608,7 +651,7 @@ impl Stream {
                         index
                     };
                     if !arguments.is_empty() {
-                        output.extend(event("content_block_delta", &json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":arguments}})));
+                        write_delta(&mut output, index, Delta::InputJson(arguments))?;
                     }
                 }
             }
@@ -721,7 +764,7 @@ mod tests {
     fn tool_metadata_is_bounded_and_unknown_blocks_are_refused() {
         let mut stream = decoder();
         assert!(stream.push(&frame(&json!({"model":"public","choices":[{"delta":{"tool_calls":[{"index":0,"id":"x".repeat(1025),"function":{"name":"first","arguments":""}}]}}]}))).is_err());
-        assert_eq!(request(&json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]}), false).unwrap_err(),"unsupported_messages_content");
+        assert_eq!(request(json!({"model":"public","max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"data":"private"}}]}]}), false).unwrap_err(),"unsupported_messages_content");
     }
 
     #[test]
@@ -732,7 +775,8 @@ mod tests {
         let mut req = base.clone();
         req["thinking"] = json!({"type":"enabled","budget_tokens":1024});
         req["output_config"] = json!({"effort":"high"});
-        let out = request(&req, false).unwrap();
+        let out = request(req, false).unwrap();
+
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":true,"enable_thinking":true})
@@ -741,7 +785,8 @@ mod tests {
 
         let mut req = base.clone();
         req["thinking"] = json!({"type":"adaptive"});
-        let out = request(&req, false).unwrap();
+        let out = request(req, false).unwrap();
+
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":true,"enable_thinking":true})
@@ -749,7 +794,8 @@ mod tests {
 
         let mut req = base.clone();
         req["thinking"] = json!({"type":"disabled"});
-        let out = request(&req, false).unwrap();
+        let out = request(req, false).unwrap();
+
         assert_eq!(
             out["chat_template_kwargs"],
             json!({"thinking":false,"enable_thinking":false})
@@ -766,7 +812,7 @@ mod tests {
             let mut req = base.clone();
             req["thinking"] = bad;
             assert_eq!(
-                request(&req, false).unwrap_err(),
+                request(req, false).unwrap_err(),
                 "invalid_messages_thinking"
             );
         }
@@ -775,14 +821,15 @@ mod tests {
         let mut req = base.clone();
         req["output_config"] = json!({"effort":"extreme"});
         assert_eq!(
-            request(&req, false).unwrap_err(),
+            request(req, false).unwrap_err(),
             "invalid_messages_output_config"
         );
 
         // Unrecognized output_config keys (such as format) are ignored safely.
         let mut req = base.clone();
         req["output_config"] = json!({"format":{"type":"json_schema"}});
-        let translated = request(&req, false).unwrap();
+        let translated = request(req, false).unwrap();
+
         assert!(translated.get("output_config").is_none());
         assert!(translated.get("reasoning_effort").is_none());
     }
@@ -802,7 +849,8 @@ mod tests {
                 {"role": "user", "content": "next"}
             ]
         });
-        let converted = request(&req, false).unwrap();
+        let converted = request(req, false).unwrap();
+
         assert_eq!(converted["messages"][1]["reasoning_content"], "step 1");
         assert_eq!(
             converted["messages"][1]["content"],

@@ -105,15 +105,15 @@ impl Api {
     ) -> Result<PreparedRequest, RequestError> {
         let prepared = match self {
             Self::Messages => {
-                *payload =
-                    messages::request(payload, allow_images).map_err(RequestError::Messages)?;
+                *payload = messages::request(payload.take(), allow_images)
+                    .map_err(RequestError::Messages)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
             }
             Self::Responses => {
-                *payload =
-                    responses::request(payload, allow_images).map_err(RequestError::Responses)?;
+                *payload = responses::request(payload.take(), allow_images)
+                    .map_err(RequestError::Responses)?;
                 PreparedRequest {
                     exclude_reasoning: false,
                 }
