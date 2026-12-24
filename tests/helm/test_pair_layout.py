@@ -546,6 +546,28 @@ class PairLayoutTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(log.read_text().split("\n")[:-1], ["fetch 4096 4096", "gate 256 4096"])
 
+    def test_the_rendered_kernel_cache_seed_makes_the_cache_writable(self):
+        """fetch-model leaves 0444 files; the seed gate's chmod -R u+w makes them writable before the
+        model gate runs, because FlashInfer and ninja write into the cache."""
+        one = self.seed_gate()
+        with tempfile.TemporaryDirectory() as temporary:
+            cache_dir = Path(temporary) / "kernel-cache"
+            readonly_stub = Path(temporary) / "fetch-model-ro"
+            readonly_stub.write_text(
+                f'#!/bin/sh\nmkdir -p "{cache_dir}/flashinfer"\n'
+                f'printf "log" > "{cache_dir}/flashinfer/flashinfer_jit.log"\n'
+                f'chmod 0444 "{cache_dir}/flashinfer/flashinfer_jit.log"\nexit 0\n'
+            )
+            readonly_stub.chmod(0o755)
+            ro_script = one[2].replace("/usr/local/bin/fetch-model", str(readonly_stub)).replace(
+                "/tmp/dsv41/kernel-cache", str(cache_dir)
+            )
+            ro_done = subprocess.run(
+                ["/bin/sh", "-c", ro_script, "sh", "sh", "-c", f'test -w "{cache_dir}/flashinfer/flashinfer_jit.log"'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ro_done.returncode, 0, ro_done.stderr)
+
     def test_the_rendered_kernel_cache_seed_runs_failover_and_goes_on_cold(self):
         """Run the rendered seed shell with a fetch-model stub: the hosts go in order, the first success
         stops the loop, and when every host fails the model gate still runs (a cold cache, not a failed
@@ -597,22 +619,6 @@ class PairLayoutTests(unittest.TestCase):
             self.assertEqual(subprocess.run(failing, env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": ""},
                                             capture_output=True, timeout=30).returncode, 3)
             # TERM during a fetch: 143 at once, no next host, no model gate.
-            cache_dir = Path(temporary) / "kernel-cache"
-            readonly_stub = Path(temporary) / "fetch-model-ro"
-            readonly_stub.write_text(
-                f'#!/bin/sh\nmkdir -p "{cache_dir}/flashinfer"\n'
-                f'printf "log" > "{cache_dir}/flashinfer/flashinfer_jit.log"\n'
-                f'chmod 0444 "{cache_dir}/flashinfer/flashinfer_jit.log"\nexit 0\n'
-            )
-            readonly_stub.chmod(0o755)
-            ro_script = one[2].replace("/usr/local/bin/fetch-model", str(readonly_stub)).replace(
-                "/tmp/dsv41/kernel-cache", str(cache_dir)
-            )
-            ro_done = subprocess.run(
-                ["/bin/sh", "-c", ro_script, "sh", "sh", "-c", f'test -w "{cache_dir}/flashinfer/flashinfer_jit.log"'],
-                capture_output=True, text=True, timeout=30,
-            )
-            self.assertEqual(ro_done.returncode, 0, ro_done.stderr)
             log.write_text("")
             process = subprocess.Popen(command(two), env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": "30"},
                                        stderr=subprocess.DEVNULL)

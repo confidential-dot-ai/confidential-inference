@@ -248,7 +248,10 @@ differ in the pair they reach, so each claims its own entry
 {{- /* fetch-model keeps up to about 70 files open at once (confidential-sglang
        #123); engine images before that one open every seed file at once, more
        than a soft limit of 1024. The subshell raises fetch-model's soft limit
-       to the hard limit, and only its own. */}}
+       to the hard limit, and only its own. This assumes the pod's hard limit
+       is large (containerd's LimitNOFILE; check with `ulimit -Hn` in a pair
+       pod). If it is too small, each host logs "kernel cache seed: <host>
+       failed" and the pair starts cold. */}}
 {{- $fetch := printf "(ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec /usr/local/bin/fetch-model --endpoint=$e fetch --path=%s --manifest=%s/manifest.json --manifest-sha256=%s --revision-metadata=.kernel-cache-manifest.json)" $cacheDir (include "confidential-inference.kernelCacheManifestDirectory" .) (sha256sum $seed.manifest) }}
 {{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"kernel cache seed: $e failed\" >&2; done; [ -z \"$f\" ] || echo 'kernel cache seed: no source gave it; the workers compile their kernels' >&2; [ ! -d %s ] || chmod -R u+w %s; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $cacheDir $cacheDir }}
 {{- $gate = concat (list "/bin/sh" "-c" $script "sh") $gate }}
