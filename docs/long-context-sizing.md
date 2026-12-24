@@ -21,6 +21,7 @@ A request goes through these components in this order.
 
 | Component | Body | Time | Concurrency and memory |
 | --- | --- | --- | --- |
+| Cloud load balancer (managed cluster, `c8s.frontDoorLoadBalancer.enabled`) | Forwards TCP | The provider's idle timeout on a silent connection; it must exceed `nonStreamTimeoutSeconds` (chart README, C8s front door load balancer) | The provider's |
 | C8s front door nginx (C8s v0.124.3) | `router.maxRequestBodyBytes` of the worker launch file (`c8s worker new --router-max-request-body-bytes`), 1 MiB by default. It streams the body | 3600 s with no data from the routing listener (`proxy_read_timeout`), 3600 s to send (`proxy_send_timeout`), 60 s between two writes to the client (`send_timeout`) | No limit found |
 | C8s routing listener (`ta-attest`, port 8802) | No limit. It streams the body | `--backend-timeout` 1 h with no data in either direction | No limit found |
 | Gateway | `gateway.protection.maximumBodyBytes` (at most 64 MiB) | `bodyTimeoutSeconds` (60 at most) for the body; `firstTokenTimeoutSeconds`, `streamIdleTimeoutSeconds` and `upstreamTimeoutSeconds` for the response | `inferenceConcurrency`, `inferenceQueue`, `perKeyConcurrency`, `perAddressConcurrency`, `globalRequestConcurrency`, `bodyMemoryBytes`, `gateway.resources.memory` |
@@ -29,7 +30,9 @@ A request goes through these components in this order.
 
 The C8s sealed tunnel (`/tunnel` on the front door) is a different path. It
 accepts at most 8 MiB for each request record (`MaxTunnelRecordBytes`) and
-buffers at most 32 MiB of each response. A client that uses the tunnel
+streams responses frame by frame (up to 64 KiB ciphertext per frame, with no
+total response size buffer; earlier releases up to C8s v0.137.4 buffered at
+most 32 MiB of each response). A client that uses the tunnel
 cannot send a 1M-token request. The open C8s issue
 [confidential-dot-ai/confidential-kubernetes#1777](https://github.com/confidential-dot-ai/confidential-kubernetes/issues/1777)
 covers the front-door body limit.

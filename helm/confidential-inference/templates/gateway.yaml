@@ -1,5 +1,24 @@
 {{- define "confidential-inference.source.gateway" -}}
 {{- $deployment := include "confidential-inference.gatewayDeployment" . }}
+{{- $cloudKeys := eq .Values.gateway.keySource "cloud" }}
+{{- if .Values.gateway.providerFeed.pricingUrl }}
+{{- $pricingURL := urlParse .Values.gateway.providerFeed.pricingUrl }}
+{{- if or (ne $pricingURL.scheme "https") (not $pricingURL.host) $pricingURL.userinfo $pricingURL.query $pricingURL.fragment }}
+{{- fail "gateway.providerFeed.pricingUrl must be a plain https:// URL with no userinfo, query, or fragment" }}
+{{- end }}
+{{- if or $cloudKeys .Values.gateway.c8sSecrets.catalogToken }}
+{{- $cloudURL := urlParse (required "gateway.cloud.url is required" .Values.gateway.cloud.url) }}
+{{- if ne $pricingURL.host $cloudURL.host }}
+{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud or gateway.c8sSecrets.catalogToken must use the gateway.cloud.url host so it shares the Cloud egress allowlist" }}
+{{- end }}
+{{- if and $cloudKeys (not .Values.gateway.c8sSecrets.catalogToken) }}
+{{- fail "gateway.providerFeed.pricingUrl with gateway.keySource cloud requires gateway.c8sSecrets.catalogToken" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and $cloudKeys .Values.gateway.usage.enabled }}
+{{- fail "gateway.usage.enabled needs gateway.keySource admin" }}
+{{- end }}
 {{- if le (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.endpointDrainSeconds)) }}
 {{- fail "gateway.terminationGracePeriodSeconds must exceed gateway.shutdownGraceSeconds plus gateway.endpointDrainSeconds" }}
 {{- end }}
@@ -75,20 +94,51 @@ spec:
         # directory. They never enter a Kubernetes Secret, ConfigMap, image,
         # or volume.
         {{- $secrets := .Values.gateway.c8sSecrets }}
+        {{- if $cloudKeys }}
+        {{- if and .Values.gateway.providerFeed.pricingUrl $secrets.catalogToken }}
+        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.catalogToken.name $secrets.catalogToken.sourcePath | quote }}
+        {{- else }}
+        confidential.ai/c8s-secrets: {{ printf "%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath | quote }}
+        {{- end }}
+        {{- else }}
+        {{- if and .Values.gateway.providerFeed.pricingUrl $secrets.catalogToken }}
+        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath $secrets.catalogToken.name $secrets.catalogToken.sourcePath | quote }}
+        {{- else }}
         confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath | quote }}
+        {{- end }}
+        {{- end }}
         confidential.ai/c8s-secret-dir: /run/c8s/secrets
     spec:
       nodeSelector:
-        kubernetes.io/hostname: {{ .Values.scheduling.gatewayNodeName | quote }}
-      # The admin address is also the gateway's allowlist exit (C8s #1047);
-      # no DNS answer can move it.
-      {{- $admin := urlParse (required "gateway.admin.url is required" .Values.gateway.admin.url) }}
-      {{- if or (ne $admin.scheme "https") (contains ":" $admin.host) }}
-      {{- fail "gateway.admin.url must be https on the default port" }}
+        {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
+      # The key source's address (the admin, or Confidential Cloud) is also
+      # the gateway's allowlist exit (C8s #1047); no DNS answer can move it.
+      {{- $source := ternary .Values.gateway.cloud .Values.gateway.admin $cloudKeys }}
+      {{- $sourceName := ternary "gateway.cloud" "gateway.admin" $cloudKeys }}
+      {{- $sourceURL := urlParse (required (printf "%s.url is required" $sourceName) $source.url) }}
+      {{- if or (ne $sourceURL.scheme "https") (contains ":" $sourceURL.host) }}
+      {{- fail (printf "%s.url must be https on the default port" $sourceName) }}
+      {{- end }}
+      {{- $hybridCloudCatalog := and (not $cloudKeys) .Values.gateway.providerFeed.pricingUrl .Values.gateway.c8sSecrets.catalogToken }}
+      {{- if or $cloudKeys $hybridCloudCatalog }}
+      {{- $cloudSrcURL := urlParse (required "gateway.cloud.url is required" .Values.gateway.cloud.url) }}
+      {{- if or (ne $cloudSrcURL.scheme "https") (contains ":" $cloudSrcURL.host) }}
+      {{- fail "gateway.cloud.url must be https on the default port" }}
+      {{- end }}
+      {{- if or (has .Values.gateway.cloud.address (list "192.0.2.10" "0.0.0.0")) (hasSuffix ".invalid" $cloudSrcURL.host) }}
+      {{- fail "gateway.cloud.url and gateway.cloud.address must be set to Cloud's: the defaults are examples and 0.0.0.0 is no address" }}
+      {{- end }}
       {{- end }}
       hostAliases:
-        - ip: {{ required "gateway.admin.address is required" .Values.gateway.admin.address | quote }}
-          hostnames: [{{ $admin.host | quote }}]
+        - ip: {{ required (printf "%s.address is required" $sourceName) $source.address | quote }}
+          hostnames: [{{ $sourceURL.host | quote }}]
+        {{- if $hybridCloudCatalog }}
+        {{- $cloudHost := (urlParse .Values.gateway.cloud.url).host }}
+        {{- if ne $cloudHost $sourceURL.host }}
+        - ip: {{ required "gateway.cloud.address is required when gateway.c8sSecrets.catalogToken is set" .Values.gateway.cloud.address | quote }}
+          hostnames: [{{ $cloudHost | quote }}]
+        {{- end }}
+        {{- end }}
       enableServiceLinks: false
       # A fixed hostname keeps HOSTNAME exact in the c8s allowlist.
       hostname: gateway
@@ -142,7 +192,7 @@ spec:
             - name: GATEWAY_TRUSTED_PROXY_CIDRS
               value: {{ join "," .Values.gateway.protection.trustedProxyCidrs | quote }}
             {{- end }}
-            {{- if .Values.gateway.admin.allowedCidrs }}
+            {{- if and (not $cloudKeys) .Values.gateway.admin.allowedCidrs }}
             - name: GATEWAY_ADMIN_ALLOWED_CIDRS
               value: {{ join "," .Values.gateway.admin.allowedCidrs | quote }}
             {{- end }}
@@ -151,6 +201,19 @@ spec:
             # The settings are environment, so the exact allowlist pins them.
             - name: GATEWAY_RUNTIME_CONFIG
               value: {{ include "confidential-inference.gatewaySettings" . | quote }}
+            {{- if .Values.gateway.canaryKeyIds }}
+            - name: GATEWAY_CANARY_KEY_IDS
+              value: {{ join "," .Values.gateway.canaryKeyIds | quote }}
+            {{- end }}
+            {{- if .Values.gateway.providerFeed.pricingUrl }}
+            - name: GATEWAY_PRICING_URL
+              value: {{ .Values.gateway.providerFeed.pricingUrl | quote }}
+            {{- if .Values.gateway.c8sSecrets.catalogToken }}
+            - name: GATEWAY_CATALOG_TOKEN_FILE
+              value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.catalogToken.name | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if not $cloudKeys }}
             - name: GATEWAY_ADMIN_CONFIG_FILE
               value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.adminConfig.name | quote }}
             # What the gateway sends and where: pinned in the allowlist with
@@ -158,17 +221,45 @@ spec:
             - name: GATEWAY_ADMIN_ENDPOINT
               value: {{ .Values.gateway.admin.url | quote }}
             {{- if .Values.gateway.usage.enabled }}
+            {{- $usageModels := .Values.gateway.usage.models | default dict }}
+            {{- $primaryPublicName := .Values.inference.model.name }}
+            {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+            {{- if gt (int $pool.replicas) 0 }}
+            {{- $publicName := $primaryPublicName }}
+            {{- if and $pool.model $pool.model.name }}
+            {{- $publicName = $pool.model.name }}
+            {{- end }}
+            {{- $servedName := $pool.servedModelName | default $publicName }}
+            {{- $binding := index $usageModels $publicName }}
+            {{- if not $binding }}
+            {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for active additionalPairPools entry %q" $publicName $pool.name) }}
+            {{- end }}
+            {{- $approvedServed := list }}
+            {{- if $binding.served_model }}
+            {{- $approvedServed = append $approvedServed $binding.served_model }}
+            {{- end }}
+            {{- range $extraServed := ($binding.served_models | default list) }}
+            {{- $approvedServed = append $approvedServed $extraServed }}
+            {{- end }}
+            {{- if not (has $servedName $approvedServed) }}
+            {{- fail (printf "gateway.usage.models[%q] approved served models (%v) must include active additionalPairPools entry %q served model (%q)" $publicName $approvedServed $pool.name $servedName) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: GATEWAY_USAGE_ENABLED
               value: "true"
             - name: GATEWAY_USAGE_MODELS
               value: {{ toJson .Values.gateway.usage.models | quote }}
             {{- end }}
+            {{- end }}
             - name: GATEWAY_API_KEY_PEPPER_FILE
               value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.apiKeyPepper.name | quote }}
+            {{- if not $cloudKeys }}
             - name: GATEWAY_ADMIN_SIGNER_CERTIFICATE_FILE
               value: /mnt/c8s-data/admin-auth/..data/client.crt
             - name: GATEWAY_ADMIN_API_KEY_HASHES_FILE
               value: /mnt/c8s-data/admin-api-key/..data/sha256
+            {{- end }}
             - name: DEPLOYMENT_ENVIRONMENT
               value: {{ .Values.environment | quote }}
           ports:
@@ -195,6 +286,7 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
           volumeMounts:
+            {{- if not $cloudKeys }}
             # Directory mounts, not subPath: the node image policy cannot
             # establish the storage of a kubelet subPath bind, so an exact
             # mount rule on one never admits. The files keep their paths.
@@ -204,11 +296,13 @@ spec:
             - name: admin-api-key
               mountPath: /mnt/c8s-data/admin-api-key
               readOnly: true
+            {{- end }}
             - name: run
               mountPath: /run/confidential-gateway
             - name: tmp
               mountPath: /tmp
       volumes:
+        {{- if not $cloudKeys }}
         - name: admin-auth
           secret:
             secretName: {{ .Values.gateway.secrets.adminSigner.secretName }}
@@ -224,6 +318,7 @@ spec:
             items:
               - key: sha256
                 path: sha256
+        {{- end }}
         - name: run
           emptyDir: {}
         - name: tmp

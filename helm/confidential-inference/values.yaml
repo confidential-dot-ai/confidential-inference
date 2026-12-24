@@ -15,17 +15,32 @@ imagePullSecret:
 
 scheduling:
   gatewayNodeName: gateway-node
+  # The node labels that place the gateway, the telemetry collector and the
+  # staging validation client, for example
+  # {cloud.confidential.ai/node-pool: gateway}. When set, it replaces
+  # gatewayNodeName, so the pods can move to another node of the pool.
+  gatewayNodeSelector: {}
   inferenceNodeName: inference-node
   # The nodes that hold a C8s model volume. The workers run only on these
   # nodes; an empty list places every worker on inferenceNodeName. Not used
-  # with inference.model.download, where the scheduler places the workers.
+  # with inference.model.download, where the scheduler places the workers,
+  # nor for the pairs when inferencePoolSelector is set.
   inferenceNodeNames: []
   # With inference.model.download: the node labels a worker node must have,
   # for example {inference.confidential.ai/role: gpu}. Empty: any node with
   # a free GPU (inference.gpusPerReplica).
   inferenceNodeSelector: {}
+  # The node labels that place the prefill/decode pairs, for example
+  # {cloud.confidential.ai/node-pool: gpu}. When set, it replaces
+  # inferenceNodeName, inferenceNodeNames and inferenceNodeSelector for the
+  # pairs, so a pair can move to another node of the pool. Use it with
+  # inference.model.download, or with a C8s model volume on every pool node.
+  inferencePoolSelector: {}
   # The router node. Empty uses inferenceNodeName.
   routerNodeName: ""
+  # The node labels that place the cache-aware router. When set, it replaces
+  # routerNodeName.
+  routerNodeSelector: {}
   # How long the cache-aware router, the PD routers, the prefill/decode pairs
   # and the aggregated workers stay bound to a node that the control plane marks unreachable or
   # not ready (the node.kubernetes.io/unreachable and not-ready NoExecute
@@ -66,6 +81,21 @@ c8s:
   # gateway.protection.firstTokenTimeoutSeconds below it, so the gateway's
   # own timeout comes first. Raise it only with the C8s value.
   frontDoorIdleTimeoutSeconds: 3600
+  # A LoadBalancer Service for the C8s front door, in its namespace. C8s on a
+  # managed cluster ships the router with only a ClusterIP Service, so the
+  # cluster's cloud load balancer needs this one to give it a public address.
+  # Off: the cluster already exposes the front door. C8s v0.143.0 labels the
+  # router pod app.kubernetes.io/name: router, app.kubernetes.io/instance: c8s
+  # in namespace c8s-router (README.md, C8s front door load balancer).
+  # externalTrafficPolicy: Cluster may hide the client's address behind a
+  # node's; Local keeps it (README.md).
+  # annotations: the Service's annotations, for example the cloud load
+  # balancer's idle timeout, which must exceed
+  # gateway.protection.nonStreamTimeoutSeconds (README.md).
+  frontDoorLoadBalancer:
+    enabled: false
+    externalTrafficPolicy: Cluster
+    annotations: {}
   # The Trust Authority the injected credential clients dial. It runs as its own VM
   # outside the cluster, on 8443 unless it was started on another port. The
   # Trust Authority address is a deployment value: set it here as a /32. The default is a
@@ -163,6 +193,27 @@ gateway:
     # source_not_allowed before it checks a credential. Empty accepts
     # every address.
     allowedCidrs: []
+  # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
+  # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs
+  # (and the monitoringKeyIds) are served, each with the limits of cloud.keyDefaults (rateLimit
+  # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
+  # they hold per gateway replica: N replicas admit up to N times the rate.
+  # keyDefaults: {} sets no per-key limit (only gateway.protection applies);
+  # set at least rateLimit.requestsPerMinute for production.
+  # No admin and no usage events.
+  # cloud.address is the gateway's exit. All of it is allowlist input.
+  # With cloud, gateway.admin.* is not read, pinned or checked.
+  # With cloud, /ready is 200 at once: a Cloud outage or a wrong cloud.url or
+  # cloud.address shows only as 503 key_registry_not_ready on requests.
+  keySource: admin
+  cloud:
+    url: https://api.example.invalid
+    address: 192.0.2.10
+    allowedOrgs: []
+    # The operator's monitoring keys, by Cloud record ID (ik-...), served
+    # whatever their org; any other key of the operator's org is refused.
+    monitoringKeyIds: []
+    keyDefaults: {}
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
@@ -206,8 +257,17 @@ gateway:
   # supportedParameters holds V2 capability descriptors for every model. The
   # gateway keeps only the ones enabled unconstrained by gateway.supportedParameters
   # and writes max_tokens from maxOutputTokens.
+  # Optional key IDs entitled to route to `canary` deployments on this gateway
+  # (useful on `keySource: admin` deployments before keys migrate to Cloud).
+  canaryKeyIds: []
   providerFeed:
     models: []
+    # Optional pinned https:// URL polled every 30s for live model pricing
+    # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
+    # Empty disables live pricing updates and serves only the pinned defaults.
+    # Admin key source only: the poll uses the admin client and its token,
+    # so the chart refuses it with gateway.keySource cloud.
+    pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
       temperature: {type: range, min: 0, max: 2}
@@ -367,6 +427,14 @@ inference:
         .model-lock-local-manifest.json: "0000000000000000000000000000000000000000000000000000000000000000"
       # expectedFileList: a list of {path, sha256} that replaces expectedFiles
       # (see the confidential-inference.expectedFiles helper).
+      # bytes: wait-for-model hashes every byte against the manifest at each
+      # start. root: it checks that the C8s verity mapping has the root hash
+      # below (the recipe's model.verityRootHash) and checks the file list and
+      # sizes; dm-verity then checks every read against that root. root needs
+      # the C8s model volume (not download) and a wait-for-model with
+      # --expected-verity-root.
+      check: bytes
+      verityRootHash: ""
     # The plain model cache (a hostPath models disk that fetch-model fills)
     # is unsupported from C8s v0.99.29, whose worker mounts that disk
     # read-only. The chart refuses to render with it enabled. Use download
@@ -557,10 +625,26 @@ inference:
       resources:
         cpu: "1"
         memory: 1Gi
+  # Additional pair pools rendered behind the same shared sglang-router (for
+  # multi-model clusters and zero-downtime model rollouts, e.g. 1017 + 1214).
+  # Each entry inherits defaults from `inference` and overrides pool-specific
+  # fields: name, replicas, poolSelector, engineImage, servedModelName, model,
+  # and pair. engineImage selects a release-signed engine key from images.*
+  # (confidentialSglangEngine or confidentialSglangEngineSecondary).
+  # servedModelName overrides --served-model-name so two pools can serve the
+  # same public model on different engine images behind one sglang-router.
+  additionalPairPools: []
 
 router:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: sglang-router
+  # Upgrade slots (README.md, "Router slots"). A slot names the Deployment and
+  # its allowlist entry sglang-router-<slot>, so a new router version gets a new
+  # entry next to the serving one. previousDeployment keeps the serving
+  # Deployment (sglang-router or sglang-router-<slot>) exactly as it runs until
+  # the new slot is Ready and the old one drains.
+  slot: ""
+  previousDeployment: ""
   enabled: true
   # The router finds the Ready worker pods with Kubernetes service discovery
   # (templates/sglang-router.yaml). A C8s mesh member cannot reach the
@@ -589,6 +673,12 @@ router:
   replicas: 1
   port: 30000
   metricsPort: 29000
+  # Cluster-level routing: cache affinity versus even inflight load.
+  # See README.md for policy choices and threshold tradeoffs.
+  policy: cache_aware
+  cacheThreshold: 0.3
+  balanceAbsThreshold: 64
+  balanceRelThreshold: 1.5
   # --request-timeout-secs: the total time of one request to a worker, its
   # stream included. It must be at least
   # gateway.protection.upstreamTimeoutSeconds, so the gateway, not the
@@ -632,9 +722,10 @@ router:
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
 # OpenTelemetry Collector and the only workload with an exit. It scrapes the
 # gateway, the router and the workers over the mesh, receives the node log
-# agents' records and SGLang traces over OTLP, and sends everything to one
-# relay. The relay address is the collector's allowlist egress (C8s #1047),
-# so it is public in the served allowlist. With telemetry on, the chart also
+# agents' records and SGLang traces over OTLP, and sends logs, and metrics
+# unless metrics.ingest names their own endpoint, to one relay. The relay
+# address, and metrics.ingest.address when set, are the collector's
+# allowlist egress (C8s #1047), so they are public in the served allowlist. With telemetry on, the chart also
 # runs the node log agent (templates/node-log-agent.yaml) on every node: it
 # reads the container output under /var/log/pods, keeps only the reviewed
 # records of templates/_log-policy.tpl, and sends them to the collector over
@@ -656,10 +747,20 @@ telemetry:
     clientId: ""
     # The DCR immutable id (dcr-...).
     dataCollectionRule: ""
+    # A Prometheus remote-write endpoint that authenticates the collector by
+    # client certificate, in place of the workspace above: its host name and
+    # its fixed IPv4 address, the collector's second exit, on 443 like the
+    # relay. The collector shows the certificate in the Secret keys
+    # ingest-tls.crt and ingest-tls.key and asks for TLS 1.3. The endpoint,
+    # not the collector, decides which series it keeps and where they go.
+    ingest:
+      serverName: ""
+      address: ""
   logs:
     # The Loki basic-auth user; the password is the Secret key loki-password.
     username: loki-push
-  # Keys entra-client-secret and loki-password.
+  # Keys entra-client-secret (or, with metrics.ingest, ingest-tls.crt and
+  # ingest-tls.key; entra-client-secret is then not read) and loki-password.
   secretName: telemetry-relay
   traces:
     # SGLang request spans (not the simulator); they leave only as

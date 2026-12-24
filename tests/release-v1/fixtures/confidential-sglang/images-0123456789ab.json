@@ -13,6 +13,17 @@
     },
     {
       "builds": [
+        "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      ],
+      "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "image": "ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu",
+      "name": "engine-cpu",
+      "reference": "ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "tag": "sha-0123456789abcdef0123456789abcdef01234567"
+    },
+    {
+      "builds": [
         "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
       ],

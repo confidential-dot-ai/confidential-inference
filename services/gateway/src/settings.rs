@@ -107,9 +107,15 @@ pub struct GatewaySettings {
     // Optional: a chart without the field uses DEFAULT_SUPPORTED_PARAMETER_NAMES.
     #[serde(default)]
     pub supported_parameters: Vec<SupportedParameter>,
+    /// Optional public -> backend model name map (`runtimeConfig.modelRoutes`).
+    #[serde(default)]
+    pub model_routes: std::collections::BTreeMap<String, Vec<String>>,
     /// The provider models feed (`crate::provider_feed`). Absent: none.
     #[serde(default)]
     pub provider_feed: Option<crate::provider_feed::ProviderFeed>,
+    /// Confidential Cloud keys (`crate::cloud_keys`). Absent: the admin's.
+    #[serde(default)]
+    pub cloud_keys: Option<crate::cloud_keys::Config>,
 }
 
 impl GatewaySettings {
@@ -186,6 +192,13 @@ impl GatewaySettings {
     /// `supportedParameters`. `None` without a feed.
     #[must_use]
     pub fn provider_feed_document(&self) -> Option<serde_json::Value> {
+        self.live_provider_feed().map(|feed| feed.document())
+    }
+
+    /// Build a live-updatable provider models feed from these settings.
+    /// `None` without a feed.
+    #[must_use]
+    pub fn live_provider_feed(&self) -> Option<crate::provider_feed::LiveProviderFeed> {
         let defaults;
         let active: &[SupportedParameter] = if self.supported_parameters.is_empty() {
             defaults = default_supported_parameters();
@@ -193,20 +206,20 @@ impl GatewaySettings {
         } else {
             &self.supported_parameters
         };
-        let mut enabled: std::collections::BTreeSet<&str> = active
+        let mut enabled: std::collections::BTreeSet<String> = active
             .iter()
             .filter(|parameter| parameter.allowed.is_empty())
-            .map(|parameter| parameter.name.as_str())
+            .map(|parameter| parameter.name.clone())
             .collect();
         if enabled.contains("reasoning_effort") || enabled.contains("chat_template_kwargs") {
-            enabled.insert("reasoning");
-            enabled.insert("include_reasoning");
+            enabled.insert("reasoning".into());
+            enabled.insert("include_reasoning".into());
         }
         if enabled.contains("response_format") {
-            enabled.insert("structured_outputs");
+            enabled.insert("structured_outputs".into());
         }
         self.provider_feed
-            .as_ref()
-            .map(|feed| feed.document(&enabled))
+            .clone()
+            .map(|feed| crate::provider_feed::LiveProviderFeed::new(feed, enabled))
     }
 }

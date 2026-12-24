@@ -10,7 +10,10 @@
 //! `GATEWAY_RUNTIME_CONFIG`). The gateway checks it at startup and writes
 //! the documents once. A deployment without a feed answers 404.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::RwLock,
+};
 
 use serde::Deserialize;
 use serde_json::{Map, Number, Value, json};
@@ -379,6 +382,258 @@ impl ProviderFeed {
         }
         document
     }
+}
+
+/// Maximum number of model entries accepted from `GATEWAY_PRICING_URL`.
+const MAX_PRICING_ITEMS: usize = 256;
+/// Sanity ceiling: $1,000,000 per million tokens ($1/token).
+const MAX_PRICE_USD_PER_MILLION: u64 = 1_000_000;
+
+/// Cloud-compatible response shape for `GATEWAY_PRICING_URL`
+/// (`GET /v1/inference-models` / `GET /api/gateway/pricing`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingFeedResponse {
+    pub items: Vec<PricingFeedItem>,
+}
+
+/// Rollout state for one model on a deployment.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRolloutState {
+    Canary,
+    Active,
+    Draining,
+}
+
+/// One model pricing / catalog entry from `GATEWAY_PRICING_URL` or Cloud
+/// `GET /v1/inference-endpoints/{id}/catalog` (or legacy `/api/gateway/pricing`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingFeedItem {
+    /// Optional deployment ID when the endpoint feed lists one entry per
+    /// deployment (allowing the same public model `id` to appear in two
+    /// deployments during an engine ramp).
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    pub id: String,
+    /// Optional backend `--served-model-name` targeted in `sglang-router`
+    /// (defaults to `id` when omitted).
+    #[serde(default)]
+    pub backend_model: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub price: TokenPrice,
+    #[serde(default)]
+    pub next_price: Option<TokenPrice>,
+    #[serde(default)]
+    pub state: Option<ModelRolloutState>,
+    /// Traffic weight (`0..=100`) for weighted splitting across healthy
+    /// deployments serving the same public model or alias. Defaults to `100`.
+    #[serde(default)]
+    pub traffic_percent: Option<u8>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// Per-million-token USD prices, matching Confidential Cloud's `TokenPrice`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenPrice {
+    pub currency: String,
+    pub input_per_million_tokens: String,
+    #[serde(default)]
+    pub cached_input_per_million_tokens: Option<String>,
+    pub output_per_million_tokens: String,
+    #[serde(default)]
+    pub starts_on: Option<String>,
+}
+
+/// Live-updatable provider models feed.
+///
+/// The served model list, V2 schema, capabilities, limits, and fallback prices
+/// stay pinned from deploy settings; only per-model prices may be refreshed
+/// from `GATEWAY_PRICING_URL`.
+pub struct LiveProviderFeed {
+    base_feed: Option<ProviderFeed>,
+    enabled_parameters: BTreeSet<String>,
+    current_feed: RwLock<Option<ProviderFeed>>,
+    current_document: RwLock<Value>,
+}
+
+impl LiveProviderFeed {
+    /// Build a live feed from validated deploy settings.
+    #[must_use]
+    pub fn new(base_feed: ProviderFeed, enabled_parameters: BTreeSet<String>) -> Self {
+        let enabled_refs: BTreeSet<&str> = enabled_parameters.iter().map(String::as_str).collect();
+        let initial = base_feed.document(&enabled_refs);
+        Self {
+            current_feed: RwLock::new(Some(base_feed.clone())),
+            base_feed: Some(base_feed),
+            enabled_parameters,
+            current_document: RwLock::new(initial),
+        }
+    }
+
+    /// Wrap a pre-rendered document (used by route tests).
+    #[must_use]
+    pub fn from_document(document: Value) -> Self {
+        Self {
+            base_feed: None,
+            enabled_parameters: BTreeSet::new(),
+            current_feed: RwLock::new(None),
+            current_document: RwLock::new(document),
+        }
+    }
+
+    /// Return the current rendered V2 `GET /v1/provider/models` JSON body.
+    #[must_use]
+    pub fn document(&self) -> Value {
+        self.current_document
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Validate a pricing payload wholesale and atomically update the rendered
+    /// `/v1/provider/models` document for known served models.
+    ///
+    /// Unknown model IDs in `response` are ignored. Served models missing from
+    /// `response` retain their pinned default prices. Any validation error
+    /// rejects the entire payload and leaves the current document untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns a short static reason code if validation fails.
+    pub fn apply_pricing(&self, response: &PricingFeedResponse) -> Result<usize, &'static str> {
+        let Some(base_feed) = &self.base_feed else {
+            return Ok(0);
+        };
+        if response.items.len() > MAX_PRICING_ITEMS {
+            return Err("too_many_items");
+        }
+        let mut overrides: BTreeMap<&str, (&str, Option<&str>, &str)> = BTreeMap::new();
+        let mut seen_deployments: BTreeSet<&str> = BTreeSet::new();
+        for item in &response.items {
+            if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
+                return Err("invalid_model_id");
+            }
+            if let Some(dep_id) = item.deployment_id.as_deref() {
+                if dep_id.is_empty() || dep_id.len() > 256 || dep_id.chars().any(char::is_control) {
+                    return Err("invalid_deployment_id");
+                }
+                if !seen_deployments.insert(dep_id) {
+                    return Err("duplicate_deployment_id");
+                }
+            }
+            let (input, cached_input, output) = validate_token_price(&item.price)?;
+            if let Some(next) = &item.next_price {
+                validate_token_price(next)?;
+            }
+            if let Some(prev) = overrides.insert(item.id.as_str(), (input, cached_input, output)) {
+                // Multi-deployment endpoint feeds may list the same model ID
+                // across two deployments (e.g. old vs new engine image).
+                if item.deployment_id.is_none() {
+                    return Err("duplicate_model_id");
+                }
+                if prev != (input, cached_input, output) {
+                    return Err("conflicting_model_price");
+                }
+            }
+        }
+
+        let mut updated = base_feed.clone();
+        let mut matched = 0usize;
+        for model in &mut updated.models {
+            if let Some(&(input, cached_input, output)) = overrides.get(model.id.as_str()) {
+                model.pricing_usd_per_million_tokens.prompt = input.to_owned();
+                model.pricing_usd_per_million_tokens.cached_prompt =
+                    cached_input.map(str::to_owned);
+                model.pricing_usd_per_million_tokens.completion = output.to_owned();
+                matched += 1;
+            }
+        }
+
+        let enabled_refs: BTreeSet<&str> =
+            self.enabled_parameters.iter().map(String::as_str).collect();
+        let next_document = updated.document(&enabled_refs);
+        *self
+            .current_feed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updated);
+        *self
+            .current_document
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
+        Ok(matched)
+    }
+
+    /// Update each model's `is_ready` flag in the rendered `/v1/provider/models`
+    /// document based on the live intersection of `SGLang` health and rollout state.
+    pub fn apply_readiness(&self, ready_model_ids: &BTreeSet<String>) {
+        let mut feed_guard = self
+            .current_feed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(feed) = feed_guard.as_mut() else {
+            return;
+        };
+        for model in &mut feed.models {
+            model.is_ready = ready_model_ids.contains(&model.id);
+        }
+        let enabled_refs: BTreeSet<&str> =
+            self.enabled_parameters.iter().map(String::as_str).collect();
+        let next_document = feed.document(&enabled_refs);
+        *self
+            .current_document
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next_document;
+    }
+}
+
+fn validate_token_price(price: &TokenPrice) -> Result<(&str, Option<&str>, &str), &'static str> {
+    if price.currency != "USD" {
+        return Err("unsupported_currency");
+    }
+    validate_live_price(&price.input_per_million_tokens, true)?;
+    validate_live_price(&price.output_per_million_tokens, true)?;
+    let cached = match price.cached_input_per_million_tokens.as_deref() {
+        None => None,
+        Some(value) => {
+            let is_zero = validate_live_price(value, false)?;
+            if is_zero { None } else { Some(value) }
+        }
+    };
+    Ok((
+        price.input_per_million_tokens.as_str(),
+        cached,
+        price.output_per_million_tokens.as_str(),
+    ))
+}
+
+/// Validate a live USD-per-million-tokens decimal string: plain non-negative
+/// decimal (`^\d+(\.\d{1,6})?$`), at most `MAX_PRICE_USD_PER_MILLION`.
+/// Returns `Ok(true)` when the parsed value is zero.
+fn validate_live_price(value: &str, require_positive: bool) -> Result<bool, &'static str> {
+    let Some(scaled) = per_token(value) else {
+        return Err("invalid_price");
+    };
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 6 {
+        return Err("invalid_price");
+    }
+    let whole_num: u64 = whole.parse().map_err(|_| "invalid_price")?;
+    let fraction_nonzero = fraction.bytes().any(|b| b != b'0');
+    if whole_num > MAX_PRICE_USD_PER_MILLION
+        || (whole_num == MAX_PRICE_USD_PER_MILLION && fraction_nonzero)
+    {
+        return Err("price_out_of_range");
+    }
+    let is_zero = scaled.chars().all(|c| c == '0' || c == '.');
+    if require_positive && is_zero {
+        return Err("invalid_price");
+    }
+    Ok(is_zero)
 }
 
 /// A price per million tokens as a price per token: the same decimal

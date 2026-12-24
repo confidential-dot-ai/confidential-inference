@@ -88,8 +88,14 @@ class ConfidentialSglangPinTests(unittest.TestCase):
         self.assertEqual(pin["recordSha256"], CSR.sha256((FIXTURES / f"{RECORD}.json").read_bytes()))
         self.assertEqual(CSR.chart_images(pin), {
             "confidentialSglangEngine": "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "e" * 64,
+            "confidentialSglangEngineCpu": "ghcr.io/confidential-dot-ai/confidential-sglang/engine-cpu@sha256:" + "d" * 64,
             "confidentialSglangRouter": "ghcr.io/confidential-dot-ai/confidential-sglang/router@sha256:" + "f" * 64,
         })
+
+    def test_a_record_without_engine_cpu_is_valid(self):
+        record = fixture_record()
+        record["images"] = [entry for entry in record["images"] if entry["name"] != "engine-cpu"]
+        self.assertEqual(sorted(CSR.validate_record(record, RECORD)["images"]), ["engine", "router"])
 
     def test_an_invalid_record_is_refused(self):
         def changed(edit):
@@ -102,7 +108,7 @@ class ConfidentialSglangPinTests(unittest.TestCase):
                 builds=["sha256:" + "e" * 64, "sha256:" + "d" * 64])), RECORD),
             "holds exactly": (changed(lambda r: r.update(extra=1)), RECORD),
             "untagged": (changed(lambda r: r["images"][1].update(image="docker.io/library/router")), RECORD),
-            "images are exactly": (changed(lambda r: r["images"].pop()), RECORD),
+            "must include": (changed(lambda r: r["images"].pop()), RECORD),
             "run.id": (changed(lambda r: r["run"].update(id="1")), RECORD),
             "run.repository": (changed(lambda r: r["run"].update(repository="someone/else")), RECORD),
             # The archived confidential-sglang-ci, even with a consistent URL and workflow.
@@ -185,7 +191,8 @@ class RecipeTests(unittest.TestCase):
             "mode": "model", "layout": "worker", "engineImage": "confidentialSglangEngine", "gpusPerReplica": 1,
             "gpuArchitectures": ["BLACKWELL"], "attestedGpuCount": 1, "contextLength": 262144,
             "toolCallParser": "qwen3_coder", "reasoningParser": "qwen3", "moeRunnerBackend": "auto",
-            "workerExtraArgs": [], "flashinferDisableJit": True})
+            "workerExtraArgs": ['--default-chat-template-kwargs={"enable_thinking":false}'],
+            "flashinferDisableJit": True})
         self.assertEqual(inference["model"]["name"], "Qwen/Qwen3.5-0.8B")
         self.assertEqual(inference["model"]["revision"], "2fc06364715b967f1860aea9cf38778875588b17")
         self.assertEqual(inference["model"]["mountVerification"]["expectedFileList"], [
@@ -204,6 +211,15 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("scheduling", values)
         # The qwen recipe lists no unsupported parameter: the gateway settings stay as they were.
         self.assertNotIn("gateway", values)
+        # No verity root hash: the gate keeps hashing every byte.
+        self.assertNotIn("verityRootHash", inference["model"]["mountVerification"])
+
+    def test_a_pinned_verity_root_hash_reaches_the_gate_values(self):
+        recipe = RV.load(QWEN)
+        recipe["model"]["verityRootHash"] = "c" * 64
+        verification = RV.values(recipe, release_images())["inference"]["model"]["mountVerification"]
+        self.assertEqual(verification["verityRootHash"], "c" * 64)
+        self.assertNotIn("check", verification)
 
     def test_the_values_render_the_worker_and_router_of_the_recipe(self):
         if shutil.which("helm") is None:
@@ -226,11 +242,12 @@ class RecipeTests(unittest.TestCase):
         args = container["args"]
         server = args[args.index("sglang.launch_server") + 1:]
         # confidential-sglang recipes/qwen35-0.8b/container/serve.sh, plus the
-        # chart's cold-path warmup, the recipe's context length and the chart's model path.
+        # chart's cold-path warmup, the recipe's extra args and context length and the chart's model path.
         self.assertEqual([arg for arg in server if not arg.startswith("--model-path=")], [
             "--served-model-name=Qwen/Qwen3.5-0.8B", "--revision=2fc06364715b967f1860aea9cf38778875588b17",
             "--tool-call-parser=qwen3_coder", "--reasoning-parser=qwen3", "--tp=1", "--moe-runner-backend=auto",
-            "--warmups=confidential_cold_path", "--context-length=262144", "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
+            "--warmups=confidential_cold_path", '--default-chat-template-kwargs={"enable_thinking":false}',
+            "--context-length=262144", "--mem-fraction-static=0.90", "--chunked-prefill-size=4096",
             "--swa-full-tokens-ratio=0.1", "--enable-metrics", "--enable-cache-report",
             "--host=0.0.0.0", "--port=30000"])
         env = {item["name"]: item.get("value") for item in container["env"]}
@@ -239,6 +256,7 @@ class RecipeTests(unittest.TestCase):
                       and item["metadata"]["name"] == "sglang-router")
         router_container = router["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(router_container["image"], images["confidentialSglangRouter"])
+        # Recipes retain the chart default; non-default policies are chart overrides.
         self.assertIn("--policy=cache_aware", router_container["args"])
 
     def test_an_invalid_recipe_is_refused(self):
@@ -258,6 +276,7 @@ class RecipeTests(unittest.TestCase):
             (set_path("model", "manifestSha256", value="0" * 64), "differs from model.manifestSha256"),
             (set_path("model", "revision", value="1" * 40), "another revision"),
             (set_path("model", "checkFiles", value=["missing.json"]), "no SHA-256 for missing.json"),
+            (set_path("model", "verityRootHash", value="C" * 64), "model.verityRootHash"),
             (set_path("replica", "gpuArchitectures", value=["AMPERE"]), "gpuArchitectures"),
             (set_path("schema", value="confidential.ai/recipe/v1"), "recipe schema"),
             (set_path("replica", "workers", value=2), "replica.workers was removed"),

@@ -1,0 +1,267 @@
+{
+  "schema": "confidential-inference.c8s-attestation-protocol-manifest/v1",
+  "commit": "97fa5cf932fb6ce7e8b65045321b2a21905e07be",
+  "attestationProtocol": "c8s/attest-pq/v1+xwing",
+  "capturedFrom": {
+    "cdsattestRoutes": "internal/cmds/taattest/server.go",
+    "bundleTypes": "pkg/types/verify.go",
+    "errorCodes": "pkg/types/error_codes.go",
+    "tunnelFraming": "pkg/overenc/tunnel.go",
+    "replicaRelay": "internal/cmds/taattest/relay.go",
+    "replicaDialer": "internal/routing/replica.go",
+    "cdsAllowlistRoutes": "internal/cmds/ta/routes.go",
+    "allowlistDocument": "pkg/allowlist/allowlist.go"
+  },
+  "cdsattestRoutes": [
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/attest-pq"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-pq",
+      "note": "always 400 invalid_request (client-first POST only)"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/c8s/attest-lb"
+    },
+    {
+      "method": "POST",
+      "path": "/.well-known/c8s/tunnel"
+    }
+  ],
+  "retiredRoutes": [
+    {
+      "method": "PUT",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    },
+    {
+      "method": "DELETE",
+      "path": "/allowlist/workloads/{name}",
+      "note": "handler removed; answers 404"
+    }
+  ],
+  "attestPqRequest": {
+    "method": "POST",
+    "bodyFields": [
+      "nonce",
+      "xwing_ek",
+      "follow_digests"
+    ],
+    "requiredBodyFields": [
+      "nonce",
+      "xwing_ek"
+    ],
+    "optionalBodyFields": [
+      "follow_digests"
+    ]
+  },
+  "attestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode",
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest",
+    "session_idle_ttl",
+    "session_max_age",
+    "follow_digests"
+  ],
+  "requiredAttestationBundleFields": [
+    "version",
+    "platform",
+    "generation",
+    "nonce",
+    "evidence",
+    "ta_cert_pem",
+    "front_door_mode"
+  ],
+  "optionalAttestationBundleFields": [
+    "xwing_ek",
+    "xwing_ct",
+    "session_id",
+    "identity_proof",
+    "serving_leaf_sha256",
+    "measured_policies",
+    "route_digest",
+    "session_idle_ttl",
+    "session_max_age",
+    "follow_digests"
+  ],
+  "identityProofFields": [
+    "algorithm",
+    "leaf_sha256",
+    "mesh_ca_sha256",
+    "signature"
+  ],
+  "tunnelRecordLayer": {
+    "version": "v2",
+    "breakingChangeFromV1": true,
+    "v1ClientHandling": "No negotiation or downgrade. Earlier v1 record-layer requests fail decryption in ServerSession.OpenRequest and receive plaintext HTTP 400 channel_error (\"decrypt failed\"); attest-pq clients must update to the matching v2 record layer (c8s-verify-js). Clients using GET /.well-known/c8s/attest-lb (including TEErminator --mode attest-lb) do not use the tunnel record layer.",
+    "maxRequestRecordBytes": 8388608,
+    "maxResponseFrameCiphertextBytes": 65536,
+    "maxResponseFramePlaintextBytes": 65520,
+    "totalResponseLimitBytes": null,
+    "responseFraming": "Streaming frames (32 KiB backend reads, max 64 KiB ciphertext / 65520 B plaintext per frame, no total 32 MiB response buffer): frame 0 carries CBOR TunnelResponseHead (must fit one frame) or final TunnelRefusal on refusal; subsequent frames stream body chunks until the final frame.",
+    "requestOptionalFields": [
+      "expect_route",
+      "expect_router"
+    ],
+    "plaintextErrors": [
+      {
+        "stage": "pre-auth",
+        "status": 400,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "read failure or record decryption failure (including v1 clients)"
+      },
+      {
+        "stage": "pre-auth",
+        "status": 401,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "unknown or expired over-encryption session (re-attest to open a new session)"
+      },
+      {
+        "stage": "pre-auth",
+        "status": 413,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "sealed tunnel record exceeds 8 MiB"
+      },
+      {
+        "stage": "pre-auth-or-relay-dial",
+        "status": 503,
+        "code": "tunnel_busy",
+        "retryable": true,
+        "when": "tunnel budget exceeded, or owning replica is unreachable or not yet known before sending began; back off and retry"
+      },
+      {
+        "stage": "relay-after-send",
+        "status": 502,
+        "code": "relay_failed",
+        "retryable": "idempotent_only",
+        "when": "relaying replica lost connection to session owner after sending began and before response head arrived; the request may have run — reseal and retry only if repeating it is safe"
+      }
+    ],
+    "sealedRefusalHttpStatus": 200,
+    "sealedRefusalCodes": [
+      {
+        "status": 400,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "strict CBOR request decode failure or expect_route/expect_router sent on a strict session"
+      },
+      {
+        "status": 401,
+        "code": "channel_error",
+        "retryable": false,
+        "when": "session disappeared before acceptance (re-attest)"
+      },
+      {
+        "status": 400,
+        "code": "request_replayed",
+        "retryable": false,
+        "when": "request ID already accepted by this session"
+      },
+      {
+        "status": 400,
+        "code": "request_expired",
+        "retryable": false,
+        "when": "request timestamp trails newest accepted timestamp beyond replay window"
+      },
+      {
+        "status": 400,
+        "code": "clock_skew",
+        "retryable": "after_clock_sync",
+        "when": "request timestamp is more than 60 s ahead of router clock (refusal includes time)"
+      },
+      {
+        "status": 503,
+        "code": "tunnel_busy",
+        "retryable": true,
+        "when": "replay window full; back off and retry"
+      },
+      {
+        "status": 503,
+        "code": "route_digest_changed",
+        "retryable": "after_digest_update_or_reattest",
+        "when": "applied route manifest digest changed (refusal includes route_digest)"
+      },
+      {
+        "status": 503,
+        "code": "router_digest_changed",
+        "retryable": "after_digest_update_or_reattest",
+        "when": "router mesh leaf renewed under another allowlist digest (refusal includes ta_cert_pem)"
+      }
+    ]
+  },
+  "routerRelay": {
+    "bind": ":8803",
+    "port": 8803,
+    "scope": "pod-to-pod inside the cluster over armtls-mesh; no hostPort and no external/host firewall rule required (internal router-pod port, omitted from docs/network-ports.yaml like ta-attest 8800/8802)",
+    "peerService": "c8s-router-relay.c8s-router.svc:8803",
+    "direction": "router-replica-to-router-replica (single hop; owner never re-relays)",
+    "routes": [
+      {
+        "method": "GET",
+        "path": "/relay/tag",
+        "note": "returns this replica's 4-byte session-ID owner tag"
+      },
+      {
+        "method": "POST",
+        "path": "/relay/tunnel",
+        "note": "forwards sealed tunnel record to owning replica with client X-Real-IP"
+      }
+    ],
+    "authorization": "Outbound ReplicaDialer connects over single-use armTLS mesh TLS verified against the cluster mesh CA and refuses any peer whose matched-workload leaf stamp differs from the router's own workload (relays nothing if own leaf lacks a workload stamp). Inbound TCP 8803 is mediated by armtls-mesh and restricted to router pods by NetworkPolicy (router.relayPolicy); missing/invalid X-Real-IP returns 400 invalid_request and unknown session returns 401 channel_error."
+  },
+  "cdsRoutes": [
+    {
+      "method": "GET",
+      "path": "/allowlist"
+    },
+    {
+      "method": "PUT",
+      "path": "/allowlist"
+    },
+    {
+      "method": "GET",
+      "path": "/ca"
+    },
+    {
+      "method": "GET",
+      "path": "/operator-keys"
+    },
+    {
+      "method": "GET",
+      "path": "/measurements"
+    },
+    {
+      "method": "GET",
+      "path": "/ha/chain",
+      "note": "a replica of a set: the signed policy log that nodes follow"
+    },
+    {
+      "method": "POST",
+      "path": "/ha/entries",
+      "note": "a replica of a set: allowlist and route writes as chain entries; PUT /allowlist answers 409"
+    }
+  ],
+  "allowlistDocumentTopLevelFields": [
+    "schema",
+    "workloads",
+    "components"
+  ],
+  "capturedFromNote": "Read from the C8s v0.142.0 source (97fa5cf9). Against 360bf3f1 (v0.137.4), the attest-pq tunnel breaks wire compatibility by moving to the v2 streaming record layer (64 KiB max ciphertext frame, no 32 MiB total response buffer) with sealed refusals (HTTP 200 TunnelRefusal frames) and no v1 fallback (v1 clients get plaintext 400 channel_error); AttestPQRequest adds optional follow_digests and AttestationBundle adds optional session_idle_ttl, session_max_age and follow_digests (pkg/types/verify.go, pkg/types/error_codes.go, pkg/overenc/tunnel.go, internal/cmds/taattest/server.go). ta-attest also adds the internal router replica relay listener on :8803 (internal/cmds/taattest/relay.go, internal/routing/replica.go), recorded under routerRelay. pkg/allowlist/allowlist.go removes the unused Workload.HostIndependent method; the allowlist document top-level fields and TA routes (internal/cmds/ta/routes.go) are unchanged."
+}

@@ -101,6 +101,12 @@ OTHER_BODIES = [
     # marker) is dropped by the collector's second c8sTextFields check.
     ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
              '"backend":"agent.c8s.svc:8443/x?q=%s","error_class":"timeout"}' % SECRET}),
+    # The front door's access log line keeps its status as a number; a status
+    # that is no number goes.
+    ("c8s", {"stringValue": '{"msg":"front door response","level":"info","status":502}'}),
+    ("c8s", {"stringValue": '{"msg":"front door response","level":"info","status":"%s"}' % SECRET}),
+    # A sender that names a status on another message keeps the message only.
+    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn","status":502}'}),
 ]
 AGENT_NAMES = [{"key": f"k8s.{key}.name", "value": {"stringValue": value}} for key, value in
                (("namespace", "default"), ("pod", "node-log-agent-abc12"), ("container", "otelcol"))]
@@ -114,15 +120,15 @@ METRICS = (
 )
 
 
-def rendered_documents() -> list[dict]:
-    arguments = [item for key, value in VALUES.items() for item in ("--set", f"{key}={value}")]
+def rendered_documents(values: dict = VALUES) -> list[dict]:
+    arguments = [item for key, value in values.items() for item in ("--set", f"{key}={value}")]
     output = subprocess.run(["helm", "template", "example", str(CHART), *arguments],
                             check=True, text=True, capture_output=True).stdout
     return [item for item in yaml.safe_load_all(output) if item]
 
 
-def render() -> tuple[str, dict]:
-    collector = next(item for item in rendered_documents()
+def render(values: dict = VALUES) -> tuple[str, dict]:
+    collector = next(item for item in rendered_documents(values)
                      if item["kind"] == "Deployment" and item["metadata"]["name"] == "telemetry-collector")
     container = collector["spec"]["template"]["spec"]["containers"][0]
     (argument,) = container["args"]
@@ -211,6 +217,17 @@ def forged(now: str) -> list[dict]:
 
 
 class CollectorTests(unittest.TestCase):
+    def test_the_ingest_exporter_is_valid(self) -> None:
+        image, config = render({**VALUES, "telemetry.metrics.ingest.serverName": "ingest.example.com",
+                                "telemetry.metrics.ingest.address": "203.0.113.9"})
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = Path(directory) / "secrets"
+            secrets.mkdir()
+            for name in ("ingest-tls.crt", "ingest-tls.key", "loki-password"):
+                (secrets / name).write_text("test")
+            subprocess.run([RUNTIME, "run", "--rm", "-v", f"{secrets}:/mnt/c8s-data/telemetry-relay:ro", image,
+                            "validate", "--config=yaml:" + json.dumps(config)], check=True)
+
     def test_only_the_pinned_labels_and_attributes_leave(self) -> None:
         image, config = render()
         with tempfile.TemporaryDirectory() as directory:
@@ -345,6 +362,9 @@ class CollectorTests(unittest.TestCase):
                                                      '"backend":"agent.c8s.svc:8443"}'),
                                                  c8s('{"msg":"backend request failed","level":"warn",'
                                                      '"error_class":"timeout"}'),
+                                                 c8s('{"msg":"front door response","level":"info","status":502}'),
+                                                 c8s('{"msg":"front door response","level":"info"}'),
+                                                 c8s('{"msg":"backend request failed","level":"warn"}'),
                                                  c8s('{"msg":"ok"}')])
         self.assertEqual(parsed(bodies["sglang-router"]), [kept("sglang-router", ROUTER_RECORD), kept(
             "sglang-router", '{"event":"worker_request_failed","role":"router"}')])

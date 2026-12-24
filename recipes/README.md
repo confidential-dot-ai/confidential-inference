@@ -87,6 +87,7 @@ error.
 | `model.manifest` | `model-manifest.json` | `inference.model.download.manifest` |
 | `model.manifestSha256` | The SHA-256 hex of `model-manifest.json` | first `expectedFileList` entry |
 | `model.checkFiles` | Model files that wait-for-model checks first, by their manifest SHA-256 | `expectedFileList` |
+| `model.verityRootHash` | Optional. The dm-verity root hash (64 lowercase hex) of the C8s model volume. The recipe only pins the hash: the deployment values turn on `mountVerification.check: root`, and the gate then checks it instead of hashing every byte | `inference.model.mountVerification.verityRootHash` |
 | `model.contextLength` | `--context-length`, in tokens | `inference.contextLength` |
 | `worker.toolCallParser` | `--tool-call-parser` (`pair`: what the plan sets) | `inference.toolCallParser` |
 | `worker.reasoningParser` | `--reasoning-parser`, or empty (`pair`: what the plan sets) | `inference.reasoningParser` |
@@ -95,10 +96,12 @@ error.
 | `worker.maxRunningRequests` | `worker` only: `--max-running-requests`; 0 lets SGLang size it | `inference.maxRunningRequests` |
 | `worker.extraArgs` | `worker` only: other SGLang flags, each `--flag` or `--flag=value`. A flag that the chart sets itself is refused (`CHART_FLAGS` in the script) | `inference.workerExtraArgs` |
 | `routing.kind` | `sglang-router` | |
-| `routing.policy` | `cache_aware`, the policy the chart's router runs | |
+| `routing.policy` | `cache_aware`, the chart default; direct chart overrides may select another cluster-router policy | |
 | `routing.image` | Optional (`pair`: `confidentialSglangRouter`, which also runs each replica's PD router). The router chart image key: `confidentialSglangRouter`, also the chart default | `router.image` |
 | `behavior.apis` | The public APIs the model serves: any of `chat`, `completions`, `responses`, `messages`. Each maps to `{}` or `{minOutputTokens: N}`, the least `max_tokens` (or `max_output_tokens`, which translates to `max_tokens` on `/v1/responses`) that validation probes request; the gateway does not enforce a floor when callers omit `max_tokens`/`max_output_tokens` | |
 | `behavior.supportedParameters` | Optional. Fail-closed allowlist of upstream request parameters the model supports, 1 to 128 entries `{name: <body field>}` or `{name: <body field>, allowed: [<value>, ...]}` (never `chat_template`). When omitted, the gateway uses its built-in safe OpenAI default allowlist. The gateway checks the translated upstream body and answers a request that sets any unlisted non-null parameter, a value not in `allowed`, or a disallowed `chat_template_kwargs` key with HTTP 400 `unsupported_parameter`, before the router. `allowed` is optional (omitted: any value is accepted) and holds booleans, numbers or strings; numbers compare by value. On `/v1/responses`, an `include` of `message.output_text.logprobs` is normalized to `logprobs: true` during translation before this check runs. Example: `{name: "n", allowed: [1]}` refuses `n` > 1 | `gateway.supportedParameters` |
+
+Recipes remain `cache_aware`-only. `routing.policy` records the chart default and is not emitted as a chart value or enforced against deployment overrides. Set `router.policy`, `router.cacheThreshold`, `router.balanceAbsThreshold`, and `router.balanceRelThreshold` directly in chart values to tune the cluster router (see the chart README). These overrides do not change a pair's PD router arguments from its launch plan.
 
 `behavior.apis` has no chart value. Validation tools read it from the recipe in
 the release. A recipe sets no warm-up: the chart runs confidential-sglang's

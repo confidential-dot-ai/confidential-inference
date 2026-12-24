@@ -128,6 +128,9 @@ FILES = {
         j(event="model_fetch_complete", role="pair", host="models.example.invalid", downloaded=83, kept=0,
           size_bytes=510299999999, duration_ms=900000),
         j(event="model_verified", role="pair", files=83, size_bytes=510299999999, duration_ms=120000),
+        # confidential-sglang #110: the root-mode prefetch, and a root hash mismatch.
+        j(event="model_prefetched", role="pair", files=83, size_bytes=510299999999, duration_ms=215000),
+        j(event="model_check_failed", role="pair", error_class="root_mismatch"),
         j(event=f"pair_{MARK}", role="pair"),
         f"Traceback (most recent call last): {MARK}",
     ],
@@ -143,6 +146,7 @@ FILES = {
         j(event="jit_compile", cache=f"/tmp/.cache/{MARK}", files=1, path=f"/tmp/{MARK}.so"),
         j(event="jit_compile", cache="triton", files=3, kernels="_fwd_kernel,fused_gdn_gating"),
         j(event="jit_compile", cache="triton", files=1, kernels=f"/tmp/{MARK}/x.cubin"),
+        j(event="model_prefetched", files=83, size_bytes=510299999999, duration_ms=215000),
         f"[2026-11-16 10:00:00 TP0] Prefill batch. prompt={MARK} Authorization: Bearer {TOKEN}",
     ],
     (f"{NAMESPACE}_inference-worker-0_{UID}3", "c8s-cert"): [
@@ -212,6 +216,15 @@ FILES = {
         j(time="t", level="WARN", msg=f"upstream {CLIENT} slow; Authorization: Bearer {TOKEN}", path=f"/{MARK}"),
         f'{CLIENT} - - [16/Nov/2026:10:00:00 +0000] "POST /v1/chat/completions?q={MARK} HTTP/1.1" 200 5 "-" "{AGENT}"',
     ],
+    # The front door nginx: its access log line (a 429 or 5xx, the status
+    # alone) leaves with the status; an added field and its error log do not.
+    (f"c8s-router_c8s-router-5f6-ta_{UID}7", "nginx"): [
+        j(level="info", msg="front door response", status=502),
+        j(level="info", msg="front door response", status=429, uri=f"/{MARK}"),
+        j(level="info", msg="front door response", status=f"x {MARK}"),
+        (f'2026/11/16 10:00:00 [error] 29#29: *7 limiting requests, excess: 40.5 by zone "allowlist_read_per_client", '
+         f'client: {CLIENT}, server: _, request: "GET /allowlist?q={MARK} HTTP/1.1", host: "{MARK}.example.com"'),
+    ],
     (f"{NAMESPACE}_telemetry-collector-5b7-abc12_{UID}5", "otelcol"): [
         j(level="warn", ts=1.0, caller="x.go:1", msg="Exporting failed. Will retry the request after interval.",
           error=f"Post {MARK}"),
@@ -243,7 +256,9 @@ EXPECTED = {
                          # Kernel names are identifiers; anything else (a path) is dropped.
                          {"event": "jit_compile", "cache": "triton", "files": 3,
                           "kernels": "_fwd_kernel,fused_gdn_gating"},
-                         {"event": "jit_compile", "cache": "triton", "files": 1}],
+                         {"event": "jit_compile", "cache": "triton", "files": 1},
+                         {"event": "model_prefetched", "files": 83, "size_bytes": 510299999999,
+                          "duration_ms": 215000}],
     "inference-pair": [
         {"timestamp_ns": 1795279754000000000, "run_id": "0123456789abcdef0123456789abcdef",
          "source_revision": REVISION, "event": "rank_progress_failed", "role": "decode", "rank": 1, "code": 2,
@@ -276,6 +291,9 @@ EXPECTED = {
          "kept": 0, "size_bytes": 510299999999, "duration_ms": 900000},
         {"event": "model_verified", "role": "pair", "files": 83, "size_bytes": 510299999999,
          "duration_ms": 120000},
+        {"event": "model_prefetched", "role": "pair", "files": 83, "size_bytes": 510299999999,
+         "duration_ms": 215000},
+        {"event": "model_check_failed", "role": "pair", "error_class": "root_mismatch"},
     ],
     "c8s": [{"msg": "certificate issued to [ip]", "level": "info"},
             {"msg": "upstream [ip] slow; Authorization=[REDACTED]", "level": "warn"},
@@ -294,7 +312,10 @@ EXPECTED = {
              "backend": "agent.c8s.svc:8443", "error_class": "timeout"},
             # truncated unclosed quoted path: no backend/error_class, marker dropped.
             {"msg": "backend request failed", "level": "warn"},
-            {"msg": "certificate obtained", "level": "info"}],
+            {"msg": "certificate obtained", "level": "info"},
+            {"msg": "front door response", "level": "info", "status": 502},
+            {"msg": "front door response", "level": "info", "status": 429},
+            {"msg": "front door response", "level": "info"}],
     "telemetry-collector": [{"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"}],
 }
 IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "framework_release": "v0.0.0",
