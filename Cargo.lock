@@ -408,6 +408,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "ipnet",
+ "memchr",
  "prometheus",
  "rcgen",
  "regex",
