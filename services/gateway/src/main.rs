@@ -213,6 +213,9 @@ struct Args {
     endpoint_drain_seconds: u64,
     #[arg(long, env = "GATEWAY_TRUSTED_PROXY_CIDRS", value_delimiter = ',')]
     trusted_proxy_cidrs: Vec<ipnet::IpNet>,
+    // Client addresses that may call the admin API. Empty accepts any.
+    #[arg(long, env = "GATEWAY_ADMIN_ALLOWED_CIDRS", value_delimiter = ',')]
+    admin_allowed_cidrs: Vec<ipnet::IpNet>,
 }
 
 #[tokio::main]
@@ -529,7 +532,12 @@ fn admin_source(
         tracing::info!("no admin API key file; admin requests need the v1 signature");
     }
     let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
-        admin_verifier.with_body_timeout(protection.body_timeout),
+        admin_verifier
+            .with_body_timeout(protection.body_timeout)
+            .with_allowed_sources(
+                args.admin_allowed_cidrs.clone(),
+                args.trusted_proxy_cidrs.clone(),
+            ),
         require_signed_admin_request,
     ));
     Ok(AdminSource {
@@ -1110,7 +1118,25 @@ mod tests {
             shutdown_grace_seconds: 900,
             endpoint_drain_seconds: 35,
             trusted_proxy_cidrs: Vec::new(),
+            admin_allowed_cidrs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_admin_source_allowlist_must_hold_cidrs() {
+        let parse = |value: &str| {
+            Args::try_parse_from([
+                "confidential-gateway",
+                "--environment",
+                "production",
+                "--admin-allowed-cidrs",
+                value,
+            ])
+        };
+        assert!(parse("10.0.0.0/33").is_err());
+        assert!(parse("10.0.0.1").is_err());
+        let args = parse("10.0.0.0/8,2001:db8::/32").unwrap_or_else(|_| unreachable!());
+        assert_eq!(args.admin_allowed_cidrs.len(), 2);
     }
 
     #[test]

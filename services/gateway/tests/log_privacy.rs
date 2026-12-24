@@ -5,7 +5,8 @@
 //! (`log_privacy::stdout_layer`) writes, with `RUST_LOG=trace` for all other
 //! targets, so the HTTP libraries' debug output is in scope too. Every
 //! captured line must be a JSON object whose message the node log agent and
-//! the collector keep: a listed fixed message or the audit record.
+//! the collector keep: a listed fixed message, the audit record, or the admin
+//! decision record.
 
 use std::{
     collections::BTreeMap,
@@ -39,6 +40,9 @@ const PEPPER: [u8; 32] = [42; 32];
 /// The audit record pattern of the node log agent and the collector. Keep it
 /// equal to the chart's pattern.
 const AUDIT_RECORD: &str = r#"^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|provider/models|chat/completions|completions|responses|messages)","status":[1-5][0-9][0-9][}]$"#;
+/// The admin decision record pattern of the node log agent and the
+/// collector. Keep it equal to the chart's pattern.
+const ADMIN_RECORD: &str = r#"^[{]"decision":"(allow|refuse)","event":"gateway_admin_decision","method":"(GET|PUT|POST|DELETE|PATCH|HEAD|OPTIONS|OTHER)","reason":(null|"[a-z_]{1,64}"),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"(/admin/v1/[a-z0-9/-]{1,64}|unmatched)"[}]$"#;
 /// The chart files that can hold the gateway message list, relative to this
 /// crate. A file that does not exist is skipped.
 const MESSAGE_LIST_FILES: &[&str] = &[
@@ -113,6 +117,7 @@ fn is_listed(list: &str, message: &str) -> bool {
 fn assert_reviewed(logs: &str) {
     let list = message_list();
     let audit = regex::Regex::new(AUDIT_RECORD).unwrap_or_else(|_| unreachable!());
+    let admin = regex::Regex::new(ADMIN_RECORD).unwrap_or_else(|_| unreachable!());
     for line in logs.lines() {
         let value: Value = serde_json::from_str(line)
             .unwrap_or_else(|error| panic!("a log line is not JSON ({error}): {line}"));
@@ -128,7 +133,7 @@ fn assert_reviewed(logs: &str) {
             "a log line has no level: {line}"
         );
         assert!(
-            is_listed(&list, message) || audit.is_match(message),
+            is_listed(&list, message) || audit.is_match(message) || admin.is_match(message),
             "the node log agent would drop this message: {line}"
         );
     }
@@ -506,6 +511,594 @@ fn the_audit_record_has_the_shape_the_collector_keeps() {
         r#"{"event":"gateway_request_completed","key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0003","route":"/v1/models","status":200}"#,
         "{logs}"
     );
+}
+
+const ADMIN_KEY: &str = "cia_admin_privacy";
+type Headers = Vec<(String, String)>;
+const SNAPSHOT_ROUTE: &str = "/admin/v1/api-keys/snapshot";
+
+/// An admin signer and the gateway with one admin route behind the admin
+/// check, reached through a trusted proxy.
+struct Admin {
+    signer: ring::signature::EcdsaKeyPair,
+    app: Router,
+}
+
+impl Admin {
+    fn new(allowed: &[&str]) -> Self {
+        Self::with_body_timeout(
+            allowed,
+            confidential_gateway::protection::ProtectionConfig::default().body_timeout,
+        )
+    }
+
+    fn with_body_timeout(allowed: &[&str], body_timeout: Duration) -> Self {
+        Self::with_limits(
+            allowed,
+            body_timeout,
+            confidential_gateway::protection::ProtectionConfig::default()
+                .global_request_concurrency,
+        )
+    }
+
+    fn with_limits(
+        allowed: &[&str],
+        body_timeout: Duration,
+        global_request_concurrency: usize,
+    ) -> Self {
+        use confidential_gateway::admin_auth::{
+            AdminRequestVerifier, require_signed_admin_request,
+        };
+        use sha2::Digest as _;
+
+        let certified = rcgen::generate_simple_self_signed(vec!["admin-client".to_owned()])
+            .unwrap_or_else(|_| unreachable!());
+        let signer = ring::signature::EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &certified.signing_key.serialize_der(),
+            &ring::rand::SystemRandom::new(),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let trusted: Vec<ipnet::IpNet> =
+            vec!["10.0.0.0/8".parse().unwrap_or_else(|_| unreachable!())];
+        let verifier = AdminRequestVerifier::from_certificate_pem(certified.cert.pem().as_bytes())
+            .and_then(|verifier| {
+                verifier
+                    .with_api_key_hashes(hex::encode(sha2::Sha256::digest(ADMIN_KEY)).as_bytes())
+            })
+            .unwrap_or_else(|_| unreachable!())
+            .with_body_timeout(body_timeout)
+            .with_allowed_sources(
+                allowed
+                    .iter()
+                    .map(|cidr| cidr.parse().unwrap_or_else(|_| unreachable!()))
+                    .collect(),
+                trusted.clone(),
+            );
+        let admin = Router::new()
+            .route(
+                SNAPSHOT_ROUTE,
+                axum::routing::put(|| async { StatusCode::NO_CONTENT }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                verifier,
+                require_signed_admin_request,
+            ));
+        let app = confidential_gateway::router_with_admin(
+            GatewayConfig {
+                catalog_model_ids: vec!["deepseek".to_owned()],
+                inference_model_ids: vec!["deepseek".to_owned()],
+                upstream_base_url: "http://127.0.0.1:1".to_owned(),
+                maximum_body_bytes: 64 * 1_024,
+                upstream_timeout: Duration::from_secs(5),
+                protection: confidential_gateway::protection::ProtectionConfig {
+                    trusted_proxy_cidrs: trusted,
+                    requests_per_address_per_second: 100_000,
+                    global_request_concurrency,
+                    ..confidential_gateway::protection::ProtectionConfig::default()
+                },
+                supported_parameters: Vec::new(),
+                provider_feed: None,
+            },
+            Arc::new(Keys),
+            Arc::new(TracingAuditSink::new(
+                log_privacy::KeyPseudonyms::from_pepper(&PEPPER),
+            )),
+            Arc::new(GatewayMetrics::new("test")),
+            reqwest::Client::new(),
+            None,
+            admin,
+        );
+        Self { signer, app }
+    }
+
+    /// The v1 signature headers of `body`, signed at `timestamp`.
+    fn signed(&self, timestamp: u64, nonce: &str, body: &str) -> Headers {
+        use sha2::Digest as _;
+
+        let timestamp = timestamp.to_string();
+        let body_hash = hex::encode(sha2::Sha256::digest(body));
+        let canonical = confidential_gateway::admin_auth::canonical_request(
+            "PUT",
+            SNAPSHOT_ROUTE,
+            &timestamp,
+            nonce,
+            &body_hash,
+        );
+        let signature = self
+            .signer
+            .sign(&ring::rand::SystemRandom::new(), canonical.as_bytes())
+            .unwrap_or_else(|_| unreachable!());
+        [
+            ("x-admin-signature-version", "v1".to_owned()),
+            ("x-admin-timestamp", timestamp),
+            ("x-admin-nonce", nonce.to_owned()),
+            ("x-admin-body-sha256", body_hash),
+            (
+                "x-admin-signature",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    signature.as_ref(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect()
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_else(|_| unreachable!())
+        .as_secs()
+}
+
+/// An admin request from `peer`, which forwards for `CLIENT_ADDRESS`. With
+/// no peer, the request has neither a connection address nor forwarding
+/// headers.
+fn admin_request(peer: Option<[u8; 4]>, headers: &[(String, String)], body: &str) -> Request<Body> {
+    let mut builder = Request::builder().method("PUT").uri(SNAPSHOT_ROUTE);
+    if peer.is_some() {
+        builder = builder
+            .header("x-forwarded-for", CLIENT_ADDRESS)
+            .header("x-real-ip", CLIENT_ADDRESS);
+    }
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    let mut request = builder
+        .body(Body::from(body.to_owned()))
+        .unwrap_or_else(|_| unreachable!());
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from((peer, 40_000))));
+    }
+    request
+}
+
+fn named(name: &str, value: &str) -> (String, String) {
+    (name.to_owned(), value.to_owned())
+}
+
+/// Sends `request` and checks its answer and its one admin decision record:
+/// the record names the outcome and carries the response's request ID.
+async fn assert_decision(
+    admin: &Admin,
+    captured: &Captured,
+    request: Request<Body>,
+    status: StatusCode,
+    reason: Option<&str>,
+) {
+    let before = captured.text().lines().count();
+    let (answered, headers, body) = send(&admin.app, request).await;
+    assert_eq!(answered, status, "{reason:?}: {body}");
+    let request_id = headers
+        .get("x-ci-request-id")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_else(|| panic!("{reason:?}: no x-ci-request-id"))
+        .to_owned();
+    if let Some(reason) = reason {
+        let value: Value = serde_json::from_str(&body).unwrap_or_default();
+        let code = value.get("code").unwrap_or(&value["error"]["code"]);
+        assert_eq!(code, reason, "{body}");
+    }
+    let logs = captured.text();
+    let records: Vec<Value> = logs
+        .lines()
+        .skip(before)
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|line| serde_json::from_str(line["message"].as_str()?).ok())
+        .filter(|record: &Value| record["event"] == "gateway_admin_decision")
+        .collect();
+    assert_eq!(
+        records,
+        vec![serde_json::json!({
+            "decision": if reason.is_some() { "refuse" } else { "allow" },
+            "event": "gateway_admin_decision",
+            "method": "PUT",
+            "reason": reason,
+            "request_id": request_id,
+            "route": SNAPSHOT_ROUTE,
+        })],
+        "{logs}"
+    );
+}
+
+#[tokio::test]
+async fn every_admin_decision_writes_one_record_with_the_request_id() {
+    let (captured, _guard) = capture();
+    let admin = Admin::new(&[]);
+    let peer = Some([10, 0, 0, 9]);
+    let key = |value: &str| vec![named("authorization", value)];
+    let body = format!(r#"{{"canary":"{CANARY}"}}"#);
+    let time = now();
+    let signed = admin.signed(time, "0123456789abcdef0123456789abcdef", &body);
+    let with = |name: &str, value: &str| {
+        let mut headers: Headers = signed
+            .iter()
+            .filter(|(other, _)| other != name)
+            .cloned()
+            .collect();
+        headers.push(named(name, value));
+        headers
+    };
+    let mut duplicated = signed.clone();
+    duplicated.push(named("x-admin-signature-version", "v1"));
+    let cases: Vec<(Headers, StatusCode, Option<&str>)> = vec![
+        (
+            key(&format!("Bearer {ADMIN_KEY}")),
+            StatusCode::NO_CONTENT,
+            None,
+        ),
+        (signed.clone(), StatusCode::NO_CONTENT, None),
+        (
+            signed.clone(),
+            StatusCode::UNAUTHORIZED,
+            Some("replayed_signature"),
+        ),
+        (
+            key("Bearer cia_other"),
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_api_key"),
+        ),
+        (
+            key(ADMIN_KEY),
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_authorization"),
+        ),
+        (
+            Vec::new(),
+            StatusCode::UNAUTHORIZED,
+            Some("missing_signature"),
+        ),
+        (
+            duplicated,
+            StatusCode::UNAUTHORIZED,
+            Some("duplicate_signature_header"),
+        ),
+        (
+            with("x-admin-signature-version", "v2"),
+            StatusCode::UNAUTHORIZED,
+            Some("unsupported_signature_version"),
+        ),
+        (
+            with("x-admin-timestamp", "soon"),
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_timestamp"),
+        ),
+        (
+            with("x-admin-timestamp", "1"),
+            StatusCode::UNAUTHORIZED,
+            Some("stale_signature"),
+        ),
+        (
+            with("x-admin-nonce", "short"),
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_nonce"),
+        ),
+        (
+            with("x-admin-body-sha256", &"0".repeat(64)),
+            StatusCode::UNAUTHORIZED,
+            Some("body_hash_mismatch"),
+        ),
+        (
+            with("x-admin-signature", "AAAA"),
+            StatusCode::UNAUTHORIZED,
+            Some("invalid_signature"),
+        ),
+    ];
+    for (headers, status, reason) in cases {
+        assert_decision(
+            &admin,
+            &captured,
+            admin_request(peer, &headers, &body),
+            status,
+            reason,
+        )
+        .await;
+    }
+    let logs = captured.text();
+    assert_private(&logs);
+    assert!(!logs.contains(ADMIN_KEY), "{logs}");
+    assert!(
+        message_list().contains(ADMIN_RECORD),
+        "the chart's adminRecord differs from ADMIN_RECORD"
+    );
+}
+
+#[tokio::test]
+async fn the_admin_source_allowlist_refuses_outside_addresses_before_any_credential() {
+    let (captured, _guard) = capture();
+    let accepted = vec![named("authorization", &format!("Bearer {ADMIN_KEY}"))];
+
+    // The trusted proxy forwards for CLIENT_ADDRESS, inside the list: the
+    // request reaches the credential check.
+    let inside = Admin::new(&["198.51.100.0/24"]);
+    let peer = Some([10, 0, 0, 9]);
+    assert_decision(
+        &inside,
+        &captured,
+        admin_request(peer, &accepted, ""),
+        StatusCode::NO_CONTENT,
+        None,
+    )
+    .await;
+    assert_decision(
+        &inside,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::UNAUTHORIZED,
+        Some("missing_signature"),
+    )
+    .await;
+
+    // Outside the list, a valid key is refused.
+    let outside = Admin::new(&["203.0.113.0/24"]);
+    assert_decision(
+        &outside,
+        &captured,
+        admin_request(peer, &accepted, ""),
+        StatusCode::FORBIDDEN,
+        Some("source_not_allowed"),
+    )
+    .await;
+    // An untrusted peer cannot claim an allowed address, and a request whose
+    // connection address is unknown is refused.
+    let mut forged = admin_request(Some([192, 0, 2, 5]), &accepted, "");
+    forged.headers_mut().insert(
+        "x-forwarded-for",
+        header::HeaderValue::from_static("203.0.113.9"),
+    );
+    forged.headers_mut().remove("x-real-ip");
+    for request in [forged, admin_request(None, &accepted, "")] {
+        assert_decision(
+            &outside,
+            &captured,
+            request,
+            StatusCode::FORBIDDEN,
+            Some("source_not_allowed"),
+        )
+        .await;
+    }
+    assert_private(&captured.text());
+}
+
+fn pending_body() -> Body {
+    Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+}
+
+#[tokio::test]
+async fn admin_refusals_around_the_signature_check_write_a_record() {
+    let (captured, _guard) = capture();
+    let admin = Admin::with_body_timeout(&[], Duration::from_millis(100));
+    let peer = Some([10, 0, 0, 9]);
+
+    let mut request = admin_request(peer, &admin.signed(now(), &"a".repeat(32), ""), "");
+    request.headers_mut().insert(
+        "x-admin-nonce",
+        header::HeaderValue::from_bytes(b"\xff").unwrap_or_else(|_| unreachable!()),
+    );
+    let too_large = "x".repeat((1 << 20) + 1);
+    let mut stalled = admin_request(peer, &[], "");
+    *stalled.body_mut() = pending_body();
+    for (request, status, reason) in [
+        (
+            request,
+            StatusCode::UNAUTHORIZED,
+            "invalid_signature_header",
+        ),
+        (
+            admin_request(peer, &[], &too_large),
+            StatusCode::UNAUTHORIZED,
+            "invalid_body",
+        ),
+        (stalled, StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
+    ] {
+        assert_decision(&admin, &captured, request, status, Some(reason)).await;
+    }
+
+    // Every signed body read is busy.
+    let mut reads = Vec::new();
+    for _ in 0..8 {
+        let mut request = admin_request(peer, &[], "");
+        *request.body_mut() = pending_body();
+        let mut read = Box::pin(admin.app.clone().oneshot(request));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        reads.push(read);
+    }
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::TOO_MANY_REQUESTS,
+        Some("admin_body_capacity"),
+    )
+    .await;
+    for read in reads {
+        let status = read.await.map(|response| response.status());
+        assert_eq!(status.ok(), Some(StatusCode::REQUEST_TIMEOUT));
+    }
+
+    // Every nonce slot holds a live nonce.
+    let time = now();
+    for index in 0..4_096_u32 {
+        let headers = admin.signed(time, &format!("{index:032x}"), "");
+        let (status, _, body) = send(&admin.app, admin_request(peer, &headers, "")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{index}: {body}");
+    }
+    let headers = admin.signed(time, &"f".repeat(32), "");
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &headers, ""),
+        StatusCode::UNAUTHORIZED,
+        Some("nonce_store_full"),
+    )
+    .await;
+    assert_private(&captured.text());
+}
+
+#[tokio::test]
+async fn an_unknown_path_is_not_an_admin_request() {
+    let (captured, _guard) = capture();
+    let admin = Admin::new(&["203.0.113.0/24"]);
+    let peer = Some([10, 0, 0, 9]);
+    for path in ["/favicon.ico", "/v1/embeddings", "/admin/v1/unknown"] {
+        let mut request = admin_request(peer, &[], "");
+        *request.uri_mut() = path.parse().unwrap_or_else(|_| unreachable!());
+        let (status, _, body) = send(&admin.app, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+    assert!(
+        !captured.text().contains("gateway_admin_decision"),
+        "{}",
+        captured.text()
+    );
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::FORBIDDEN,
+        Some("source_not_allowed"),
+    )
+    .await;
+}
+
+/// A source refusal frees its request capacity before it drains the body, so a
+/// stalled upload from outside the allowlist does not hold a global slot.
+#[tokio::test]
+async fn a_source_refusal_releases_capacity_before_draining() {
+    let (captured, _guard) = capture();
+    let admin = Admin::with_limits(
+        &["203.0.113.0/24"],
+        confidential_gateway::protection::ProtectionConfig::default().body_timeout,
+        1,
+    );
+    let peer = Some([10, 0, 0, 9]);
+    let (drain_started, mut drain_started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut stalled = admin_request(peer, &[], "");
+    *stalled.body_mut() = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+        let _ = drain_started.send(());
+        std::task::Poll::<Option<Result<Bytes, std::io::Error>>>::Pending
+    }));
+    let refused = tokio::spawn(admin.app.clone().oneshot(stalled));
+    drain_started_rx
+        .recv()
+        .await
+        .unwrap_or_else(|| unreachable!("the source refusal began draining the body"));
+    assert_decision(
+        &admin,
+        &captured,
+        admin_request(peer, &[], ""),
+        StatusCode::FORBIDDEN,
+        Some("source_not_allowed"),
+    )
+    .await;
+    refused.abort();
+}
+
+/// A client outside the allowlist that is still uploading gets the 403 on a
+/// connection that is not reset, so the front door relays it.
+/// Uploads a body in two halves twice on one connection, and returns whether
+/// each upload was written whole and the answer, read until it holds `end`.
+async fn split_uploads(
+    app: axum::Router,
+    method: &str,
+    path: &str,
+    end: &str,
+) -> Vec<(bool, String)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let body = vec![b'x'; 64 * 1_024];
+    let mut uploads = Vec::new();
+    for _ in 0..2 {
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: gateway\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (first, rest) = body.split_at(body.len() / 2);
+        let mut written = stream.write_all(head.as_bytes()).await.is_ok()
+            && stream.write_all(first).await.is_ok();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        written = written && stream.write_all(rest).await.is_ok();
+        let mut answer = Vec::new();
+        let mut buffer = [0u8; 4_096];
+        while !String::from_utf8_lossy(&answer).contains(end) {
+            match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
+                Ok(Ok(read)) if read > 0 => answer.extend_from_slice(&buffer[..read]),
+                _ => break,
+            }
+        }
+        uploads.push((written, String::from_utf8_lossy(&answer).into_owned()));
+    }
+    uploads
+}
+
+#[tokio::test]
+async fn a_source_refusal_reaches_a_client_that_is_still_uploading() {
+    let (_captured, _guard) = capture();
+    let admin = Admin::new(&["203.0.113.0/24"]);
+    for (written, answer) in split_uploads(
+        admin.app.clone(),
+        "PUT",
+        SNAPSHOT_ROUTE,
+        "source_not_allowed",
+    )
+    .await
+    {
+        assert!(written, "the upload was cut off: {answer:?}");
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer:?}");
+        assert!(answer.contains("source_not_allowed"), "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_path_reaches_a_client_that_is_still_uploading() {
+    let (_captured, _guard) = capture();
+    let admin = Admin::new(&[]);
+    for (written, answer) in
+        split_uploads(admin.app.clone(), "POST", "/v1/embeddings", "\r\n\r\n").await
+    {
+        assert!(written, "the upload was cut off: {answer:?}");
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer:?}");
+    }
 }
 
 /// Extract every `tracing::(trace|debug|info|warn|error)!(...)` argument list

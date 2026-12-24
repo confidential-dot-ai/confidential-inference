@@ -135,8 +135,9 @@ processors:
       - {{ printf "set(%s, \"node-log-agent\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^node-log-agent-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"c8s\") where %s or (%s and (%s))" $src (join " or " $c8sNs) $inNs (join " or " $c8sCtr) | toJson }}
       - {{ printf "set(%s, log.attributes[\"record\"]) where %s != nil and IsMap(log.attributes[\"record\"])" $r $src | toJson }}
-      # The gateway: the audit record as its own fields, or a fixed message.
+      # The gateway: the audit or admin decision record as its own fields, or a fixed message.
       - {{ printf "set(%s, ParseJSON(%s[\"message\"])) where %s == \"gateway\" and IsString(%s[\"message\"]) and IsMatch(%s[\"message\"], %s)" $out $r $src $r $r (toJson $p.auditRecord) | toJson }}
+      - {{ printf "set(%s, ParseJSON(%s[\"message\"])) where %s == \"gateway\" and %s == nil and IsString(%s[\"message\"]) and IsMatch(%s[\"message\"], %s)" $out $r $src $out $r $r (toJson $p.adminRecord) | toJson }}
       - {{ printf "set(%s, {\"event\": %s[\"message\"]}) where %s == \"gateway\" and %s == nil and (%s)" $out $r $src $out (join " or " $gatewayKeep) | toJson }}
       - {{ printf "keep_keys(%s, %s) where %s == \"gateway\"" $out (include "confidential-inference.logPolicy.keys" (dict "policy" $p "source" "gateway")) $src | toJson }}
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $out "when" (printf "%s == \"gateway\" and %s != nil" $src $out) "fields" $p.auditFields) | nindent 6 }}

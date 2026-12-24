@@ -192,6 +192,10 @@ spec:
             - name: GATEWAY_TRUSTED_PROXY_CIDRS
               value: {{ join "," .Values.gateway.protection.trustedProxyCidrs | quote }}
             {{- end }}
+            {{- if and (not $cloudKeys) .Values.gateway.admin.allowedCidrs }}
+            - name: GATEWAY_ADMIN_ALLOWED_CIDRS
+              value: {{ join "," .Values.gateway.admin.allowedCidrs | quote }}
+            {{- end }}
             - name: GATEWAY_ROUTER_NAMESPACE
               value: {{ .Release.Namespace | quote }}
             # The settings are environment, so the exact allowlist pins them.

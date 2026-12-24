@@ -255,11 +255,8 @@ pub async fn enforce_public_limits(
 ) -> Response<Body> {
     match admit(&state, &request) {
         Ok(permits) => {
-            // The capacity permits are shared with the inference handler so a
-            // refusal it raises before reading the body can release them before
-            // draining, instead of holding a global or per-address slot for the
-            // whole drain. The normal path keeps them until the response is
-            // returned.
+            // Shared with the handlers so a refusal that drains the body can
+            // release them first (`drain_body`).
             let permits = Arc::new(Mutex::new(Some(permits)));
             request
                 .extensions_mut()
@@ -283,11 +280,9 @@ pub async fn enforce_public_limits(
     }
 }
 
-/// The capacity permits of an admitted request, shared with the inference
-/// handler. A refusal the handler raises before it reads the body releases them
-/// before draining, so a slow refused upload does not hold a global or
-/// per-address slot for the whole drain; the normal path keeps them until the
-/// response returns.
+/// The capacity permits of an admitted request, shared with the handlers. A
+/// refusal raised before the body is read releases them when it drains
+/// (`drain_body`); the normal path keeps them until the response returns.
 #[derive(Clone)]
 pub struct CapacityPermits(Arc<Mutex<Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>>>);
 
@@ -312,9 +307,9 @@ pub async fn mark_admin_route(mut request: Request, next: Next) -> Response<Body
     next.run(request).await
 }
 
-/// The longest an admin refusal drains its body. An admin request is only
-/// refused when the shared public limits are full, and its connection need not
-/// be protected like the router's, so it is not held for the full body timeout.
+/// The longest an admin refusal drains its body: one by the shared public
+/// limits, or by the admin source allowlist. An admin connection need not be
+/// protected like the router's, so it is not held for the full body timeout.
 const ADMIN_REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The permits of an admitted request, or the refusal of one the limits turn
@@ -348,7 +343,11 @@ fn admit(
             None,
         )));
     }
-    let Ok(client) = client_address(request.headers(), request.extensions().get(), config) else {
+    let Ok(client) = client_address(
+        request.headers(),
+        request.extensions().get(),
+        &config.trusted_proxy_cidrs,
+    ) else {
         return Err(Box::new(error(
             StatusCode::BAD_REQUEST,
             "invalid_forwarding_headers",
@@ -428,7 +427,23 @@ pub async fn refuse_unread(
     mut refusal: Response<Body>,
 ) -> Response<Body> {
     let drain_cap = state.config.maximum_body_bytes;
-    if !drain_body(state, drain_timeout, drain_cap, request).await {
+    if !drain_body(&state.refusal_drains, drain_timeout, drain_cap, request).await {
+        refusal
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    refusal
+}
+
+/// `refuse_unread` for the admin check: drains up to `drain_cap` bytes for at
+/// most `ADMIN_REFUSAL_DRAIN_TIMEOUT`, in a slot of `drains`.
+pub(crate) async fn refuse_admin_unread(
+    drains: &Semaphore,
+    drain_cap: usize,
+    request: Request,
+    mut refusal: Response<Body>,
+) -> Response<Body> {
+    if !drain_body(drains, ADMIN_REFUSAL_DRAIN_TIMEOUT, drain_cap, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -481,7 +496,7 @@ pub async fn refuse_oversize(
         drain_timeout
     };
     let linger = maximum_body_bytes.saturating_mul(OVERSIZE_LINGER_FACTOR);
-    if !drain_body(state, drain_timeout, linger, request).await {
+    if !drain_body(&state.refusal_drains, drain_timeout, linger, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -492,16 +507,19 @@ pub async fn refuse_oversize(
 /// Reads and drops the request body, up to `drain_cap` bytes arriving within
 /// `drain_timeout`, and reports whether it reached the end. The body is
 /// streamed and dropped frame by frame, so a refusal holds no more memory than
-/// one frame and does not draw on the body-memory budget. The drain holds a
-/// slot of `refusal_drains`, not an admission permit. A chunked body, one whose
-/// declared length is over `drain_cap`, one that stalls, or one with no drain
-/// slot free is not drained.
+/// one frame and does not draw on the body-memory budget. The request's capacity
+/// permits are released first: the drain holds a slot of `drains`, not an
+/// admission permit. A chunked body, one whose declared length is over
+/// `drain_cap`, one that stalls, or one with no drain slot free is not drained.
 async fn drain_body(
-    state: &ProtectionState,
+    drains: &Semaphore,
     drain_timeout: Duration,
     drain_cap: usize,
     request: Request,
 ) -> bool {
+    if let Some(permits) = request.extensions().get::<CapacityPermits>() {
+        permits.release();
+    }
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
@@ -523,7 +541,7 @@ async fn drain_body(
     if request.body().is_end_stream() {
         return true;
     }
-    let Ok(_slot) = state.refusal_drains.try_acquire() else {
+    let Ok(_slot) = drains.try_acquire() else {
         return false;
     };
     matches!(
@@ -565,10 +583,12 @@ fn uri_len(uri: &axum::http::Uri) -> usize {
     len
 }
 
-fn client_address(
+/// The client address of a request: the connection's peer, or the rightmost
+/// `X-Forwarded-For` entry when the peer is in `trusted_proxy_cidrs`.
+pub(crate) fn client_address(
     headers: &HeaderMap,
     connection: Option<&ConnectInfo<SocketAddr>>,
-    config: &ProtectionConfig,
+    trusted_proxy_cidrs: &[IpNet],
 ) -> Result<IpAddr, ()> {
     let forwarded = headers.get_all("x-forwarded-for").iter().next_back();
     let peer = connection.map(|value| value.0.ip());
@@ -576,11 +596,7 @@ fn client_address(
         return Ok(peer.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
     };
     let peer = peer.ok_or(())?;
-    if !config
-        .trusted_proxy_cidrs
-        .iter()
-        .any(|cidr| cidr.contains(&peer))
-    {
+    if !trusted_proxy_cidrs.iter().any(|cidr| cidr.contains(&peer)) {
         // An untrusted header is not an address source. Keep the connection's
         // address so a proxy move cannot reject otherwise valid requests, and
         // changing the header cannot create a new rate-limit bucket.
@@ -1113,6 +1129,23 @@ mod tests {
             again.starts_with("HTTP/1.1 429"),
             "the connection did not carry a request after a refusal: {again:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_admin_refusal_without_a_drain_slot_closes_at_once() {
+        let request = Request::builder()
+            .header(header::CONTENT_LENGTH, "8")
+            .body(Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap_or_else(|_| unreachable!());
+        let refusal = tokio::time::timeout(
+            ADMIN_REFUSAL_DRAIN_TIMEOUT / 2,
+            refuse_admin_unread(&Semaphore::new(0), 1_024, request, Response::default()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the refusal waited for the body"));
+        assert_eq!(refusal.headers()[header::CONNECTION], "close");
     }
 
     #[tokio::test]

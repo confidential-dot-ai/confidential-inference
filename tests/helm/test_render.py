@@ -939,6 +939,7 @@ def main() -> None:
     check_long_request_limits(production)
     check_provider_feed()
     check_gateway_concurrency_caps()
+    check_admin_allowed_cidrs()
     check_flashinfer_disable_jit(production)
     check_cold_path_warmup(production)
     check_worker_probes(production)
@@ -1521,6 +1522,18 @@ def check_gateway_concurrency_caps() -> None:
         {"gateway": {"protection": {"perKeyConcurrency": 1025}}}, success=False)
     assert "perAddressConcurrency" in render_values(
         {"gateway": {"protection": {"perAddressConcurrency": 1025}}}, success=False)
+
+
+def check_admin_allowed_cidrs() -> None:
+    """gateway.admin.allowedCidrs reaches the gateway only when set, and the
+    schema refuses an entry that is no CIDR."""
+    assert "GATEWAY_ADMIN_ALLOWED_CIDRS" not in Gateway(render()).env
+    allowed = ["192.0.2.0/24", "2001:db8::/32"]
+    rendered = Gateway(render_values({"gateway": {"admin": {"allowedCidrs": allowed}}}))
+    assert rendered.env["GATEWAY_ADMIN_ALLOWED_CIDRS"] == "192.0.2.0/24,2001:db8::/32"
+    for invalid in ("192.0.2.1", "admin.example/24", "192.0.2.0/24,10.0.0.0/8"):
+        assert "allowedCidrs" in render_values(
+            {"gateway": {"admin": {"allowedCidrs": [invalid]}}}, success=False), invalid
 
 
 def check_cold_path_warmup(production: list[dict]) -> None:

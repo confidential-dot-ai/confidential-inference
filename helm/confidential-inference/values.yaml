@@ -187,6 +187,12 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+    # The client addresses that may call the gateway's admin API
+    # (/admin/v1/*). The gateway resolves the address through
+    # protection.trustedProxyCidrs and refuses any other with 403
+    # source_not_allowed before it checks a credential. Empty accepts
+    # every address.
+    allowedCidrs: []
     # Maximum age in seconds of a pulled key snapshot before inference
     # answers 503 key_registry_stale (60 to 86400; the gateway default is 300).
     # keySnapshotMaxAgeSeconds: 300
@@ -362,6 +368,8 @@ gateway:
     trustedProxyCidrs:
       - 10.52.0.0/16
   secrets:
+    # The admin signer's public certificate. The gateway verifies admin
+    # request signatures with its key; it requests no client certificate.
     adminSigner:
       secretName: gateway-admin-mtls
       certificateKey: client.crt

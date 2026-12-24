@@ -24,7 +24,9 @@ has no values files: each environment keeps its own
 ([release/README.md](../../release/README.md)).
 
 The gateway uses one internal HTTP service behind the C8s router. Public inference
-requests and signed admin requests use that same entry path. The gateway reads
+requests and signed admin requests use that same entry path.
+`gateway.admin.allowedCidrs` limits the client addresses that may call the
+admin API; empty (the default) accepts every address. The gateway reads
 its API-key pepper (and, with `gateway.keySource: admin`, its admin client
 configuration) from C8s application-secret memory. It keeps no state on disk. With
 `gateway.keySource: admin` (the default), it pulls the API keys from the admin

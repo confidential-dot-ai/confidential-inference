@@ -78,6 +78,8 @@ def sq(value: str) -> str:
 UID = "0b5f3c9e-7a1d-4e2b-9c8f-00000000000"
 AUDIT = ('{"event":"gateway_request_completed","key_ref":null,'
          '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0009","route":"/v1/chat/completions","status":200}')
+ADMIN = ('{"decision":"refuse","event":"gateway_admin_decision","method":"PUT","reason":"source_not_allowed",'
+         '"request_id":"c0ffee00-cafe-4000-8000-deadbeef000a","route":"/admin/v1/api-keys/snapshot"}')
 AUDIT_MESSAGES = ('{"event":"gateway_request_completed","key_ref":"kp_0123456789abcdef01234567",'
                   '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0010","route":"/v1/messages","status":200}')
 AUDIT_PROVIDER_MODELS = ('{"event":"gateway_request_completed","key_ref":null,'
@@ -89,6 +91,8 @@ FILES = {
         j(timestamp="t", level="INFO", message=AUDIT_MESSAGES),
         j(timestamp="t", level="INFO", message=AUDIT_PROVIDER_MODELS),
         j(timestamp="t", level="INFO", message=AUDIT.replace("null", f'"{MARK}"')),
+        j(timestamp="t", level="INFO", message=ADMIN),
+        j(timestamp="t", level="INFO", message=ADMIN.replace("source_not_allowed", CLIENT)),
         j(timestamp="t", level="ERROR", message=f"upstream said {MARK}"),
         j(level="INFO", message="the gateway is ready", client=CLIENT, user_agent=AGENT),
         f"plain text {MARK} from {CLIENT}",
@@ -275,6 +279,7 @@ EXPECTED = {
                 {**json.loads(AUDIT), "level": "info"},
                 {**json.loads(AUDIT_MESSAGES), "level": "info"},
                 {**json.loads(AUDIT_PROVIDER_MODELS), "level": "info"},
+                {**json.loads(ADMIN), "level": "info"},
                 {"event": "the gateway is ready", "level": "info"}],
     "sglang-router": [{"event": "router_started", "role": "router", "source_revision": "unknown",
                        "timestamp": "2026-11-16T10:00:00+00:00"},

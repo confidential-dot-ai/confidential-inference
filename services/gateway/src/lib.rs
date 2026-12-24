@@ -387,6 +387,9 @@ pub fn router_with_admin_and_catalog(
         .route("/v1/models", get(models))
         .route("/v1/provider/models", get(provider_models))
         .merge(inference)
+        // A custom fallback wins the merge below, so an unknown path is a
+        // plain 404 rather than the admin router's authenticated fallback.
+        .fallback(unknown_path)
         // The handler enforces the configured limit with the API error body.
         // This layer only bounds the largest limit the settings accept.
         .layer(RequestBodyLimitLayer::new(MAXIMUM_BODY_BYTES_CEILING))
@@ -413,7 +416,8 @@ pub fn router_with_admin_and_catalog(
         .merge(
             admin
                 .layer(limits)
-                .layer(middleware::from_fn(protection::mark_admin_route)),
+                .layer(middleware::from_fn(protection::mark_admin_route))
+                .layer(middleware::from_fn(request_id)),
         )
 }
 
@@ -550,6 +554,16 @@ async fn messages_errors(request: Request, next: Next) -> Response<Body> {
     }
 }
 
+async fn unknown_path(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
+    protection::refuse_unread(
+        &state.protection,
+        state.config.protection.body_timeout,
+        request,
+        StatusCode::NOT_FOUND.into_response(),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_lines)]
 async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Response<Body> {
     let route = api.route();
@@ -570,7 +584,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let Some(authentication) = authentication else {
         state.metrics.record_rejection("key_registry_not_ready");
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
-        release_capacity(&request);
         return protection::refuse_unread(
             &state.protection,
             config.protection.body_timeout,
@@ -585,7 +598,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         refusal
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        release_capacity(&request);
         return protection::refuse_unread(
             &state.protection,
             config.protection.body_timeout,
@@ -611,10 +623,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // The handler, not the middleware, refuses a per-key limit after the
         // middleware admitted the request, so it drains the body itself (same
         // as the middleware) to keep the connection and the router's pool
-        // healthy. It releases the capacity slots first so the drain of a slow
-        // refused upload does not hold a global or per-address slot.
+        // healthy.
         let refusal = limit_rejected(&state, &key_id, rejection);
-        release_capacity(&request);
         return protection::refuse_unread(
             &state.protection,
             config.protection.body_timeout,
@@ -636,10 +646,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // instead of a reset (`protection::refuse_oversize`); the front door
         // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
         let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
-        // Release the capacity slots first (same as the other handler
-        // refusals) so draining a slow oversize upload holds no global or
-        // per-address slot.
-        release_capacity(&request);
         return protection::refuse_oversize(
             &state.protection,
             config.protection.body_timeout,
@@ -658,7 +664,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         state
             .metrics
             .record_key_rejection("inference_capacity", &key_id);
-        release_capacity(&request);
         return protection::refuse_unread(
             &state.protection,
             config.protection.body_timeout,
@@ -680,7 +685,6 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Ok(reservation) => reservation,
         Err(error) => {
             let refusal = body_memory_refused(&state, &error);
-            release_capacity(&request);
             drop(key_slot);
             return protection::refuse_unread(
                 &state.protection,
@@ -1534,16 +1538,6 @@ fn stream_failure(
         };
         axum::body::Bytes::from([start, &frame].concat())
     })
-}
-
-/// Releases the capacity permits of a request the handler refuses before it
-/// reads the body (`protection::CapacityPermits`), so the drain that follows
-/// does not hold a global or per-address slot. A request refused by the
-/// middleware before the handler ran carries no permits, so this is a no-op.
-fn release_capacity(request: &Request) {
-    if let Some(permits) = request.extensions().get::<protection::CapacityPermits>() {
-        permits.release();
-    }
 }
 
 fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> Response<Body> {

@@ -58,6 +58,8 @@ GATEWAY_SENT = [
     '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0004","route":"/v1/messages","status":200}',
     '{"event":"gateway_request_completed","key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0005",'
     '"route":"/v1/provider/models","status":200}',
+    '{"decision":"allow","event":"gateway_admin_decision","method":"PUT","reason":null,'
+    '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0006","route":"/admin/v1/api-keys/snapshot"}',
     '{"event":"the key snapshot pull failed","level":"warn"}',
 ]
 GATEWAY_KEPT = [
@@ -69,6 +71,8 @@ GATEWAY_KEPT = [
     '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0004","route":"/v1/messages","status":200}' % IDENTITY,
     '{"event":"gateway_request_completed"%s,"key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0005",'
     '"route":"/v1/provider/models","status":200}' % IDENTITY,
+    '{"decision":"allow","event":"gateway_admin_decision"%s,"method":"PUT","reason":null,'
+    '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0006","route":"/admin/v1/api-keys/snapshot"}' % IDENTITY,
     '{"event":"the key snapshot pull failed"%s,"level":"warn"}' % IDENTITY,
 ]
 # Gateway bodies that are not reviewed records. The collector drops them, or

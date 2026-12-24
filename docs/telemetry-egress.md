@@ -77,7 +77,7 @@ output against the worker log policy.
 | Gateway | The gateway does not read, log, or forward the body of a non-success upstream answer. The caller gets the status code and a fixed error body. | `lib.rs`, `upstream_error` |
 | Gateway | An invalid request gets a fixed error code. The error does not quote the request. | `lib.rs`, `client_error` |
 | Gateway | Audit records and Prometheus metrics hold a key pseudonym (`kp_...`), not the raw key record ID. | `TracingAuditSink`, `GatewayMetrics`, `KeyPseudonyms` |
-| Gateway | The client address is used in memory for rate limits only. No log, metric, or event holds it. | `protection.rs` |
+| Gateway | The client address is used in memory for rate limits and the admin source allowlist only. No log, metric, or event holds it. | `protection.rs`, `admin_auth.rs` |
 | Maintenance gateway | The same HTTP library filter and panic hook. It sends no telemetry. | `services/maintenance-gateway/src/main.rs` |
 | Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`, and before the server starts its model gate's `model_verified` and `model_prefetched`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | confidential-sglang `confidential/helpers/wait_for_model.py`, `confidential/tests/helpers/test_server_output.py`; `tests/images/engine-contract` |
 | Router | The launcher keeps the router's output in memory and writes only the reviewed events. | confidential-sglang `confidential/router/private_router.py`, `confidential/tests/router/test_private_router.py` |
@@ -276,6 +276,28 @@ Gateway bodies. The log policy lets only these leave:
 | `status` | The HTTP status code when the gateway starts the response. A stream that fails after its 200 keeps 200. A non-stream `/v1/responses` or `/v1/messages` answer that the gateway cannot complete becomes a 502 after the record. |
 | `request_id` | A UUID (Universally Unique Identifier) that the gateway makes for each request. The caller gets it in `x-ci-request-id`. A customer can give it to support, and support can find the record. It is never the caller's own `x-request-id`. |
 | `key_ref` | The pseudonym of the API key record: `kp_` and the first 96 bits of HMAC-SHA256. The key is derived from the API key pepper, a secret of each environment that only the gateway and the admin hold. It lets support find the requests of one key. A log reader without the pepper cannot find the key. `null` for routes without a key. |
+
+- The admin decision record, one for each admin API request (`/admin/v1/*`)
+  that reaches the admin check, accepted or refused:
+
+  ```json
+  {"decision":"refuse","event":"gateway_admin_decision","method":"PUT",
+   "reason":"invalid_signature","request_id":"c0ffee00-cafe-4000-8000-deadbeef0004",
+   "route":"/admin/v1/api-keys/snapshot"}
+  ```
+
+| Admin decision field | Reason |
+|---|---|
+| `event` | Fixed text. |
+| `decision` | `allow` or `refuse`. Detects refused attempts and unexpected accepted calls on the admin channel. |
+| `method` | The HTTP method, or `OTHER` for a method outside the standard set. |
+| `route` | The admin route template from the gateway code, or `unmatched`. Never the request path. |
+| `reason` | The refusal code the caller also gets, for example `source_not_allowed`, `invalid_api_key`, `stale_signature` or `replayed_signature`. `null` for `allow`. |
+| `request_id` | As in the audit record: the caller gets it in `x-ci-request-id`, refusals included. |
+
+The admin decision record holds no header, body, signature, key, key hash or
+client address. The source allowlist (`gateway.admin.allowedCidrs`) checks the
+client address in memory and logs only the refusal code.
 
 Router bodies: the fixed events of confidential-sglang
 `confidential/router/README.md` with the
