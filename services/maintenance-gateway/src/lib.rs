@@ -183,6 +183,11 @@ async fn enforce_limits(
             return limited("request_capacity");
         };
         if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
+            // Each permit holds a reference, so an entry with no other
+            // reference has no request in flight.
+            slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        if !slots.contains_key(&client) && slots.len() >= ADDRESS_CAPACITY {
             return limited("address_capacity");
         }
         slots
@@ -280,12 +285,15 @@ pub fn app() -> Router {
 
 /// Build the public maintenance router with its trusted proxy list.
 pub fn app_with_config(config: ProtectionConfig) -> Router {
-    let state = Arc::new(ProtectionState {
+    router(Arc::new(ProtectionState {
         config,
         requests: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         addresses: Arc::new(Mutex::new(BTreeMap::new())),
         address_slots: Arc::new(Mutex::new(BTreeMap::new())),
-    });
+    }))
+}
+
+fn router(state: Arc<ProtectionState>) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/completions", post(unavailable))
@@ -424,5 +432,105 @@ mod tests {
             .await
             .unwrap_or_else(|error| match error {});
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn state_with_idle_addresses(count: usize) -> Arc<ProtectionState> {
+        let slots = (0..count)
+            .map(|index| {
+                let address = IpAddr::V6(std::net::Ipv6Addr::from(index as u128 + 1));
+                let slot = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS_PER_ADDRESS));
+                (address, slot)
+            })
+            .collect();
+        Arc::new(ProtectionState {
+            config: ProtectionConfig::default(),
+            requests: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            addresses: Arc::new(Mutex::new(BTreeMap::new())),
+            address_slots: Arc::new(Mutex::new(slots)),
+        })
+    }
+
+    async fn health_from(state: &Arc<ProtectionState>, address: IpAddr) -> StatusCode {
+        let mut request = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap_or_else(|error| panic!("test request failed: {error}"));
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(address, 40_000)));
+        router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|error| match error {})
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_full_table_of_idle_addresses_admits_a_new_address() {
+        let state = state_with_idle_addresses(ADDRESS_CAPACITY);
+        let address = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        assert_eq!(health_from(&state, address).await, StatusCode::OK);
+        let slots = state
+            .address_slots
+            .lock()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(slots.len(), 1);
+        assert!(slots.contains_key(&address));
+    }
+
+    #[tokio::test]
+    async fn eviction_keeps_an_address_with_a_request_in_flight() {
+        let state = state_with_idle_addresses(ADDRESS_CAPACITY);
+        let busy = IpAddr::V6(std::net::Ipv6Addr::from(1u128));
+        let busy_slot = state
+            .address_slots
+            .lock()
+            .unwrap_or_else(|_| unreachable!())
+            .get(&busy)
+            .cloned()
+            .unwrap_or_else(|| unreachable!());
+        let _in_flight = busy_slot
+            .clone()
+            .try_acquire_owned()
+            .unwrap_or_else(|_| unreachable!());
+
+        let address = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        assert_eq!(health_from(&state, address).await, StatusCode::OK);
+        let slots = state
+            .address_slots
+            .lock()
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(slots.len(), 2);
+        let kept = slots.get(&busy).unwrap_or_else(|| unreachable!());
+        assert!(Arc::ptr_eq(kept, &busy_slot));
+    }
+
+    #[tokio::test]
+    async fn a_full_table_of_busy_addresses_still_refuses_a_new_address() {
+        let state = state_with_idle_addresses(ADDRESS_CAPACITY);
+        let _in_flight: Vec<_> = state
+            .address_slots
+            .lock()
+            .unwrap_or_else(|_| unreachable!())
+            .values()
+            .map(|slot| {
+                slot.clone()
+                    .try_acquire_owned()
+                    .unwrap_or_else(|_| unreachable!())
+            })
+            .collect();
+        let address = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        assert_eq!(
+            health_from(&state, address).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            state
+                .address_slots
+                .lock()
+                .unwrap_or_else(|_| unreachable!())
+                .len(),
+            ADDRESS_CAPACITY
+        );
     }
 }

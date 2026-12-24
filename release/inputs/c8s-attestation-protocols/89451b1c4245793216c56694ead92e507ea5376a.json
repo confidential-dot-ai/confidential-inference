@@ -172,7 +172,7 @@
         "status": 502,
         "code": "relay_failed",
         "retryable": "idempotent_only",
-        "when": "relaying replica lost connection to session owner after sending began and before response head arrived; the request may have run \u2014 reseal and retry only if repeating it is safe"
+        "when": "relaying replica lost connection to session owner after sending began and before response head arrived; the request may have run — reseal and retry only if repeating it is safe"
       }
     ],
     "sealedRefusalHttpStatus": 200,

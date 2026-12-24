@@ -13,7 +13,7 @@
 //! gateway sends what is left, within a deadline.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -36,7 +36,28 @@ const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Model {
     pub served_model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub served_models: Vec<String>,
     pub model_revision: String,
+}
+
+impl Model {
+    /// All backend `--served-model-name` values approved to supply usage for
+    /// this public model (primary `served_model` plus any extra `served_models`
+    /// used during same-model engine ramps).
+    #[must_use]
+    pub fn approved_served_models(&self) -> BTreeSet<String> {
+        let mut approved = BTreeSet::new();
+        if !self.served_model.is_empty() {
+            approved.insert(self.served_model.clone());
+        }
+        for name in &self.served_models {
+            if !name.is_empty() {
+                approved.insert(name.clone());
+            }
+        }
+        approved
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -55,6 +76,10 @@ pub struct Observation {
     pub cached: Option<u64>,
     pub reasoning: Option<u64>,
     pub final_usage: bool,
+    /// The upstream named a model other than the approved served model. The
+    /// event then carries no counts, because the admin attributes them to
+    /// the approved model; the key's budget is still charged.
+    pub model_mismatch: bool,
 }
 
 /// One completed request.
@@ -294,13 +319,21 @@ impl RequestUsage {
 
 impl Drop for RequestUsage {
     fn drop(&mut self) {
-        let observation = self.observation;
+        let mut observation = self.observation;
         if let Some(keys) = self.charge.take() {
             let tokens = observation
                 .input
                 .unwrap_or(0)
                 .saturating_add(observation.output.unwrap_or(0));
-            keys.record_tokens(&self.key_id, tokens);
+            if observation.model_mismatch {
+                keys.record_unreported_tokens(&self.key_id, tokens);
+            } else {
+                keys.record_tokens(&self.key_id, tokens);
+            }
+        }
+        if observation.model_mismatch {
+            self.recorder.metrics.record_usage_model_mismatch();
+            observation = Observation::default();
         }
         self.recorder.push(Event {
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -330,6 +363,7 @@ mod tests {
             "model-a".into(),
             Model {
                 served_model: "model-a".into(),
+                served_models: Vec::new(),
                 model_revision: "revision-1".into(),
             },
         )]);
@@ -347,6 +381,7 @@ mod tests {
             cached: None,
             reasoning: None,
             final_usage: true,
+            model_mismatch: false,
         };
         request.finish(Outcome::Completed);
     }
@@ -365,6 +400,50 @@ mod tests {
         assert_eq!(events[2].outcome, Outcome::Cancelled);
         assert_eq!(events[2].producer_instance, "gateway-0");
         assert!(recorder.reserve("key_a", "model-unknown").is_none());
+    }
+
+    #[test]
+    fn a_model_mismatch_charges_the_budget_but_the_event_carries_no_counts() {
+        #[derive(Default)]
+        struct Charges(Mutex<Vec<(u64, bool)>>);
+        impl ApiKeyVerifier for Charges {
+            fn verify_bearer(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn record_tokens(&self, _: &str, tokens: u64) {
+                self.0.lock().unwrap().push((tokens, true));
+            }
+            fn record_unreported_tokens(&self, _: &str, tokens: u64) {
+                self.0.lock().unwrap().push((tokens, false));
+            }
+        }
+        let (recorder, metrics) = recorder(16);
+        let charges = Arc::new(Charges::default());
+        let mut request = recorder
+            .reserve("key_a", "model-a")
+            .unwrap()
+            .charge_to(charges.clone());
+        request.observation = Observation {
+            input: Some(10),
+            output: Some(5),
+            cached: Some(2),
+            reasoning: None,
+            final_usage: true,
+            model_mismatch: true,
+        };
+        request.finish(Outcome::Completed);
+        drop(request);
+        assert_eq!(*charges.0.lock().unwrap(), [(15, false)]);
+        let (_, events) = recorder.batch(1).unwrap();
+        assert_eq!(events[0].input_tokens, None);
+        assert_eq!(events[0].output_tokens, None);
+        assert_eq!(events[0].cached_input_tokens, None);
+        assert!(!events[0].final_usage);
+        let rendered = metrics.render_prometheus();
+        assert!(
+            rendered.contains("gateway_usage_model_mismatch_total{env=\"staging\"} 1"),
+            "{rendered}"
+        );
     }
 
     #[test]

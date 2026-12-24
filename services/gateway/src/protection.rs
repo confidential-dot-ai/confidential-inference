@@ -1,14 +1,14 @@
 //! Bounded public request controls.
 
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use axum::{
-    body::Body,
+    body::{Body, HttpBody as _},
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, HeaderValue, Response, StatusCode, header},
     middleware::Next,
@@ -92,9 +92,16 @@ pub struct ProtectionState {
     inference_slots: Arc<Semaphore>,
     inference_admission: Arc<Semaphore>,
     public_requests: Arc<Semaphore>,
-    address_slots: Arc<Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<BTreeMap<String, KeySlots>>>,
-    addresses: Arc<Mutex<BTreeMap<IpAddr, AddressWindow>>>,
+    /// Refusals that drain their body at once (`drain_body`).
+    refusal_drains: Arc<Semaphore>,
+    address_slots: Arc<Mutex<HashMap<IpAddr, Arc<Semaphore>>>>,
+    key_slots: Arc<Mutex<HashMap<String, KeySlots>>>,
+    addresses: Arc<Mutex<AddressWindows>>,
+}
+
+struct AddressWindows {
+    entries: HashMap<IpAddr, AddressWindow>,
+    last_pruned: Instant,
 }
 
 /// A key's slots and the limit they were made with.
@@ -106,8 +113,13 @@ struct AddressWindow {
     requests: u32,
 }
 
+/// One slot of a key's concurrency limit (`ProtectionState::key_slot`).
+pub struct KeySlot {
+    _permit: OwnedSemaphorePermit,
+}
+
 pub struct InferencePermits {
-    _key: OwnedSemaphorePermit,
+    _key: KeySlot,
     _admission: OwnedSemaphorePermit,
     _execution: OwnedSemaphorePermit,
 }
@@ -126,41 +138,61 @@ impl ProtectionState {
                     .saturating_add(config.inference_queue),
             )),
             public_requests: Arc::new(Semaphore::new(config.global_request_concurrency)),
-            address_slots: Arc::new(Mutex::new(BTreeMap::new())),
-            key_slots: Arc::new(Mutex::new(BTreeMap::new())),
-            addresses: Arc::new(Mutex::new(BTreeMap::new())),
+            refusal_drains: Arc::new(Semaphore::new(config.global_request_concurrency)),
+            address_slots: Arc::new(Mutex::new(HashMap::new())),
+            key_slots: Arc::new(Mutex::new(HashMap::new())),
+            addresses: Arc::new(Mutex::new(AddressWindows {
+                entries: HashMap::new(),
+                last_pruned: Instant::now(),
+            })),
             body_memory: crate::request_body::BodyMemory::new(config.body_memory_bytes),
             config,
         }
     }
 
-    /// Reserve one key slot, one bounded queue slot, and one execution slot.
-    /// `key_concurrency` is the key's own limit (`crate::key_limits`); `None`
-    /// takes `per_key_concurrency`.
+    /// Take one slot of the key's concurrency limit. `key_concurrency` is the
+    /// key's own limit (`crate::key_limits`); `None` takes
+    /// `per_key_concurrency`.
     ///
     /// # Errors
     ///
-    /// Returns an error when any capacity limit rejects the request.
-    pub async fn inference_permits(
+    /// Returns an error when the key has no slot free.
+    pub fn key_slot(
         &self,
         key_id: &str,
         key_concurrency: Option<usize>,
-    ) -> Result<InferencePermits, CapacityError> {
+    ) -> Result<KeySlot, CapacityError> {
         let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
         let key_slots = {
             let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            let slot = slots
-                .entry(key_id.to_owned())
-                .or_insert_with(|| (limit, Arc::new(Semaphore::new(limit))));
-            // A changed limit takes new slots. Requests that hold the old
-            // ones finish on them, so the key can briefly exceed the new
-            // limit by those requests.
-            if slot.0 != limit {
-                *slot = (limit, Arc::new(Semaphore::new(limit)));
+            if let Some(slot) = slots.get_mut(key_id) {
+                // A changed limit takes new slots. Requests that hold the old
+                // ones finish on them, so the key can briefly exceed the new
+                // limit by those requests.
+                if slot.0 != limit {
+                    *slot = (limit, Arc::new(Semaphore::new(limit)));
+                }
+                slot.1.clone()
+            } else {
+                let semaphore = Arc::new(Semaphore::new(limit));
+                slots.insert(key_id.to_owned(), (limit, semaphore.clone()));
+                semaphore
             }
-            slot.1.clone()
         };
-        let key = key_slots.try_acquire_owned().map_err(|_| CapacityError)?;
+        key_slots
+            .try_acquire_owned()
+            .map(|permit| KeySlot { _permit: permit })
+            .map_err(|_| CapacityError)
+    }
+
+    /// Reserve one bounded queue slot and one execution slot for a request
+    /// that holds `key`, and keep `key` with them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the queue is full or the wait for an execution
+    /// slot times out.
+    pub async fn inference_permits(&self, key: KeySlot) -> Result<InferencePermits, CapacityError> {
         let admission = self
             .inference_admission
             .clone()
@@ -185,11 +217,20 @@ impl ProtectionState {
         let Ok(mut addresses) = self.addresses.lock() else {
             return false;
         };
-        addresses.retain(|_, window| now.duration_since(window.started) < Duration::from_secs(2));
-        if !addresses.contains_key(&address) && addresses.len() >= ADDRESS_CAPACITY {
+        let needs_prune = now.duration_since(addresses.last_pruned) >= Duration::from_secs(1)
+            || (addresses.entries.len() >= ADDRESS_CAPACITY
+                && !addresses.entries.contains_key(&address));
+        if needs_prune {
+            addresses
+                .entries
+                .retain(|_, window| now.duration_since(window.started) < Duration::from_secs(2));
+            addresses.last_pruned = now;
+        }
+        if !addresses.entries.contains_key(&address) && addresses.entries.len() >= ADDRESS_CAPACITY
+        {
             return false;
         }
-        let window = addresses.entry(address).or_insert(AddressWindow {
+        let window = addresses.entries.entry(address).or_insert(AddressWindow {
             started: now,
             requests: 0,
         });
@@ -237,7 +278,7 @@ pub async fn enforce_public_limits(
             } else {
                 state.config.body_timeout
             };
-            refuse_unread(&state.config, drain_timeout, request, *refusal).await
+            refuse_unread(&state, drain_timeout, request, *refusal).await
         }
     }
 }
@@ -300,7 +341,7 @@ fn admit(
             None,
         )));
     }
-    if request.uri().to_string().len() > config.maximum_uri_bytes {
+    if uri_len(request.uri()) > config.maximum_uri_bytes {
         return Err(Box::new(error(
             StatusCode::URI_TOO_LONG,
             "request_uri_too_long",
@@ -371,19 +412,23 @@ fn admit(
 /// the body is drained within `drain_timeout` and the connection stays open to
 /// carry the 429; only a body larger than the gateway accepts, a chunked one,
 /// or one that does not arrive in time is left unread, and then the response
-/// says the connection closes. The inference handler reuses this for the
+/// says the connection closes. At most `global_request_concurrency` refusals
+/// drain at once; a refusal with no drain slot free leaves the body unread and
+/// closes the connection. The inference handler reuses this for the
 /// refusals it raises after the middleware admits a request but before it
-/// reads the body (a per-key limit, the key store not ready, or the body-
-/// memory budget). A declared length over `maximum_body_bytes` is not drained
-/// here (its drain cap is `maximum_body_bytes`); the oversize-413 path is
-/// `refuse_oversize`, which drains up to `OVERSIZE_LINGER_FACTOR` times the cap.
+/// reads the body (a per-key limit or concurrency, the key store not ready, or
+/// the body-memory budget). A declared length over `maximum_body_bytes` is not
+/// drained here (its drain cap is `maximum_body_bytes`); the oversize-413 path
+/// is `refuse_oversize`, which drains up to `OVERSIZE_LINGER_FACTOR` times the
+/// cap.
 pub async fn refuse_unread(
-    config: &ProtectionConfig,
+    state: &ProtectionState,
     drain_timeout: Duration,
     request: Request,
     mut refusal: Response<Body>,
 ) -> Response<Body> {
-    if !drain_body(drain_timeout, config.maximum_body_bytes, request).await {
+    let drain_cap = state.config.maximum_body_bytes;
+    if !drain_body(state, drain_timeout, drain_cap, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -407,8 +452,9 @@ const OVERSIZE_LINGER_FACTOR: usize = 2;
 /// draining a body that is only somewhat over the cap first (a bounded
 /// lingering close) so the client receives the JSON 413 rather than a reset
 /// (`refuse_unread` explains why the reset matters). A body more than
-/// `OVERSIZE_LINGER_FACTOR` times the cap, a chunked one, or one that stalls is
-/// left unread and the response closes the connection.
+/// `OVERSIZE_LINGER_FACTOR` times the cap, a chunked one, one that stalls, or
+/// one refused with no drain slot free (`refuse_unread`) is left unread and the
+/// response closes the connection.
 ///
 /// `maximum_body_bytes` is the same limit the caller used to decide the request
 /// was oversize, so the decision and the `OVERSIZE_LINGER_FACTOR x` drain bound
@@ -419,10 +465,11 @@ const OVERSIZE_LINGER_FACTOR: usize = 2;
 /// never held for the full body timeout. No admin route calls this today.
 ///
 /// `refuse_unread` still drains its non-oversize pre-body refusals (a per-key
-/// limit, the key store not ready, the body-memory budget) up to
+/// limit or concurrency, the key store not ready, the body-memory budget) up to
 /// `ProtectionConfig.maximum_body_bytes`; those are not gated on the oversize
 /// decision, so they need no coupling to the gateway cap this takes.
 pub async fn refuse_oversize(
+    state: &ProtectionState,
     drain_timeout: Duration,
     maximum_body_bytes: usize,
     request: Request,
@@ -434,7 +481,7 @@ pub async fn refuse_oversize(
         drain_timeout
     };
     let linger = maximum_body_bytes.saturating_mul(OVERSIZE_LINGER_FACTOR);
-    if !drain_body(drain_timeout, linger, request).await {
+    if !drain_body(state, drain_timeout, linger, request).await {
         refusal
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -445,10 +492,16 @@ pub async fn refuse_oversize(
 /// Reads and drops the request body, up to `drain_cap` bytes arriving within
 /// `drain_timeout`, and reports whether it reached the end. The body is
 /// streamed and dropped frame by frame, so a refusal holds no more memory than
-/// one frame and does not draw on the body-memory budget. A chunked body, one
-/// whose declared length is over `drain_cap`, or one that stalls is not
-/// drained.
-async fn drain_body(drain_timeout: Duration, drain_cap: usize, request: Request) -> bool {
+/// one frame and does not draw on the body-memory budget. The drain holds a
+/// slot of `refusal_drains`, not an admission permit. A chunked body, one whose
+/// declared length is over `drain_cap`, one that stalls, or one with no drain
+/// slot free is not drained.
+async fn drain_body(
+    state: &ProtectionState,
+    drain_timeout: Duration,
+    drain_cap: usize,
+    request: Request,
+) -> bool {
     let headers = request.headers();
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return false;
@@ -467,6 +520,12 @@ async fn drain_body(drain_timeout: Duration, drain_cap: usize, request: Request)
     if length > drain_cap {
         return false;
     }
+    if request.body().is_end_stream() {
+        return true;
+    }
+    let Ok(_slot) = state.refusal_drains.try_acquire() else {
+        return false;
+    };
     matches!(
         tokio::time::timeout(drain_timeout, discard(request.into_body(), drain_cap)).await,
         Ok(true)
@@ -487,6 +546,23 @@ async fn discard(body: Body, cap: usize) -> bool {
         }
     }
     true
+}
+
+fn uri_len(uri: &axum::http::Uri) -> usize {
+    let mut len = 0usize;
+    if let Some(scheme) = uri.scheme_str() {
+        len = len.saturating_add(scheme.len()).saturating_add(1);
+        if uri.authority().is_some() {
+            len = len.saturating_add(2);
+        }
+    }
+    if let Some(authority) = uri.authority() {
+        len = len.saturating_add(authority.as_str().len());
+    }
+    if let Some(path_and_query) = uri.path_and_query() {
+        len = len.saturating_add(path_and_query.as_str().len());
+    }
+    len
 }
 
 fn client_address(
@@ -869,7 +945,9 @@ mod tests {
         };
         // Over the cap but within the lingering bound: the body is drained and
         // the connection stays open to carry the 413.
+        let state = ProtectionState::new(config.clone());
         let within = refuse_oversize(
+            &state,
             config.body_timeout,
             config.maximum_body_bytes,
             oversize(config.maximum_body_bytes * 2),
@@ -880,6 +958,7 @@ mod tests {
         assert!(within.headers().get(header::CONNECTION).is_none());
         // Far over the cap: left unread, the connection closes.
         let beyond = refuse_oversize(
+            &state,
             config.body_timeout,
             config.maximum_body_bytes,
             oversize(config.maximum_body_bytes * 2 + 1),
@@ -916,6 +995,7 @@ mod tests {
         let refusal = error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large", None);
         let started = Instant::now();
         let response = refuse_oversize(
+            &ProtectionState::new(config.clone()),
             config.body_timeout,
             config.maximum_body_bytes,
             request,
@@ -1084,5 +1164,44 @@ mod tests {
             waited < Duration::from_secs(2),
             "the admin drain waited {waited:?}, not the ~1s cap below the 30s body timeout"
         );
+    }
+
+    #[test]
+    fn uri_len_matches_display_for_all_uri_forms() {
+        for raw in [
+            "/",
+            "/v1/chat/completions",
+            "/v1/responses?foo=bar&baz=1",
+            "https://api.example.com:8443/v1/messages?a=1",
+            "example.com:443",
+            "http://localhost",
+        ] {
+            let uri: axum::http::Uri = raw.parse().unwrap_or_else(|_| unreachable!());
+            assert_eq!(uri_len(&uri), uri.to_string().len(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn address_rate_limit_evicts_expired_entries_at_capacity() {
+        let state = ProtectionState::new(ProtectionConfig::default());
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(3))
+            .unwrap_or_else(Instant::now);
+        {
+            let mut addresses = state.addresses.lock().unwrap_or_else(|_| unreachable!());
+            for index in 0..ADDRESS_CAPACITY {
+                let address = IpAddr::V6(std::net::Ipv6Addr::from(index as u128));
+                addresses.entries.insert(
+                    address,
+                    AddressWindow {
+                        started: expired,
+                        requests: 1,
+                    },
+                );
+            }
+            addresses.last_pruned = Instant::now();
+        }
+        let fresh: IpAddr = "192.0.2.55".parse().unwrap_or_else(|_| unreachable!());
+        assert!(state.accept_address(fresh));
     }
 }

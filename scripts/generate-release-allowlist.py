@@ -403,6 +403,10 @@ def requests_gpu(container: dict[str, Any]) -> bool:
     return any(GPU_RESOURCE in resources.get(field, {}) for field in ("limits", "requests"))
 
 
+# A node classifies a persistentVolumeClaim by its PV, which a release cannot see, so it is absent.
+POD_DATA_VOLUMES = ("configMap", "secret", "projected", "downwardAPI", "csi")
+
+
 def data_rule(destination: str, label: str) -> dict[str, str]:
     if not destination.startswith(DATA_ROOT):
         raise GenerationError(
@@ -427,6 +431,9 @@ def container_mounts(
         if volume is None:
             raise GenerationError(f"{label}: mount {mount['name']} names no pod volume")
         if mount.get("subPath") or mount.get("subPathExpr"):
+            # A node classifies a subPath as data only inside one of these pod volumes.
+            if not any(key in volume for key in ("emptyDir", *POD_DATA_VOLUMES)):
+                raise GenerationError(f"{label}: mount {mount['name']} takes a subPath of a volume that a node classifies as host")
             rules.append(data_rule(destination, label))
         elif "emptyDir" in volume:
             rules.append({"destination": destination, "kind": "emptyDir"})
@@ -435,7 +442,7 @@ def container_mounts(
             if mount.get("readOnly"):
                 rule["readOnly"] = True
             rules.append(rule)
-        elif any(key in volume for key in ("configMap", "secret", "projected", "downwardAPI", "persistentVolumeClaim", "csi")):
+        elif any(key in volume for key in POD_DATA_VOLUMES):
             rules.append(data_rule(destination, label))
         else:
             raise GenerationError(f"{label}: mount {mount['name']} has a volume type the release cannot classify")

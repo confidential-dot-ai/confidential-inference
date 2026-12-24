@@ -72,6 +72,7 @@ pub struct GatewayMetrics {
     key_registry_fetch_failures: IntCounterVec,
     pricing_fetch_failures: IntCounterVec,
     usage_events_dropped: IntCounter,
+    usage_model_mismatches: IntCounter,
     usage_events_pending: IntGauge,
     usage_send_failures: IntCounterVec,
     usage_events_rejected: IntCounterVec,
@@ -316,6 +317,13 @@ impl GatewayMetrics {
                     "Usage events dropped because the in-memory queue was full",
                 ),
             ),
+            usage_model_mismatches: register(
+                r,
+                IntCounter::new(
+                    "gateway_usage_model_mismatch_total",
+                    "Requests whose upstream named a model other than the approved served model",
+                ),
+            ),
             usage_events_pending: gauge(
                 r,
                 "gateway_usage_events_pending",
@@ -375,8 +383,10 @@ impl GatewayMetrics {
     /// fake `key_id` can never enter Prometheus.
     pub fn record_request(&self, model: &str, key_id: &str, status: u16) {
         let key = self.key_pseudonym_cached(key_id);
+        let mut buf = [0_u8; 5];
+        let status = format_u16(status, &mut buf);
         self.requests
-            .with_label_values(&[model, &key, &status.to_string()])
+            .with_label_values(&[model, &key, status])
             .inc();
     }
 
@@ -427,10 +437,10 @@ impl GatewayMetrics {
 
     /// Observe caller-visible request time for an authenticated inference call.
     pub fn observe_request_duration(&self, model: &str, status: u16, seconds: f64) {
+        let mut buf = [0_u8; 5];
+        let status = format_u16(status, &mut buf);
         observe(
-            &self
-                .request_duration
-                .with_label_values(&[model, &status.to_string()]),
+            &self.request_duration.with_label_values(&[model, status]),
             seconds,
         );
     }
@@ -565,6 +575,11 @@ impl GatewayMetrics {
         self.usage_events_dropped.inc();
     }
 
+    /// Count one request whose upstream named an unapproved model.
+    pub fn record_usage_model_mismatch(&self) {
+        self.usage_model_mismatches.inc();
+    }
+
     pub fn set_usage_events_pending(&self, pending: usize) {
         self.usage_events_pending
             .set(i64::try_from(pending).unwrap_or(i64::MAX));
@@ -572,8 +587,10 @@ impl GatewayMetrics {
 
     /// Count one usage event the admin refused and the gateway dropped.
     pub fn record_usage_event_rejected(&self, status: u16) {
+        let mut buf = [0_u8; 5];
+        let status = format_u16(status, &mut buf);
         self.usage_events_rejected
-            .with_label_values(&[status.to_string()])
+            .with_label_values(&[status])
             .inc();
     }
 
@@ -591,6 +608,19 @@ impl GatewayMetrics {
             .with_label_values(&[model, reason])
             .inc();
     }
+}
+
+fn format_u16(mut value: u16, buf: &mut [u8; 5]) -> &str {
+    let mut index = buf.len();
+    loop {
+        index -= 1;
+        buf[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[index..]).unwrap_or("0")
 }
 
 fn registry_with_env(environment: String) -> Registry {
@@ -793,5 +823,13 @@ mod tests {
         assert!(rendered.contains(
             "gateway_key_registry_fetch_failed_total{reason=\"unreachable\",env=\"staging\"} 1"
         ));
+    }
+
+    #[test]
+    fn format_u16_matches_to_string() {
+        let mut buf = [0_u8; 5];
+        for value in [0, 1, 9, 10, 99, 100, 200, 404, 429, 503, 999, 65_535] {
+            assert_eq!(format_u16(value, &mut buf), value.to_string());
+        }
     }
 }

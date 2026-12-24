@@ -11,7 +11,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:f466440ac55fb75c251b8a0fb9ad333d14f711f78eed8f0c5bdffa2078616cb3": {
+  "ghcr.io/confidential-dot-ai/armtls-mesh@sha256:edfad4008bb8edeaa1733f975fefaaa1d9debdd916d3752ff1fbd91f17a7ff1c": {
     "cmd": [],
     "entrypoint": [
       "/app/c8s",
@@ -21,7 +21,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "ghcr.io/confidential-dot-ai/c8s-operator@sha256:849f0d3a797eee543fb5ac4e097708cad33e9a011ef5251981aac6a16a0a4f62": {
+  "ghcr.io/confidential-dot-ai/c8s-operator@sha256:917411dad33cb7719bb8d2c0d7a1363fd5c68653fe9fe37e7ef40072d2f164b0": {
     "cmd": [],
     "entrypoint": [
       "/c8s"
@@ -31,7 +31,7 @@
       "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
     ]
   },
-  "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:d8b987b5d4411821c84d55ae62f237656d4e7475e97cd9654c9c7c0a5e3054cf": {
+  "ghcr.io/confidential-dot-ai/nri-image-policy@sha256:fa213ef474a123e93eff6e3d7a89143ba83d87617f0ea47f54513549e27b3c05": {
     "cmd": [
       "--config",
       "/etc/nri/conf.d/image-policy.yaml"
@@ -44,7 +44,7 @@
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     ]
   },
-  "ghcr.io/confidential-dot-ai/volumed@sha256:471460fc3cada835611d946fa7f1fbb345bd9ba4febc7f1bc2c3cd87d6b10b06": {
+  "ghcr.io/confidential-dot-ai/volumed@sha256:69536e3dccaed067245da05a3d3c2290b87356f0f07584272004e98799f2972a": {
     "cmd": [],
     "entrypoint": [
       "/app/c8s",

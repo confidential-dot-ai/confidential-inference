@@ -1,16 +1,56 @@
 {{- /* The gateway settings and the router routes are environment, so the
        exact allowlist pins them, and a change rolls the pod. */}}
 {{- define "confidential-inference.modelRoutes" -}}
-{{- $routes := .Values.runtimeConfig.modelRoutes }}
+{{- $extraPools := .Values.inference.additionalPairPools | default list }}
+{{- if and (gt (len $extraPools) 0) (or (not .Values.inference.enabled) (ne (.Values.inference.layout | default "worker") "pair")) }}
+{{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
+{{- end }}
+{{- $routes := deepCopy (.Values.runtimeConfig.modelRoutes | default dict) }}
 {{- if not $routes }}
 {{- $routes = dict .Values.inference.model.name (list .Values.inference.model.name) }}
+{{- end }}
+{{- range $pool := $extraPools }}
+{{- if gt (int $pool.replicas) 0 }}
+{{- $publicName := $.Values.inference.model.name }}
+{{- if and $pool.model $pool.model.name }}
+{{- $publicName = $pool.model.name }}
+{{- end }}
+{{- $backendName := $pool.servedModelName | default $publicName }}
+{{- /* Each independently controlled pool gets its own unambiguous 1-to-1 backend
+       route in sglang-router so the router never expands a public model across
+       canary/active/ramp pools; the gateway owns public-to-backend selection. */}}
+{{- if not (hasKey $routes $backendName) }}
+{{- $_ := set $routes $backendName (list $backendName) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- toJson $routes }}
 {{- end }}
 
 {{- define "confidential-inference.gatewaySettings" -}}
-{{- $names := keys (include "confidential-inference.modelRoutes" . | fromJson) | sortAlpha }}
+{{- $computedRoutes := include "confidential-inference.modelRoutes" . | fromJson }}
+{{- $nameSet := dict }}
+{{- if .Values.runtimeConfig.modelRoutes }}
+{{- range $k := keys .Values.runtimeConfig.modelRoutes }}
+{{- $_ := set $nameSet $k true }}
+{{- end }}
+{{- else }}
+{{- $_ := set $nameSet .Values.inference.model.name true }}
+{{- end }}
+{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- if gt (int $pool.replicas) 0 }}
+{{- $publicName := $.Values.inference.model.name }}
+{{- if and $pool.model $pool.model.name }}
+{{- $publicName = $pool.model.name }}
+{{- end }}
+{{- $_ := set $nameSet $publicName true }}
+{{- end }}
+{{- end }}
+{{- $names := keys $nameSet | sortAlpha }}
 {{- $settings := dict "schemaVersion" 1 "catalogModelIds" $names "inferenceModelIds" $names "attestationCacheSeconds" .Values.runtimeConfig.attestationCacheSeconds }}
+{{- if or .Values.runtimeConfig.modelRoutes (gt (len (.Values.inference.additionalPairPools | default list)) 0) }}
+{{- $_ := set $settings "modelRoutes" $computedRoutes }}
+{{- end }}
 {{- if .Values.router.enabled }}
 {{- $_ := set $settings "routerService" (include "confidential-inference.routerService" .) }}
 {{- end }}
@@ -26,6 +66,12 @@
 {{- end }}
 {{- with .Values.gateway.supportedParameters }}
 {{- $_ := set $settings "supportedParameters" . }}
+{{- end }}
+{{- if eq .Values.gateway.keySource "cloud" }}
+{{- $cloud := .Values.gateway.cloud }}
+{{- $keys := merge (dict "origin" $cloud.url "allowedOrgs" $cloud.allowedOrgs) $cloud.keyDefaults }}
+{{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}
+{{- $_ := set $settings "cloudKeys" $keys }}
 {{- end }}
 {{- with .Values.gateway.providerFeed }}
 {{- if .models }}

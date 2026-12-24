@@ -180,11 +180,13 @@ fn convert_input(input: &Value, instructions: Option<&str>) -> Result<Vec<Value>
                 if attach_to_last && let Some(last) = messages.last_mut() {
                     if !pending_reasoning.is_empty() {
                         let extra = std::mem::take(&mut pending_reasoning).join("\n");
-                        let combined = match last["reasoning_content"].as_str() {
-                            Some(prev) if !prev.is_empty() => format!("{prev}\n{extra}"),
-                            _ => extra,
-                        };
-                        last["reasoning_content"] = json!(combined);
+                        match last.get_mut("reasoning_content") {
+                            Some(Value::String(prev)) if !prev.is_empty() => {
+                                prev.push('\n');
+                                prev.push_str(&extra);
+                            }
+                            _ => last["reasoning_content"] = json!(extra),
+                        }
                     }
                     if let Some(calls) = last.get_mut("tool_calls").and_then(Value::as_array_mut) {
                         calls.push(call);
@@ -283,9 +285,9 @@ fn parse_reasoning(value: &Value) -> Result<Option<(&'static str, bool)>, Respon
     Ok(Some((effort, effort != "none")))
 }
 
-fn convert_tools(value: &Value) -> Result<Vec<Value>, ResponsesError> {
+fn convert_tools(value: &mut Value) -> Result<Vec<Value>, ResponsesError> {
     let tools = value
-        .as_array()
+        .as_array_mut()
         .ok_or(ResponsesError::Invalid("invalid_responses_tools"))?;
     let mut converted = Vec::with_capacity(tools.len());
     for tool in tools {
@@ -293,13 +295,13 @@ fn convert_tools(value: &Value) -> Result<Vec<Value>, ResponsesError> {
             continue;
         }
         let name = non_empty_str(tool, "name")?;
-        let mut function = json!({"name": name});
+        let mut converted_tool = json!({"type":"function","function":{"name":name}});
         for field in ["description", "parameters", "strict"] {
-            if let Some(v) = tool.get(field).filter(|v| !v.is_null()) {
-                function[field] = v.clone();
+            if let Some(v) = tool.get_mut(field).filter(|v| !v.is_null()) {
+                converted_tool["function"][field] = v.take();
             }
         }
-        converted.push(json!({"type": "function", "function": function}));
+        converted.push(converted_tool);
     }
     Ok(converted)
 }
@@ -354,7 +356,7 @@ fn convert_text_format(value: &Value) -> Result<Option<Value>, ResponsesError> {
 /// Validate a stateless Responses API request and translate it to Chat
 /// Completions for the upstream router and GPU workers.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
+pub(crate) fn request(mut payload: Value) -> Result<Value, ResponsesError> {
     let object = payload
         .as_object()
         .ok_or(ResponsesError::Invalid("invalid_responses_request"))?;
@@ -369,7 +371,7 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             Some(_) => return Err(ResponsesError::Stateful(field)),
         }
     }
-    let model = non_empty_str(payload, "model")?;
+    let model = non_empty_str(&payload, "model")?;
     let stream = match object.get("stream") {
         None | Some(Value::Null) => false,
         Some(value) => value
@@ -392,9 +394,9 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
 
     let mut result = json!({
         "model": model,
-        "messages": messages,
         "stream": stream,
     });
+    result["messages"] = Value::Array(messages);
     if let Some(max_tokens) = object.get("max_output_tokens").filter(|v| !v.is_null()) {
         if max_tokens.as_u64().is_none_or(|n| n == 0) {
             return Err(ResponsesError::Invalid("invalid_max_output_tokens"));
@@ -451,18 +453,18 @@ pub(crate) fn request(payload: &Value) -> Result<Value, ResponsesError> {
             "enable_thinking": thinking
         });
     }
-    if let Some(tools) = object.get("tools").filter(|v| !v.is_null()) {
+    if let Some(tools) = payload.get_mut("tools").filter(|v| !v.is_null()) {
         let converted = convert_tools(tools)?;
         if !converted.is_empty() {
             result["tools"] = Value::Array(converted);
         }
     }
     if result.get("tools").is_some()
-        && let Some(choice) = object.get("tool_choice").filter(|v| !v.is_null())
+        && let Some(choice) = payload.get("tool_choice").filter(|v| !v.is_null())
     {
         result["tool_choice"] = convert_tool_choice(choice)?;
     }
-    if let Some(text) = object.get("text")
+    if let Some(text) = payload.get("text")
         && let Some(response_format) = convert_text_format(text)?
     {
         result["response_format"] = response_format;
@@ -714,6 +716,37 @@ struct ResponsesStream {
     usage: Observation,
 }
 
+fn write_delta(
+    out: &mut Vec<u8>,
+    sequence: &mut u64,
+    kind: &'static str,
+    item_id: &str,
+    output_index: usize,
+    content_index: Option<usize>,
+    delta: &str,
+) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct DeltaEvent<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_index: Option<usize>,
+        delta: &'a str,
+        item_id: &'a str,
+        output_index: usize,
+        sequence_number: u64,
+        r#type: &'static str,
+    }
+    let payload = DeltaEvent {
+        content_index,
+        delta,
+        item_id,
+        output_index,
+        sequence_number: *sequence,
+        r#type: kind,
+    };
+    *sequence += 1;
+    crate::model_response::write_event(out, kind, &payload)
+}
+
 impl ResponsesStream {
     fn emit(&mut self, kind: &str, mut payload: Value) -> Vec<u8> {
         let seq = self.sequence;
@@ -871,16 +904,15 @@ impl ResponsesStream {
                 idx
             };
             self.reasoning_text.push_str(reasoning);
-            let item_id = self.reasoning_item_id.clone();
-            out.extend(self.emit(
+            write_delta(
+                &mut out,
+                &mut self.sequence,
                 "response.reasoning_text.delta",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "delta": reasoning
-                }),
-            ));
+                &self.reasoning_item_id,
+                output_index,
+                Some(0),
+                reasoning,
+            )?;
         }
         if let Some(text) = delta["content"].as_str().filter(|s| !s.is_empty()) {
             self.close_reasoning(&mut out);
@@ -917,16 +949,15 @@ impl ResponsesStream {
                 idx
             };
             self.message_text.push_str(text);
-            let item_id = self.message_item_id.clone();
-            out.extend(self.emit(
+            write_delta(
+                &mut out,
+                &mut self.sequence,
                 "response.output_text.delta",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "delta": text
-                }),
-            ));
+                &self.message_item_id,
+                output_index,
+                Some(0),
+                text,
+            )?;
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             self.close_reasoning(&mut out);
@@ -937,7 +968,7 @@ impl ResponsesStream {
                     return Err(invalid_upstream());
                 }
                 let mut added: Option<(usize, String, String, String)> = None;
-                let mut arg_delta: Option<(usize, String, String)> = None;
+                let mut arg_delta = None;
                 {
                     let tool = self.tools.entry(key).or_default();
                     if let Some(id) = call["id"].as_str() {
@@ -970,7 +1001,7 @@ impl ResponsesStream {
                         };
                         if !arguments.is_empty() {
                             tool.arguments.push_str(arguments);
-                            arg_delta = Some((idx, tool.item_id.clone(), arguments.to_owned()));
+                            arg_delta = Some((idx, arguments));
                         }
                     }
                 }
@@ -990,15 +1021,18 @@ impl ResponsesStream {
                         }),
                     ));
                 }
-                if let Some((idx, item_id, delta_args)) = arg_delta {
-                    out.extend(self.emit(
+                if let Some((idx, delta_args)) = arg_delta
+                    && let Some(tool) = self.tools.get(&key)
+                {
+                    write_delta(
+                        &mut out,
+                        &mut self.sequence,
                         "response.function_call_arguments.delta",
-                        json!({
-                            "item_id": item_id,
-                            "output_index": idx,
-                            "delta": delta_args
-                        }),
-                    ));
+                        &tool.item_id,
+                        idx,
+                        None,
+                        delta_args,
+                    )?;
                 }
             }
         }
@@ -1041,7 +1075,7 @@ impl ResponsesStream {
                 tool.item_id.clone(),
                 tool.call_id.clone(),
                 tool.name.clone(),
-                tool.arguments.clone(),
+                std::mem::take(&mut tool.arguments),
             ));
         }
         for (idx, item_id, call_id, name) in pending_adds {
@@ -1192,7 +1226,8 @@ mod tests {
             "reasoning": {"effort": "xhigh", "summary": "concise"},
             "max_output_tokens": 256,
             "text": {"format": {"type": "json_schema", "name": "ans", "schema": {"type": "object"}}},
-            "tools": [{"type": "function", "name": "calc", "parameters": {"type": "object"}}],
+            "tools": [{"type": "function", "name": "calc", "description": "Calculate",
+                "parameters": {"type": "object", "required": ["x"]}, "strict": false}],
             "tool_choice": {"type": "function", "name": "calc"},
             "input": [
                 {"type": "message", "role": "user", "content": [
@@ -1203,7 +1238,7 @@ mod tests {
                 {"type": "function_call_output", "call_id": "call_1", "output": "42"}
             ]
         });
-        let chat = request(&body).unwrap();
+        let chat = request(body).unwrap();
         assert_eq!(
             chat["messages"][0],
             json!({"role": "system", "content": "Be brief."})
@@ -1224,7 +1259,11 @@ mod tests {
         );
         assert_eq!(chat["max_tokens"], 256);
         assert_eq!(chat["response_format"]["type"], "json_schema");
-        assert_eq!(chat["tools"][0]["function"]["name"], "calc");
+        assert_eq!(
+            chat["tools"][0]["function"],
+            json!({"name":"calc","description":"Calculate","strict":false,
+                "parameters":{"type":"object","required":["x"]}})
+        );
         assert_eq!(chat["tool_choice"]["function"]["name"], "calc");
     }
 
@@ -1239,7 +1278,7 @@ mod tests {
             ("xhigh", true),
             ("max", true),
         ] {
-            let chat = request(&json!({
+            let chat = request(json!({
                 "model": "public",
                 "input": "hi",
                 "reasoning": {"effort": tier}
@@ -1249,12 +1288,12 @@ mod tests {
             assert_eq!(chat["chat_template_kwargs"]["thinking"], expected_thinking);
         }
         // Null reasoning is ignored without setting reasoning_effort.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": null})).unwrap();
+        let chat = request(json!({"model": "public", "input": "hi", "reasoning": null})).unwrap();
         assert!(chat.get("reasoning_effort").is_none());
         assert!(chat.get("chat_template_kwargs").is_none());
 
         // Empty reasoning object defaults effort to medium.
-        let chat = request(&json!({"model": "public", "input": "hi", "reasoning": {}})).unwrap();
+        let chat = request(json!({"model": "public", "input": "hi", "reasoning": {}})).unwrap();
         assert_eq!(chat["reasoning_effort"], "medium");
         assert_eq!(chat["chat_template_kwargs"]["thinking"], true);
 
@@ -1265,8 +1304,43 @@ mod tests {
             json!({"model": "public", "input": "hi", "previous_response_id": "resp_1"}),
             json!({"model": "public", "input": "hi", "conversation": "conv_1"}),
         ] {
-            assert!(matches!(request(&bad), Err(ResponsesError::Stateful(_))));
+            assert!(matches!(request(bad), Err(ResponsesError::Stateful(_))));
         }
+    }
+
+    #[test]
+    fn streamed_deltas_keep_sequence_numbers_and_escape_text() {
+        let mut sequence = 7;
+        let mut out = Vec::new();
+        let text = "日\n\n\"\\";
+        let mut stream = ResponsesStream {
+            sequence,
+            ..ResponsesStream::default()
+        };
+        let mut expected = Vec::new();
+        for (kind, content_index) in [
+            ("response.output_text.delta", Some(0)),
+            ("response.reasoning_text.delta", Some(0)),
+            ("response.function_call_arguments.delta", None),
+        ] {
+            write_delta(
+                &mut out,
+                &mut sequence,
+                kind,
+                "item",
+                2,
+                content_index,
+                text,
+            )
+            .unwrap();
+            let mut fields = json!({"item_id":"item","output_index":2,"delta":text});
+            if let Some(index) = content_index {
+                fields["content_index"] = json!(index);
+            }
+            expected.extend(stream.emit(kind, fields));
+        }
+        assert_eq!(out, expected);
+        assert_eq!(sequence, stream.sequence);
     }
 
     #[test]
@@ -1291,6 +1365,7 @@ mod tests {
                 cached: Some(4),
                 reasoning: Some(2),
                 final_usage: true,
+                model_mismatch: false,
             },
         )
         .unwrap();
@@ -1352,5 +1427,83 @@ mod tests {
         assert!(text.contains("event: response.failed"), "{text}");
         assert!(text.contains("\"code\":\"rate_limited\""), "{text}");
         assert!(!text.contains("server_error"), "{text}");
+    }
+
+    fn call(id: &str) -> Value {
+        json!({"type": "function_call", "call_id": id, "name": "calc", "arguments": "{}"})
+    }
+
+    fn tool(id: &str) -> Value {
+        json!({"id": id, "type": "function", "function": {"name": "calc", "arguments": "{}"}})
+    }
+
+    fn reasoning(text: &str) -> Value {
+        json!({"type": "reasoning", "content": [{"type": "reasoning_text", "text": text}]})
+    }
+
+    #[test]
+    fn reasoning_between_calls_joins_onto_one_assistant_message() {
+        let input = json!([
+            {"type": "message", "role": "user", "content": "go"},
+            reasoning("a"),
+            call("c1"),
+            reasoning(""),
+            call("c2"),
+            reasoning("b"),
+            reasoning("c"),
+            call("c3"),
+            call("c4"),
+            reasoning("d"),
+            call("c5"),
+            {"type": "message", "role": "assistant", "content": "hi"},
+            reasoning("e"),
+            call("c6"),
+            reasoning("f"),
+            call("c7")
+        ]);
+        let messages = convert_input(&input, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&messages).unwrap(),
+            serde_json::to_string(&json!([
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "a\nb\nc\nd",
+                    "tool_calls": [tool("c1"), tool("c2"), tool("c3"), tool("c4"), tool("c5")]
+                },
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "reasoning_content": "e\nf",
+                    "tool_calls": [tool("c6"), tool("c7")]
+                }
+            ]))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn reasoning_between_calls_accumulates_in_linear_time() {
+        // Rebuilding the joined string on every call copies about 128 GiB here;
+        // appending copies 32 MiB.
+        const PAIRS: usize = 8 * 1024;
+        let text = "r".repeat(4 * 1024);
+        let mut items = vec![json!({"type": "message", "role": "user", "content": "go"})];
+        for index in 0..PAIRS {
+            items.push(reasoning(&text));
+            items.push(call(&format!("c{index}")));
+        }
+        let input = Value::Array(items);
+        let started = std::time::Instant::now();
+        let messages = convert_input(&input, None).unwrap();
+        let elapsed = started.elapsed();
+        let joined = messages[1]["reasoning_content"].as_str().unwrap();
+        assert_eq!(joined.len(), PAIRS * (text.len() + 1) - 1);
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), PAIRS);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "convert_input took {elapsed:?}"
+        );
     }
 }
