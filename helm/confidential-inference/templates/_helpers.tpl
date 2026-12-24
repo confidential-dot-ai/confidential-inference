@@ -233,6 +233,42 @@ values path for error messages. */}}
 {{- toJson $found -}}
 {{- end }}
 
+{{/* Set .inference.pair to its merge with the pair of .pool, an
+inference.additionalPairPools entry. A pool's prefill or prefills replaces the
+inherited one, whichever of the two that is. */}}
+{{- define "confidential-inference.mergePoolPair" -}}
+{{- $own := .pool.pair | default dict -}}
+{{- $merged := mergeOverwrite (deepCopy .inference.pair) (deepCopy $own) -}}
+{{- if $own.prefills -}}
+{{- $_ := unset $merged "prefill" -}}
+{{- else if $own.prefill -}}
+{{- $_ := unset $merged "prefills" -}}
+{{- end -}}
+{{- $_ := set .inference "pair" $merged -}}
+{{- end }}
+
+{{/* The primary pair pool and every active additional one, as a JSON array:
+the `suffix` of its object names, its `replicas`, and the `name`, `role` and
+`port` of each of its `workers`. */}}
+{{- define "confidential-inference.pairPools" -}}
+{{- $found := list -}}
+{{- range $pool := prepend (.Values.inference.additionalPairPools | default list) (dict "replicas" .Values.inference.replicas) -}}
+{{- $suffix := "" -}}
+{{- with $pool.name }}{{ $suffix = printf "-%s" . }}{{ end -}}
+{{- if or (not $suffix) (gt (int $pool.replicas) 0) -}}
+{{- $inference := dict "pair" $.Values.inference.pair -}}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $inference "pool" $pool) -}}
+{{- $workers := list -}}
+{{- range include "confidential-inference.pairPrefills" (dict "Values" (dict "inference" $inference)) | fromJsonArray -}}
+{{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) -}}
+{{- end -}}
+{{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $inference.pair.decode.port)) -}}
+{{- $found = append $found (dict "suffix" $suffix "replicas" (int $pool.replicas) "workers" $workers) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
+
 {{/* Check the download values; return the SHA-256 of the manifest. */}}
 {{- define "confidential-inference.modelDownloadManifestSha256" -}}
 {{- $download := .Values.inference.model.download -}}

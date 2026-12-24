@@ -57,13 +57,7 @@ differ in the pair they reach, so each claims its own entry
 {{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills (hasKey $pool.pair "prefill") $pool.pair.prefill }}
 {{- fail (printf "inference.additionalPairPools entry %q sets both pair.prefill and pair.prefills" $pool.name) }}
 {{- end }}
-{{- $mergedPair := mergeOverwrite (deepCopy $inf.pair) (deepCopy $pool.pair) }}
-{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
-{{- $_ := unset $mergedPair "prefill" }}
-{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
-{{- $_ := unset $mergedPair "prefills" }}
-{{- end }}
-{{- $_ := set $inf "pair" $mergedPair }}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $inf "pool" $pool) }}
 {{- end }}
 {{- if ne (int $inf.pair.router.port) $primaryRouterPort }}
 {{- fail (printf "inference.additionalPairPools entry %q pair.router.port (%d) must match primary inference.pair.router.port (%d) for shared sglang-router discovery" $pool.name (int $inf.pair.router.port) $primaryRouterPort) }}
