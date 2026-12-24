@@ -119,6 +119,11 @@ class PublishedRecordTests(unittest.TestCase):
             path.write_text(json.dumps(record))
             self.assertEqual(selector.from_record({"confidentialSglang": {"record": NAME}}, inputs),
                              record["images"][0]["reference"])
+            primary = {"confidentialSglang": {"record": NAME}}
+            self.assertIsNone(selector.from_record(primary, inputs, "secondaryRecord"))
+            secondary = {"confidentialSglang": {"secondaryRecord": NAME}}
+            self.assertEqual(selector.from_record(secondary, inputs, "secondaryRecord"),
+                             record["images"][0]["reference"])
             invalid = copy.deepcopy(record)
             invalid["images"][0]["builds"][1] = "sha256:" + "f" * 64
             path.write_text(json.dumps(invalid))
