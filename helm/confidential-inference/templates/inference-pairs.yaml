@@ -24,6 +24,28 @@ differ in the pair they reach, so each claims its own entry
 {{- printf "inference-pair%s-%d.inference-pairs%s.%s.svc.cluster.local" $suffix (int .index) $suffix .root.Release.Namespace -}}
 {{- end }}
 
+{{- /*
+The pair values of an inference.additionalPairPools entry .pool: the primary's
+.pair with the entry's on top, where the entry's prefills or prefill replaces
+the other. Set as .out.pair, so the values keep their types.
+*/}}
+{{- define "confidential-inference.poolPair" -}}
+{{- $pool := .pool -}}
+{{- $merged := deepCopy .pair -}}
+{{- if $pool.pair }}
+{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills (hasKey $pool.pair "prefill") $pool.pair.prefill }}
+{{- fail (printf "inference.additionalPairPools entry %q sets both pair.prefill and pair.prefills" $pool.name) }}
+{{- end }}
+{{- $merged = mergeOverwrite $merged (deepCopy $pool.pair) }}
+{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
+{{- $_ := unset $merged "prefill" }}
+{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
+{{- $_ := unset $merged "prefills" }}
+{{- end }}
+{{- end }}
+{{- $_ := set .out "pair" $merged -}}
+{{- end }}
+
 {{- define "confidential-inference.source.inference-pairs" -}}
 {{- $extraPools := .Values.inference.additionalPairPools | default list }}
 {{- if and (gt (len $extraPools) 0) (or (not .Values.inference.enabled) (ne (.Values.inference.layout | default "worker") "pair")) }}
@@ -53,18 +75,9 @@ differ in the pair they reach, so each claims its own entry
 {{- if $pool.model }}
 {{- $_ := set $inf "model" (mergeOverwrite (deepCopy $inf.model) (deepCopy $pool.model)) }}
 {{- end }}
-{{- if $pool.pair }}
-{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills (hasKey $pool.pair "prefill") $pool.pair.prefill }}
-{{- fail (printf "inference.additionalPairPools entry %q sets both pair.prefill and pair.prefills" $pool.name) }}
-{{- end }}
-{{- $mergedPair := mergeOverwrite (deepCopy $inf.pair) (deepCopy $pool.pair) }}
-{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
-{{- $_ := unset $mergedPair "prefill" }}
-{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
-{{- $_ := unset $mergedPair "prefills" }}
-{{- end }}
-{{- $_ := set $inf "pair" $mergedPair }}
-{{- end }}
+{{- $merged := dict }}
+{{- include "confidential-inference.poolPair" (dict "pair" $inf.pair "pool" $pool "out" $merged) }}
+{{- $_ := set $inf "pair" $merged.pair }}
 {{- if ne (int $inf.pair.router.port) $primaryRouterPort }}
 {{- fail (printf "inference.additionalPairPools entry %q pair.router.port (%d) must match primary inference.pair.router.port (%d) for shared sglang-router discovery" $pool.name (int $inf.pair.router.port) $primaryRouterPort) }}
 {{- end }}

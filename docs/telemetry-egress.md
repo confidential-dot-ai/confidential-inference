@@ -93,7 +93,10 @@ The collector finds the SGLang workers by DNS: the SRV records of their
 headless Service, one for each pod by its name. Its argument names the Service
 and not the pods, so a change of `inference.replicas` changes neither the
 argument nor its allowlist entry. A record that is no pod name of the
-StatefulSet is not scraped.
+StatefulSet is not scraped. Each active entry of
+`inference.additionalPairPools` has its own jobs on its own Service
+(`inference-pair-<pool>-<worker>`, `inference-gpu-<pool>`): adding or removing
+a pool changes the argument, its `replicas` do not.
 
 ## 3. Destinations
 

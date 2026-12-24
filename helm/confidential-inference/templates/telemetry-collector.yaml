@@ -94,21 +94,34 @@ receivers:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
         {{- $p := .Values.inference.pair }}
+        {{- /* The primary pairs, then those of each inference.additionalPairPools entry. */}}
+        {{- $pools := list (dict "suffix" "" "pair" $p) }}
+        {{- range $pool := .Values.inference.additionalPairPools | default list }}
+        {{- if gt (int $pool.replicas) 0 }}
+        {{- $merged := dict }}
+        {{- include "confidential-inference.poolPair" (dict "pair" $p "pool" $pool "out" $merged) }}
+        {{- $pools = append $pools (dict "suffix" (printf "-%s" $pool.name) "pair" $merged.pair) }}
+        {{- end }}
+        {{- end }}
+        {{- range $pool := $pools }}
+        {{- $service := printf "inference-pairs%s" $pool.suffix }}
+        {{- $pod := printf "inference-pair%s" $pool.suffix }}
         {{- $workers := list }}
-        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
+        {{- range (include "confidential-inference.pairPrefills" (dict "Values" (dict "inference" (dict "pair" $pool.pair))) | fromJsonArray) }}
         {{- $workers = append $workers (dict "name" .name "role" "prefill") }}
         {{- end }}
         {{- $workers = append $workers (dict "name" "decode" "role" "decode") }}
         {{- range $workers }}
-        - job_name: {{ printf "inference-pair-%s" .name }}
-          {{- include "confidential-inference.telemetry.replicas" (dict "port" .name "service" "inference-pairs" "pod" "inference-pair" "component" (printf "inference-%s" .role) "namespace" $ns) | nindent 10 }}
+        - job_name: {{ printf "%s-%s" $pod .name }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" .name "service" $service "pod" $pod "component" (printf "inference-%s" .role) "namespace" $ns) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
         {{- end }}
-        - job_name: inference-gpu
-          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "service" "inference-pairs" "pod" "inference-pair" "component" "inference-gpu" "namespace" $ns) | nindent 10 }}
+        - job_name: {{ printf "inference-gpu%s" $pool.suffix }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "service" $service "pod" $pod "component" "inference-gpu" "namespace" $ns) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
+        {{- end }}
         - job_name: pd-router
           dns_sd_configs:
             - names: [{{ printf "telemetry-pd-routers.%s.svc.cluster.local" $ns | quote }}]

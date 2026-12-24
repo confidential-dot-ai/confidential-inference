@@ -962,6 +962,59 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
         self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
 
+    def test_the_collector_scrapes_every_pair_of_each_additional_pool(self):
+        engine = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
+        prefill = {**self.values["inference"]["pair"]["prefills"][0], "port": 8051, "bootstrapPort": 9001}
+
+        def pools(replicas: int, **pair) -> list[dict]:
+            return [{"name": "1214", "replicas": replicas, "engineImage": "confidentialSglangEngineSecondary",
+                     "servedModelName": "deepseek-ai/DeepSeek-V4.1-Flash-1214", "pair": {"decode": {"port": 8044}, **pair}},
+                    {"name": "off", "replicas": 0, "servedModelName": "unused"}]
+
+        def rendered(extra: list[dict]) -> list[dict]:
+            return documents(render(*VOLUME, *TELEMETRY, "--set", "inference.replicas=2",
+                                    "--set", f"images.confidentialSglangEngineSecondary={engine}",
+                                    "--set-json", f"inference.additionalPairPools={json.dumps(extra)}", values=self.values))
+
+        def scrapes(found: list[dict]) -> dict[str, dict]:
+            (argument,) = named(found, "Deployment", "telemetry-collector")["spec"]["template"]["spec"]["containers"][0]["args"]
+            config = json.loads(argument.removeprefix("--config=yaml:"))
+            return {job["job_name"]: job for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]}
+
+        found = rendered(pools(2))
+        jobs = scrapes(found)
+        self.assertEqual([name for name in jobs if "pair" in name or "gpu" in name], [
+            "inference-pair-prefill0", "inference-pair-prefill1", "inference-pair-decode", "inference-gpu",
+            "inference-pair-1214-prefill0", "inference-pair-1214-prefill1", "inference-pair-1214-decode", "inference-gpu-1214"])
+        service = named(found, "Service", "inference-pairs-1214")
+        self.assertEqual([(p["name"], p["port"]) for p in service["spec"]["ports"]],
+                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8044), ("gpu-metrics", 29000)])
+        for name, component in (("prefill0", "inference-prefill"), ("prefill1", "inference-prefill"),
+                                ("decode", "inference-decode"), ("gpu-metrics", "inference-gpu")):
+            job = jobs["inference-gpu-1214" if name == "gpu-metrics" else f"inference-pair-1214-{name}"]
+            self.assertEqual(job["dns_sd_configs"], [
+                {"names": [f"_{name}._tcp.inference-pairs-1214.{NAMESPACE}.svc.cluster.local"], "type": "SRV"}])
+            keep, replica, labels = job["relabel_configs"]
+            self.assertEqual(labels, {"target_label": "component", "replacement": component})
+            # Only the pool's pods, not the primary's (or another pool's) that its Service may list by address.
+            pattern = re.compile(keep["regex"])
+            self.assertEqual(pattern.fullmatch(f"inference-pair-1214-3.inference-pairs-1214.{NAMESPACE}.svc.cluster.local.")[1],
+                             "inference-pair-1214-3")
+            self.assertIsNone(pattern.fullmatch(f"inference-pair-0.inference-pairs-1214.{NAMESPACE}.svc.cluster.local."))
+        self.assertIsNone(re.compile(jobs["inference-gpu"]["relabel_configs"][0]["regex"]).fullmatch(
+            f"inference-pair-1214-0.inference-pairs.{NAMESPACE}.svc.cluster.local."))
+        policy = named(found, "NetworkPolicy", "pair-ingress-1214")["spec"]
+        collector_ports = {p["port"] for rule in policy["ingress"] for p in rule["ports"]
+                           if any(peer.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
+                                  == "telemetry-collector" for peer in rule["from"])}
+        self.assertTrue({8041, 8042, 8044, 29000} <= collector_ports, collector_ports)
+        # A pool's replicas leave the collector's argument, and its allowlist entry, as they are.
+        self.assertEqual(scrapes(rendered(pools(4))), jobs)
+        # A pool that runs one prefill of its own has one prefill job.
+        one = scrapes(rendered(pools(2, prefill={**prefill, "gpus": 2})))
+        self.assertEqual([name for name in one if name.startswith("inference-pair-1214-")],
+                         ["inference-pair-1214-prefill", "inference-pair-1214-decode"])
+
     def test_additional_pair_pool_usage_rejects_ambiguous_admin_engine_ramp(self):
         primary_model = self.values["inference"]["model"]["name"]
         engine_v2 = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:38c3234404d6fcd62b7d8708f2b43e10741bbc7d082260e9330876d0f110c1a9"
