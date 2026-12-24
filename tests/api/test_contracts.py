@@ -65,7 +65,7 @@ class GatewayInferenceContractTests(unittest.TestCase):
             example["value"]["error"]["code"]
             for example in capacity["content"]["application/json"]["examples"].values()
         }
-        for code in ("rate_limit_exceeded", "insufficient_quota"):
+        for code in ("rate_limit_exceeded", "insufficient_quota", "token_budget_unavailable"):
             self.assertIn(code, codes)
             self.assertIn(f'"{code}"', self.gateway_source)
 

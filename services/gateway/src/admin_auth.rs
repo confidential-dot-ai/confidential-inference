@@ -35,6 +35,7 @@ use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
 const MAX_CLOCK_SKEW_SECONDS: u64 = 60;
 const MAX_ADMIN_BODY_BYTES: usize = 1_048_576;
 const MAX_SIGNED_BODY_READS: usize = 8;
+const MAX_REFUSAL_DRAINS: usize = 16;
 const MAX_NONCES: usize = 4_096;
 
 /// The largest admin signer certificate file that the gateway reads.
@@ -49,6 +50,7 @@ pub struct AdminRequestVerifier {
     nonces: Arc<Mutex<BTreeMap<String, u64>>>,
     api_key_hashes: Arc<Vec<[u8; 32]>>,
     signed_body_reads: Arc<Semaphore>,
+    refusal_drains: Arc<Semaphore>,
     body_timeout: Duration,
     allowed_sources: Arc<Vec<IpNet>>,
     trusted_proxies: Arc<Vec<IpNet>>,
@@ -79,6 +81,7 @@ impl AdminRequestVerifier {
             nonces: Arc::new(Mutex::new(BTreeMap::new())),
             api_key_hashes: Arc::new(Vec::new()),
             signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
+            refusal_drains: Arc::new(Semaphore::new(MAX_REFUSAL_DRAINS)),
             body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
             allowed_sources: Arc::new(Vec::new()),
             trusted_proxies: Arc::new(Vec::new()),
@@ -259,6 +262,7 @@ pub async fn require_signed_admin_request(
     if let Err(code) = verifier.check_source(&parts) {
         decision.log(Some(code));
         return crate::protection::refuse_admin_unread(
+            &verifier.refusal_drains,
             MAX_ADMIN_BODY_BYTES,
             Request::from_parts(parts, body),
             rejection(StatusCode::FORBIDDEN, code),
@@ -547,6 +551,7 @@ mod tests {
             nonces: Arc::new(Mutex::new(BTreeMap::new())),
             api_key_hashes: Arc::new(Vec::new()),
             signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
+            refusal_drains: Arc::new(Semaphore::new(MAX_REFUSAL_DRAINS)),
             body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
             allowed_sources: Arc::new(Vec::new()),
             trusted_proxies: Arc::new(Vec::new()),
@@ -575,6 +580,7 @@ mod tests {
             nonces: Arc::new(Mutex::new(BTreeMap::new())),
             api_key_hashes: Arc::new(Vec::new()),
             signed_body_reads: Arc::new(Semaphore::new(MAX_SIGNED_BODY_READS)),
+            refusal_drains: Arc::new(Semaphore::new(MAX_REFUSAL_DRAINS)),
             body_timeout: crate::protection::ProtectionConfig::default().body_timeout,
             allowed_sources: Arc::new(Vec::new()),
             trusted_proxies: Arc::new(Vec::new()),

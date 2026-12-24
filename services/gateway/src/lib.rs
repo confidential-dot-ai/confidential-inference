@@ -112,8 +112,17 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether the key has a token budget. The default has none.
+    fn has_token_budget(&self, _key_id: &str) -> bool {
+        false
+    }
+
     /// Count the tokens of one finished request against the key's budget.
     fn record_tokens(&self, _key_id: &str, _tokens: u64) {}
+
+    /// Like [`Self::record_tokens`], for tokens no usage event carries, so
+    /// the admin's spend never includes them.
+    fn record_unreported_tokens(&self, _key_id: &str, _tokens: u64) {}
 
     /// The key's own limit of requests in flight, in place of
     /// `perKeyConcurrency`. The default has none.
@@ -531,7 +540,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         state.metrics.record_rejection("key_registry_not_ready");
         let refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_not_ready");
         return protection::refuse_unread(
-            &config.protection,
+            &state.protection,
             config.protection.body_timeout,
             request,
             refusal,
@@ -543,14 +552,21 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
     };
-    if let Err(rejection) = state.keys.admit(&key_id) {
+    // Without usage recording no request is charged, so a budget never
+    // trips: refuse the key instead of serving it without a limit.
+    let admitted = if state.usage.is_none() && state.keys.has_token_budget(&key_id) {
+        Err(key_limits::LimitRejection::SpendNotRecorded)
+    } else {
+        state.keys.admit(&key_id)
+    };
+    if let Err(rejection) = admitted {
         // The handler, not the middleware, refuses a per-key limit after the
         // middleware admitted the request, so it drains the body itself (same
         // as the middleware) to keep the connection and the router's pool
         // healthy.
         let refusal = limit_rejected(&state, &key_id, rejection);
         return protection::refuse_unread(
-            &config.protection,
+            &state.protection,
             config.protection.body_timeout,
             request,
             refusal,
@@ -571,6 +587,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         // otherwise serves a bare 502 (OR-TRAFFIC-TESTS T5).
         let refusal = client_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
         return protection::refuse_oversize(
+            &state.protection,
             config.protection.body_timeout,
             config.maximum_body_bytes,
             request,
@@ -578,6 +595,23 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     }
+    // The key's slot is taken before the body is read, so a key cannot hold
+    // more global and per-address slots in the body read than its limit.
+    let Ok(key_slot) = state
+        .protection
+        .key_slot(&key_id, state.keys.concurrency(&key_id))
+    else {
+        state
+            .metrics
+            .record_key_rejection("inference_capacity", &key_id);
+        return protection::refuse_unread(
+            &state.protection,
+            config.protection.body_timeout,
+            request,
+            protection::overload("inference_capacity"),
+        )
+        .await;
+    };
     // The body's share of the memory budget, held until the router answers
     // (`crate::request_body`).
     let body_memory = &state.protection.body_memory;
@@ -591,8 +625,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         Ok(reservation) => reservation,
         Err(error) => {
             let refusal = body_memory_refused(&state, &error);
+            drop(key_slot);
             return protection::refuse_unread(
-                &config.protection,
+                &state.protection,
                 config.protection.body_timeout,
                 request,
                 refusal,
@@ -727,10 +762,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let _ = body_reservation.resize(body.len(), body_memory);
     let queue_started = Instant::now();
     state.metrics.enter_queue();
-    let permits = state
-        .protection
-        .inference_permits(&key_id, state.keys.concurrency(&key_id))
-        .await;
+    let permits = state.protection.inference_permits(key_slot).await;
     state
         .metrics
         .leave_queue(queue_started.elapsed().as_secs_f64());
@@ -1299,14 +1331,19 @@ fn limit_rejected(
         } => (
             "rate_limit_exceeded",
             "The API key sent too many requests. Wait, then try again.",
-            retry_after_seconds,
+            Some(retry_after_seconds),
         ),
         key_limits::LimitRejection::TokenBudgetExhausted {
             retry_after_seconds,
         } => (
             "insufficient_quota",
             "The API key used its token budget for this period.",
-            retry_after_seconds,
+            Some(retry_after_seconds),
+        ),
+        key_limits::LimitRejection::SpendNotRecorded => (
+            "token_budget_unavailable",
+            "The API key has a token budget that this gateway cannot count.",
+            None,
         ),
     };
     state.metrics.record_key_rejection(code, key_id);
@@ -1318,9 +1355,11 @@ fn limit_rejected(
     response
         .extensions_mut()
         .insert(inference_api::ErrorCode(code));
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_seconds));
+    if let Some(seconds) = retry_after_seconds {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2023,11 +2062,10 @@ mod tests {
 
     // Each handler refusal that drains the body (a per-key limit, the key store
     // not ready, the body-memory budget) must release its capacity permits
-    // before the drain, so a slow refused upload does not hold a global or
-    // per-address slot. Both global and per-address capacity are pinned to 1,
-    // so a second request reaches its own refusal only if the first released
-    // both; otherwise the middleware turns it away with request_capacity or
-    // address_capacity before the handler runs.
+    // before the drain, so a slow refused upload does not hold a global,
+    // per-address or key slot. Each is pinned to 1, so a second request
+    // reaches its own refusal only if the first released them; otherwise it
+    // gets request_capacity, address_capacity or inference_capacity.
     async fn a_refusal_releases_capacity_before_draining(
         keys: Arc<dyn ApiKeyVerifier>,
         protection: ProtectionConfig,
@@ -2058,6 +2096,8 @@ mod tests {
             .oneshot(post_with_body(Body::from("{}"), 2))
             .await
             .unwrap_or_else(|_| unreachable!());
+        // The first refusal holds the only drain slot, so this one is not read.
+        assert_eq!(second.headers()[header::CONNECTION], "close");
         let body = to_bytes(second.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
@@ -2108,6 +2148,7 @@ mod tests {
             ProtectionConfig {
                 global_request_concurrency: 1,
                 per_address_concurrency: 1,
+                per_key_concurrency: 1,
                 maximum_body_bytes: 256 * 1024,
                 body_memory_bytes: 1,
                 ..ProtectionConfig::default()
@@ -2125,6 +2166,7 @@ mod tests {
         let protection = ProtectionConfig {
             global_request_concurrency: 1,
             per_address_concurrency: 1,
+            per_key_concurrency: 1,
             maximum_body_bytes: 512,
             ..ProtectionConfig::default()
         };
@@ -2152,6 +2194,7 @@ mod tests {
             .oneshot(post_with_body(Body::from(vec![b'x'; 600]), 600))
             .await
             .unwrap_or_else(|_| unreachable!());
+        assert_eq!(second.headers()[header::CONNECTION], "close");
         let body = to_bytes(second.into_body(), 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
@@ -2161,5 +2204,36 @@ mod tests {
             "the second oversize request reached its own 413, so the draining one released its capacity"
         );
         refused.abort();
+    }
+
+    // A declared length over the cap gets the drained 413 even when the key is
+    // full: the oversize check takes no key slot.
+    #[tokio::test]
+    async fn an_oversize_request_of_a_full_key_gets_its_413() {
+        let app = app_with_protection(
+            Arc::new(Keys),
+            ProtectionConfig {
+                per_key_concurrency: 1,
+                maximum_body_bytes: 512,
+                ..ProtectionConfig::default()
+            },
+        );
+        let (polled, mut polls) = tokio::sync::mpsc::unbounded_channel();
+        let stalled = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            let _ = polled.send(());
+            std::task::Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }));
+        let holding = tokio::spawn(app.clone().oneshot(post_with_body(stalled, 100)));
+        polls
+            .recv()
+            .await
+            .unwrap_or_else(|| unreachable!("the first request reads its body"));
+        let oversize = app
+            .oneshot(post_with_body(Body::from(vec![b'x'; 600]), 600))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(oversize.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(oversize.headers().get(header::CONNECTION).is_none());
+        holding.abort();
     }
 }

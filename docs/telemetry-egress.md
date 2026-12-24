@@ -181,6 +181,7 @@ Cloud (3.4). The maintenance gateway has no exit.
 | `key_id` | `key_fa83...` | The opaque record ID of an API key (no name, no email). The admin console shows each customer the metrics of its own keys, and the deploy checks read one key's counter. See the open item below. |
 | `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`). |
 | Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
+| Metric name | `gateway_usage_model_mismatch_total` | Requests whose upstream response named a model other than the approved served model of the usage configuration. Their usage events carry no token counts (`api/product-usage.md`). Labels: `env` only. It is a raw counter for an alert: any increase means the router serves an unapproved model. It has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
 | Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
 
@@ -397,8 +398,8 @@ names and these labels.
 - **Data in**: the API key snapshot (key record IDs and peppered key hashes).
 - **Data out** (only with `gateway.usage.enabled`): one event for each
   inference request that gets past the request checks, including one refused
-  with `inference_capacity`, with the limits that `api/product-usage.md`
-  gives.
+  with `inference_capacity` by a full inference queue, with the limits that
+  `api/product-usage.md` gives.
 
 | Field | Reason |
 |---|---|
