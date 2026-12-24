@@ -136,6 +136,9 @@ def local_pipeline(config: dict, target: str) -> dict:
     config = json.loads(json.dumps(config))
     for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]:
         job.pop("dns_sd_configs", None)
+        # What comes from a replica's DNS record is not there without one.
+        job["relabel_configs"] = [rule for rule in job.get("relabel_configs", [])
+                                  if "__meta_dns_srv_record_target" not in rule.get("source_labels", [])]
         labels = (job.get("static_configs") or [{}])[0].get("labels", {})
         own = job["job_name"] == "otelcol"
         job["static_configs"] = [{"targets": ["127.0.0.1:18888" if own else target], "labels": labels}]
@@ -295,6 +298,7 @@ class CollectorTests(unittest.TestCase):
             self.check_logs(outputs["logs.json"])
             for name, expected in (("metrics.json", "gateway_requests"), ("metrics.json", '"key_id"'),
                                    ("metrics.json", '"owner_kind"'),
+                                   ("metrics.json", '"inference-worker"'),
                                    ("metrics.json", "otelcol_receiver_accepted_metric_points"),
                                    ("metrics.json", '"otel.signal"'),
                                    ("metrics.json", "traces.span.metrics.duration"),

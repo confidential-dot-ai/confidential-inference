@@ -829,7 +829,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                          [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
         service = named(self.documents, "Service", "inference-pairs")
         self.assertEqual([(p["name"], p["port"]) for p in service["spec"]["ports"]],
-                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
+                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043), ("gpu-metrics", 29000)])
 
     def test_each_pd_router_sends_to_both_prefills_of_its_own_pair(self):
         router = self.values["inference"]["pair"]["router"]
@@ -855,13 +855,13 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         (argument,) = collector["spec"]["template"]["spec"]["containers"][0]["args"]
         config = json.loads(argument.removeprefix("--config=yaml:"))
         jobs = {job["job_name"]: job for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]}
-        for index in range(2):
-            host = f"inference-pair-{index}.inference-pairs.{NAMESPACE}.svc.cluster.local"
-            for name, port, component in (("prefill0", 8041, "inference-prefill"), ("prefill1", 8042, "inference-prefill"),
-                                          ("decode", 8043, "inference-decode")):
-                [target] = jobs[f"inference-pair-{index}-{name}"]["static_configs"]
-                self.assertEqual(target["targets"], [f"{host}:{port}"])
-                self.assertEqual(target["labels"]["component"], component)
+        for name, component in (("prefill0", "inference-prefill"), ("prefill1", "inference-prefill"),
+                                ("decode", "inference-decode")):
+            # Every pair's: the Service has a record of each pod by its name.
+            job = jobs[f"inference-pair-{name}"]
+            self.assertEqual(job["dns_sd_configs"], [
+                {"names": [f"_{name}._tcp.inference-pairs.{NAMESPACE}.svc.cluster.local"], "type": "SRV"}])
+            self.assertIn({"target_label": "component", "replacement": component}, job["relabel_configs"])
         collector_policies = {item["metadata"]["name"]: item["spec"] for item in self.two if item["kind"] == "NetworkPolicy"}
         egress = {port["port"] for rule in collector_policies["telemetry-collector-paths"]["egress"]
                   for port in rule.get("ports", [])}

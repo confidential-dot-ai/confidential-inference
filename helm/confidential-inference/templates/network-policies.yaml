@@ -448,10 +448,12 @@ spec:
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
         - {protocol: TCP, port: {{ .Values.inference.pair.router.metricsPort }}}
     {{- end }}
-    # The relay, and the metrics ingest endpoint when set: the exits, also declared
-    # in the collector's allowlist entry.
+    # The relay and the metrics ingest endpoint, whichever are set: the exits, also
+    # declared in the collector's allowlist entry.
     - to:
-        - ipBlock: {cidr: {{ printf "%s/32" .Values.telemetry.relay.address | quote }} }
+        {{- with .Values.telemetry.relay }}{{ if .serverName }}
+        - ipBlock: {cidr: {{ printf "%s/32" .address | quote }} }
+        {{- end }}{{ end }}
         {{- with .Values.telemetry.metrics.ingest }}{{ if .serverName }}
         - ipBlock: {cidr: {{ printf "%s/32" .address | quote }} }
         {{- end }}{{ end }}
@@ -464,6 +466,7 @@ spec:
     - ports:
         - {protocol: TCP, port: {{ last (splitList ":" .) }}}
     {{- end }}
+{{- if .Values.telemetry.relay.serverName }}
 ---
 # The node log agent reaches only the telemetry collector (and, through the
 # rules above, the mesh, DNS and its credential clients' Trust Authority). It takes no
@@ -484,6 +487,7 @@ spec:
               app.kubernetes.io/component: telemetry-collector
       ports:
         - {protocol: TCP, port: {{ .Values.telemetry.otlpHttpPort }}}
+{{- end }}
 ---
 {{- if .Values.telemetry.traces.enabled }}
 apiVersion: networking.k8s.io/v1

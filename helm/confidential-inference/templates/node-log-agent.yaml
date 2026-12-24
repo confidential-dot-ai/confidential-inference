@@ -226,7 +226,7 @@ service:
 {{- end -}}
 
 {{- define "confidential-inference.source.node-log-agent" -}}
-{{- if .Values.telemetry.enabled }}
+{{- if and .Values.telemetry.enabled .Values.telemetry.relay.serverName }}
 {{- $t := .Values.telemetry }}
 {{- $a := $t.nodeAgent }}
 apiVersion: apps/v1

@@ -326,6 +326,7 @@ spec:
     - {name: {{ .name }}, port: {{ int .port }}, targetPort: {{ .name }}}
     {{- end }}
     - {name: decode, port: {{ $decode.port }}, targetPort: decode}
+    - {name: gpu-metrics, port: {{ .Values.inference.metricsPort }}}
 ---
 # The pairs: pods inference-pair{{ $suffix }}-0 to inference-pair{{ $suffix }}-<replicas - 1>, one per
 # replica, all the same. Plan {{ $pair.plan }} ({{ $pair.layoutSha256 }}).

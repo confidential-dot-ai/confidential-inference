@@ -2,17 +2,39 @@
 The telemetry collector: the stock OpenTelemetry Collector (contrib) and the
 only pod of the release with an exit out of the TEE. Its allowlist entry
 declares its egress, TCP to telemetry.relay.address, port telemetry.relay.port,
-and with telemetry.metrics.ingest the ingest's address too (C8s #1047). The whole pipeline is one argument, so `args: exact` in the
-allowlist pins what is scraped, what is dropped, and where it is sent.
+and with telemetry.metrics.ingest the ingest's address too (C8s #1047). With
+the ingest alone (no relay), only metrics leave. The whole pipeline is one
+argument, so `args: exact` in the allowlist pins what is scraped, what is
+dropped, and where it is sent. It finds the workers by DNS and so doesn't name
+them: another inference.replicas leaves the argument, and its allowlist entry,
+as they are.
 Credentials come from the telemetry.secretName Secret; they cannot change the
 destination.
 */ -}}
+{{- /*
+The scrape targets of one port of every replica: the SRV records of the
+headless Service that the StatefulSet's pods have their names from. The label
+replica is the pod's name.
+*/ -}}
+{{- define "confidential-inference.telemetry.replicas" -}}
+dns_sd_configs:
+  - names: [{{ printf "_%s._tcp.%s.%s.svc.cluster.local" .port .service .namespace | quote }}]
+    type: SRV
+relabel_configs:
+  # A pod of another StatefulSet has a record by its address, not by its name.
+  {{- $name := printf "(%s-[0-9]+)[.].*" .pod | quote }}
+  - {source_labels: [__meta_dns_srv_record_target], regex: {{ $name }}, action: keep}
+  - {source_labels: [__meta_dns_srv_record_target], regex: {{ $name }}, target_label: replica}
+  - {target_label: component, replacement: {{ .component }}}
+{{- end -}}
+
 {{- define "confidential-inference.telemetry.config" -}}
 {{- $t := .Values.telemetry -}}
 {{- $relay := printf "https://%s" $t.relay.serverName -}}
 {{- $ns := .Release.Namespace -}}
 {{- $auth := "/mnt/c8s-data/telemetry-relay" -}}
 {{- $ingest := $t.metrics.ingest.serverName -}}
+{{- $logs := ne $t.relay.serverName "" -}}
 {{- /*
 The log policy (templates/_log-policy.tpl). The node log agents apply it
 first; the collector applies it again to every record they send.
@@ -38,10 +60,12 @@ extensions:
     token_url: {{ printf "%s/entra/%s/oauth2/v2.0/token" $relay $t.metrics.tenantId | quote }}
     scopes: ["https://monitor.azure.com/.default"]
   {{- end }}
+  {{- if $logs }}
   basicauth/loki:
     client_auth:
       username: {{ $t.logs.username | quote }}
       password: {{ printf "${file:%s/loki-password}" $auth | quote }}
+  {{- end }}
 receivers:
   prometheus:
     config:
@@ -70,28 +94,21 @@ receivers:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
         {{- $p := .Values.inference.pair }}
-        {{- range $index := until (int .Values.inference.replicas) }}
-        {{- $host := printf "inference-pair-%d.inference-pairs.%s.svc.cluster.local" $index $ns }}
         {{- $workers := list }}
         {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
-        {{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) }}
+        {{- $workers = append $workers (dict "name" .name "role" "prefill") }}
         {{- end }}
-        {{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $p.decode.port)) }}
+        {{- $workers = append $workers (dict "name" "decode" "role" "decode") }}
         {{- range $workers }}
-        - job_name: {{ printf "inference-pair-%d-%s" $index .name }}
-          static_configs:
-            - targets: [{{ printf "%s:%d" $host .port | quote }}]
-              labels: {component: {{ printf "inference-%s" .role | quote }}, replica: {{ printf "inference-pair-%d" $index | quote }}}
+        - job_name: {{ printf "inference-pair-%s" .name }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" .name "service" "inference-pairs" "pod" "inference-pair" "component" (printf "inference-%s" .role) "namespace" $ns) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
         {{- end }}
-        - job_name: {{ printf "inference-gpu-%d" $index }}
-          static_configs:
-            - targets: [{{ printf "%s:%v" $host $.Values.inference.metricsPort | quote }}]
-              labels: {component: inference-gpu, replica: {{ printf "inference-pair-%d" $index | quote }}}
+        - job_name: inference-gpu
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "service" "inference-pairs" "pod" "inference-pair" "component" "inference-gpu" "namespace" $ns) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
-        {{- end }}
         - job_name: pd-router
           dns_sd_configs:
             - names: [{{ printf "telemetry-pd-routers.%s.svc.cluster.local" $ns | quote }}]
@@ -102,22 +119,15 @@ receivers:
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.router)) | quote }}}
         {{- else if .Values.inference.enabled }}
-        {{- range $index := until (int .Values.inference.replicas) }}
-        {{- $host := printf "inference-worker-%d.inference-workers.%s.svc.cluster.local" $index $ns }}
-        - job_name: {{ printf "inference-worker-%d" $index }}
-          static_configs:
-            - targets: [{{ printf "%s:%v" $host $.Values.inference.port | quote }}]
-              labels: {component: inference-worker, replica: {{ printf "inference-worker-%d" $index | quote }}}
+        - job_name: inference-worker
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "inference" "service" "inference-workers" "pod" "inference-worker" "component" "inference-worker" "namespace" $ns) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker)) | quote }}}
-        {{- if gt (int $.Values.inference.gpusPerReplica) 0 }}
-        - job_name: {{ printf "inference-gpu-%d" $index }}
-          static_configs:
-            - targets: [{{ printf "%s:%v" $host $.Values.inference.metricsPort | quote }}]
-              labels: {component: inference-gpu, replica: {{ printf "inference-worker-%d" $index | quote }}}
+        {{- if gt (int .Values.inference.gpusPerReplica) 0 }}
+        - job_name: inference-gpu
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "service" "inference-workers" "pod" "inference-worker" "component" "inference-gpu" "namespace" $ns) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu)) | quote }}}
-        {{- end }}
         {{- end }}
         {{- end }}
         # The collector's own otelcol_* metrics (service.telemetry below).
@@ -145,10 +155,12 @@ receivers:
         {{- end }}
   # One receiver per sender, so the port that takes the workers' traces
   # feeds no log or metric pipeline.
+  {{- if $logs }}
   otlp/agents:
     protocols:
       http:
         endpoint: 0.0.0.0:{{ $t.otlpHttpPort }}
+  {{- end }}
   {{- if $t.traces.enabled }}
   otlp/traces:
     protocols:
@@ -179,6 +191,7 @@ processors:
       - 'keep_keys(resource.attributes, ["service.name"])'
       - {{ printf "keep_keys(span.attributes, %s)" (toJson $t.spanAttributes) | quote }}
       - 'keep_keys(spanevent.attributes, [])'
+  {{- if $logs }}
   # The node log agents (templates/node-log-agent.yaml) send only reviewed
   # records: a JSON body of the fields of templates/_log-policy.tpl. These
   # statements are a second gate (docs/telemetry-egress.md):
@@ -279,6 +292,7 @@ processors:
       - 'set(resource.attributes["service.name"], "node-log-agent")'
       - 'keep_keys(datapoint.attributes, ["source", "kept", "node", "receiver", "exporter"])'
       - 'replace_pattern(datapoint.attributes["node"], "[^a-z0-9.-]", "_")'
+  {{- end }}
 connectors:
   spanmetrics:
     histogram:
@@ -313,11 +327,13 @@ exporters:
       {{- end }}
     target_info: {enabled: false}
     resource_to_telemetry_conversion: {enabled: false}
+  {{- if $logs }}
   otlphttp/loki:
     logs_endpoint: {{ printf "%s/otlp/v1/logs" $relay | quote }}
     auth: {authenticator: basicauth/loki}
+  {{- end }}
 service:
-  extensions: [health_check, {{ if not $ingest }}oauth2client, {{ end }}basicauth/loki]
+  extensions: [health_check{{ if not $ingest }}, oauth2client{{ end }}{{ if $logs }}, basicauth/loki{{ end }}]
   telemetry:
     # JSON lines on stderr: the node log agent keeps their level and message.
     logs: {level: info, encoding: json}
@@ -340,6 +356,7 @@ service:
       processors: [resource/identity, batch]
       exporters: [prometheusremotewrite]
     {{- end }}
+    {{- if $logs }}
     metrics/agents:
       receivers: [otlp/agents]
       processors: [memory_limiter, filter/agent-metrics, transform/agent-metrics, resource/identity, batch]
@@ -348,13 +365,16 @@ service:
       receivers: [otlp/agents]
       processors: [memory_limiter, transform/logs, resource/identity, resource/logs, batch]
       exporters: [otlphttp/loki]
+    {{- end }}
 {{- end -}}
 
 {{- define "confidential-inference.source.telemetry" -}}
 {{- if .Values.telemetry.enabled }}
 {{- $t := .Values.telemetry }}
+{{- if or $t.relay.serverName $t.relay.address (not $t.metrics.ingest.serverName) }}
 {{- $_ := required "telemetry.relay.serverName is required" $t.relay.serverName }}
 {{- $_ := required "telemetry.relay.address is required" $t.relay.address }}
+{{- end }}
 {{- $_ := required "telemetry.deployment is required" $t.deployment }}
 {{- if $t.metrics.ingest.serverName }}
 {{- $_ := required "telemetry.metrics.ingest.address is required" $t.metrics.ingest.address }}
@@ -391,8 +411,10 @@ spec:
         {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
       # Each address is also an allowlist exit; no DNS answer can move it.
       hostAliases:
-        - ip: {{ $t.relay.address | quote }}
-          hostnames: [{{ $t.relay.serverName | quote }}]
+        {{- with $t.relay }}{{ if .serverName }}
+        - ip: {{ .address | quote }}
+          hostnames: [{{ .serverName | quote }}]
+        {{- end }}{{ end }}
         {{- with $t.metrics.ingest }}{{ if .serverName }}
         - ip: {{ .address | quote }}
           hostnames: [{{ .serverName | quote }}]
