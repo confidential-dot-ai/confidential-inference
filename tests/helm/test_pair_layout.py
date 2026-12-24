@@ -1056,9 +1056,11 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
         cls.single = {"name": "single-prefill", "replicas": 1, "servedModelName": "single",
                       "pair": {"prefill": {**single["prefill"], "port": 8051}, "decode": {**single["decode"], "port": 8053}}}
         cls.idle = {"name": "idle", "replicas": 0, "servedModelName": "idle", "pair": {"decode": {"port": 8063}}}
+        cls.prefixed = {"name": "prefixed", "replicas": 1, "servedModelName": "prefixed",
+                        "pair": {"pdRouter": {"attestedWorkloadPrefix": "router-own"}}}
 
     def render_pools(self, *pools: dict) -> list[dict]:
-        return documents(render(*VOLUME, *TELEMETRY, "--set", "router.maxConcurrentRequests=1024",
+        return documents(render(*VOLUME, *TELEMETRY, "--set", "router.maxConcurrentRequests=4096",
                                 "--set-json", f"inference.additionalPairPools={json.dumps(pools)}", values=self.values))
 
     @staticmethod
@@ -1131,7 +1133,16 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
 
         self.assertEqual({name: pattern.pattern for name, pattern in sources().items()},
                          {"pd-router": "^pd-router-[0-9]+-", "sglang-pair": "^inference-pair-[0-9]+$"})
-        patterns = sources(self.canary, self.single, self.idle)
+        patterns = sources(self.canary, self.single, self.idle, self.prefixed)
+        for item in self.render_pools(self.canary, self.single, self.idle, self.prefixed):
+            name = item["metadata"]["name"]
+            component = item["metadata"].get("labels", {}).get("app.kubernetes.io/component")
+            if item["kind"] == "StatefulSet":
+                self.assertRegex(f"{name}-0", patterns["sglang-pair"])
+            elif item["kind"] == "Deployment" and component == "pd-router":
+                self.assertRegex(f"{name}-5d4c-k9j8h", patterns["pd-router"])
+        self.assertRegex("router-own-0-5d4c-k9j8h", patterns["pd-router"])
+        self.assertNotRegex("pd-router-prefixed-0-5d4c-k9j8h", patterns["pd-router"])
         for infix in ("", "canary-", "single-prefill-", "idle-"):
             self.assertRegex(f"inference-pair-{infix}10", patterns["sglang-pair"])
             self.assertRegex(f"pd-router-{infix}10-5d4c-k9j8h", patterns["pd-router"])

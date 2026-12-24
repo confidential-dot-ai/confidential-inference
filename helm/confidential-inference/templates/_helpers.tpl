@@ -235,7 +235,8 @@ values path for error messages. */}}
 
 {{/* Set .inference.pair to its merge with the pair of .pool, an
 inference.additionalPairPools entry. A pool's prefill or prefills replaces the
-inherited one, whichever of the two that is. */}}
+inherited one, whichever of the two that is. A pool without its own
+pdRouter.attestedWorkloadPrefix gets the inherited one with its name. */}}
 {{- define "confidential-inference.mergePoolPair" -}}
 {{- $own := .pool.pair | default dict -}}
 {{- $merged := mergeOverwrite (deepCopy .inference.pair) (deepCopy $own) -}}
@@ -243,6 +244,9 @@ inherited one, whichever of the two that is. */}}
 {{- $_ := unset $merged "prefill" -}}
 {{- else if $own.prefill -}}
 {{- $_ := unset $merged "prefills" -}}
+{{- end -}}
+{{- if and .pool.name (not (hasKey ($own.pdRouter | default dict) "attestedWorkloadPrefix")) -}}
+{{- $_ := set $merged.pdRouter "attestedWorkloadPrefix" (printf "%s-%s" $merged.pdRouter.attestedWorkloadPrefix .pool.name) -}}
 {{- end -}}
 {{- $_ := set .inference "pair" $merged -}}
 {{- end }}

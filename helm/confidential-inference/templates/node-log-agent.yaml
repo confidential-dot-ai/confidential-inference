@@ -26,12 +26,20 @@ on where it stopped; a new pod reads each current file again from its start.
 {{- $inNs := printf "%s[\"k8s.namespace.name\"] == %s" $res (toJson $ns) -}}
 {{- $container := printf "%s[\"k8s.container.name\"]" $res -}}
 {{- $pod := printf "%s[\"k8s.pod.name\"]" $res -}}
-{{- /* The pods of additional pair pools carry the pool's name: only the
-configured names match. A pool scaled to 0 stays, so its last records leave. */ -}}
-{{- $poolNames := list -}}
-{{- range .Values.inference.additionalPairPools }}{{ $poolNames = append $poolNames .name }}{{ end -}}
-{{- $pool := "" -}}
-{{- if $poolNames }}{{ $pool = printf "((%s)-)?" (join "|" $poolNames) }}{{ end -}}
+{{- /* The names of the pair and PD router workloads, without the replica index:
+only the configured pools match. A pool scaled to 0 stays, so its last records leave. */ -}}
+{{- $pairNames := "inference-pair" -}}
+{{- $routerNames := "pd-router" -}}
+{{- with .Values.inference.additionalPairPools -}}
+{{- range . -}}
+{{- $inference := dict "pair" $.Values.inference.pair -}}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $inference "pool" .) -}}
+{{- $pairNames = printf "%s|inference-pair-%s" $pairNames .name -}}
+{{- $routerNames = printf "%s|%s" $routerNames (regexQuoteMeta $inference.pair.pdRouter.attestedWorkloadPrefix) -}}
+{{- end -}}
+{{- $pairNames = printf "(%s)" $pairNames -}}
+{{- $routerNames = printf "(%s)" $routerNames -}}
+{{- end -}}
 {{- $c8sNamespaces := list .Values.c8s.frontDoorNamespace "c8s-system" "c8s-router" | uniq -}}
 {{- $c8sNs := list -}}
 {{- range $c8sNamespaces }}{{ $c8sNs = append $c8sNs (printf "%s[\"k8s.namespace.name\"] == %s" $res (toJson .)) }}{{ end -}}
@@ -116,9 +124,9 @@ processors:
       - {{ printf "set(%s, \"gateway\") where %s and %s == \"gateway\"" $src $inNs $container | toJson }}
       - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"sglang-router\"" $src $inNs $container | toJson }}
       # A replica's PD router (inference.layout pair) runs the same router launcher: its reviewed events.
-      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"pd-router\" and IsMatch(%s, \"^pd-router-%s[0-9]+-\")" $src $inNs $container $pod $pool | toJson }}
+      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"pd-router\" and IsMatch(%s, %s)" $src $inNs $container $pod (printf "^%s-[0-9]+-" $routerNames | toJson) | toJson }}
       - {{ printf "set(%s, \"inference-worker\") where %s and %s == \"sglang\" and IsMatch(%s, \"^inference-worker-[0-9]+$\")" $src $inNs $container $pod | toJson }}
-      - {{ printf "set(%s, \"inference-pair\") where %s and %s == \"sglang-pair\" and IsMatch(%s, \"^inference-pair-%s[0-9]+$\")" $src $inNs $container $pod $pool | toJson }}
+      - {{ printf "set(%s, \"inference-pair\") where %s and %s == \"sglang-pair\" and IsMatch(%s, %s)" $src $inNs $container $pod (printf "^%s-[0-9]+$" $pairNames | toJson) | toJson }}
       - {{ printf "set(%s, \"telemetry-collector\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^telemetry-collector-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"node-log-agent\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^node-log-agent-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"c8s\") where %s or (%s and (%s))" $src (join " or " $c8sNs) $inNs (join " or " $c8sCtr) | toJson }}
