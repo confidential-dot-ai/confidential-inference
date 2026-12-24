@@ -197,7 +197,8 @@ console must compute the same pseudonym for the keys of a customer.
 - **Log sources in the cluster**: every container writes to its stdout. The
   node log agent on each node reads them and keeps the records of these
   sources: `gateway`, `sglang-router` (also each `pd-router-<i>`), `inference-worker`,
-  `inference-pair`, `c8s` (the
+  `inference-pair` (both also in the pools of `inference.additionalPairPools`,
+  matched by their configured names), `c8s` (the
   containers C8s injects into a pod, and the pods in `c8s-router` and
   `c8s-system`), `telemetry-collector` and `node-log-agent`. It drops the
   records of every other container (for example kube-system pods) and counts
@@ -286,7 +287,8 @@ Worker bodies (confidential-sglang `confidential/helpers/wait_for_model.py`):
 hold a message.
 
 Pair bodies (`inference.layout: pair`, the `sglang-pair` container of
-`inference-pair-<i>`; confidential-sglang `confidential/helpers/pair_supervisor.py`).
+`inference-pair-<i>`, or `inference-pair-<pool>-<i>` in an additional pool;
+confidential-sglang `confidential/helpers/pair_supervisor.py`).
 The supervisor discards the workers' and the model gate's own output and
 writes only records that pass its schema. The policy keeps its fixed event
 names and these fields:

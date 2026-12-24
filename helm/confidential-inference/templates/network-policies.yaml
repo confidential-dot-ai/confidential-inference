@@ -441,10 +441,13 @@ spec:
                 operator: In
                 values: [inference-pair, pd-router]
       ports:
-        {{- range (include "confidential-inference.pairPrefills" $ | fromJsonArray) }}
-        - {protocol: TCP, port: {{ int .port }}}
+        {{- $workerPorts := list }}
+        {{- range include "confidential-inference.pairPools" $ | fromJsonArray }}
+        {{- range .workers }}{{ $workerPorts = append $workerPorts (int .port) }}{{ end }}
         {{- end }}
-        - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
+        {{- range $workerPorts | uniq }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
         - {protocol: TCP, port: {{ .Values.inference.pair.router.metricsPort }}}
     {{- end }}
