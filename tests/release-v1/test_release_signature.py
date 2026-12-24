@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 VERIFY = ROOT / "scripts/verify-release-bundle-signature.py"
@@ -132,6 +133,19 @@ class ReleaseSignatureTests(unittest.TestCase):
         self.assertNotIn("contents: write", signing_job)
         self.assertIn("contents: write", publishing_job)
         self.assertNotIn("id-token: write", publishing_job)
+
+    def test_workflow_signs_the_endpoints_apart_and_adds_them_to_the_published_release(self) -> None:
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        # A failure there never holds the release back.
+        self.assertEqual(jobs["publish-release"]["needs"], "sign-release-bundle")
+        self.assertEqual(jobs["sign-endpoints"]["needs"], "sign-release-bundle")
+        self.assertEqual(jobs["publish-endpoints"]["needs"], ["sign-endpoints", "publish-release"])
+        # No job can both sign and change the release, and all that sign use the one environment.
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                signs = job["permissions"].get("id-token") == "write"
+                self.assertNotEqual(signs, job["permissions"]["contents"] == "write")
+                self.assertEqual(job.get("environment"), {"name": "signed-release-production"} if signs else None)
 
     def test_release_signing_dependencies_are_exact_and_hash_locked(self) -> None:
         lock = LOCK.read_text()
