@@ -42,8 +42,7 @@ env:
   BUILDKIT_IMAGE: moby/buildkit@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8
 
 jobs:
-  # A signed release trusts only the runs on main
-  # (scripts/find-image-publication-run.py).
+  # The signer accepts evidence only from main or the matching release line.
   select-images:
     name: select images
     runs-on: ubuntu-24.04
@@ -69,6 +68,12 @@ jobs:
             echo "Publication requires the deterministic rebuild audit." >&2
             exit 1
           fi
+
+      - name: require a protected source for publication
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/release_line.py --image-ref "$GITHUB_REF" --commit "$GITHUB_SHA"
 
       - name: verify base ref
         id: base

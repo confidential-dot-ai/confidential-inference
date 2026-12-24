@@ -114,8 +114,19 @@ class ReleaseSignatureTests(unittest.TestCase):
         self.assertIn("--bundle dist/release-bundle.sigstore.json", workflow)
         self.assertIn("git rev-parse HEAD > dist/release-tag-commit.txt", workflow)
         self.assertIn("--require-hashes", workflow)
-        self.assertIn("git merge-base --is-ancestor HEAD refs/remotes/origin/main", workflow)
-        self.assertIn("refs/remotes/origin/main", workflow)
+        import yaml
+        jobs = yaml.safe_load(workflow)["jobs"]
+        gate = jobs["authorize-release"]
+        self.assertEqual(gate["permissions"], {"contents": "read"})
+        self.assertNotIn("environment", gate)
+        self.assertEqual(gate["steps"][0]["with"]["ref"], "refs/heads/main")
+        self.assertFalse(gate["steps"][0]["with"]["persist-credentials"])
+        self.assertEqual(gate["steps"][0]["with"]["fetch-depth"], 0)
+        self.assertEqual(gate["steps"][1]["run"],
+                         'python3 -I scripts/release_line.py --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --pushed')
+        self.assertEqual(jobs["sign-release-bundle"]["needs"], "authorize-release")
+        self.assertEqual(jobs["publish-release"]["needs"], "sign-release-bundle")
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', workflow)
         self.assertIn("The release version is already published", workflow)
         self.assertIn("sha256sum --check --strict", workflow)
         self.assertIn("release-bundle.sigstore.json", workflow)

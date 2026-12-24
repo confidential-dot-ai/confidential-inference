@@ -4,6 +4,8 @@ import importlib.util
 import json
 import subprocess
 import tempfile
+import sys
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -224,6 +226,24 @@ class PublicationRunLookupTests(unittest.TestCase):
             FINDER.find_nearest(repository, self.head, self.repo)
         self.assertEqual(FINDER.find_nearest(repository, self.head, self.repo,
                                              branches=("main", "conf-inf-integration")), (self.head, 73))
+
+    def test_tag_filters_run_branches_for_preview_and_signing(self):
+        repository = "confidential-dot-ai/confidential-inference"
+        name = FINDER.artifact_name(self.head)
+        for option in ("--tag", "--proposed-tag"):
+            for branch, success in (("main", True), ("release/10.3", True), ("release/10.4", False),
+                                    ("review/v10.3", False), ("v10.3", False)):
+                args = ["find", "--repository", repository, "--release-commit", self.head, option, "v10.3.8"]
+                response = run_response({73: self.head}, {name: [73]}, branch=branch)
+                original = FINDER.find_nearest
+
+                def find(*args, **kwargs):
+                    return original(*args, repo=self.repo, **kwargs)
+
+                with self.subTest(branch=branch, option=option), patch.object(sys, "argv", args), \
+                        patch.object(FINDER, "gh_api", side_effect=response), \
+                        patch.object(FINDER, "find_nearest", side_effect=find), patch("sys.stderr"), patch("sys.stdout"):
+                    self.assertEqual(FINDER.main(), 0 if success else 1)
 
     def test_duplicate_publication_runs_fail_closed(self):
         name = FINDER.artifact_name(self.docs)
