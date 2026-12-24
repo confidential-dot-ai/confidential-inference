@@ -83,6 +83,24 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
         true
     }
 
+    /// Return whether the held key snapshot is older than the configured
+    /// freshness bound. When true, inference routes answer 503
+    /// `key_registry_stale` while `/ready` and `/health` stay 200.
+    fn is_stale(&self) -> bool {
+        false
+    }
+
+    /// Subscribe to notifications emitted whenever the key snapshot updates,
+    /// so open streams can re-check whether their key is still active.
+    fn subscribe_key_updates(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
+    /// Return whether `key_id` is currently active in the verifier.
+    fn is_key_active(&self, _key_id: &str) -> bool {
+        true
+    }
+
     /// Admit or refuse one request of an authenticated key before it goes
     /// upstream (`crate::key_limits`). The default has no limits.
     ///
@@ -525,11 +543,27 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     };
+    if state.keys.is_stale() {
+        state.metrics.record_rejection("key_registry_stale");
+        let mut refusal = client_error(StatusCode::SERVICE_UNAVAILABLE, "key_registry_stale");
+        refusal
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        release_capacity(&request);
+        return protection::refuse_unread(
+            &state.protection,
+            config.protection.body_timeout,
+            request,
+            refusal,
+        )
+        .await;
+    }
     let (key_id, salt) = match authentication {
         Authentication::Active(key_id, salt) => (key_id, salt),
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
     };
+    let key_updates = state.keys.subscribe_key_updates();
     // Without usage recording no request is charged, so a budget never
     // trips: refuse the key instead of serving it without a limit.
     let admitted = if state.usage.is_none() && state.keys.has_token_budget(&key_id) {
@@ -664,6 +698,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if let Some(fields) = payload.as_object_mut() {
         fields.remove("cache_salt");
     }
+    let salt = derive_cache_salt(&salt, cache_partition_key(api, &payload));
     let allow_images = config.provider_feed.as_ref().is_some_and(|feed| {
         state
             .live_catalog
@@ -814,6 +849,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             let relay = Relay {
                 usage_request,
                 metrics: Arc::clone(&state.metrics),
+                keys: Arc::clone(&state.keys),
+                key_updates,
                 model: model.to_owned(),
                 expected_backend_model: (resolved.from_endpoint_catalog
                     || resolved.backend_model != resolved.public_model)
@@ -844,6 +881,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream"),
             );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             state.metrics.record_request(model, &key_id, 200);
             state
                 .metrics
@@ -962,6 +1002,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let relay = Relay {
         usage_request,
         metrics: Arc::clone(&state.metrics),
+        keys: Arc::clone(&state.keys),
+        key_updates,
         model: model.to_owned(),
         expected_backend_model: (resolved.from_endpoint_catalog
             || resolved.backend_model != resolved.public_model)
@@ -1001,6 +1043,9 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     if let Some(value) = retry_after {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     state
         .metrics
         .record_request(model, &key_id, status.as_u16());
@@ -1030,6 +1075,8 @@ pub fn end_streams() {
 struct Relay {
     usage_request: Option<usage::RequestUsage>,
     metrics: Arc<GatewayMetrics>,
+    keys: Arc<dyn ApiKeyVerifier>,
+    key_updates: Option<tokio::sync::watch::Receiver<u64>>,
     model: String,
     expected_backend_model: Option<String>,
     key_id: String,
@@ -1135,6 +1182,33 @@ impl<S: futures_util::Stream + Send + 'static> Drop for ClientBody<S> {
     }
 }
 
+enum StreamStop {
+    GatewayStopping,
+    KeyRevoked,
+}
+
+/// Resolves as soon as `key_id` is no longer active in `keys`. Pending forever
+/// when the verifier does not publish snapshot updates.
+async fn wait_key_revoked(
+    keys: &Arc<dyn ApiKeyVerifier>,
+    key_id: &str,
+    updates: &mut Option<tokio::sync::watch::Receiver<u64>>,
+) {
+    let Some(receiver) = updates.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if !keys.is_key_active(key_id) {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
+}
+
 /// The client's body of a router response: the converted chunks, SSE
 /// keep-alives while the router is silent, and the API's error event when it
 /// fails. `held` lives as long as the relay, which can outlive the body
@@ -1152,6 +1226,8 @@ fn relay_stream<H: Send + 'static>(
         let Relay {
             mut usage_request,
             metrics,
+            keys,
+            mut key_updates,
             model: metric_model,
             expected_backend_model,
             key_id: metric_key_id,
@@ -1194,19 +1270,38 @@ fn relay_stream<H: Send + 'static>(
             } else {
                 deadline
             };
+            let watch_stream = is_event_stream && !model_response.stream_done();
             let waited = tokio::select! {
                 biased;
-                _ = ending.wait_for(|ending| *ending), if is_event_stream && !model_response.stream_done() => None,
-                next = tokio::time::timeout_at(tick, upstream_stream.next()) => Some(next),
+                _ = ending.wait_for(|ending| *ending), if watch_stream => Err(StreamStop::GatewayStopping),
+                () = wait_key_revoked(&keys, &metric_key_id, &mut key_updates), if watch_stream => Err(StreamStop::KeyRevoked),
+                next = tokio::time::timeout_at(tick, upstream_stream.next()) => Ok(next),
             };
-            // The gateway is about to end its graceful shutdown: end the
-            // stream with the API's error event, not a cut connection.
-            let Some(next) = waited else {
-                read_on.want(false);
-                if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
-                metrics.record_stream_error(api.metric_label(), "gateway_stopping");
-                yield stream_failure(model_response.failure(std::io::Error::other("gateway stopping")), event_ended, line_open);
-                break;
+            let next = match waited {
+                Ok(next) => next,
+                // The gateway is about to end its graceful shutdown: end the
+                // stream with the API's error event, not a cut connection.
+                Err(StreamStop::GatewayStopping) => {
+                    read_on.want(false);
+                    if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
+                    metrics.record_stream_error(api.metric_label(), "gateway_stopping");
+                    yield stream_failure(model_response.failure(std::io::Error::other("gateway stopping")), event_ended, line_open);
+                    break;
+                }
+                Err(StreamStop::KeyRevoked) => {
+                    read_on.want(false);
+                    if let Some(usage) = &mut usage_request { usage.finish(usage::Outcome::Interrupted); }
+                    metrics.record_stream_error(api.metric_label(), "key_revoked");
+                    yield stream_failure(
+                        model_response.failure(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "api key revoked",
+                        )),
+                        event_ended,
+                        line_open,
+                    );
+                    break;
+                }
             };
             let next = match next {
                 Err(_) if tick < deadline => { yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n")); continue; }
@@ -1284,6 +1379,7 @@ fn relay_stream<H: Send + 'static>(
 /// The body of a stream that answered 200 before the router's response
 /// headers: keep-alives until they come, then the relay. A router failure or
 /// refusal after that is the API's error event, and the request is not billed.
+#[allow(clippy::too_many_lines)]
 fn early_stream<F, B, H>(
     send: std::pin::Pin<Box<F>>,
     body_reservation: B,
@@ -1296,28 +1392,36 @@ where
     H: Send + 'static,
 {
     async_stream::stream! {
+        enum EarlyResult {
+            Upstream(reqwest::Result<reqwest::Response>),
+            GatewayStopping,
+            KeyRevoked,
+        }
         let mut send = send;
         let mut relay = relay;
         let mut ending = STREAMS_ENDING.subscribe();
+        let keep_alive = relay.keep_alive;
         yield Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b": keep-alive\n\n"));
         let result = loop {
             let waited = tokio::select! {
                 biased;
-                _ = ending.wait_for(|ending| *ending) => None,
-                result = tokio::time::timeout(relay.keep_alive, &mut send) => Some(result),
+                _ = ending.wait_for(|ending| *ending) => Some(EarlyResult::GatewayStopping),
+                () = wait_key_revoked(&relay.keys, &relay.key_id, &mut relay.key_updates) => Some(EarlyResult::KeyRevoked),
+                result = tokio::time::timeout(keep_alive, &mut send) => match result {
+                    Ok(response) => Some(EarlyResult::Upstream(response)),
+                    Err(_) => None,
+                },
             };
             match waited {
-                // The gateway is about to end its graceful shutdown.
-                None => break Err(None),
-                Some(Ok(result)) => break result.map_err(Some),
-                Some(Err(_)) => yield Ok(axum::body::Bytes::from_static(b": keep-alive\n\n")),
+                Some(done) => break done,
+                None => yield Ok(axum::body::Bytes::from_static(b": keep-alive\n\n")),
             }
         };
         // The router has the whole body once it answers.
         drop(send);
         drop(body_reservation);
         let (failure, reason) = match result {
-            Ok(upstream)
+            EarlyResult::Upstream(Ok(upstream))
                 if upstream.status().is_success()
                     && upstream
                         .headers()
@@ -1333,7 +1437,7 @@ where
                 }
                 return;
             }
-            Ok(upstream) => {
+            EarlyResult::Upstream(Ok(upstream)) => {
                 let status = upstream.status();
                 if status == StatusCode::SERVICE_UNAVAILABLE {
                     relay.metrics.set_upstream_reachable(false);
@@ -1351,14 +1455,18 @@ where
                     "upstream_refused",
                 )
             }
-            Err(None) => (std::io::Error::other("gateway stopping"), "gateway_stopping"),
-            Err(Some(error)) if error.is_timeout() && !error.is_connect() => {
+            EarlyResult::GatewayStopping => (std::io::Error::other("gateway stopping"), "gateway_stopping"),
+            EarlyResult::KeyRevoked => (
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "api key revoked"),
+                "key_revoked",
+            ),
+            EarlyResult::Upstream(Err(error)) if error.is_timeout() && !error.is_connect() => {
                 (
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out"),
                     "timeout",
                 )
             }
-            Err(Some(_)) => {
+            EarlyResult::Upstream(Err(_)) => {
                 relay.metrics.set_upstream_reachable(false);
                 (std::io::Error::other("upstream unreachable"), "upstream_unreachable")
             }
@@ -1411,6 +1519,42 @@ fn body_memory_refused(state: &AppState, error: &request_body::ReserveError) -> 
             protection::overload("body_memory_capacity")
         }
     }
+}
+
+/// Maximum byte length of an optional per-user prefix-cache partition key
+/// (`prompt_cache_key`, or `metadata.user_id` on Messages). Longer values are
+/// ignored and fall back to the API key's default salt.
+const MAX_CACHE_PARTITION_KEY_BYTES: usize = 256;
+const CACHE_PARTITION_CONTEXT: &[u8] = b"confidential.ai/gateway-cache-partition/v1";
+
+/// Read the optional per-user prefix-cache partition key before `api.prepare`
+/// translates or drops API-specific fields. Never logged.
+fn cache_partition_key(api: Api, payload: &Value) -> Option<&str> {
+    let value = match api {
+        Api::ChatCompletions | Api::Completions | Api::Responses => payload.get("prompt_cache_key"),
+        Api::Messages => payload
+            .get("metadata")
+            .and_then(Value::as_object)
+            .and_then(|metadata| metadata.get("user_id")),
+    };
+    value
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty() && key.len() <= MAX_CACHE_PARTITION_KEY_BYTES)
+}
+
+/// Derive the upstream `cache_salt` from the API key's base salt and an
+/// optional per-user partition key. When absent, returns `key_salt` unchanged.
+fn derive_cache_salt(key_salt: &str, partition_key: Option<&str>) -> String {
+    let Some(partition_key) = partition_key else {
+        return key_salt.to_owned();
+    };
+    let mut mac = Hmac::<Sha256>::new_from_slice(key_salt.as_bytes())
+        .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+    mac.update(CACHE_PARTITION_CONTEXT);
+    let len = u32::try_from(partition_key.len()).unwrap_or(u32::MAX);
+    mac.update(&len.to_be_bytes());
+    mac.update(partition_key.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 enum Authentication {
@@ -1515,6 +1659,9 @@ fn client_error(status: StatusCode, code: &'static str) -> Response<Body> {
         status,
         Json(json!({"error":{"code":code.0,"message":status.canonical_reason().unwrap_or("Request failed.")}})),
     ).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response.extensions_mut().insert(code);
     response
 }
@@ -1951,7 +2098,9 @@ mod tests {
         facts.finish(&metrics, "deepseek", "key_safe_1");
         let rendered = metrics.render_prometheus();
         assert!(rendered.contains("gen_ai_client_token_usage"));
-        assert!(rendered.contains("key_id=\"key_safe_1\""));
+        let key_label = format!("key_id=\"{}\"", metrics.key_pseudonym("key_safe_1"));
+        assert!(rendered.contains(&key_label));
+        assert!(!rendered.contains("key_safe_1"));
         assert!(rendered.contains("type=\"input\""));
         assert!(rendered.contains("type=\"output\""));
         assert!(rendered.contains("gen_ai_usage_cache_read_input_tokens"));

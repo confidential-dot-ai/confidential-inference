@@ -11,6 +11,7 @@ collection:
     tlsServerName: metrics.example.invalid
     tlsMinimumVersion: TLS1.3
     clientIdentity: dedicated-deployment-certificate
+
     sourceCidr: 192.0.2.1/32
     privateNetworkPolicyRequired: true
     inferenceFailurePolicy: fail-open
@@ -26,6 +27,11 @@ collection:
   sensitiveLabelsForbidden:
     - authorization
     - api_key
+    - api_key_id
+    # Gateway Prometheus metrics export a keyed pseudonym under the `key_id`
+    # label (`kp_...` from `KeyPseudonyms::pseudonym`), never the raw key record ID;
+    # see `docs/telemetry-egress.md`.
+
     - api_key_hash
     - client_secret
     - access_token

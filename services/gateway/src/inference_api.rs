@@ -600,6 +600,9 @@ const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
     "bootstrap_pair_key",
     "bootstrap_port",
     "bootstrap_room",
+    // `proxy_inference` strips any client-supplied `cache_salt` before
+    // `sanitize_parameters` runs and replaces it with the gateway-derived
+    // salt; kept here as defense in depth for direct callers.
     "cache_salt",
     "chat_template",
     "custom_logit_processor",

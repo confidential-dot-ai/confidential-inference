@@ -302,8 +302,10 @@ pub(crate) fn request(payload: &Value, allow_images: bool) -> Result<Value, Inva
     if let Some(level) = effort {
         result["reasoning_effort"] = json!(level);
     }
-    // metadata identifies the caller for some providers. This service keeps
-    // no customer metadata and does not send it to the worker.
+    // metadata identifies the caller for some providers. proxy_inference reads
+    // metadata.user_id before this translation to partition the prefix-cache
+    // salt; this service keeps no customer metadata and does not send it to
+    // the worker.
     Ok(result)
 }
 
@@ -472,7 +474,9 @@ impl Output for MessagesOutput {
     }
     fn failure(&mut self, failure: io::Error) -> io::Result<Vec<u8>> {
         if self.streaming {
-            let status = if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
+            let status = if failure.kind() == io::ErrorKind::PermissionDenied {
+                StatusCode::UNAUTHORIZED
+            } else if upstream_error_event(&failure).is_some_and(|event| event.rate_limited) {
                 StatusCode::TOO_MANY_REQUESTS
             } else if upstream_error_event(&failure).is_some_and(|event| event.client_error) {
                 StatusCode::BAD_REQUEST

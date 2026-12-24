@@ -130,7 +130,13 @@ impl Output for OpenAiOutput {
             return Err(error);
         }
         let incomplete = "The inference response failed before it was complete.";
-        let (message, code, kind) = if error.kind() == io::ErrorKind::TimedOut {
+        let (message, code, kind) = if error.kind() == io::ErrorKind::PermissionDenied {
+            (
+                "The API key is no longer active.",
+                "invalid_api_key",
+                "authentication_error",
+            )
+        } else if error.kind() == io::ErrorKind::TimedOut {
             (incomplete, "upstream_timeout", "server_error")
         } else if upstream_error_event(&error).is_some_and(|event| event.rate_limited) {
             (
