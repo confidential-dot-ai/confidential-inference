@@ -335,8 +335,10 @@ impl GatewayMetrics {
     /// is known. Authentication failures use [`Self::record_rejection`], so a
     /// fake `key_id` can never enter Prometheus.
     pub fn record_request(&self, model: &str, key_id: &str, status: u16) {
+        let mut buf = [0_u8; 5];
+        let status = format_u16(status, &mut buf);
         self.requests
-            .with_label_values(&[model, key_id, &status.to_string()])
+            .with_label_values(&[model, key_id, status])
             .inc();
     }
 
@@ -393,10 +395,10 @@ impl GatewayMetrics {
 
     /// Observe caller-visible request time for an authenticated inference call.
     pub fn observe_request_duration(&self, model: &str, status: u16, seconds: f64) {
+        let mut buf = [0_u8; 5];
+        let status = format_u16(status, &mut buf);
         observe(
-            &self
-                .request_duration
-                .with_label_values(&[model, &status.to_string()]),
+            &self.request_duration.with_label_values(&[model, status]),
             seconds,
         );
     }
@@ -537,8 +539,10 @@ impl GatewayMetrics {
 
     /// Count one usage event the admin refused and the gateway dropped.
     pub fn record_usage_event_rejected(&self, status: u16) {
+        let mut buf = [0_u8; 5];
+        let status = format_u16(status, &mut buf);
         self.usage_events_rejected
-            .with_label_values(&[status.to_string()])
+            .with_label_values(&[status])
             .inc();
     }
 
@@ -556,6 +560,19 @@ impl GatewayMetrics {
             .with_label_values(&[model, reason])
             .inc();
     }
+}
+
+fn format_u16(mut value: u16, buf: &mut [u8; 5]) -> &str {
+    let mut index = buf.len();
+    loop {
+        index -= 1;
+        buf[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[index..]).unwrap_or("0")
 }
 
 fn registry_with_env(environment: String) -> Registry {
@@ -750,5 +767,13 @@ mod tests {
         assert!(rendered.contains(
             "gateway_key_registry_fetch_failed_total{reason=\"unreachable\",env=\"staging\"} 1"
         ));
+    }
+
+    #[test]
+    fn format_u16_matches_to_string() {
+        let mut buf = [0_u8; 5];
+        for value in [0, 1, 9, 10, 99, 100, 200, 404, 429, 503, 999, 65_535] {
+            assert_eq!(format_u16(value, &mut buf), value.to_string());
+        }
     }
 }

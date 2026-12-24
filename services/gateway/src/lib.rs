@@ -57,8 +57,16 @@ use protection::{ProtectionConfig, ProtectionState};
 use response_metrics::ResponseMetrics;
 
 /// A key source that gave no answer: the request is refused with `503`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoAnswer;
+
+/// Outcome of classifying one bearer token against the key source.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BearerStatus {
+    Active(String),
+    Revoked(String),
+    Invalid,
+}
 
 pub trait ApiKeyVerifier: Send + Sync + 'static {
     fn verify_bearer(&self, bearer: &str) -> Option<String>;
@@ -72,6 +80,22 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
     /// Return the stable record ID only when the supplied key is revoked.
     fn verify_revoked_bearer(&self, _bearer: &str) -> Option<String> {
         None
+    }
+
+    /// Classify a bearer as active, revoked, or invalid in one step.
+    fn authenticate_bearer<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> BoxFuture<'a, Result<BearerStatus, NoAnswer>> {
+        Box::pin(async move {
+            if let Some(key_id) = self.lookup(bearer).await? {
+                Ok(BearerStatus::Active(key_id))
+            } else if let Some(key_id) = self.verify_revoked_bearer(bearer) {
+                Ok(BearerStatus::Revoked(key_id))
+            } else {
+                Ok(BearerStatus::Invalid)
+            }
+        })
     }
 
     /// Return whether this verifier can authenticate a request right now.
@@ -1214,9 +1238,7 @@ fn relay_stream<H: Send + 'static>(
                                     let short = observed || model_response.choice_finished();
                                     read_on.want(is_event_stream && short && !(model_response.stream_done() || model_response.usage_complete()));
                                 }
-                                for &byte in &output {
-                                    match byte { b'\n' => { event_ended = !line_open; line_open = false; }, b'\r' => {}, _ => { event_ended = false; line_open = true; } }
-                                }
+                                (event_ended, line_open) = sse_boundary(&output, event_ended, line_open);
                                 if !output.is_empty() { yield Ok::<_, std::io::Error>(axum::body::Bytes::from(output)); }
                             },
                             Err(error) => { if let Some(usage) = &mut usage_request { usage.finish(if model_response::upstream_error_event(&error).is_some() { usage::Outcome::Failed } else { usage::Outcome::Interrupted }); } let reason = if model_response::upstream_error_event(&error).is_some() { "upstream_error" } else { "interrupted" }; metrics.record_stream_error(api.metric_label(), reason); yield stream_failure(model_response.failure(error), event_ended, line_open); break; }
@@ -1355,6 +1377,17 @@ where
     }
 }
 
+// CR does not affect framing. Only the last two other bytes can change
+// whether a keep-alive or error would interrupt a partially sent event.
+fn sse_boundary(bytes: &[u8], event_ended: bool, line_open: bool) -> (bool, bool) {
+    let mut tail = bytes.iter().rev().filter(|&&b| b != b'\r');
+    match tail.next() {
+        None => (event_ended, line_open),
+        Some(b'\n') => (tail.next().map_or(!line_open, |&b| b == b'\n'), false),
+        Some(_) => (false, true),
+    }
+}
+
 /// The error frame of a failed stream. It starts a new SSE event when the
 /// bytes sent so far stop inside one.
 fn stream_failure(
@@ -1414,18 +1447,17 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Authentic
     if bearer.is_empty() || bearer.len() > 256 {
         return Some(Authentication::Invalid);
     }
-    let found = state.keys.lookup(bearer).await.ok()?;
-    let authentication = if let Some(key_id) = found {
-        // A domain-specific MAC keyed by the bearer is stable across
-        // gateway replicas and changes when the credential changes.
-        let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
-        mac.update(b"confidential.ai/gateway-cache-salt/v1");
-        Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
-    } else if let Some(key_id) = state.keys.verify_revoked_bearer(bearer) {
-        Authentication::Revoked(key_id)
-    } else {
-        Authentication::Invalid
+    let authentication = match state.keys.authenticate_bearer(bearer).await.ok()? {
+        BearerStatus::Active(key_id) => {
+            // A domain-specific MAC keyed by the bearer is stable across
+            // gateway replicas and changes when the credential changes.
+            let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
+                .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+            mac.update(b"confidential.ai/gateway-cache-salt/v1");
+            Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
+        }
+        BearerStatus::Revoked(key_id) => Authentication::Revoked(key_id),
+        BearerStatus::Invalid => Authentication::Invalid,
     };
     Some(authentication)
 }
@@ -1881,6 +1913,21 @@ mod tests {
             .to_str()
             .unwrap_or_default();
         assert!(allowed.contains("x-smg-routing-key"), "{allowed}");
+    }
+
+    #[test]
+    fn sse_boundaries_survive_arbitrary_chunk_splits() {
+        for (frame, expected) in [
+            (&b"data: hello"[..], (false, true)),
+            (&b"data: hello\r\n"[..], (false, false)),
+            (&b"data: hello\r\n\r\n"[..], (true, false)),
+            (&b"data: a\n\ndata: b\n"[..], (false, false)),
+        ] {
+            for split in 0..=frame.len() {
+                let (ended, open) = sse_boundary(&frame[..split], true, false);
+                assert_eq!(sse_boundary(&frame[split..], ended, open), expected);
+            }
+        }
     }
 
     #[test]
