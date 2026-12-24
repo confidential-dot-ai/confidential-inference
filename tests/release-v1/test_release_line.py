@@ -141,7 +141,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_cannot_change_which_application_inputs_require_new_images(self):
         for path in ("scripts/affected-release-images.py", "scripts/build-release-manifest.py",
-                     "scripts/release_spec.py", "scripts/confidential_sglang_release.py"):
+                     "scripts/release_spec.py", "scripts/confidential_sglang_release.py",
+                     "scripts/c8s_release.py", "api/image-publication-manifest.schema.json", "scripts/recipe-values.py"):
             with self.subTest(path=path):
                 self.git("switch", "-q", "release/12.34")
                 self.tip = self.save(path)

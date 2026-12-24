@@ -677,13 +677,10 @@ def signed_c8s_release(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, A
     """
     key = (c8s["release"], c8s["sourceCommit"])
     if key not in SIGNED_RELEASES:
-        with tempfile.TemporaryDirectory(prefix="c8s-release-") as directory:
-            try:
-                signed, path = c8s_releases.signed_allowlist_seed(
-                    c8s["release"], c8s["sourceCommit"], Path(directory), allow_beta="-beta." in c8s["release"])
-            except (c8s_releases.ReleaseError, ValueError) as error:
-                raise GenerationError(f"no signed C8s allowlist seed for {c8s['release']}: {error}") from error
-            SIGNED_RELEASES[key] = (signed, read_json(path))
+        try:
+            SIGNED_RELEASES[key] = c8s_releases.verified_seed(c8s)
+        except c8s_releases.ReleaseError as error:
+            raise GenerationError(str(error)) from error
     signed, seed = SIGNED_RELEASES[key]
     return copy.deepcopy(signed), copy.deepcopy(seed)
 
@@ -691,18 +688,14 @@ def signed_c8s_release(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, A
 def core_seed(c8s: dict[str, Any]) -> dict[str, Any]:
     """The seed entries the release allowlist must mirror: the signed seed asset of the pinned C8s release."""
     _signed, seed = signed_c8s_release(c8s)
-    if seed.get("schema") != "c8s.allowlist/v1" or not isinstance(seed.get("workloads"), dict):
-        raise GenerationError("the C8s node seed has no valid allowlist")
     return seed["workloads"]
 
 
 def component_set_file(c8s: dict[str, Any]) -> bytes:
-    """The component set file of the pinned commit in release/inputs/c8s-component-sets/:
-    the bytes of the C8s release asset, which scripts/bump-c8s.py records."""
-    path = ROOT / "release/inputs/c8s-component-sets" / (c8s["sourceCommit"] + ".json")
-    if not path.exists():
-        raise GenerationError(f"no C8s component set file for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
-    return path.read_bytes()
+    try:
+        return c8s_releases.component_set_file(c8s, ROOT)
+    except c8s_releases.ReleaseError as error:
+        raise GenerationError(str(error)) from error
 
 
 def component_set_version(c8s: dict[str, Any]) -> str:
@@ -721,9 +714,10 @@ def components_section(c8s: dict[str, Any]) -> dict[str, Any]:
 
 
 def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
-    """The pinned release's component set: its version, and the name and SHA-256 of the C8s release asset."""
-    return {"version": component_set_version(c8s), "asset": f"component-set-{c8s_releases.PLATFORM}.json",
-            "sha256": "sha256:" + hashlib.sha256(component_set_file(c8s)).hexdigest()}
+    try:
+        return c8s_releases.component_set_pin(c8s, ROOT)
+    except c8s_releases.ReleaseError as error:
+        raise GenerationError(str(error)) from error
 
 
 def render_component_set(executable: Path, inputs: dict[str, Any]) -> bytes:
