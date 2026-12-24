@@ -7,7 +7,7 @@ A deployment with `gateway.keySource: cloud` checks API keys at Confidential Clo
 - `/ready` stays 200; an outage is no readiness signal.
 - `gateway_rejections{reason="key_registry_not_ready"}` is normally zero. It rises when Cloud gives no answer (outage, `429`/`5xx`, a wrong `gateway.cloud.address` or `url` host, a TLS failure) and, briefly, for checks that straddled a clear of a full answer cache.
 - A clear of the full answer cache (100,000 keys) gives a short burst of 503s for checks that straddle it, in the same counter, indistinguishable from a brief outage. Use a `for` duration (a few minutes) on the alert so a self-healing clear does not page.
-- `gateway_rejections{reason="invalid_api_key"}` counts refused keys: unknown, revoked, out of credits, or of an org not in `allowedOrgs` (none with `allOrgs`).
+- `gateway_rejections{reason="invalid_api_key"}` counts refused keys: unknown, revoked, out of credits (only with `allOrgs` or usage reports), or of an org not in `allowedOrgs` (none with `allOrgs`).
 
 ## What to do
 
