@@ -363,7 +363,7 @@ pub fn router_with_admin_and_catalog(
         .route("/v1/messages", post(messages))
         // A custom fallback wins the merge below, so an unknown path is a
         // plain 404 rather than the admin router's authenticated fallback.
-        .fallback(|| async { StatusCode::NOT_FOUND })
+        .fallback(unknown_path)
         // The handler enforces the configured limit with the API error body.
         // This layer only bounds the largest limit the settings accept.
         .layer(RequestBodyLimitLayer::new(MAXIMUM_BODY_BYTES_CEILING))
@@ -517,6 +517,16 @@ async fn messages_errors(request: Request, next: Next) -> Response<Body> {
     } else {
         response
     }
+}
+
+async fn unknown_path(State(state): State<Arc<AppState>>, request: Request) -> Response<Body> {
+    protection::refuse_unread(
+        &state.protection,
+        state.config.protection.body_timeout,
+        request,
+        StatusCode::NOT_FOUND.into_response(),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_lines)]

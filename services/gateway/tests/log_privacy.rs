@@ -1018,17 +1018,20 @@ async fn a_source_refusal_releases_capacity_before_draining() {
 
 /// A client outside the allowlist that is still uploading gets the 403 on a
 /// connection that is not reset, so the front door relays it.
-#[tokio::test]
-async fn a_source_refusal_reaches_a_client_that_is_still_uploading() {
+/// Uploads a body in two halves twice on one connection, and returns whether
+/// each upload was written whole and the answer, read until it holds `end`.
+async fn split_uploads(
+    app: axum::Router,
+    method: &str,
+    path: &str,
+    end: &str,
+) -> Vec<(bool, String)> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let (_captured, _guard) = capture();
-    let admin = Admin::new(&["203.0.113.0/24"]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
-    let app = admin.app.clone();
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
@@ -1040,9 +1043,10 @@ async fn a_source_refusal_reaches_a_client_that_is_still_uploading() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let body = vec![b'x'; 64 * 1_024];
-    for attempt in 0..2 {
+    let mut uploads = Vec::new();
+    for _ in 0..2 {
         let head = format!(
-            "PUT {SNAPSHOT_ROUTE} HTTP/1.1\r\nHost: gateway\r\nContent-Length: {}\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: gateway\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
         let (first, rest) = body.split_at(body.len() / 2);
@@ -1052,18 +1056,43 @@ async fn a_source_refusal_reaches_a_client_that_is_still_uploading() {
         written = written && stream.write_all(rest).await.is_ok();
         let mut answer = Vec::new();
         let mut buffer = [0u8; 4_096];
-        while !String::from_utf8_lossy(&answer).contains("source_not_allowed") {
+        while !String::from_utf8_lossy(&answer).contains(end) {
             match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await {
                 Ok(Ok(read)) if read > 0 => answer.extend_from_slice(&buffer[..read]),
                 _ => break,
             }
         }
-        let answer = String::from_utf8_lossy(&answer);
-        assert!(written, "{attempt}: the upload was cut off: {answer:?}");
-        assert!(answer.starts_with("HTTP/1.1 403"), "{attempt}: {answer:?}");
-        assert!(
-            answer.contains("source_not_allowed"),
-            "{attempt}: {answer:?}"
-        );
+        uploads.push((written, String::from_utf8_lossy(&answer).into_owned()));
+    }
+    uploads
+}
+
+#[tokio::test]
+async fn a_source_refusal_reaches_a_client_that_is_still_uploading() {
+    let (_captured, _guard) = capture();
+    let admin = Admin::new(&["203.0.113.0/24"]);
+    for (written, answer) in split_uploads(
+        admin.app.clone(),
+        "PUT",
+        SNAPSHOT_ROUTE,
+        "source_not_allowed",
+    )
+    .await
+    {
+        assert!(written, "the upload was cut off: {answer:?}");
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer:?}");
+        assert!(answer.contains("source_not_allowed"), "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_path_reaches_a_client_that_is_still_uploading() {
+    let (_captured, _guard) = capture();
+    let admin = Admin::new(&[]);
+    for (written, answer) in
+        split_uploads(admin.app.clone(), "POST", "/v1/embeddings", "\r\n\r\n").await
+    {
+        assert!(written, "the upload was cut off: {answer:?}");
+        assert!(answer.starts_with("HTTP/1.1 404"), "{answer:?}");
     }
 }
