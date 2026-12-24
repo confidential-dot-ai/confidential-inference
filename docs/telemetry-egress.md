@@ -35,8 +35,12 @@ Terms:
 Each configured pair pool supplies its own worker, GPU and log sources.
 The collector reads the named ports of the headless Services through DNS
 SRV records. It accepts only the expected pod name, service, namespace
-and port. The job name stays fixed as replicas change. The pod name is
-the `replica` label. The chart sets `model_name` to the served model
+and port. The discovery job stays fixed as replicas change. The pod name
+is the `replica` label. The exported `job` label keeps the previous per-replica
+name so existing workers keep their time series when discovery starts.
+Adding `model_name` to a previously unlabeled series, such as a GPU gauge
+or `up`, creates a new series. During the transition, use the most recent
+sample per target when a query can see both. The chart sets `model_name` to the served model
 for both workers and GPUs. The GPU hardware label stays `modelName`.
 A pool with zero replicas has no active targets. Removing a pool removes
 its discovery rules. A new model or port needs a new signed render.

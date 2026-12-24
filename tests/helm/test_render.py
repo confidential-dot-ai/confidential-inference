@@ -767,6 +767,7 @@ def check_telemetry_collector() -> None:
     assert config["extensions"]["oauth2client"]["token_url"].startswith(relay + "entra/")
     jobs = config["receivers"]["prometheus"]["config"]["scrape_configs"]
     assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker", "otelcol"]
+    assert jobs[2]["relabel_configs"][-1] == {"source_labels": ["replica"], "target_label": "job"}
     assert jobs[2]["dns_sd_configs"] == [
         {"names": ["_inference._tcp.inference-workers.default.svc.cluster.local"], "type": "SRV"}]
     more = render(*TELEMETRY, "--set", "telemetry.traces.enabled=true", "--set", "inference.replicas=5")
