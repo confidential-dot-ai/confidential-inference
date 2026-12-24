@@ -294,7 +294,7 @@
       }
     },
     "confidentialSglang": {
-      "description": "The confidential-sglang release record of the engine and router images (scripts/confidential_sglang_release.py). The images are also in images, as confidentialSglangEngine and confidentialSglangRouter. Their build evidence is this record: two clean builds with equal digests, not this repository's image publication.",
+      "description": "The confidential-sglang release record of the engine and router images, and the engine-cpu image when the record has it (scripts/confidential_sglang_release.py). The images are also in images, as confidentialSglangEngine, confidentialSglangRouter and, when present, confidentialSglangEngineCpu. Their build evidence is this record: two clean builds with equal digests, not this repository's image publication.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -306,6 +306,12 @@
         "runId",
         "images"
       ],
+      "dependentRequired": {
+        "secondaryRecord": ["secondaryRecordSha256", "secondaryEngine"],
+        "secondaryRecordSha256": ["secondaryRecord", "secondaryEngine"],
+        "secondaryEngine": ["secondaryRecord", "secondaryRecordSha256"],
+        "secondaryLayouts": ["secondaryRecord", "secondaryRecordSha256", "secondaryEngine"]
+      },
       "properties": {
         "repository": {
           "const": "confidential-dot-ai/confidential-sglang"
@@ -321,6 +327,47 @@
         "recordSha256": {
           "description": "The SHA-256 of the record asset.",
           "$ref": "#/$defs/sha256Digest"
+        },
+        "secondaryRecord": {
+          "description": "Optional second confidential-sglang record whose engine image is exposed as images.confidentialSglangEngineSecondary for side-by-side engine ramps.",
+          "type": "string",
+          "pattern": "^images-[0-9a-f]{12}$"
+        },
+        "secondaryRecordSha256": {
+          "description": "The SHA-256 of the optional secondary record asset.",
+          "$ref": "#/$defs/sha256Digest"
+        },
+        "secondaryEngine": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reference",
+            "buildDigests"
+          ],
+          "properties": {
+            "reference": {
+              "$ref": "#/$defs/imageReference"
+            },
+            "buildDigests": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "items": {
+                "$ref": "#/$defs/sha256Digest"
+              }
+            }
+          }
+        },
+        "secondaryLayouts": {
+          "description": "SHA-256 digests of the launch layout files baked into the optional secondary engine record.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z0-9][a-z0-9.-]{0,62}$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256Digest"
+          }
         },
         "sourceCommit": {
           "$ref": "#/$defs/gitCommit"
@@ -339,6 +386,27 @@
           ],
           "properties": {
             "engine": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "buildDigests"
+              ],
+              "properties": {
+                "reference": {
+                  "$ref": "#/$defs/imageReference"
+                },
+                "buildDigests": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 2,
+                  "items": {
+                    "$ref": "#/$defs/sha256Digest"
+                  }
+                }
+              }
+            },
+            "engine-cpu": {
               "type": "object",
               "additionalProperties": false,
               "required": [

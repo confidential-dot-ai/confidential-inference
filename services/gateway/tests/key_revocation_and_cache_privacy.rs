@@ -958,3 +958,51 @@ async fn inference_responses_carry_cache_control_no_store() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn upstream_failures_carry_cache_control_no_store() -> Result<(), Box<dyn std::error::Error>>
+{
+    let keys = Arc::new(KeyStore::new(PEPPER.to_vec(), "staging").map_err(|e| format!("{e:?}"))?);
+    keys.apply(&serde_json::from_value(active_both_snapshot(1))?)
+        .map_err(|e| format!("{e:?}"))?;
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        listener.local_addr()?
+    };
+    let mut upstreams = vec![("unreachable", closed)];
+    for (name, status) in [
+        ("400", StatusCode::BAD_REQUEST),
+        ("500", StatusCode::INTERNAL_SERVER_ERROR),
+        ("503", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        upstreams.push((name, listener.local_addr()?));
+        let router = Router::new().fallback(move || async move { status });
+        tokio::spawn(async move { axum::serve(listener, router).await });
+    }
+    for (name, upstream) in upstreams {
+        let app = gateway_app(
+            upstream,
+            keys.clone(),
+            Arc::new(GatewayMetrics::new("staging")),
+            ProtectionConfig::default(),
+        );
+        for route in ALL_INFERENCE_ROUTES {
+            let resp = app
+                .clone()
+                .oneshot(inference_request(
+                    route,
+                    BEARER_A,
+                    &minimal_body(route, false),
+                ))
+                .await?;
+            assert!(!resp.status().is_success(), "{route} upstream={name}");
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL),
+                Some(&header::HeaderValue::from_static("no-store")),
+                "{route} upstream={name}"
+            );
+        }
+    }
+    Ok(())
+}

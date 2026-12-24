@@ -7,4 +7,6 @@ python3 "$repo_root/tests/helm/test_staging_validation_agent.py"
 python3 -m unittest discover -s "$repo_root/tests/helm" -p test_qwen35_staging.py
 python3 -m unittest discover -s "$repo_root/tests/helm" -p test_vanilla_v41.py
 python3 -m unittest discover -s "$repo_root/tests/helm" -p test_pair_layout.py
+python3 -m unittest discover -s "$repo_root/tests/helm" -p test_observability_contract.py
+python3 -m unittest discover -s "$repo_root/tests/helm" -p test_audit_routes.py
 exit 0

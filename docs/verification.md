@@ -239,6 +239,17 @@ and run the checks for that policy with the earlier bundle. If you do not
 approve a policy, stop: the node ran under it, and its history starts again
 only when the node restarts.
 
+A deployment whose gateway checks keys at Confidential Cloud names it in the
+gateway's settings; read which orgs it serves and where it checks keys (the
+other markers of the mode are in the chart README, "Confidential Cloud keys"):
+
+```sh
+jq -r '.workloads.gateway.containers[0].env.values.GATEWAY_RUNTIME_CONFIG | fromjson | .cloudKeys // "admin"' "$POLICY"
+```
+
+`admin` means the settings carry no `cloudKeys` (or `null`): the deployment
+takes its keys from its own admin. An object means cloud mode.
+
 A policy has three sections: `schema`, `workloads`, and
 `components`. `components` must hold the component set of the pinned C8s
 release and nothing else. A component set admits the containers that C8s
@@ -477,6 +488,22 @@ It does not require clients to verify raw GPU reports, and the endpoint does
 not return those reports. TEErminator does not claim to be a separate NVIDIA
 verifier. The serving workers must remain inside that measured enforcement
 boundary.
+
+GPU evidence stays in the node by design, so that verifying a deployment does
+not grow with its number of GPUs. A deployment runs several GPUs per
+worker and replaces workers over time, while a client talks to one front
+door. A client that verified GPU reports itself would need a fresh report for
+every GPU and a way to know which GPU serves its request. The node makes that
+check once, at boot, where the GPU and the confidential VM that drives it are
+both present, and the worker image measurement covers the gate. A client does
+not attest each worker: it reaches that measurement through the Trust
+Authority, which certifies only the node images in its current
+operator-signed node set.
+
+The gate runs once per boot. Its attestation service calls the NVIDIA Remote
+Attestation Service from inside the node, so a GPU worker needs egress to
+that service when it starts. C8s documents the checks and their limits in
+[GPU attestation](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/main/docs/gpu-attestation.md).
 
 ## Configuration negative tests
 

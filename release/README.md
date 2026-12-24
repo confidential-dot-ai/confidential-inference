@@ -15,8 +15,8 @@ environment with `scripts/render-allowlist.py`. See the terms in
 
 The repository holds no digest of an image that it builds. The release build
 takes each one from the publication evidence and base release manifest, so a
-release needs no commit that pins image digests. The release commit is the
-image source commit, or the nearest earlier `main` commit with the same build
+release needs no commit that pins image digests. The image source commit is
+the release commit, or the nearest earlier `main` commit with the same build
 inputs.
 
 ## Files
@@ -27,7 +27,7 @@ inputs.
 | `node-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the node image. It holds MRTD, RTMR1, and RTMR2 |
 | `ta-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `taImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
 | `inputs/image-config.json` | `generate-release-allowlist.py --refresh-image-config` | The `ENV`, `ENTRYPOINT`, and `CMD` of every image in `spec.yaml` that this repository does not build, and of the C8s core images. Review the diff by hand |
-| `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
+| `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images (and engine-cpu when present) by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit |

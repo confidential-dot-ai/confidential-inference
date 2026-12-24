@@ -25,10 +25,11 @@ has no values files: each environment keeps its own
 
 The gateway uses one internal HTTP service behind the C8s router. Public inference
 requests and signed admin requests use that same entry path. The gateway reads
-its API-key pepper and its admin client configuration from C8s
-application-secret memory. It keeps no state on disk: it pulls the API keys
-from the admin (`gateway.admin` is its egress), is Ready only once it holds
-them, and sends usage events back to the admin (`gateway.usage.enabled`).
+its API-key pepper (and, with `gateway.keySource: admin`, its admin client
+configuration) from C8s application-secret memory. It keeps no state on disk. With
+`gateway.keySource: admin` (the default), it pulls the API keys from the admin
+(`gateway.admin` is its egress), is Ready only once it holds them, and sends
+usage events back to the admin (`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -46,11 +47,102 @@ The chart has no operator-key values. Clients pin the reviewed policy and
 route digest instead.
 
 The gateway's settings are one environment variable, `GATEWAY_RUNTIME_CONFIG`,
-so the exact allowlist pins them. The gateway mounts only the admin signer
-certificate and the admin API key hashes, which differ per deployment.
+so the exact allowlist pins them. With `gateway.keySource: admin` the gateway
+mounts only the admin signer certificate and the admin API key hashes, which
+differ per deployment; with `cloud` it mounts neither.
 
 The chart does not own public addresses, DNS, secret-manager paths, machine
 names, or resource sizes. Keep those values in the operator repository.
+
+## Confidential Cloud keys (`gateway.keySource: cloud`)
+
+With `gateway.keySource: cloud`, Confidential Cloud keeps the keys instead
+(`services/gateway/src/cloud_keys.rs`). The gateway checks each new key at
+`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, plus
+the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
+each whoami answer means (`401 invalid_api_key`, `503
+key_registry_not_ready`) is in
+[api/README.md](../../api/README.md#confidential-cloud-whoami), the one
+reference for that contract.
+
+### What the chart renders
+
+- Cloud mode is selected only by `cloudKeys` in the pinned
+  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs, key defaults).
+  `gateway.admin.*` is then not read, pinned or checked, and no allowlist
+  input; switching back to `admin` checks it again.
+- `gateway.cloud.monitoringKeyIds` lists the operator's monitoring keys by
+  Cloud record ID (`ik-...`, up to 16). Such a key is served whatever its org,
+  with the same caching, expiry, revocation and `keyDefaults`; any other key
+  of the operator's org is refused. The list is in `cloudKeys`, so the
+  allowlist shows it. Its traffic carries its key ID in the per-key metrics
+  and logs like any key. A monitoring key is trusted by identity, not by org:
+  moving it to another org does not change its access; rotating it means
+  editing `monitoringKeyIds` and rolling.
+- `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
+  the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
+  must be Cloud's routable IPv4 address: the chart refuses the example url and
+  address and `0.0.0.0`. It must be a stable address that Cloud publishes for
+  the API origin (one that does not change without an operator action): a
+  moved address makes every new key `503` until the value is updated and the
+  gateway rolled (`docs/runbooks/cloud-key-source.md`).
+- `hostAliases` pins the origin's host to `gateway.cloud.address`; the
+  `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
+  TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
+  volumes (`hostname: gateway` and `enableServiceLinks: false` as in admin
+  mode). A verifier reads the mode from these.
+- The `confidential.ai/c8s-secrets` annotation releases only the pepper, the
+  secrets grant that C8s enforces.
+- The pod reads only the pepper secret. What leaves it: each new presented key
+  of the inference-key form (also one Cloud then refuses or places in another
+  org), as the bearer token of one whoami over TLS checked against the image's
+  public roots (the address is pinned, the certificate is not); no prompt and
+  no usage.
+
+### Limits
+
+- Every key gets `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`; no
+  token budget, which needs usage events), per gateway replica like the
+  admin's key limits. `keyDefaults.concurrency` replaces
+  `gateway.protection.perKeyConcurrency` when set.
+- With `keyDefaults: {}` (the default) a key has no request rate limit of its
+  own, only `gateway.protection`: one key from many addresses can use the
+  whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
+  production; leaving it out is an accepted risk only for trusted orgs.
+- A check holds the request's global and per-address permits for at most
+  10 s, so a Cloud outage or a spray of new keys is bounded by
+  `gateway.protection`. Each request with a key that has no kept answer makes
+  one check (concurrent requests with one new key each make their own).
+- Answers are kept a minute, up to 100,000; a full cache is cleared, and a
+  live answer from a check that started before the clear is no answer, since
+  the clear may have dropped a newer refusal of its key.
+- Every new string of the inference-key form costs one whoami call. Cloud
+  limits only refusals, by the gateway's address, so after a spray of unknown
+  keys it answers `429`; then new keys get `503` and kept live keys are
+  served only while their answer is under a minute old (an accepted risk).
+
+### Revocation
+
+A key revoked at Confidential Cloud is served for at most a minute, extended
+to up to ten minutes only while Cloud gives no answer for a reason other than
+a `429` (which a caller can cause), and never past the `expiresAt` that
+whoami returned. A key whose whoami gives no `expiresAt` (or `null`) has no
+expiry bound at the gateway: only those windows apply.
+
+### Operations
+
+`/ready` stays 200 in this mode. A Cloud outage or `429`, a wrong
+`gateway.cloud.address` or `url` host, or a TLS failure shows only as requests
+refused `503 key_registry_not_ready`; alert on
+`gateway_rejections{reason="key_registry_not_ready"}`, which is normally zero
+in this mode. A clear of the full answer cache gives a short burst of 503s in
+the same counter, indistinguishable from a brief outage (an accepted risk):
+give the alert a `for` duration of a few minutes. The cache is filled per
+presented key string, so a sustained spray of well-formed unknown keys can
+also cause clears, independent of Cloud's `429`. A key of a served org that gets `401 invalid_api_key` can mean
+the pinned `cloudKeys.allowedOrgs` does not list that org (the chart checks
+only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
+[cloud key source](../../docs/runbooks/cloud-key-source.md).
 
 ## Upgrade and rollback
 
@@ -124,6 +216,53 @@ Two entries with the same content are refused, so a slot must differ from the
 serving one in image or settings. Workload overrides of `Deployment/gateway`
 apply to every slot.
 
+### Router slots
+
+An in-place `sglang-router` change is also an outage under C8s: overwriting
+the single `sglang-router` allowlist entry stops the running pod after the
+node delay (90 s) before the replacement is Ready.
+
+`router.slot: b` names the router Deployment and its allowlist entry
+`sglang-router-b` (no slot: `sglang-router`) and adds the pod label
+`confidential.ai/router-slot: b`. Both slots stay behind the unchanged
+`sglang-router` and `router-headless` Services. `router.previousDeployment`
+keeps the serving Deployment (`sglang-router` or `sglang-router-<slot>`)
+exactly as it runs until the new slot is Ready:
+
+1. Render the allowlist with `router.slot: b` and add the entry
+   `sglang-router-b`. Keep the serving entry. Wait for the node delay (90 s).
+2. `helm upgrade` with `router.slot=b` and
+   `router.previousDeployment=sglang-router`. Wait until `sglang-router-b` is
+   Ready.
+3. `helm upgrade` without `router.previousDeployment`. Helm deletes the old
+   Deployment; Kubernetes removes it from Service Endpoints and its pod drains
+   (`router.endpointDrainSeconds` + `router.shutdownGraceSeconds`).
+4. Remove the old allowlist entry after the old pod is gone.
+
+Workload overrides of `Deployment/sglang-router` apply to every slot.
+
+## Gateway placement
+
+By default the gateway, the telemetry collector and the staging validation
+client share one node-name pin, `scheduling.gatewayNodeName`. With
+`scheduling.gatewayNodeSelector` set, the scheduler places each of the three
+on any node with those labels instead, for example a managed node pool's
+`cloud.confidential.ai/node-pool: gateway`, so they can move when the pool
+replaces a node. Nothing needs them on one node: they reach each other
+through Services, so the selector may spread them over the pool.
+`gatewayNodeName` stays required by the schema and is not used then.
+
+Every node the selector matches must be able to run the gateway: the C8s
+node image and mesh. Together the matched nodes need room for
+`gateway.replicas` gateway pods plus one surge pod during a roll (both
+gateway Deployments during a slot change), the telemetry collector and the
+staging validation client. A selector that
+matches no node leaves the pods Pending; after setting it, check that
+`kubectl get nodes -l <selector>` lists a node and that the pods are Ready.
+The router has its own placement: `scheduling.routerNodeName` (or
+`inferenceNodeName`) by name, or `scheduling.routerNodeSelector` by node
+labels (see workers and the router).
+
 ## Workers and the router
 
 All worker pods are one C8s workload: the `confidential.ai/cw` annotation
@@ -141,8 +280,28 @@ The scheduler places a worker that downloads its model
 (`inference.model.download`): on a node with free GPUs and, when it is set,
 with the labels of `scheduling.inferenceNodeSelector`. A worker that reads a
 C8s model volume runs only on the nodes of `scheduling.inferenceNodeNames`
-(or on `scheduling.inferenceNodeName`), because the volume is node-local.
+(or on `scheduling.inferenceNodeName`), because the volume is node-local;
+for the pairs, `scheduling.inferencePoolSelector` below replaces that pin.
 Every worker uses the first name of `inference.model.volumeNames`.
+
+`scheduling.inferencePoolSelector` places the prefill/decode pairs by node
+labels instead, for example `cloud.confidential.ai/node-pool: gpu`: it
+replaces `inferenceNodeName`, `inferenceNodeNames` and
+`inferenceNodeSelector` for the pairs, so a pair can move within a managed
+node pool. Use it with a model download, or with a C8s model volume that
+every node of the pool holds. `inferenceNodeName` stays required by the
+schema and is not used for the pairs then. The pair StatefulSet rolls
+`OnDelete`: a running pair does not move to a newly matching node by itself.
+After setting or changing the selector, delete each `inference-pair-<i>` pod
+in turn and wait for it to be Ready before the next (each costs a full pair
+reload); a pair that is evicted or deleted later is placed by the selector. `scheduling.routerNodeSelector` places the
+cache-aware router by node labels instead of `routerNodeName`.
+
+The cluster-level router uses `router.policy` (default `cache_aware`). `cache_aware` favors prefix reuse; `random` spreads requests randomly without affinity; `round_robin` spreads request counts, not work, without affinity; `power_of_two` favors lower inflight load without prefix affinity; `prefix_hash` assigns prefixes by hash; `manual` routes by the gateway's `X-SMG-Routing-Key`, with unkeyed requests going to a random worker. Random and round-robin routing give up conversation affinity for prefix-cache reuse. The gateway emits its own key for chat completions and Responses, not completions, and ignores caller-supplied keys (see `services/gateway/src/routing_key.rs`); policies that do not consume this header leave it unused. These six names were checked against `sgl-model-gateway/src/main.rs` at the pinned confidential-sglang source `945d1e37d3ae`; recheck the CLI choices when updating that image.
+
+Recipes remain `cache_aware`-only: `routing.policy` records the chart default, not an enforced deployment setting. `router.policy`, `router.cacheThreshold`, `router.balanceAbsThreshold`, and `router.balanceRelThreshold` are direct chart overrides, not recipe fields. Changing them affects the cluster router, not the per-pair PD routers, which retain their launch plan's arguments.
+
+With `cache_aware`, `router.cacheThreshold` (default `0.3`, range 0–1) is the prefix-match fraction above which cache affinity applies. Raising it requires a stronger match; unmatched requests favor lower load. `router.balanceAbsThreshold` (default `64`, integer 0–65536) and `router.balanceRelThreshold` (default `1.5`, at least 1) override affinity only when **both** `max - min > balanceAbsThreshold` and `max > min * balanceRelThreshold`, where load is inflight requests, not KV usage. Lower balance thresholds favor even load sooner but may reduce cache reuse and duplicate cached prefixes; higher thresholds preserve affinity longer but can skew traffic under shared-prefix workloads. These three thresholds tune `cache_aware`, not the other policies. Defaults preserve the existing router arguments and allowlist; changing them requires re-rendering and signing the deployment allowlist and rolling the router.
 
 The router finds the workers with Kubernetes service discovery. It watches
 the pods of its namespace with the labels
@@ -364,7 +523,9 @@ scheduling:
   at `/mnt/c8s-data/models/persistent` once the pod's main container runs:
   read-only erofs under dm-verity.
 - The pod is pinned to `scheduling.inferenceNodeNames` (or
-  `scheduling.inferenceNodeName`); `scheduling.inferenceNodeSelector` is not
+  `scheduling.inferenceNodeName`) unless `scheduling.inferencePoolSelector`
+  is set, which replaces that pin: set it only when every node it selects
+  holds the volume. `scheduling.inferenceNodeSelector` is not
   used, because the disk is on one node.
 - The model gate is `wait-for-model` without `--plain-cache`: it waits for the
   dm-verity mount (`c8s-verity-<pod>-persistent`), probes that it refuses
@@ -373,6 +534,20 @@ scheduling:
   every file against it, as it does after a download. The volume holds the
   manifest's files and the revision metadata file at its root, and nothing
   else: an extra file stops the pair. No byte is downloaded.
+- With `mountVerification.check: root` (default `bytes`; set in the
+  deployment values, the recipe only pins the hash), the gate gets
+  `--expected-verity-root=<mountVerification.verityRootHash>` (the recipe's
+  `model.verityRootHash`). It requires that the mount's device is a C8s
+  verity mapping whose dm UUID carries that root hash, then checks the
+  revision metadata, the file list and the sizes, but does not hash every
+  byte: every read is checked by dm-verity against the release-pinned root
+  hash, and a changed block fails as an I/O error at load. The argv is in
+  the allowlist entry, so the pin is attested. `root` with
+  `inference.model.download` or without a hash does not render. It needs an
+  engine image whose wait-for-model has `--expected-verity-root`. The bytes
+  are then bound to the release by the root hash, not by the per-file
+  SHA-256 values of the manifest: the hash must be the root hash of the
+  volume built from that same manifest.
 - The release allowlist (`scripts/render-allowlist.py`) gives the pair's
   entry a `data` mount rule at `/mnt/c8s-data/models/persistent` and a
   `secrets` grant for `/confidential-inference/volumes/persistent`, from the
@@ -519,6 +694,69 @@ could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
 
+## C8s front door load balancer
+
+`c8s.frontDoorLoadBalancer.enabled` renders a Service of type LoadBalancer,
+`<release>-front-door`, in `c8s.frontDoorNamespace`. It selects the front
+door pod by `app.kubernetes.io/name: <c8s.frontDoorPodLabelName>` and
+`app.kubernetes.io/instance: c8s`, and forwards TCP 443 to the router's TLS
+listener 8443 and TCP 80 to its ACME listener 8080, which serves only the
+HTTP challenge and no inference. The Service publishes the router pod while
+it is not ready (`publishNotReadyAddresses`): a router with public hostnames
+is ready only once it holds their ACME certificate, which it gets over port
+80 of this Service, so without it the challenge never reaches the router.
+This was checked live with `externalTrafficPolicy: Cluster`. It assumes one
+router pod: with more than one matching pod, a not-ready copy would also get
+port 443 traffic, a trade-off the chart accepts to keep the ACME listener
+reachable. On a managed cluster it stands in for the
+outer public Service of `docs/network-ports.yaml` (`managedPublicEntry`), with
+the router pod, not a guest host port, as its target: it forwards TCP unchanged
+and TLS still ends in the attested router. Use it where C8s runs the router
+with only a ClusterIP Service, as on a managed cluster (C8s v0.143.0, the
+pinned release: namespace `c8s-router`, name `router`), with
+`c8s.frontDoorNamespace` and `c8s.frontDoorPodLabelName` set for that pin
+(the chart's defaults are for older pins). C8s creates that namespace; the
+chart does not.
+Leave it off where the cluster already exposes the front door. The cluster's
+cloud controller assigns the address; DNS is outside the chart. After the
+install, the Service must have endpoints:
+`kubectl -n <namespace> get endpoints <release>-front-door`. That shows only
+that the selector still matches the router pod: with
+`publishNotReadyAddresses` the pod is an endpoint before it is ready. The
+front door works once the router pod is Ready
+(`kubectl -n <namespace> get pods -l app.kubernetes.io/instance=c8s`), which
+means it holds its certificate, and a TLS handshake to the assigned address
+with the deployment's hostname succeeds. The three
+selector constants (namespace, name label, `instance: c8s`) and the ports
+change together with the C8s pin; for a new pin, compare them with the
+router's own Service (`kubectl -n <namespace> get service -o wide`).
+
+The load balancer rewrites no headers and applies none of the router's
+limits, but a cloud TCP load balancer closes a connection that carries no
+bytes for its idle timeout (often a few minutes). A non-streaming request
+sends nothing until its answer is ready, so the idle timeout must exceed
+`gateway.protection.nonStreamTimeoutSeconds` (3500 s by default) for long
+non-streaming requests. Streams send a keep-alive every 15 s while they wait
+for headers (`streamHeaderWaitSeconds` above 0) and for tokens. Set the
+provider's idle timeout with `c8s.frontDoorLoadBalancer.annotations` (string
+values, for example `"3600"`). Where the provider caps it lower, the chart
+requires `nonStreamTimeoutSeconds` to be at least `firstTokenTimeoutSeconds`,
+so lower both under the cap (a shorter wait for a queued request's first
+token), or accept that long requests must stream. The router still
+ends TLS, applies the outer forwarder limits and writes `X-Forwarded-For` and
+`X-Real-IP` from the address it observes (`docs/network-ports.yaml`,
+`publicProtection`). `c8s.frontDoorLoadBalancer.externalTrafficPolicy` sets
+the Service's policy. With `Cluster` (the default) a node may source-NAT the
+connection: the router then sees a node's address, so its per-address limits
+(32 connections, 10 new connections a second) and the gateway's become one
+budget for all clients behind that node, and logs record the node. `Local`
+keeps the client's address; the cloud load balancer then sends traffic only
+to the node that runs the router pod. Check it once per cluster: send a
+request from a known address and check that the router sees that address,
+not a node's (for example in the router's access log). End to end, verify the assigned address with the deployment's
+hostname as a client does ([client verification](../../docs/verification.md)).
+With the load balancer on, the cloud's load balancer is the public edge.
+
 ## Gateway admission
 
 The gateway admits at most `gateway.protection.inferenceConcurrency`
@@ -591,5 +829,6 @@ cache reads out). A worker reports them with `--enable-cache-report`; the
 chart sets it on the aggregated worker, and a pair's launch plan must set it.
 
 The gateway derives its own `X-SMG-Routing-Key` when it can identify a
-conversation and ignores the caller's routing header. The aggregated router's
-`cache_aware` policy picks a worker by prefix match and load.
+conversation and ignores the caller's routing header. When `router.policy` is
+`cache_aware` (the default), the aggregated router picks a worker by prefix
+match and load.

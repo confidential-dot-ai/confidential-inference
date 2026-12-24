@@ -54,7 +54,7 @@ const HTTP_TARGETS: &[&str] = &[
 /// A log reader without the pepper cannot.
 #[derive(Clone)]
 pub struct KeyPseudonyms {
-    key: [u8; 32],
+    mac: HmacSha256,
 }
 
 impl KeyPseudonyms {
@@ -64,19 +64,26 @@ impl KeyPseudonyms {
         let mut mac = HmacSha256::new_from_slice(pepper)
             .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
         mac.update(PSEUDONYM_CONTEXT);
-        Self {
-            key: mac.finalize().into_bytes().into(),
-        }
+        let key: [u8; 32] = mac.finalize().into_bytes().into();
+        let mac = HmacSha256::new_from_slice(&key)
+            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+        Self { mac }
     }
 
     /// The pseudonym of one key record ID: `kp_` and 24 hexadecimal digits.
     #[must_use]
     pub fn pseudonym(&self, key_id: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(&self.key)
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+        let mut mac = self.mac.clone();
         mac.update(key_id.as_bytes());
         let digest = mac.finalize().into_bytes();
-        format!("kp_{}", hex::encode(&digest[..PSEUDONYM_BYTES]))
+        let mut out = String::with_capacity(3 + 2 * PSEUDONYM_BYTES);
+        out.push_str("kp_");
+        let mut encoded = [0_u8; 2 * PSEUDONYM_BYTES];
+        let _ = hex::encode_to_slice(&digest[..PSEUDONYM_BYTES], &mut encoded);
+        if let Ok(text) = std::str::from_utf8(&encoded) {
+            out.push_str(text);
+        }
+        out
     }
 }
 

@@ -64,6 +64,8 @@ pub const MAX_BUDGET_TOKENS: u64 = 1_000_000_000_000_000;
 /// Local tokens recorded up to this many seconds before the admin's `asOf`
 /// stay in the local count. The gateway sends usage every 5 s.
 pub const USAGE_GRACE_SECONDS: i64 = 30;
+/// At this many buckets, a new key first drops the refilled ones.
+const MAX_BUCKETS: usize = 100_000;
 /// Local tokens older than this merge into one total per key.
 const RECENT_SECONDS: i64 = 600;
 const DAY_SECONDS: i64 = 86_400;
@@ -141,7 +143,8 @@ impl KeyPolicy {
         rate && budget && concurrency
     }
 
-    fn is_unlimited(&self) -> bool {
+    #[must_use]
+    pub(crate) fn is_unlimited(&self) -> bool {
         self.rate_limit.is_none() && self.token_budget.is_none() && self.concurrency.is_none()
     }
 }
@@ -192,6 +195,8 @@ struct Inner {
     local: HashMap<String, LocalSpend>,
     admin: HashMap<String, (i64, u64)>,
     usage_as_of: Option<i64>,
+    /// The limits of a key without its own (Confidential Cloud keys).
+    default: KeyPolicy,
 }
 
 /// The limit state of one gateway replica.
@@ -204,6 +209,11 @@ impl KeyLimits {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the limits of every key that has none of its own.
+    pub fn set_default(&self, policy: KeyPolicy) {
+        self.lock().default = policy;
     }
 
     /// Replace the limits of every key. Keys without limits are not kept.
@@ -263,9 +273,7 @@ impl KeyLimits {
     /// Returns the limit that refused the request.
     pub fn admit(&self, key_id: &str, now_ms: u64) -> Result<(), LimitRejection> {
         let mut inner = self.lock();
-        let Some(policy) = inner.policies.get(key_id).copied() else {
-            return Ok(());
-        };
+        let policy = inner.policies.get(key_id).copied().unwrap_or(inner.default);
         let now = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
         if let Some(budget) = policy.token_budget {
             let window_start = window_start(budget.window, now);
@@ -277,12 +285,19 @@ impl KeyLimits {
             }
         }
         if let Some(rate) = policy.rate_limit {
+            if inner.buckets.len() >= MAX_BUCKETS && !inner.buckets.contains_key(key_id) {
+                inner.drop_full_buckets(now_ms);
+            }
             let capacity = capacity(rate);
             let per_ms = f64::from(rate.requests_per_minute) / 60_000.0;
-            let bucket = inner.buckets.entry(key_id.to_owned()).or_insert(Bucket {
-                level: capacity,
-                updated_ms: now_ms,
-            });
+            let bucket = if let Some(bucket) = inner.buckets.get_mut(key_id) {
+                bucket
+            } else {
+                inner.buckets.entry(key_id.to_owned()).or_insert(Bucket {
+                    level: capacity,
+                    updated_ms: now_ms,
+                })
+            };
             #[allow(clippy::cast_precision_loss)]
             let elapsed = now_ms.saturating_sub(bucket.updated_ms) as f64;
             bucket.level = elapsed.mul_add(per_ms, bucket.level).min(capacity);
@@ -304,7 +319,12 @@ impl KeyLimits {
     /// The concurrency of `key_id` when its row sets one.
     #[must_use]
     pub fn concurrency(&self, key_id: &str) -> Option<u32> {
-        self.lock().policies.get(key_id)?.concurrency
+        let inner = self.lock();
+        inner
+            .policies
+            .get(key_id)
+            .unwrap_or(&inner.default)
+            .concurrency
     }
 
     /// Count the tokens of one finished request of `key_id`.
@@ -361,6 +381,27 @@ impl KeyLimits {
 }
 
 impl Inner {
+    /// Drop the buckets that have refilled: a full bucket is the state a new
+    /// one starts in, so nothing is lost. Cloud keys have no snapshot that
+    /// prunes the buckets of keys gone.
+    fn drop_full_buckets(&mut self, now_ms: u64) {
+        let Self {
+            buckets,
+            policies,
+            default,
+            ..
+        } = self;
+        buckets.retain(|id, bucket| {
+            let Some(rate) = policies.get(id).unwrap_or(default).rate_limit else {
+                return false;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let elapsed = now_ms.saturating_sub(bucket.updated_ms) as f64;
+            let per_ms = f64::from(rate.requests_per_minute) / 60_000.0;
+            elapsed.mul_add(per_ms, bucket.level) < capacity(rate)
+        });
+    }
+
     fn spent(&self, key_id: &str, window_start: i64) -> u64 {
         let admin = self
             .admin
@@ -469,6 +510,37 @@ mod tests {
                 .is_valid()
             );
         }
+    }
+
+    #[test]
+    fn a_key_without_its_own_limits_gets_the_default() {
+        let limits = limits(budget(1_000, BudgetWindow::Day));
+        limits.set_default(KeyPolicy {
+            concurrency: Some(8),
+            ..rate(60, Some(1))
+        });
+        assert_eq!(limits.concurrency("key_other"), Some(8));
+        assert_eq!(limits.admit("key_other", NOON), Ok(()));
+        assert!(limits.admit("key_other", NOON).is_err());
+        // A key with a row of its own keeps it.
+        assert_eq!(limits.concurrency(KEY), None);
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+    }
+
+    #[test]
+    fn refilled_buckets_make_room_for_new_keys() {
+        let limits = KeyLimits::new();
+        limits.set_default(rate(60, Some(1)));
+        for n in 0..MAX_BUCKETS {
+            assert_eq!(limits.admit(&format!("key_{n}"), NOON), Ok(()));
+        }
+        // Every bucket is in use: a new key drops none.
+        assert_eq!(limits.admit("key_new", NOON), Ok(()));
+        assert_eq!(limits.lock().buckets.len(), MAX_BUCKETS + 1);
+        // A minute later all have refilled, and a new key drops them.
+        assert_eq!(limits.admit("key_later", NOON + 61_000), Ok(()));
+        assert_eq!(limits.lock().buckets.len(), 1);
     }
 
     #[test]

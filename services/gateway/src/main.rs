@@ -20,13 +20,16 @@ use confidential_gateway::{
     },
     admin_client::{self, AdminClient},
     api_keys::{KeyStore, admin_router},
-    log_privacy,
+    cloud_keys::CloudKeys,
+    live_catalog, log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
-    router_with_admin,
+    provider_feed::LiveProviderFeed,
+    router_with_admin_and_catalog,
     settings::GatewaySettings,
+    usage::Recorder,
 };
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::TokioTimer;
 
 // The gateway must never dial the router Service directly. The c8s
 // workload-proxy client owns this loopback port and provides the authenticated
@@ -237,6 +240,8 @@ async fn main() -> Result<()> {
     let mut inference_model_ids = vec![args.model.clone()];
     let mut supported_parameters = Vec::new();
     let mut provider_feed = None;
+    let mut cloud_keys = None;
+    let mut model_routes = std::collections::BTreeMap::new();
     if let Some(json) = args.runtime_config.clone() {
         let settings: GatewaySettings =
             serde_json::from_str(&json).context("parse the gateway settings")?;
@@ -245,8 +250,13 @@ async fn main() -> Result<()> {
         catalog_model_ids = settings.catalog_model_ids;
         inference_model_ids = settings.inference_model_ids;
         supported_parameters = settings.supported_parameters;
+        model_routes = settings.model_routes;
+        cloud_keys = settings.cloud_keys;
     }
     validate_args(&args)?;
+    if cloud_keys.is_some() && args.usage_enabled {
+        bail!("usage events need the admin key source");
+    }
     tracing::info!("gateway configuration validated");
 
     let secret_wait = Duration::from_secs(args.secret_wait_seconds);
@@ -256,87 +266,171 @@ async fn main() -> Result<()> {
         args.environment.clone(),
         key_pseudonyms.clone(),
     ));
-    let keys = Arc::new(
-        KeyStore::new(pepper, &args.environment)
-            .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
-            .with_max_age(Duration::from_secs(args.key_snapshot_max_age_seconds))
-            .with_metrics(metrics.clone()),
-    );
-    let secret: AdminSecret = serde_json::from_slice(&wait_for_bounded_file(
-        &args.admin_config_file,
-        65_536,
-        secret_wait,
-    )?)
-    .context("invalid admin client secret")?;
-    let admin_config = build_admin_config(&args, secret.token)?;
-    let admin = Arc::new(AdminClient::new(&admin_config).map_err(anyhow::Error::msg)?);
-    tokio::spawn(admin_client::sync_keys(
-        admin.clone(),
-        keys.clone(),
-        metrics.clone(),
-    ));
-    if admin.has_pricing_url()
-        && let Some(feed) = provider_feed.clone()
-    {
-        tokio::spawn(admin_client::sync_pricing(
-            admin.clone(),
-            feed,
-            metrics.clone(),
-        ));
-    }
+    let keys = KeyStore::new(pepper, &args.environment)
+        .map_err(|_| anyhow::anyhow!("the API key pepper must be at least 32 bytes"))?
+        .with_max_age(Duration::from_secs(args.key_snapshot_max_age_seconds))
+        .with_metrics(metrics.clone());
     let timeout = Duration::from_secs(args.upstream_timeout_seconds);
     let http = confidential_gateway::inference_client(timeout, &args.inference_url)
         .context("build the internal inference client")?;
     let protection = protection_config(&args);
-    let usage = args.usage_enabled.then(|| {
-        // Each process is one producer instance; the pod hostname is fixed.
-        let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
-        let recorder = confidential_gateway::usage::Recorder::new(
-            &instance,
-            admin_config.models.clone(),
-            confidential_gateway::usage::MAX_PENDING_EVENTS,
-            metrics.clone(),
-        );
-        tokio::spawn(recorder.clone().deliver(admin.clone()));
-        recorder
-    });
-    let admin_certificate =
-        read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
-            .context("read the admin request signer certificate")?;
-    let mut admin_verifier = AdminRequestVerifier::from_certificate_pem(&admin_certificate)
-        .map_err(anyhow::Error::msg)
-        .context("parse the admin request signer certificate")?;
-    if args.admin_api_key_hashes_file.exists() {
-        let hashes = read_bounded(&args.admin_api_key_hashes_file, MAX_API_KEY_HASHES_BYTES)
-            .context("read the admin API key hashes")?;
-        admin_verifier = admin_verifier
-            .with_api_key_hashes(&hashes)
-            .map_err(anyhow::Error::msg)
-            .context("parse the admin API key hashes")?;
-    } else {
-        tracing::info!("no admin API key file; admin requests need the v1 signature");
+    let mut canary_key_ids: std::collections::BTreeSet<String> = cloud_keys
+        .as_ref()
+        .map(|c| c.monitoring_key_ids.iter().cloned().collect())
+        .unwrap_or_default();
+    if let Ok(raw) = std::env::var("GATEWAY_CANARY_KEY_IDS") {
+        for id in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            canary_key_ids.insert(id.to_owned());
+        }
     }
-    let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
-        admin_verifier.with_body_timeout(protection.body_timeout),
-        require_signed_admin_request,
+    let (keys, admin) = if let Some(config) = cloud_keys {
+        let cloud = CloudKeys::new(&config, None, None).map_err(anyhow::Error::msg)?;
+        (Arc::new(keys.with_cloud(cloud, config.policy())), None)
+    } else {
+        let keys = Arc::new(keys);
+        let admin = admin_source(
+            &args,
+            &keys,
+            provider_feed.clone(),
+            &metrics,
+            &protection,
+            secret_wait,
+        )?;
+        (keys, Some(admin))
+    };
+    let explicit_catalog_token = if args.pricing_url.is_empty() {
+        None
+    } else if let Ok(path) = std::env::var("GATEWAY_CATALOG_TOKEN_FILE") {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            bail!("GATEWAY_CATALOG_TOKEN_FILE is set but empty");
+        }
+        let bytes = wait_for_bounded_file(std::path::Path::new(trimmed), 4_096, secret_wait)
+            .context("read GATEWAY_CATALOG_TOKEN_FILE")?;
+        let token = String::from_utf8(bytes)
+            .context("GATEWAY_CATALOG_TOKEN_FILE must be UTF-8")?
+            .trim()
+            .to_owned();
+        if token.is_empty() {
+            bail!("GATEWAY_CATALOG_TOKEN_FILE is empty");
+        }
+        Some(token)
+    } else if let Ok(raw) = std::env::var("GATEWAY_CATALOG_TOKEN") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("GATEWAY_CATALOG_TOKEN is set but empty");
+        }
+        Some(trimmed.to_owned())
+    } else {
+        None
+    };
+    let usage_bindings: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        if args.usage_enabled {
+            let parsed: std::collections::BTreeMap<String, confidential_gateway::usage::Model> =
+                serde_json::from_str(&args.usage_models)
+                    .context("parse GATEWAY_USAGE_MODELS for live catalog binding check")?;
+            parsed
+                .into_iter()
+                .map(|(public, model)| (public, model.approved_served_models()))
+                .collect()
+        } else {
+            std::collections::BTreeMap::new()
+        };
+    let endpoint_catalog_mode = if args.pricing_url.is_empty() {
+        false
+    } else if let Ok(raw_mode) = std::env::var("GATEWAY_CATALOG_MODE") {
+        match raw_mode.trim() {
+            "endpoint" => true,
+            "legacy" => false,
+            other => bail!("GATEWAY_CATALOG_MODE must be 'endpoint' or 'legacy', got {other:?}"),
+        }
+    } else {
+        let pricing_uri: reqwest::Url = args
+            .pricing_url
+            .parse()
+            .context("parse GATEWAY_PRICING_URL")?;
+        let is_legacy_admin_pricing = admin.is_some()
+            && explicit_catalog_token.is_none()
+            && canary_key_ids.is_empty()
+            && pricing_uri.path().ends_with("/api/gateway/pricing");
+        !is_legacy_admin_pricing
+    };
+    let live_catalog = Arc::new(
+        live_catalog::LiveModelCatalog::with_routes_and_canary_keys(
+            catalog_model_ids.clone(),
+            inference_model_ids.clone(),
+            model_routes,
+            canary_key_ids,
+            endpoint_catalog_mode,
+            !endpoint_catalog_mode,
+            provider_feed.clone(),
+        )
+        .with_usage_bindings(usage_bindings),
+    );
+    let upstream_base_url = args.inference_url.trim_end_matches('/').to_owned();
+    tokio::spawn(live_catalog::sync_upstream_models(
+        http.clone(),
+        upstream_base_url.clone(),
+        live_catalog.clone(),
     ));
-    let app = router_with_admin(
+    if !args.pricing_url.is_empty() {
+        let catalog_token = if let Some(tok) = explicit_catalog_token {
+            Some(tok)
+        } else if let Some(a) = admin.as_ref() {
+            let pricing_uri: reqwest::Url = args
+                .pricing_url
+                .parse()
+                .context("parse GATEWAY_PRICING_URL")?;
+            let admin_uri: reqwest::Url = args
+                .admin_endpoint
+                .parse()
+                .context("parse GATEWAY_ADMIN_ENDPOINT")?;
+            if pricing_uri.origin() != admin_uri.origin() {
+                bail!(
+                    "GATEWAY_PRICING_URL must share the GATEWAY_ADMIN_ENDPOINT origin when no explicit catalog token is configured"
+                );
+            }
+            Some(a.token.clone())
+        } else {
+            None
+        };
+        let catalog_client = Arc::new(
+            live_catalog::CatalogClient::new(&live_catalog::CatalogClientConfig {
+                url: args.pricing_url.clone(),
+                token: catalog_token,
+                api_version: Some("2026-10-15".to_owned()),
+                connect_address: None,
+                tls_ca_pem: None,
+            })
+            .map_err(anyhow::Error::msg)
+            .context("configure the live model catalog client")?,
+        );
+        tokio::spawn(live_catalog::sync_catalog(
+            catalog_client,
+            live_catalog.clone(),
+            metrics.clone(),
+        ));
+    }
+    let app = router_with_admin_and_catalog(
         GatewayConfig {
             catalog_model_ids,
             inference_model_ids,
-            upstream_base_url: args.inference_url.trim_end_matches('/').to_owned(),
+            upstream_base_url,
             maximum_body_bytes: args.maximum_body_bytes,
             upstream_timeout: timeout,
             protection,
             supported_parameters,
             provider_feed,
         },
+        live_catalog,
         keys,
         Arc::new(TracingAuditSink::new(key_pseudonyms)),
         metrics.clone(),
         http,
-        usage.clone(),
-        admin_routes,
+        admin.as_ref().and_then(|admin| admin.usage.clone()),
+        admin
+            .as_ref()
+            .map_or_else(axum::Router::new, |admin| admin.routes.clone()),
     );
     let app = with_instance_header(app, args.gateway_instance_id.as_deref())?;
 
@@ -375,17 +469,94 @@ async fn main() -> Result<()> {
         confidential_gateway::end_streams();
     });
 
-    let mut public_server = axum_server::bind(args.listen).handle(shutdown_handle);
-    limits.apply(public_server.http_builder());
-    public_server
+    limits
+        .public_server(args.listen)
+        .handle(shutdown_handle)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("serve the public gateway")?;
     // Every request has finished, so every usage event is queued.
-    if let Some(usage) = usage {
-        usage.flush(&admin, USAGE_FLUSH_TIMEOUT).await;
+    if let Some(AdminSource {
+        client,
+        usage: Some(usage),
+        ..
+    }) = &admin
+    {
+        usage.flush(client, USAGE_FLUSH_TIMEOUT).await;
     }
     Ok(())
+}
+
+/// The admin's key snapshot pull, usage delivery and admin routes.
+struct AdminSource {
+    client: Arc<AdminClient>,
+    token: String,
+    usage: Option<Arc<Recorder>>,
+    routes: axum::Router,
+}
+
+fn admin_source(
+    args: &Args,
+    keys: &Arc<KeyStore>,
+    _provider_feed: Option<Arc<LiveProviderFeed>>,
+    metrics: &Arc<GatewayMetrics>,
+    protection: &ProtectionConfig,
+    secret_wait: Duration,
+) -> Result<AdminSource> {
+    let secret: AdminSecret = serde_json::from_slice(&wait_for_bounded_file(
+        &args.admin_config_file,
+        65_536,
+        secret_wait,
+    )?)
+    .context("invalid admin client secret")?;
+    let admin_token = secret.token.clone();
+    let mut admin_config = build_admin_config(args, secret.token)?;
+    // The live catalog client polls the pricing URL.
+    admin_config.pricing_url = None;
+    let admin = Arc::new(AdminClient::new(&admin_config).map_err(anyhow::Error::msg)?);
+    tokio::spawn(admin_client::sync_keys(
+        admin.clone(),
+        keys.clone(),
+        metrics.clone(),
+    ));
+    let usage = args.usage_enabled.then(|| {
+        // Each process is one producer instance; the pod hostname is fixed.
+        let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
+        let recorder = confidential_gateway::usage::Recorder::new(
+            &instance,
+            admin_config.models.clone(),
+            confidential_gateway::usage::MAX_PENDING_EVENTS,
+            metrics.clone(),
+        );
+        tokio::spawn(recorder.clone().deliver(admin.clone()));
+        recorder
+    });
+    let admin_certificate =
+        read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
+            .context("read the admin request signer certificate")?;
+    let mut admin_verifier = AdminRequestVerifier::from_certificate_pem(&admin_certificate)
+        .map_err(anyhow::Error::msg)
+        .context("parse the admin request signer certificate")?;
+    if args.admin_api_key_hashes_file.exists() {
+        let hashes = read_bounded(&args.admin_api_key_hashes_file, MAX_API_KEY_HASHES_BYTES)
+            .context("read the admin API key hashes")?;
+        admin_verifier = admin_verifier
+            .with_api_key_hashes(&hashes)
+            .map_err(anyhow::Error::msg)
+            .context("parse the admin API key hashes")?;
+    } else {
+        tracing::info!("no admin API key file; admin requests need the v1 signature");
+    }
+    let admin_routes = admin_router(keys.clone()).layer(middleware::from_fn_with_state(
+        admin_verifier.with_body_timeout(protection.body_timeout),
+        require_signed_admin_request,
+    ));
+    Ok(AdminSource {
+        client: admin,
+        token: admin_token,
+        usage,
+        routes: admin_routes,
+    })
 }
 
 /// HTTP limits of the public listener.
@@ -402,7 +573,10 @@ impl HttpLimits {
         Ok(Self {
             header_timeout: Duration::from_secs(args.header_timeout_seconds),
             maximum_headers: args.maximum_headers,
-            maximum_buffer: args.maximum_header_bytes.max(8_192),
+            // Allow hyper's HTTP/1.1 read buffer to grow up to 128 KiB for
+            // multi-megabyte request bodies. `protection::admit` still enforces
+            // `maximum_header_bytes` on the parsed headers.
+            maximum_buffer: args.maximum_header_bytes.max(128 * 1_024),
             h2_streams: u32::try_from(args.inference_concurrency)
                 .context("convert the HTTP/2 stream limit")?,
             h2_header_bytes: u32::try_from(args.maximum_header_bytes)
@@ -410,7 +584,13 @@ impl HttpLimits {
         })
     }
 
-    fn apply(&self, builder: &mut hyper_util::server::conn::auto::Builder<TokioExecutor>) {
+    fn public_server(
+        &self,
+        listen: SocketAddr,
+    ) -> axum_server::Server<axum_server::accept::NoDelayAcceptor> {
+        // A small SSE delta should never wait for the previous write's ACK.
+        let mut server = axum_server::bind(listen).acceptor(axum_server::accept::NoDelayAcceptor);
+        let builder = server.http_builder();
         builder
             .http1()
             .timer(TokioTimer::new())
@@ -421,6 +601,7 @@ impl HttpLimits {
             .http2()
             .max_concurrent_streams(self.h2_streams)
             .max_header_list_size(self.h2_header_bytes);
+        server
     }
 }
 
@@ -745,6 +926,22 @@ fn wait_for_bounded_file(path: &Path, limit: usize, timeout: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_connections_disable_nagle() -> Result<()> {
+        use axum_server::accept::Accept as _;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = HttpLimits::from_args(&args())?.public_server(address);
+        let _client = TcpStream::connect(address).await?;
+        let (stream, _) = listener.accept().await?;
+        stream.set_nodelay(false)?;
+        let (stream, ()) = server.get_ref().accept(stream, ()).await?;
+        assert!(stream.nodelay()?);
+        Ok(())
+    }
 
     fn settings_json() -> serde_json::Value {
         serde_json::json!({

@@ -117,6 +117,7 @@ fn app(keys: Arc<KeyStore>, upstream: SocketAddr, metrics: Arc<GatewayMetrics>) 
         "model-a".to_owned(),
         Model {
             served_model: "model-a".into(),
+            served_models: Vec::new(),
             model_revision: "revision-1".into(),
         },
     )]);

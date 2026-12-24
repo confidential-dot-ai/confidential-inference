@@ -201,6 +201,7 @@ async fn keys_come_from_the_admin_and_usage_goes_back_as_events()
         "model-a".to_owned(),
         Model {
             served_model: "model-a".into(),
+            served_models: Vec::new(),
             model_revision: "revision-1".into(),
         },
     )]);
@@ -304,6 +305,7 @@ async fn a_refused_batch_is_split_and_only_the_refused_event_is_dropped()
         "model-a".to_owned(),
         Model {
             served_model: "model-a".into(),
+            served_models: Vec::new(),
             model_revision: "revision-1".into(),
         },
     )]);
@@ -395,6 +397,7 @@ async fn with_no_egress_a_push_makes_the_gateway_ready_and_failed_pulls_keep_it(
         "model-a".to_owned(),
         Model {
             served_model: "model-a".into(),
+            served_models: Vec::new(),
             model_revision: "revision-1".into(),
         },
     )]);

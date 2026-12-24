@@ -107,9 +107,15 @@ pub struct GatewaySettings {
     // Optional: a chart without the field uses DEFAULT_SUPPORTED_PARAMETER_NAMES.
     #[serde(default)]
     pub supported_parameters: Vec<SupportedParameter>,
+    /// Optional public -> backend model name map (`runtimeConfig.modelRoutes`).
+    #[serde(default)]
+    pub model_routes: std::collections::BTreeMap<String, Vec<String>>,
     /// The provider models feed (`crate::provider_feed`). Absent: none.
     #[serde(default)]
     pub provider_feed: Option<crate::provider_feed::ProviderFeed>,
+    /// Confidential Cloud keys (`crate::cloud_keys`). Absent: the admin's.
+    #[serde(default)]
+    pub cloud_keys: Option<crate::cloud_keys::Config>,
 }
 
 impl GatewaySettings {

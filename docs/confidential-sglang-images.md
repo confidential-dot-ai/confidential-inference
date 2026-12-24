@@ -47,7 +47,8 @@ is the first 12 hex digits of the source commit, with one asset,
 - The record holds exactly these fields; `sourceDateEpoch` is optional and,
   when present, is a positive integer. Records are at most 64 KiB.
 - `sourceCommit` is the commit the release name names.
-- `images` holds `engine` and `router`, once each and sorted by name. Each
+- `images` holds `engine` and `router`, and may hold `engine-cpu`, once each
+  and sorted by name. Each
   `image` is that component's exact untagged name below
   `ghcr.io/confidential-dot-ai/confidential-sglang/`; its `reference` and
   `tag` must match its digest and source commit.
@@ -104,7 +105,8 @@ built until the record is pinned.
 ## In a framework release
 
 The release build reads the record file and adds its images to the release
-images by chart image key: `engine` as `images.confidentialSglangEngine` and
+images by chart image key: `engine` as `images.confidentialSglangEngine`,
+`engine-cpu` (when present) as `images.confidentialSglangEngineCpu` and
 `router` as `images.confidentialSglangRouter`. The signed manifest binds
 `confidentialSglang`: the record name, the asset name, the SHA-256 of the
 record bytes, the source commit, the run ID, each image with its two
