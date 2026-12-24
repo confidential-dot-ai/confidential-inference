@@ -679,8 +679,16 @@ To make a seed:
    warmup. Copy its whole `paths.kernel_cache_dir` (`/tmp/dsv41/kernel-cache`).
 2. `scripts/kernel-cache-manifest.py <copy> --repository <owner>/<name>
    --engine-image <engine image@sha256:...> --plan <plan> > manifest.json`.
-   It leaves out lock files and partial writes. fetch-model writes every file
-   read-only, so a seeded lock file could not be opened for writing.
+   It leaves out the cache's run-time state: lock files (a file named `lock`,
+   `*.lock`, `locks/`), partial writes (`*.partial`, `*.tmp`, Triton's `tmp.*`
+   directories), run logs (`*.log`) and pid files. They are not cache: a
+   seeded `torch_extensions/<name>/lock` makes torch wait forever, and
+   fetch-model deletes every file the manifest does not list. fetch-model writes
+   files read-only; the seed gate then makes the cache writable, because
+   FlashInfer, ninja and the compilers write into it. DeepGEMM's `.committed`
+   markers and ninja's `.ninja_log` and `.ninja_deps` are kept. Regenerate and
+   republish a seed whose manifest still lists a lock or a log: its revision
+   does not change.
 3. Serve each listed file on the seed host at
    `<repository>/resolve/sha256-<digest>-<plan>/<path>`.
 4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
