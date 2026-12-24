@@ -83,23 +83,33 @@ fn record_finish_reasons(metrics: &GatewayMetrics, model: &str, value: &Value) {
     }
 }
 
+fn nonempty(value: &Value, field: &str) -> bool {
+    value
+        .get(field)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
 fn has_output_delta(value: &Value) -> bool {
     value
         .get("choices")
         .and_then(Value::as_array)
         .is_some_and(|choices| {
             choices.iter().any(|choice| {
-                choice
-                    .get("delta")
-                    .and_then(Value::as_object)
-                    .is_some_and(|delta| {
-                        ["content", "reasoning_content"].iter().any(|field| {
-                            delta
-                                .get(*field)
-                                .and_then(Value::as_str)
-                                .is_some_and(|text| !text.is_empty())
+                let delta = &choice["delta"];
+                nonempty(delta, "content")
+                    || nonempty(delta, "reasoning_content")
+                    || delta
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|calls| {
+                            // IDs and indices are framing. Count generated names and
+                            // argument fragments once per chunk, even for parallel calls.
+                            calls.iter().any(|call| {
+                                let function = &call["function"];
+                                nonempty(function, "name") || nonempty(function, "arguments")
+                            })
                         })
-                    })
             })
         })
 }
@@ -234,6 +244,38 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn tool_only_stream_times_generated_deltas_once_per_chunk() {
+        let metrics = GatewayMetrics::new("test");
+        let mut facts = ResponseMetrics::new();
+        let started = Instant::now();
+        for calls in [
+            json!([{"index":0,"id":"private_id","function":{"arguments":""}}]),
+            json!([{"index":0,"function":{"name":"private_tool"}}]),
+            json!([{"index":0,"function":{"arguments":"{"}},
+                {"index":1,"function":{"name":"parallel"}}]),
+            json!([{"index":0,"function":{"arguments":"}"}}]),
+        ] {
+            let frame = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+            facts.observe(
+                &frame,
+                Observation::default(),
+                &metrics,
+                "public",
+                "key",
+                started,
+            );
+        }
+        let text = metrics.render_prometheus();
+        for (metric, count) in [
+            ("gen_ai_server_time_to_first_token_count{", 1),
+            ("gen_ai_server_time_per_output_token_count{", 2),
+        ] {
+            assert_eq!(sample(&text, metric, "key_id=\"key\""), count);
+        }
+        assert!(!text.contains("private"));
     }
 
     #[test]

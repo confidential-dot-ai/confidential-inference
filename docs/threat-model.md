@@ -206,8 +206,9 @@ a lower revision than the one it holds, so that channel cannot roll the key
 set back through the snapshot route; it can still remove keys, which is a
 denial of service, not a loss of confidentiality.
 The gateway keeps its keys in memory only. It pulls them from the admin over
-HTTPS: the admin URL, its CA and the gateway's admin token are a Trust Authority
-application secret, so only the attested gateway reads them. A restarted
+HTTPS: the gateway's admin token is a Trust Authority application secret, so
+only the attested gateway reads it, and the admin URL is a pinned environment
+value. A restarted
 gateway holds no revision, so it accepts the admin's current snapshot at any
 revision; the admin that owns the registry is trusted for the key set either
 way.
@@ -264,6 +265,41 @@ part of the measured node implementation. From C8s v0.99.29, RTMR3 starts
 from the digest of the worker's launch file. A measured worker takes the
 operator keys from the Trust Authority configuration that this file pins, and the guards
 are the measured worker's admission and runtime controls.
+
+## Cluster objects a workload reads at start
+
+The Kubernetes control plane is outside the TEE, so anyone who can write a
+ConfigMap or Secret of the namespace can change what these workloads read.
+The chart's workloads read these objects (`helm/confidential-inference/templates`):
+
+| Object | Read by | Pinned by | A writer gains |
+| --- | --- | --- | --- |
+| ConfigMap `kube-root-ca.crt`, key `ca.crt` | `sglang-router` (projected volume, `CI_ROUTER_KUBE_CA_FILE`); `kube-state-metrics` and, in staging, `gateway-update-agent` (the default service account mount) | Nothing | The CA these clients accept for the API server. Whoever then answers at the API address gets the client's service account token and chooses the pods the router discovers, the object metrics, or the staging tasks. The control plane can already choose all three. |
+| ConfigMap `model-manifest` (`inference.model.download`) | `inference-worker`, `inference-pair`: `fetch-model` before SGLang starts | Its SHA-256 in the pinned command (`--manifest-sha256`) | A changed manifest fails the check: the worker does not start. |
+| ConfigMap `kernel-cache-manifest` (`inference.pair.kernelCache.seed`) | `inference-pair`: `fetch-model` in the model gate | Its SHA-256 in the pinned `--config-json` argument | A changed manifest fails the check: the workers compile their own kernels, so the start is slower. |
+| Secret `gateway-admin-mtls` (`gateway.secrets.adminSigner`, `gateway.keySource: admin` only) | `gateway`, at start | Nothing | After a gateway restart, the admin channel (see Restricted Kubernetes credentials). |
+| Secret `gateway-admin-api-key` (`gateway.secrets.adminApiKey`, `gateway.keySource: admin` only, optional) | `gateway`, at start | Nothing | After a gateway restart, the admin channel, with an admin API key whose hash they wrote. |
+| Secret `telemetry-relay` (`telemetry.secretName`) | `telemetry-collector`: the Loki password and the Entra client secret, or, with `telemetry.metrics.ingest`, the client certificate and key of the metrics endpoint | Nothing | A failed login, so telemetry stops. A valid client certificate of another deployment also stops metrics: its CN differs from the pinned `deployment_name`, so the receiver refuses the series. The Secret cannot change which deployment the metrics count for. The relay and ingest addresses, the client ID and the user name are in the pinned configuration argument, so the Secret cannot send telemetry elsewhere. |
+| Secret `gateway-update-task` (staging only, `stagingValidation.enabled`) | `gateway-update-agent`, which polls it through the API | Nothing | Tasks of up to 32 requests from the agent's fixed list of hosts, ports, paths and methods, with headers and bodies of their choice. The results go to the agent's output. |
+
+The router builds its Kubernetes client from four pinned environment values
+(`CI_ROUTER_KUBE_API_SERVER`, `CI_ROUTER_KUBE_TLS_SERVER_NAME`,
+`CI_ROUTER_KUBE_CA_FILE`, `CI_ROUTER_KUBE_TOKEN_FILE`), never from a
+kubeconfig (confidential-sglang `confidential/router/README.md`). The first
+value names the host `kubernetes-api`, which `hostAliases` maps to
+`router.discovery.apiServer.address`, and the mesh lets the router reach only
+the exits of its allowlist entry. The router's setup script still writes a
+kubeconfig from its pinned arguments; the router does not read it.
+
+The gateway's API-key pepper and admin token are Trust Authority application
+secrets, not Kubernetes objects. The kubelet, not a workload, reads the image
+pull Secret (`imagePullSecret.name`).
+
+The invariant: no object in this table can change the command a workload
+runs, its arguments or environment, or where it sends data. The allowlist pins
+the command, arguments, environment and exits. An object supplies only data
+that the workload checks against a pin (a SHA-256 or a fixed list of
+destinations), or a CA, certificate or credential.
 
 ## Request media
 

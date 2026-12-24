@@ -251,6 +251,9 @@ gateway:
   # supportedParameters holds V2 capability descriptors for every model. The
   # gateway keeps only the ones enabled unconstrained by gateway.supportedParameters
   # and writes max_tokens from maxOutputTokens.
+  # Optional key IDs entitled to route to `canary` deployments on this gateway
+  # (useful on `keySource: admin` deployments before keys migrate to Cloud).
+  canaryKeyIds: []
   providerFeed:
     models: []
     # Optional pinned https:// URL polled every 30s for live model pricing
@@ -614,10 +617,26 @@ inference:
       resources:
         cpu: "1"
         memory: 1Gi
+  # Additional pair pools rendered behind the same shared sglang-router (for
+  # multi-model clusters and zero-downtime model rollouts, e.g. 1017 + 1214).
+  # Each entry inherits defaults from `inference` and overrides pool-specific
+  # fields: name, replicas, poolSelector, engineImage, servedModelName, model,
+  # and pair. engineImage selects a release-signed engine key from images.*
+  # (confidentialSglangEngine or confidentialSglangEngineSecondary).
+  # servedModelName overrides --served-model-name so two pools can serve the
+  # same public model on different engine images behind one sglang-router.
+  additionalPairPools: []
 
 router:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: sglang-router
+  # Upgrade slots (README.md, "Router slots"). A slot names the Deployment and
+  # its allowlist entry sglang-router-<slot>, so a new router version gets a new
+  # entry next to the serving one. previousDeployment keeps the serving
+  # Deployment (sglang-router or sglang-router-<slot>) exactly as it runs until
+  # the new slot is Ready and the old one drains.
+  slot: ""
+  previousDeployment: ""
   enabled: true
   # The router finds the Ready worker pods with Kubernetes service discovery
   # (templates/sglang-router.yaml). A C8s mesh member cannot reach the

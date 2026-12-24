@@ -28,13 +28,15 @@ use sha2::Sha256;
 /// The header the router's `manual` policy reads.
 pub static HEADER: HeaderName = HeaderName::from_static("x-smg-routing-key");
 
-const CONTEXT: &[u8] = b"confidential.ai/gateway-routing-key/v1";
+const CONTEXT: &[u8] = b"confidential.ai/gateway-routing-key/v2";
 /// The key is 16 bytes of the HMAC: 32 hex characters.
 const KEY_BYTES: usize = 16;
 
 /// Derives routing keys under one secret.
 pub struct RoutingKeys {
-    secret: [u8; 32],
+    /// Pre-seeded with the HMAC key and the length-prefixed `CONTEXT` so each
+    /// request clones the midstate instead of repeating key schedule setup.
+    base_mac: Hmac<Sha256>,
 }
 
 impl RoutingKeys {
@@ -46,12 +48,20 @@ impl RoutingKeys {
     pub fn generate() -> Result<Self, getrandom::Error> {
         let mut secret = [0; 32];
         getrandom::fill(&mut secret)?;
-        Ok(Self { secret })
+        Ok(Self::from_secret(&secret))
+    }
+
+    fn from_secret(secret: &[u8; 32]) -> Self {
+        let mut base_mac = Hmac::<Sha256>::new_from_slice(secret)
+            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+        base_mac.update(&(CONTEXT.len() as u64).to_be_bytes());
+        base_mac.update(CONTEXT);
+        Self { base_mac }
     }
 
     #[cfg(test)]
     fn with_secret(secret: [u8; 32]) -> Self {
-        Self { secret }
+        Self::from_secret(&secret)
     }
 
     /// Derive the key from the conversation opening.
@@ -68,19 +78,15 @@ impl RoutingKeys {
         }
     }
 
-    /// Sign the JSON of an opening without a copy of it: the opening of a
-    /// 1M-token request can be most of its body. The JSON is written twice,
-    /// first to count its length, which the MAC takes before the bytes.
+    /// The opening is the final field, so it extends to the end of the
+    /// input. Stream it directly into the MAC without a length-counting pass.
     fn sign_opening(
         &self,
         key_id: &str,
         kind: &[u8],
         opening: &impl Serialize,
     ) -> Option<HeaderValue> {
-        let mut counter = Counter(0);
-        serde_json::to_writer(&mut counter, opening).ok()?;
         let mut mac = self.mac(key_id, kind);
-        mac.update(&counter.0.to_be_bytes());
         serde_json::to_writer(MacWriter(&mut mac), opening).ok()?;
         Some(Self::key(mac))
     }
@@ -88,16 +94,14 @@ impl RoutingKeys {
     #[cfg(test)]
     fn sign(&self, key_id: &str, kind: &[u8], material: &[u8]) -> HeaderValue {
         let mut mac = self.mac(key_id, kind);
-        mac.update(&(material.len() as u64).to_be_bytes());
         mac.update(material);
         Self::key(mac)
     }
 
-    // Each field carries its length, so no two inputs share an encoding.
+    // Each prefix field carries its length, so no two inputs share an encoding.
     fn mac(&self, key_id: &str, kind: &[u8]) -> Hmac<Sha256> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.secret)
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
-        for field in [CONTEXT, key_id.as_bytes(), kind] {
+        let mut mac = self.base_mac.clone();
+        for field in [key_id.as_bytes(), kind] {
             mac.update(&(field.len() as u64).to_be_bytes());
             mac.update(field);
         }
@@ -108,20 +112,6 @@ impl RoutingKeys {
         let digest = mac.finalize().into_bytes();
         HeaderValue::from_str(&hex::encode(&digest[..KEY_BYTES]))
             .unwrap_or_else(|_| unreachable!("hex is a valid header value"))
-    }
-}
-
-/// Counts the bytes written to it.
-struct Counter(u64);
-
-impl std::io::Write for Counter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len() as u64;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

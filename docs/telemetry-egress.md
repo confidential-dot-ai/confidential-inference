@@ -228,7 +228,28 @@ Gateway bodies. The log policy lets only these leave:
 
 - One of the fixed messages of the log policy, as `{"event": "<message>",
   "level": "info"}`, for example `the key snapshot pull failed`.
-- The audit record, one for each request:
+- The audit record `gateway_request_completed`. The gateway writes it in
+  the handlers of `/v1/models` and `/v1/provider/models` and at the upstream
+  stage of an inference request (`proxy_inference` in
+  `services/gateway/src/lib.rs`), so it writes one for:
+  - each `/v1/models` request, and each `/v1/provider/models` request while
+    the provider feed is on;
+  - each inference request that reaches the router: the router answered, the
+    connection failed or timed out, or a stream got its early 200 while the
+    router had not answered yet.
+
+  It writes none for a request refused before the upstream stage (a missing,
+  invalid or revoked API key, a request or memory limit, a body or parameter error, an
+  unknown model, a full inference queue, `usage_capacity`, a key registry
+  that is not ready), for `/health` and `/ready`, for `/v1/provider/models`
+  while the feed is off, and for an admin request.
+
+  The log policy lets a record leave only for `/v1/models`,
+  `/v1/chat/completions`, `/v1/completions` and `/v1/responses`
+  (`auditRecord` in `helm/confidential-inference/templates/_log-policy.tpl`).
+  The node log agent drops the records of `/v1/messages` and
+  `/v1/provider/models`, and counts them under
+  `node_log_agent.records{kept="false"}`. A record looks like this:
 
   ```json
   {"event":"gateway_request_completed","key_ref":"kp_0123456789abcdef01234567",
@@ -238,8 +259,8 @@ Gateway bodies. The log policy lets only these leave:
 | Audit field | Reason |
 |---|---|
 | `event` | Fixed text. |
-| `route` | One of four fixed routes. Error rates for each route. |
-| `status` | The HTTP status code that the caller got. |
+| `route` | One of the four routes that the log policy lets leave. Error rates for each route. |
+| `status` | The HTTP status code when the gateway starts the response. A stream that fails after its 200 keeps 200. A non-stream `/v1/responses` or `/v1/messages` answer that the gateway cannot complete becomes a 502 after the record. |
 | `request_id` | A UUID (Universally Unique Identifier) that the gateway makes for each request. The caller gets it in `x-ci-request-id`. A customer can give it to support, and support can find the record. It is never the caller's own `x-request-id`. |
 | `key_ref` | The pseudonym of the API key record: `kp_` and the first 96 bits of HMAC-SHA256. The key is derived from the API key pepper, a secret of each environment that only the gateway and the admin hold. It lets support find the requests of one key. A log reader without the pepper cannot find the key. `null` for routes without a key. |
 
@@ -353,7 +374,9 @@ names and these labels.
   `product-usage`.
 - **Data in**: the API key snapshot (key record IDs and peppered key hashes).
 - **Data out** (only with `gateway.usage.enabled`): one event for each
-  inference request.
+  inference request that gets past the request checks, including one refused
+  with `inference_capacity`, with the limits that `api/product-usage.md`
+  gives.
 
 | Field | Reason |
 |---|---|

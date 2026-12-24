@@ -33,6 +33,12 @@ route Service c8s-<Deployment>. */}}
 gateway{{ with .Values.gateway.slot }}-{{ . }}{{ end }}
 {{- end }}
 
+{{- /* The router Deployment and its allowlist entry: `sglang-router`, or
+`sglang-router-<slot>` with router.slot. */}}
+{{- define "confidential-inference.routerDeployment" -}}
+sglang-router{{ with .Values.router.slot }}-{{ . }}{{ end }}
+{{- end }}
+
 {{- /* The headless router Service. The gateway accepts `sglang-router` or a
        `router-` name here. */}}
 {{- define "confidential-inference.routerService" -}}
