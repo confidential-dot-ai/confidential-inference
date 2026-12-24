@@ -290,6 +290,11 @@ async fn main() -> Result<()> {
         }
     }
     let (keys, admin) = if let Some(config) = cloud_keys {
+        if config.all_orgs && !args.usage_enabled {
+            bail!(
+                "gateway.cloud allOrgs needs GATEWAY_USAGE_ENABLED: every org's keys are served only where each org is billed for its own"
+            );
+        }
         let cloud = CloudKeys::new(&config, None, None).map_err(anyhow::Error::msg)?;
         let usage = if args.usage_enabled {
             Some(cloud_usage(&args, &config, &metrics, secret_wait)?)
@@ -360,7 +365,9 @@ async fn main() -> Result<()> {
             .pricing_url
             .parse()
             .context("parse GATEWAY_PRICING_URL")?;
-        let is_legacy_admin_pricing = admin.is_some()
+        // Only the admin key source has a token; with Cloud keys `admin`
+        // holds the usage reports alone.
+        let is_legacy_admin_pricing = admin.as_ref().is_some_and(|source| source.token.is_some())
             && explicit_catalog_token.is_none()
             && canary_key_ids.is_empty()
             && pricing_uri.path().ends_with("/api/gateway/pricing");

@@ -253,7 +253,9 @@ checked against the image's public roots (the address is pinned in the
 allowlist, the certificate is not). Every presented bearer of that form is
 sent, also one Cloud will refuse, name another org for, or answer with
 something malformed; the gateway learns that only from the answer. Nothing
-else about the request leaves. An unknown key, a refused key and a live
+else about the request leaves for the key check (with `gateway.usage.enabled`,
+the usage reports below carry each request's key record ID, model, location,
+times and token counts). An unknown key, a refused key and a live
 key of an org outside `gateway.cloud.allowedOrgs` (without `allOrgs`) all get the same `401
 invalid_api_key`, so a caller cannot learn whether a key belongs to another
 org. A check with no answer gets `503 key_registry_not_ready`, not `401`,
@@ -270,8 +272,9 @@ before `expiresAt` can still be served after it, within the body and queue
 timeouts (`gateway.protection`). This window is an accepted risk of the mode. Cloud is the authority on liveness: a key that Cloud keeps answering
 `200` for, even intermittently, is served; a newer `401` is kept a minute and
 an older `200` cannot undo it. With `gateway.cloud.allOrgs` (the shared
-endpoint) it serves every org's live keys, each org billed for its own; a key
-Cloud places in no org is still refused. Besides the keys of `allowedOrgs`, the gateway serves the keys
+endpoint, only with `gateway.usage.enabled`) it serves every org's live keys,
+each org billed for its own; a key Cloud places in no org is still refused,
+unless it is a listed monitoring key. Besides the keys of `allowedOrgs`, the gateway serves the keys
 listed by record ID in `gateway.cloud.monitoringKeyIds` (the operator's
 monitoring keys), whatever their org; the list is pinned in the allowlist, so
 a verifier sees which operator keys can reach the deployment. A monitoring key is trusted by
@@ -279,10 +282,12 @@ identity, not by org: moving it to another org does not change its access,
 and rotating it means editing `monitoringKeyIds` and rolling. The gateway keeps per-key state (rate buckets, pruned at
 100,000 when refilled; concurrency slots, not pruned) for each key ID it has
 served; in cloud mode the IDs are Cloud's record IDs of the live keys of the allowed
-orgs (every live key of each listed org) and the listed `monitoringKeyIds` (up
+orgs (every live key of each listed org; with `allOrgs`, every live key of
+every org that calls the endpoint) and the listed `monitoringKeyIds` (up
 to 16, pinned), so this grows with the number of those keys, not with the
 number of orgs, and resets with the pod (an
-accepted risk). Without
+accepted risk; on the shared endpoint that is every live key that calls it,
+across all orgs). Without
 `gateway.cloud.keyDefaults.rateLimit`, a key has no request rate limit of its
 own (its concurrency is `gateway.protection.perKeyConcurrency` unless
 `keyDefaults.concurrency` replaces it), so one key used from many addresses

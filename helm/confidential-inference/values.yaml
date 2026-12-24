@@ -201,7 +201,8 @@ gateway:
   # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
   # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs,
   # or of every org with cloud.allOrgs true (the shared endpoint, where each
-  # org is billed for its own keys; never with allowedOrgs), and the
+  # org is billed for its own keys; never with allowedOrgs, and only with
+  # usage.enabled, which the chart and the gateway refuse otherwise), and the
   # monitoringKeyIds are served, each with the limits of cloud.keyDefaults (rateLimit
   # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
   # they hold per gateway replica: N replicas admit up to N times the rate.
@@ -317,9 +318,12 @@ gateway:
     # The requested models usage is recorded for, each with its backend
     # model: {"<requested>": {"served_model": ..., "model_revision": ...}}.
     # Required in both modes: list every requested model (another is refused
-    # usage_capacity). Cloud reports carry only the requested model; Cloud
-    # does not read served_model or model_revision, so any value (such as the
-    # model's own name) works there.
+    # usage_capacity). In both modes served_model must be the model the
+    # backend serves, as upstream names it in its answers (and the catalog's
+    # backendModel with an endpoint catalog): an answer of another model
+    # counts no usage, and a catalog entry of another backend model is
+    # refused. Cloud reports carry only the requested model; model_revision
+    # is read only with the admin.
     models: {}
   protection:
     maximumHeaders: 64
