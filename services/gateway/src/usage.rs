@@ -1,4 +1,5 @@
-//! Per-request usage events, kept in memory and sent to the admin.
+//! Per-request usage events, kept in memory and sent to the admin or to
+//! Confidential Cloud (`crate::cloud_usage`).
 //!
 //! After each request the gateway records one immutable event: a fresh
 //! `request_id`, the key ID, the requested model, the outcome and the token
@@ -18,6 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -97,6 +99,9 @@ pub struct Event {
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub ended_at_ms: u64,
+    /// For Confidential Cloud (`crate::cloud_usage`); the admin takes none.
+    #[serde(skip_serializing)]
+    pub started_at_ms: u64,
     /// The gateway pod that served the request.
     pub producer_instance: String,
 }
@@ -162,6 +167,7 @@ impl Recorder {
             model,
             observation: Observation::default(),
             outcome: Outcome::Cancelled,
+            started_at: now_ms(),
             ended_at: None,
             charge: None,
         })
@@ -228,10 +234,10 @@ impl Recorder {
     /// # Errors
     ///
     /// Returns the reason code of a send that can pass later.
-    pub async fn send_pending(&self, client: &AdminClient) -> Result<(), &'static str> {
+    pub async fn send_pending(&self, client: &dyn UsageSink) -> Result<(), &'static str> {
         let mut limit = MAX_BATCH_EVENTS;
         while let Some((last, events)) = self.batch(limit) {
-            match client.send_events(&events).await {
+            match client.send(&events).await {
                 Ok(()) => {
                     self.acknowledge(last);
                     limit = MAX_BATCH_EVENTS;
@@ -254,11 +260,11 @@ impl Recorder {
 
     /// Send queued events every 5 s, backing off to 60 s while the admin
     /// fails.
-    pub async fn deliver(self: Arc<Self>, client: Arc<AdminClient>) {
+    pub async fn deliver(self: Arc<Self>, client: Arc<dyn UsageSink>) {
         let mut delay = SEND_INTERVAL;
         loop {
             tokio::time::sleep(delay).await;
-            delay = match self.send_pending(&client).await {
+            delay = match self.send_pending(client.as_ref()).await {
                 Ok(()) => SEND_INTERVAL,
                 Err(reason) => {
                     tracing::warn!(reason, pending = self.pending(), "usage delivery delayed");
@@ -269,7 +275,7 @@ impl Recorder {
     }
 
     /// Send what is left before the process exits, retrying until `timeout`.
-    pub async fn flush(&self, client: &AdminClient, timeout: Duration) {
+    pub async fn flush(&self, client: &dyn UsageSink, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.pending() > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -294,6 +300,25 @@ impl Recorder {
     }
 }
 
+/// Where usage events go: the admin, or Confidential Cloud
+/// (`crate::cloud_usage`).
+pub trait UsageSink: Send + Sync {
+    /// Send one batch.
+    fn send<'a>(&'a self, events: &'a [Event]) -> BoxFuture<'a, Result<(), SendError>>;
+}
+
+impl UsageSink for AdminClient {
+    fn send<'a>(&'a self, events: &'a [Event]) -> BoxFuture<'a, Result<(), SendError>> {
+        Box::pin(self.send_events(events))
+    }
+}
+
+impl<T: UsageSink + ?Sized> UsageSink for Arc<T> {
+    fn send<'a>(&'a self, events: &'a [Event]) -> BoxFuture<'a, Result<(), SendError>> {
+        self.as_ref().send(events)
+    }
+}
+
 /// The usage record of one request. Dropping it records the event, so a
 /// client that goes away still produces a `cancelled` event.
 pub struct RequestUsage {
@@ -303,6 +328,7 @@ pub struct RequestUsage {
     model: Model,
     pub observation: Observation,
     outcome: Outcome,
+    started_at: u64,
     ended_at: Option<u64>,
     /// Counts the request's tokens against the key's token budget.
     charge: Option<Arc<dyn ApiKeyVerifier>>,
@@ -357,6 +383,7 @@ impl Drop for RequestUsage {
             cached_input_tokens: observation.cached,
             reasoning_tokens: observation.reasoning,
             ended_at_ms: self.ended_at.unwrap_or_else(now_ms),
+            started_at_ms: self.started_at,
             producer_instance: self.recorder.producer_instance.clone(),
         });
         self.recorder.open.send_modify(|open| *open -= 1);

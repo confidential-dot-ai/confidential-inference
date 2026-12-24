@@ -53,6 +53,8 @@ gatewayMessages:
   - "the usage queue is full; dropped the oldest event"
   - "the admin refused a usage event; dropped it"
   - "usage delivery delayed"
+  - "the usage reports had refused requests"
+  - "the usage report answer was unreadable"
   - "usage events were not delivered before shutdown"
 auditRecord: '^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|provider/models|chat/completions|completions|responses|messages)","status":[1-5][0-9][0-9][}]$'
 auditFields:

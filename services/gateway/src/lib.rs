@@ -34,6 +34,7 @@ pub mod admin_auth;
 pub mod admin_client;
 pub mod api_keys;
 pub mod cloud_keys;
+pub mod cloud_usage;
 mod inference_api;
 pub mod key_limits;
 pub mod key_registry;

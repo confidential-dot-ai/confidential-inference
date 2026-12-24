@@ -104,13 +104,30 @@ async fn store(
     stale_ttl: Duration,
     policy: KeyPolicy,
 ) -> Result<KeyStore, Box<dyn std::error::Error>> {
+    store_of(cloud, answer_ttl, stale_ttl, policy, false).await
+}
+
+async fn store_of(
+    cloud: Arc<Cloud>,
+    answer_ttl: Duration,
+    stale_ttl: Duration,
+    policy: KeyPolicy,
+    all_orgs: bool,
+) -> Result<KeyStore, Box<dyn std::error::Error>> {
     let (address, ca) = start_cloud(cloud).await?;
     let config = Config {
         origin: format!("https://cloud.test:{}", address.port()),
-        allowed_orgs: vec!["org-tenant".into()],
+        allowed_orgs: if all_orgs {
+            Vec::new()
+        } else {
+            vec!["org-tenant".into()]
+        },
+        all_orgs,
         monitoring_key_ids: vec!["ik-monitor".into()],
         rate_limit: None,
         concurrency: None,
+        usage_url: None,
+        location: None,
     };
     let keys = CloudKeys::new(&config, Some(&ca), Some("127.0.0.1".parse()?))?
         .with_ttls(answer_ttl, stale_ttl);
@@ -159,6 +176,28 @@ async fn cloud_decides_for_the_allowed_orgs_and_answers_are_kept()
     assert_eq!(store.lookup(&keys[1]).await, Ok(None));
     assert_eq!(store.lookup(&keys[4]).await, Err(NoAnswer));
     assert_eq!(cloud.served(), 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_all_orgs_every_org_s_live_key_is_served() -> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let keys: Vec<String> = "abcd".chars().map(key).collect();
+    cloud.answer(&keys[0], StatusCode::OK, LIVE);
+    cloud.answer(
+        &keys[1],
+        StatusCode::OK,
+        r#"{"keyId":"ik-other","orgId":"org-other"}"#,
+    );
+    cloud.answer(&keys[2], StatusCode::OK, r#"{"keyId":"ik-no-org"}"#);
+    cloud.answer(&keys[3], StatusCode::PAYMENT_REQUIRED, "");
+    let ttl = Duration::from_secs(60);
+    let store = store_of(cloud, ttl, ttl, KeyPolicy::default(), true).await?;
+    assert_eq!(store.lookup(&keys[0]).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&keys[1]).await, Ok(Some("ik-other".into())));
+    // A key Cloud places in no org is still refused, as is one out of credits.
+    assert_eq!(store.lookup(&keys[2]).await, Ok(None));
+    assert_eq!(store.lookup(&keys[3]).await, Ok(None));
     Ok(())
 }
 

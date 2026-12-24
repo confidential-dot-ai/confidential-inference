@@ -20,14 +20,15 @@ use confidential_gateway::{
     },
     admin_client::{self, AdminClient},
     api_keys::{KeyStore, admin_router},
-    cloud_keys::CloudKeys,
+    cloud_keys::{CloudKeys, Config as CloudConfig},
+    cloud_usage::{CloudUsage, ReporterKey, public_key_routes},
     live_catalog, log_privacy,
     metrics::{GatewayMetrics, metrics_router},
     protection::ProtectionConfig,
     provider_feed::LiveProviderFeed,
     router_with_admin_and_catalog,
     settings::GatewaySettings,
-    usage::Recorder,
+    usage::{Recorder, UsageSink},
 };
 use hyper_util::rt::TokioTimer;
 
@@ -125,6 +126,14 @@ struct Args {
         default_value = "/run/c8s/secrets/GATEWAY_API_KEY_PEPPER"
     )]
     api_key_pepper_file: PathBuf,
+    // The operator-written secret of the Confidential Cloud usage reporter
+    // key (cloud key source with usage events only).
+    #[arg(
+        long,
+        env = "GATEWAY_USAGE_REPORTER_FILE",
+        default_value = "/run/c8s/secrets/GATEWAY_USAGE_REPORTER"
+    )]
+    usage_reporter_file: PathBuf,
     // c8s writes the secrets after the container starts.
     #[arg(long, env = "GATEWAY_SECRET_WAIT_SECONDS", default_value_t = 300)]
     secret_wait_seconds: u64,
@@ -254,9 +263,6 @@ async fn main() -> Result<()> {
         cloud_keys = settings.cloud_keys;
     }
     validate_args(&args)?;
-    if cloud_keys.is_some() && args.usage_enabled {
-        bail!("usage events need the admin key source");
-    }
     tracing::info!("gateway configuration validated");
 
     let secret_wait = Duration::from_secs(args.secret_wait_seconds);
@@ -285,7 +291,12 @@ async fn main() -> Result<()> {
     }
     let (keys, admin) = if let Some(config) = cloud_keys {
         let cloud = CloudKeys::new(&config, None, None).map_err(anyhow::Error::msg)?;
-        (Arc::new(keys.with_cloud(cloud, config.policy())), None)
+        let usage = if args.usage_enabled {
+            Some(cloud_usage(&args, &config, &metrics, secret_wait)?)
+        } else {
+            None
+        };
+        (Arc::new(keys.with_cloud(cloud, config.policy())), usage)
     } else {
         let keys = Arc::new(keys);
         let admin = admin_source(
@@ -377,7 +388,7 @@ async fn main() -> Result<()> {
         let config = catalog_config(
             &args,
             explicit_catalog_token,
-            admin.as_ref().map(|source| source.token.as_str()),
+            admin.as_ref().and_then(|source| source.token.as_deref()),
         )?;
         let catalog_client = Arc::new(
             live_catalog::CatalogClient::new(&config)
@@ -454,7 +465,7 @@ async fn main() -> Result<()> {
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("serve the public gateway")?;
-    if let Some(AdminSource {
+    if let Some(SourceParts {
         client,
         usage: Some(usage),
         ..
@@ -463,15 +474,17 @@ async fn main() -> Result<()> {
         // A stream read on after its client closed outlives its connection.
         // `end_streams` ends it before the graceful shutdown deadline.
         usage.records_closed().await;
-        usage.flush(client, USAGE_FLUSH_TIMEOUT).await;
+        usage.flush(client.as_ref(), USAGE_FLUSH_TIMEOUT).await;
     }
     Ok(())
 }
 
-/// The admin's key snapshot pull, usage delivery and admin routes.
-struct AdminSource {
-    client: Arc<AdminClient>,
-    token: String,
+/// The key source's usage delivery and routes: the admin's, or Confidential
+/// Cloud's usage reports.
+struct SourceParts {
+    client: Arc<dyn UsageSink>,
+    /// The admin's token, which the live catalog may read with.
+    token: Option<String>,
     usage: Option<Arc<Recorder>>,
     routes: axum::Router,
 }
@@ -483,7 +496,7 @@ fn admin_source(
     metrics: &Arc<GatewayMetrics>,
     protection: &ProtectionConfig,
     secret_wait: Duration,
-) -> Result<AdminSource> {
+) -> Result<SourceParts> {
     let secret: AdminSecret = serde_json::from_slice(&wait_for_bounded_file(
         &args.admin_config_file,
         65_536,
@@ -500,18 +513,9 @@ fn admin_source(
         keys.clone(),
         metrics.clone(),
     ));
-    let usage = args.usage_enabled.then(|| {
-        // Each process is one producer instance; the pod hostname is fixed.
-        let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
-        let recorder = confidential_gateway::usage::Recorder::new(
-            &instance,
-            admin_config.models.clone(),
-            confidential_gateway::usage::MAX_PENDING_EVENTS,
-            metrics.clone(),
-        );
-        tokio::spawn(recorder.clone().deliver(admin.clone()));
-        recorder
-    });
+    let usage = args
+        .usage_enabled
+        .then(|| usage_recorder(admin_config.models.clone(), metrics, admin.clone()));
     let admin_certificate =
         read_bounded(&args.admin_signer_certificate_file, MAX_CERTIFICATE_BYTES)
             .context("read the admin request signer certificate")?;
@@ -532,12 +536,58 @@ fn admin_source(
         admin_verifier.with_body_timeout(protection.body_timeout),
         require_signed_admin_request,
     ));
-    Ok(AdminSource {
+    Ok(SourceParts {
         client: admin,
-        token: admin_token,
+        token: Some(admin_token),
         usage,
         routes: admin_routes,
     })
+}
+
+/// Usage reports to Confidential Cloud, and the route that serves the
+/// reporter's public key for its binding (`confidential_gateway::cloud_usage`).
+fn cloud_usage(
+    args: &Args,
+    config: &CloudConfig,
+    metrics: &Arc<GatewayMetrics>,
+    secret_wait: Duration,
+) -> Result<SourceParts> {
+    let (Some(usage_url), Some(location)) = (&config.usage_url, &config.location) else {
+        bail!("usage reports need gateway.cloud.usageUrl and gateway.cloud.location");
+    };
+    let secret = wait_for_bounded_file(&args.usage_reporter_file, 4_096, secret_wait)?;
+    let key = ReporterKey::from_secret(&secret).map_err(anyhow::Error::msg)?;
+    let sink: Arc<dyn UsageSink> = Arc::new(
+        CloudUsage::new(usage_url, location, &key, metrics.clone(), None, None)
+            .map_err(anyhow::Error::msg)?,
+    );
+    let models =
+        serde_json::from_str(&args.usage_models).context("invalid GATEWAY_USAGE_MODELS")?;
+    let recorder = usage_recorder(models, metrics, sink.clone());
+    Ok(SourceParts {
+        client: sink,
+        token: None,
+        usage: Some(recorder),
+        routes: public_key_routes(&key),
+    })
+}
+
+/// The usage recorder of this process, delivering to `sink`.
+fn usage_recorder(
+    models: std::collections::BTreeMap<String, confidential_gateway::usage::Model>,
+    metrics: &Arc<GatewayMetrics>,
+    sink: Arc<dyn UsageSink>,
+) -> Arc<Recorder> {
+    // Each process is one producer instance; the pod hostname is fixed.
+    let instance = format!("gateway-{}", uuid::Uuid::new_v4().simple());
+    let recorder = Recorder::new(
+        &instance,
+        models,
+        confidential_gateway::usage::MAX_PENDING_EVENTS,
+        metrics.clone(),
+    );
+    tokio::spawn(recorder.clone().deliver(sink));
+    recorder
 }
 
 /// HTTP limits of the public listener.
@@ -1002,6 +1052,31 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn cloud_usage_reads_the_reporter_secret_and_needs_its_settings() {
+        let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let mut value = args();
+        value.usage_reporter_file = directory.path().join("GATEWAY_USAGE_REPORTER");
+        fs::write(&value.usage_reporter_file, [7_u8; 32]).unwrap_or_else(|_| unreachable!());
+        let metrics = Arc::new(GatewayMetrics::new("test".to_owned()));
+        let mut config = CloudConfig {
+            origin: "https://api.example.com".into(),
+            allowed_orgs: vec!["org-tenant".into()],
+            all_orgs: false,
+            monitoring_key_ids: Vec::new(),
+            rate_limit: None,
+            concurrency: None,
+            usage_url: Some("https://usage.example.com".into()),
+            location: Some("us-southwest-1".into()),
+        };
+        assert!(cloud_usage(&value, &config, &metrics, Duration::ZERO).is_ok());
+        config.location = None;
+        assert!(cloud_usage(&value, &config, &metrics, Duration::ZERO).is_err());
+        config.location = Some("us-southwest-1".into());
+        fs::write(&value.usage_reporter_file, [7_u8; 31]).unwrap_or_else(|_| unreachable!());
+        assert!(cloud_usage(&value, &config, &metrics, Duration::ZERO).is_err());
+    }
+
     #[test]
     fn settings_need_a_fixed_router_namespace() {
         let mut value = args();
@@ -1084,6 +1159,7 @@ mod tests {
             gateway_instance_id: None,
             environment: "production".to_owned(),
             api_key_pepper_file: PathBuf::from("/run/c8s/secrets/GATEWAY_API_KEY_PEPPER"),
+            usage_reporter_file: PathBuf::from("/run/c8s/secrets/GATEWAY_USAGE_REPORTER"),
             secret_wait_seconds: 300,
             admin_signer_certificate_file: PathBuf::from("/mnt/c8s-data/admin-auth/client.crt"),
             admin_api_key_hashes_file: PathBuf::from("/mnt/c8s-data/admin-api-key/sha256"),

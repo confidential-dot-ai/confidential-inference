@@ -411,21 +411,52 @@ names and these labels.
 | `ended_at_ms` | Billing period. Millisecond time is needed to order and bill the events. |
 | `producer_instance` | A random name for each gateway process. Deduplication. |
 
-### 3.4 Key checks to Confidential Cloud
+### 3.4 Key checks and usage reports to Confidential Cloud
 
 - **Sender**: the gateway, directly, with `gateway.keySource: cloud`.
 - **Destination**: `cloudKeys.origin` (`gateway.cloud.url`) at
-  `/inference/whoami`, pinned to `gateway.cloud.address`, TCP 443, TLS
-  checked against the image's public roots.
-- **Data out**: the caller's API key, only of the inference-key form (also
-  one Cloud then refuses or places in another org), as the bearer token. Reason: key validation; Confidential Cloud owns the key set.
-  One check for each request whose key has no kept answer (concurrent
-  requests with one new key each make their own); an answer is kept a
-  minute. No prompt, usage or client address leaves.
-- **Data in**: `keyId` (Cloud's opaque key record ID, pseudonymized
-  in logs and metrics like an admin record ID), `orgId`, `expiresAt`; any
-  other field is ignored, not stored, logged or sent on.
+  `/inference/whoami` and, with `gateway.usage.enabled`,
+  `gateway.cloud.usageUrl` (a bare origin) at `/inference/usage`. The pod's `hostAliases` pin
+  both hosts to `gateway.cloud.address`, TCP 443, the one exit.
+- **Key checks, data out**: the caller's API key, only of the inference-key
+  form (also one Cloud then refuses or places in another org), as the bearer
+  token, over TLS checked against the image's public
+  roots. Reason: key validation; Confidential Cloud owns the key set. At most
+  one check per new key per answer time (60 s), plus retries while Cloud gives
+  no answer. No prompt or client address leaves.
+- **Key checks, data in**: `keyId` (Cloud's opaque key record ID, which
+  becomes the key ID in logs, metrics and usage like an admin record ID),
+  `orgId`, `expiresAt`; any other field is ignored, not stored, logged or
+  sent on.
+- **Usage reports**: `POST /inference/usage` over TLS with the same server
+  certificate trust as the key checks (address pinned, image public roots,
+  certificate not pinned) and a client certificate of the reporter key, an Ed25519 key derived from the
+  operator-written Trust Authority secret `usage-reporter`. The gateway serves
+  that key's public half, unauthenticated, at `GET /usage-reporter-key`
+  ([api/product-usage.md](../api/product-usage.md#confidential-cloud-usage-reports)).
+- **Source**: the gateway CVM's egress address, to TCP 443 at `gateway.cloud.address`.
+- **Usage host**: only with `gateway.usage.enabled` does the chart add the
+  usage host to `hostAliases`, pinned to `gateway.cloud.address`; the operator
+  must make sure Cloud serves it there. Reports always go to that address; if
+  the server there does not serve the usage name, the TLS name check fails (or
+  the path is not Cloud's), so reports fail or are counted as
+  `unreadable_answer`, then queue and drop (`gateway_usage_send_failed_total`,
+  `gateway_usage_events_dropped_total`); requests are still served and nothing
+  goes to another address.
 - **Retention**: at Confidential Cloud, not known.
+
+| Usage report field | Reason |
+|---|---|
+| `id` | The event's random `request_id`. Cloud stores each request once. |
+| `key` | Usage for each API key (Cloud's key record ID). |
+| `model` | Usage for each model. |
+| `location` | Where it ran (`gateway.cloud.location`). |
+| `startedAt`, `finishedAt` | The request's start and finish, RFC 3339 with milliseconds; Cloud sums them into hours. For a request cut off by a disconnect or shutdown, `finishedAt` is when the gateway stopped observing it. |
+| `inputTokens`, `cachedInputTokens`, `outputTokens` | Usage. `inputTokens` excludes the cached tokens, so the three sum to the observed total. |
+
+Events with no tokens are not sent. The gateway builds each report from these fields only; Cloud should ignore fields it does not know and deduplicate by `id` alone.
+
+Cloud's answer, as the gateway reads it: any `2xx` accepts the batch, with a `{"refused": [{"id", "reason"}]}` body (empty only for a `204`; any other body is counted as `unreadable_answer`); `400`, `413` and `422` refuse the batch because of the requests in it (the gateway halves it); `401` means the reporter key is not bound. `id` is a random UUID v4 per request; `model` is the requested model name; nothing in a report names an org (Cloud maps `key` to its org); which hour a request counts in is Cloud's decision. Unlike the admin events (3.3), the reports carry no `outcome` or `final_usage`.
 
 ## 4. What does not leave
 

@@ -1165,12 +1165,45 @@ def main() -> None:
         "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
         "GATEWAY_CATALOG_TOKEN=/confidential-inference/gateway/catalog-token"
     )
-    # No org, a bad org ID, an off-origin pricingUrl, or usage events: refused.
+    # Usage events: reports to Cloud, the reporter secret, both names at the one address.
+    usage = Gateway(render(*cloud_args, "--set", "gateway.usage.enabled=true", "--set-json", 'gateway.usage.models={"m":{"served_model":"m","model_revision":"r"}}',
+                           "--set", "gateway.cloud.usageUrl=https://usage.example.com",
+                           "--set", "gateway.cloud.location=us-southwest-1"))
+    settings = json.loads(usage.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert (settings["usageUrl"], settings["location"]) == ("https://usage.example.com", "us-southwest-1")
+    assert usage.env["GATEWAY_USAGE_ENABLED"] == "true"
+    # The secret the annotation releases is the file the gateway reads.
+    assert usage.env["GATEWAY_USAGE_REPORTER_FILE"] == "/run/c8s/secrets/GATEWAY_USAGE_REPORTER"
+    assert usage.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
+        "GATEWAY_USAGE_REPORTER=/confidential-inference/gateway/usage-reporter")
+    assert usage.deployment["spec"]["template"]["spec"]["hostAliases"] == [
+        {"ip": "203.0.113.8", "hostnames": ["api.example.com", "usage.example.com"]}]
+    # No org, a bad org ID, or usage events without a location: refused.
     for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
                   ("--set", "gateway.providerFeed.pricingUrl=https://pricing.example.com/v1/inference-models"),
                   ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
-                  ("--set", "gateway.usage.enabled=true")):
+                  ("--set", "gateway.usage.enabled=true"),
+                  ("--set", "gateway.usage.enabled=true", "--set", "gateway.cloud.location=us-southwest-1")):
         helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *extra, success=False)
+    # Every org's keys (the shared endpoint): allOrgs, never with allowedOrgs.
+    org_at = cloud_args.index("gateway.cloud.allowedOrgs[0]=org-tenant")
+    all_orgs_args = cloud_args[:org_at - 1] + cloud_args[org_at + 1:]
+    shared = json.loads(Gateway(render(*all_orgs_args, "--set", "gateway.cloud.allOrgs=true")).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert (shared["allOrgs"], shared["allowedOrgs"]) == (True, []), shared
+    assert "allOrgs" not in json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, "--set", "gateway.cloud.allOrgs=true", success=False)
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, success=False)
+    # Usage events with no models would refuse every request: refused at render.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, "--set", "gateway.usage.enabled=true",
+         "--set", "gateway.cloud.usageUrl=https://usage.example.com",
+         "--set", "gateway.cloud.location=us-southwest-1", success=False)
+    # One host for both: one hostAliases name.
+    same = Gateway(render(*cloud_args, "--set", "gateway.usage.enabled=true", "--set-json", 'gateway.usage.models={"m":{"served_model":"m","model_revision":"r"}}',
+                          "--set", "gateway.cloud.usageUrl=https://api.example.com",
+                          "--set", "gateway.cloud.location=us-southwest-1"))
+    assert same.deployment["spec"]["template"]["spec"]["hostAliases"] == [
+        {"ip": "203.0.113.8", "hostnames": ["api.example.com"]}]
     helm(
         "lint", str(CHART), *NEUTRAL_MODE, "--set-string",
         "images.gateway=example.invalid/gateway:latest", success=False,

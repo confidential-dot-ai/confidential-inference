@@ -181,6 +181,11 @@ gateway:
     adminConfig:
       name: product-usage
       sourcePath: /confidential-inference/gateway/product-usage
+    # The operator-written secret of the Confidential Cloud usage reporter
+    # key (keySource cloud with usage events). services/gateway/src/cloud_usage.rs.
+    usageReporter:
+      name: GATEWAY_USAGE_REPORTER
+      sourcePath: /confidential-inference/gateway/usage-reporter
   # The admin: the gateway pulls its keys from the url's origin and sends
   # usage events to the url. The address is the gateway's one exit (C8s
   # #1047, public in the served allowlist), TCP 443. Both are allowlist input.
@@ -194,14 +199,24 @@ gateway:
     # Empty uses the image's default public roots.
     caPem: ""
   # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
-  # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs
-  # (and the monitoringKeyIds) are served, each with the limits of cloud.keyDefaults (rateLimit
+  # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs,
+  # or of every org with cloud.allOrgs true (the shared endpoint, where each
+  # org is billed for its own keys; never with allowedOrgs), and the
+  # monitoringKeyIds are served, each with the limits of cloud.keyDefaults (rateLimit
   # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
   # they hold per gateway replica: N replicas admit up to N times the rate.
   # keyDefaults: {} sets no per-key limit (only gateway.protection applies);
   # set at least rateLimit.requestsPerMinute for production.
-  # No admin and no usage events.
-  # cloud.address is the gateway's exit. All of it is allowlist input.
+  # No admin. With usage.enabled, usage reports go to /inference/usage on
+  # cloud.usageUrl (a bare https origin), naming
+  # cloud.location, signed in by the reporter key of c8sSecrets.usageReporter;
+  # the pod's hostAliases pin usageUrl's host to cloud.address with url's
+  # host, so the gateway keeps one exit: the operator must make sure Cloud
+  # serves the usage host there (the chart cannot check it); if not, reports
+  # fail, the usage queue fills and then drops its oldest events
+  # (gateway_usage_send_failed_total, gateway_usage_events_pending,
+  # gateway_usage_events_dropped_total), and requests are still served.
+  # All of it is allowlist input.
   # With cloud, gateway.admin.* is not read, pinned or checked.
   # With cloud, /ready is 200 at once: a Cloud outage or a wrong cloud.url or
   # cloud.address shows only as 503 key_registry_not_ready on requests.
@@ -210,10 +225,13 @@ gateway:
     url: https://api.example.invalid
     address: 192.0.2.10
     allowedOrgs: []
+    allOrgs: false
     # The operator's monitoring keys, by Cloud record ID (ik-...), served
     # whatever their org; any other key of the operator's org is refused.
     monitoringKeyIds: []
     keyDefaults: {}
+    usageUrl: https://usage.example.invalid
+    location: ""
   # The request parameter allowlist the served model supports: a recipe sets
   # them (behavior.supportedParameters, scripts/recipe-values.py). Each is
   # {name} or {name, allowed: [values]}. The gateway fails closed: any non-null
@@ -289,13 +307,19 @@ gateway:
       reasoning: {type: boolean}
       include_reasoning: {type: boolean}
   usage:
-    # Send one usage event per request to the admin. The gateway counts the
-    # spend of a key's token budget from these events: while this is false,
-    # it refuses every request of a key with a token budget
-    # (429 token_budget_unavailable). Keys without a budget are served.
+    # Send one usage event per request: to the admin, or with keySource
+    # cloud as Confidential Cloud usage reports (cloud.usageUrl), which bill
+    # the key's org. With the admin, the gateway counts the spend of a key's
+    # token budget from these events: while this is false, it refuses every
+    # request of a key with a token budget (429 token_budget_unavailable).
+    # Keys without a budget are served.
     enabled: false
     # The requested models usage is recorded for, each with its backend
     # model: {"<requested>": {"served_model": ..., "model_revision": ...}}.
+    # Required in both modes: list every requested model (another is refused
+    # usage_capacity). Cloud reports carry only the requested model; Cloud
+    # does not read served_model or model_revision, so any value (such as the
+    # model's own name) works there.
     models: {}
   protection:
     maximumHeaders: 64
