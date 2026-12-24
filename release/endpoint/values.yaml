@@ -1,0 +1,102 @@
+# The chart values of a dedicated endpoint: one gateway for one organization,
+# and the model of one recipe on a node pool of a C8s cluster. Keys are checked
+# at Confidential Cloud, metrics go to its receiver, and no log leaves.
+#
+# scripts/render-endpoints.py applies them after the recipe's values and writes
+# the result for each recipe into the release file dedicated-endpoints.json.
+# What differs from one endpoint to the next is a placeholder of holes.json.
+# Requests, limits and replica counts are not in an allowlist, so whoever
+# installs the chart can set others.
+c8s:
+  frontDoorPodLabelName: router
+  frontDoorNamespace: c8s-router
+nodeExporter:
+  enabled: false
+kubeStateMetrics:
+  enabled: false
+workloadOverridesEnabled: false
+runtimeConfig:
+  # The deployment serves the model under its own ID, and the gateway's feed
+  # says which deployment gets a request (gateway.providerFeed.pricingUrl).
+  modelRoutes: {}
+gateway:
+  keySource: cloud
+  cloud:
+    url: https://cloud-api.example.com
+    address: 192.0.2.101
+    allowedOrgs: [org-0000000000000000]
+    keyDefaults:
+      rateLimit: {requestsPerMinute: 6000, burst: 600}
+      concurrency: 256
+  c8sSecrets:
+    catalogToken:
+      name: GATEWAY_CATALOG_TOKEN
+      sourcePath: /confidential-inference/gateway/catalog-token
+  providerFeed:
+    pricingUrl: https://cloud-api.example.com/v1/inference-endpoints/ep-0000000000000000/catalog
+  usage:
+    enabled: false
+  resources:
+    memory: 5Gi
+  # For contexts of a million tokens (docs/request-body-limit.md,
+  # docs/long-context-sizing.md).
+  protection:
+    maximumBodyBytes: 33554432
+    bodyMemoryBytes: 4294967296
+    headerTimeoutSeconds: 30
+    bodyTimeoutSeconds: 60
+    queueTimeoutSeconds: 30
+    firstTokenTimeoutSeconds: 3480
+    nonStreamTimeoutSeconds: 3540
+    upstreamTimeoutSeconds: 3600
+    streamIdleTimeoutSeconds: 60
+    streamHeaderWaitSeconds: 10
+    inferenceConcurrency: 512
+    inferenceQueue: 0
+    perKeyConcurrency: 512
+    perAddressConcurrency: 512
+    globalRequestConcurrency: 1024
+    trustedProxyCidrs: [10.243.0.0/16]
+inference:
+  servedModelName: dep-0000000000000001
+  model:
+    c8sVolumeSource: /confidential-inference/volumes/persistent
+    volumeNames: [persistent]
+    mountVerification:
+      timeoutSeconds: 3600
+  privateServerOutput: true
+  gpuMetricsEnabled: true
+  pair:
+    startupTimeoutSeconds: 9000
+    progressTimeoutSeconds: 600
+    parallelStart: false
+scheduling:
+  gatewayNodeSelector: {cloud.confidential.ai/node-pool: front}
+  routerNodeSelector: {cloud.confidential.ai/node-pool: front}
+  inferencePoolSelector: {cloud.confidential.ai/node-pool: dep-0000000000000001}
+  nodeLossTolerationSeconds: 1800
+router:
+  enabled: true
+  replicas: 1
+  discovery:
+    apiServer:
+      serverName: cl-0000000000000000.k8s.example.com
+      address: 192.0.2.102
+      port: 443
+      cidrs: [192.0.2.102/32]
+  requestTimeoutSeconds: 3660
+  endpointDrainSeconds: 35
+  shutdownGraceSeconds: 900
+  resources:
+    cpu: "1"
+    memory: 6Gi
+telemetry:
+  enabled: true
+  deployment: ep-0000000000000000
+  metrics:
+    ingest:
+      serverName: metrics.example.com
+      address: 192.0.2.103
+  resources:
+    cpu: 500m
+    memory: 1Gi

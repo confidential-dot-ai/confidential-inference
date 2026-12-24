@@ -30,6 +30,7 @@ image digests. The release commit is the image source commit.
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit. `check-c8s-protocol-lockstep.py` compares them with the source lock |
 | `inputs/c8s-component-sets/<commit>.json` | `bump-c8s.py` | The component set file of a pinned C8s commit: the bytes of the `component-set-tdx.json` asset of its release. The release manifest binds its SHA-256 as `c8s.componentSet.sha256` |
+| `endpoint/` | A person | What `render-endpoints.py` renders a dedicated endpoint with: the settings that every endpoint has (`values.yaml`), the values that each one has of its own (`holes.json`), and the allowlist policy of its containers (`allowlist-policy.json`) |
 | `trust/` | A person | The release-signing policy and the Sigstore trusted root |
 
 ## The release build
@@ -52,6 +53,15 @@ the manifest with no credentials (`check-public-images.py`). It refuses to
 sign a manifest that names an image a client cannot pull. To run the same
 check on a downloaded release: `python3 scripts/check-public-images.py
 release-bundle.json`.
+
+The workflow then renders what a dedicated endpoint runs, for each recipe, and
+adds two more assets to the release: `dedicated-endpoints.json`, with the
+allowlist and the chart values of an endpoint, and its signature
+`dedicated-endpoints.sigstore.json`. The top of `scripts/render-endpoints.py`
+describes the file and how to use it, and `docs/verification.md` how to check
+the signature. The file names the release manifest by its SHA-256, so it is
+not in the manifest. When this step fails, the release stays as it is,
+without the two assets; run the failed jobs again.
 
 The build takes the image digests from two signed sources:
 

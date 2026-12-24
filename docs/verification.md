@@ -100,6 +100,13 @@ re-render a deployment allowlist with `scripts/render-allowlist.py`, you need
 `gh` signed in to GitHub (it downloads the pinned C8s release statement and its
 allowlist seed) in addition to `cosign`; the render stops without both.
 
+A release can also have `dedicated-endpoints.json`: for each
+recipe, the allowlist and the chart values of a dedicated endpoint. The same
+workflow signs it. Verify it with the Cosign command above, with
+`dedicated-endpoints.sigstore.json` as the bundle, and require
+`.release.bundleSha256` in it to be the SHA-256 of the `release-bundle.json`
+that you verified.
+
 ## 3. Pin the worker's launch file
 
 This step applies to every release that pins C8s v0.99.29 or later. The release's MRTD,

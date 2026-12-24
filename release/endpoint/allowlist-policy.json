@@ -1,0 +1,36 @@
+{
+  "schema": "confidential.ai/release-allowlist-policy/v2",
+  "chart": {
+    "release": "confidential-inference",
+    "namespace": "confidential-inference",
+    "kubeVersion": "1.32.0"
+  },
+  "kubernetes": {
+    "serviceHost": "10.95.0.1"
+  },
+  "cdi": {
+    "driverVersion": "595.71.05",
+    "input": "release/inputs/cdi/nvidia-595.71.05.json"
+  },
+  "workloads": [
+    {
+      "name": "gateway",
+      "controller": "Deployment/gateway",
+      "egress": {"port": 443},
+      "secretReads": [
+        "/confidential-inference/gateway/api-key-pepper",
+        "/confidential-inference/gateway/catalog-token"
+      ]
+    },
+    {
+      "name": "sglang-router",
+      "controller": "Deployment/sglang-router",
+      "egress": {"port": 443}
+    },
+    {
+      "name": "telemetry-collector",
+      "controller": "Deployment/telemetry-collector",
+      "egress": {"port": 443}
+    }
+  ]
+}
