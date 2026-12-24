@@ -251,7 +251,7 @@ pdRouter.attestedWorkloadPrefix gets the inherited one with its name. */}}
 {{- $_ := set .inference "pair" $merged -}}
 {{- end }}
 
-{{/* The primary pair pool and every active additional one, as a JSON array:
+{{/* The primary pair pool and every configured additional one, as a JSON array:
 the `suffix` of its object names, its `replicas`, and the `name`, `role` and
 `port` of each of its `workers`. */}}
 {{- define "confidential-inference.pairPools" -}}
@@ -259,7 +259,6 @@ the `suffix` of its object names, its `replicas`, and the `name`, `role` and
 {{- range $pool := prepend (.Values.inference.additionalPairPools | default list) (dict "replicas" .Values.inference.replicas) -}}
 {{- $suffix := "" -}}
 {{- with $pool.name }}{{ $suffix = printf "-%s" . }}{{ end -}}
-{{- if or (not $suffix) (gt (int $pool.replicas) 0) -}}
 {{- $inference := dict "pair" $.Values.inference.pair -}}
 {{- include "confidential-inference.mergePoolPair" (dict "inference" $inference "pool" $pool) -}}
 {{- $workers := list -}}
@@ -267,8 +266,8 @@ the `suffix` of its object names, its `replicas`, and the `name`, `role` and
 {{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) -}}
 {{- end -}}
 {{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $inference.pair.decode.port)) -}}
-{{- $found = append $found (dict "suffix" $suffix "replicas" (int $pool.replicas) "workers" $workers) -}}
-{{- end -}}
+{{- $model := $pool.servedModelName | default (dig "model" "name" $.Values.inference.model.name $pool) -}}
+{{- $found = append $found (dict "suffix" $suffix "replicas" (int $pool.replicas) "workers" $workers "model" $model "router" $inference.pair.pdRouter.attestedWorkloadPrefix) -}}
 {{- end -}}
 {{- toJson $found -}}
 {{- end }}
