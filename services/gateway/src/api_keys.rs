@@ -548,9 +548,18 @@ impl ApiKeyVerifier for KeyStore {
         self.limits.admit(key_id, crate::usage::now_ms())
     }
 
+    fn has_token_budget(&self, key_id: &str) -> bool {
+        self.limits.has_token_budget(key_id)
+    }
+
     fn record_tokens(&self, key_id: &str, tokens: u64) {
         self.limits
             .record_tokens(key_id, tokens, crate::usage::now_ms());
+    }
+
+    fn record_unreported_tokens(&self, key_id: &str, tokens: u64) {
+        self.limits
+            .record_unreported_tokens(key_id, tokens, crate::usage::now_ms());
     }
 
     fn concurrency(&self, key_id: &str) -> Option<usize> {

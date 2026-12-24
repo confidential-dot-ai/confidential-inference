@@ -247,10 +247,7 @@ impl<W: Output> ModelResponse<W> {
             }
             self.model_mismatch = true;
         }
-        if self.model_mismatch {
-            self.observation = Observation::default();
-            return;
-        }
+        self.observation.model_mismatch = self.model_mismatch;
         if let Some(usage) = value.get("usage").filter(|v| v.is_object()) {
             let number = |field: &str| {
                 usage
@@ -283,6 +280,7 @@ impl<W: Output> ModelResponse<W> {
                     })
                     .filter(|n| *n <= MAXIMUM_TOKENS),
                 final_usage,
+                model_mismatch: self.model_mismatch,
             };
             if self
                 .observation
@@ -607,13 +605,25 @@ mod tests {
     }
 
     #[test]
-    fn an_unapproved_backend_model_cannot_supply_attributed_usage() {
+    fn an_unapproved_backend_model_keeps_its_counts_and_is_marked() {
         let mut response = ModelResponse::new("public".into(), false)
             .expected_model(Some("approved-backend".into()));
         response.push(br#"{"model":"unapproved-backend","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#).unwrap();
         response.finish().unwrap();
-        assert!(response.observation().input.is_none());
-        assert!(!response.observation().final_usage);
+        assert_eq!(response.observation().input, Some(10));
+        assert_eq!(response.observation().output, Some(5));
+        assert!(response.observation().model_mismatch);
+    }
+
+    #[test]
+    fn a_mismatch_in_one_stream_frame_marks_the_whole_response() {
+        let data = "data: {\"model\":\"other\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"model\":\"approved\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+        let mut response =
+            ModelResponse::new("public".into(), true).expected_model(Some("approved".into()));
+        response.push(data.as_bytes()).unwrap();
+        response.finish().unwrap();
+        assert_eq!(response.observation().input, Some(7));
+        assert!(response.observation().model_mismatch);
     }
 
     #[test]

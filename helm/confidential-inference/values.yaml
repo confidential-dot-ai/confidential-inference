@@ -283,7 +283,10 @@ gateway:
       reasoning: {type: boolean}
       include_reasoning: {type: boolean}
   usage:
-    # Send one usage event per request to the admin.
+    # Send one usage event per request to the admin. The gateway counts the
+    # spend of a key's token budget from these events: while this is false,
+    # it refuses every request of a key with a token budget
+    # (429 token_budget_unavailable). Keys without a budget are served.
     enabled: false
     # The requested models usage is recorded for, each with its backend
     # model: {"<requested>": {"served_model": ..., "model_revision": ...}}.

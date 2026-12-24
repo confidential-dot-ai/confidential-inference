@@ -77,11 +77,19 @@ events in the current window at time `asOf`. This count includes all
 replicas and all earlier gateway processes, so it stays correct after a
 restart. The gateway pulls a snapshot every 30 s and applies a newer
 `asOf` also when the revision does not change. Between two pulls, each
-replica adds the tokens of the requests it finished itself. The budget is
-therefore a soft limit: the spend can go over the budget by the requests in
-flight and by the tokens other replicas used since the last pull. The
-spend needs usage events; without them the gateway does not enforce the
-budget.
+replica adds the tokens of the requests it finished itself. A response
+from an unapproved upstream model has a usage event without token counts
+(`product-usage.md`), so the admin never counts it. Only the replica that
+served it counts its tokens, in memory, until the window ends, the process
+restarts, or a snapshot removes the key's budget or changes its window. The
+budget is therefore a
+soft limit: the spend can go over the budget by the requests in flight, by
+the tokens other replicas used since the last pull, and by the tokens of
+unapproved-model responses that this replica does not count. The
+spend needs usage events. Without them (`gateway.usage.enabled: false`),
+the gateway cannot count the spend, so it refuses every request of a key
+with a budget: `429 token_budget_unavailable`, without `Retry-After`. Keys
+without a budget are served.
 
 ### Confidential Cloud whoami
 
