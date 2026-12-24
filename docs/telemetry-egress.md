@@ -376,8 +376,8 @@ names and these labels.
 - **Data in**: the API key snapshot (key record IDs and peppered key hashes).
 - **Data out** (only with `gateway.usage.enabled`): one event for each
   inference request that gets past the request checks, including one refused
-  with `inference_capacity`, with the limits that `api/product-usage.md`
-  gives.
+  with `inference_capacity` by a full inference queue, with the limits that
+  `api/product-usage.md` gives.
 
 | Field | Reason |
 |---|---|

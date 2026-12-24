@@ -210,11 +210,13 @@ The drain streams the body frame by frame and drops each frame, so it holds at
 most one frame and does not draw on `bodyMemoryBytes`. The gateway releases its
 public-concurrency slots (global and per-address) before the drain, so a
 drained oversize attempt holds no concurrency slot, only its one connection,
-for at most `bodyTimeoutSeconds`. When sizing concurrency and timeouts, count
-one held connection per in-flight oversize attempt for up to
-`bodyTimeoutSeconds`. The per-connection drain volume is bounded by
-`min(2 x maximumBodyBytes, 64 MiB)`, at most 64 MiB, streamed and dropped frame
-by frame.
+for at most `bodyTimeoutSeconds`. At most `globalRequestConcurrency` refusals
+drain at once, counted apart from the public-concurrency slots; a refusal
+with no drain slot free leaves the body unread and closes the connection. When
+sizing concurrency and timeouts, count one held connection per draining
+refusal for up to `bodyTimeoutSeconds`. The per-connection drain volume is
+bounded by `min(2 x maximumBodyBytes, 64 MiB)`, at most 64 MiB, streamed and
+dropped frame by frame.
 
 ## Steps for a 1M-token deployment
 

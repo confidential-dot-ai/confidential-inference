@@ -7,7 +7,7 @@ The gateway records one event for each inference request that passes authenticat
 - Recording is on: `GATEWAY_USAGE_ENABLED` (chart value `gateway.usage.enabled`). Without it, the gateway records no event.
 - `GATEWAY_USAGE_MODELS` binds the requested model. With recording on, the gateway refuses a request for an unbound model with `429` `usage_capacity`, and records no event for it.
 
-A request refused after these checks still gets a `failed` event, for example one refused with `429` `inference_capacity` by the per-key concurrency limit or a full inference queue.
+A request refused with `429` `inference_capacity` by the per-key concurrency limit gets no event. A request refused after these checks still gets a `failed` event, for example one refused with `429` `inference_capacity` by a full inference queue.
 
 A recorded event can still miss the admin:
 
