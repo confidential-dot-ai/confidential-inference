@@ -6,8 +6,12 @@
 {{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
 {{- end }}
 {{- $routes := deepCopy (.Values.runtimeConfig.modelRoutes | default dict) }}
+{{- $served := .Values.inference.servedModelName }}
 {{- if not $routes }}
-{{- $routes = dict .Values.inference.model.name (list .Values.inference.model.name) }}
+{{- $routes = dict .Values.inference.model.name (list ($served | default .Values.inference.model.name)) }}
+{{- end }}
+{{- if and $served (not (hasKey $routes $served)) }}
+{{- $_ := set $routes $served (list $served) }}
 {{- end }}
 {{- range $pool := $extraPools }}
 {{- if gt (int $pool.replicas) 0 }}
@@ -48,7 +52,7 @@
 {{- end }}
 {{- $names := keys $nameSet | sortAlpha }}
 {{- $settings := dict "schemaVersion" 1 "catalogModelIds" $names "inferenceModelIds" $names "attestationCacheSeconds" .Values.runtimeConfig.attestationCacheSeconds }}
-{{- if or .Values.runtimeConfig.modelRoutes (gt (len (.Values.inference.additionalPairPools | default list)) 0) }}
+{{- if or .Values.runtimeConfig.modelRoutes .Values.inference.servedModelName (gt (len (.Values.inference.additionalPairPools | default list)) 0) }}
 {{- $_ := set $settings "modelRoutes" $computedRoutes }}
 {{- end }}
 {{- if .Values.router.enabled }}

@@ -120,6 +120,10 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- else if $.Values.scheduling.inferencePoolSelector }}
+      # Every node of the pool has the C8s model volume.
+      nodeSelector:
+        {{- toYaml $.Values.scheduling.inferencePoolSelector | nindent 8 }}
       {{- else if $.Values.scheduling.inferenceNodeNames }}
       # A C8s model volume is node-local: run only on the listed nodes.
       affinity:
@@ -196,7 +200,7 @@ spec:
             - --model-path=/opt/confidential-inference/sglang-simulator/test/assets/qwen3-8b
             - --tokenizer-path=/opt/confidential-inference/sglang-simulator/examples/assets/tokenizer
             - --sim-config-path=/opt/confidential-inference/sglang-simulator/examples/sim_configs/replay.json
-            - --served-model-name={{ $.Values.inference.model.name }}
+            - --served-model-name={{ $.Values.inference.servedModelName | default $.Values.inference.model.name }}
             {{- if $.Values.inference.reasoningParser }}
             - --reasoning-parser={{ $.Values.inference.reasoningParser }}
             {{- end }}
@@ -234,7 +238,7 @@ spec:
             - -m
             - sglang.launch_server
             - --model-path={{ $modelPath }}
-            - --served-model-name={{ $.Values.inference.model.name }}
+            - --served-model-name={{ $.Values.inference.servedModelName | default $.Values.inference.model.name }}
             - --revision={{ $.Values.inference.model.revision }}
             - --tool-call-parser={{ $.Values.inference.toolCallParser }}
             {{- if $.Values.inference.reasoningParser }}

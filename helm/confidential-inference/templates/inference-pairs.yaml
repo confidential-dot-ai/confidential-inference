@@ -30,12 +30,12 @@ differ in the pair they reach, so each claims its own entry
 {{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
 {{- end }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "servedModelName" "") }}
+{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "servedModelName" .Values.inference.servedModelName) }}
 {{- $seenPoolNames := dict }}
 {{- $seenWorkloads := dict .Values.inference.pair.attestedWorkload true }}
 {{- $seenServedNames := dict }}
 {{- if gt (int .Values.inference.replicas) 0 }}
-{{- $_ := set $seenServedNames .Values.inference.model.name true }}
+{{- $_ := set $seenServedNames (.Values.inference.servedModelName | default .Values.inference.model.name) true }}
 {{- end }}
 {{- $primaryRouterPort := int .Values.inference.pair.router.port }}
 {{- range $pool := $extraPools }}
