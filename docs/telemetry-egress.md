@@ -221,6 +221,12 @@ console must compute the same pseudonym for the keys of a customer.
   records of every other container (for example kube-system pods) and counts
   them.
 
+The CPU simulator without a model mount uses the image's existing private
+output supervisor. It reports `worker_ready` after the local health endpoint
+returns 200. Its fixture files ship in the engine image, so `model_revision`
+is the image's source revision. A simulator with a mounted model keeps the
+model verification path. The same worker event and field rules apply to both.
+
 Labels of each stream (Loki index labels):
 
 | Label | Example | Reason |

@@ -1281,7 +1281,10 @@ def main() -> None:
             item for item in pod["spec"]["containers"] if item["name"] == "sglang"
         )
         assert container["command"] == ["python3"]
-        assert "sglang_simulator.simulation.sglang.launch_server" in container["args"]
+        assert container["args"][:3] == ["-I", "-B", "-c"]
+        assert 'runpy.run_path("/usr/local/bin/wait-for-model")["run_server"]' in container["args"][3]
+        assert "worker_ready" not in container["args"][3]
+        assert container["args"][4:6] == ["-m", "sglang_simulator.simulation.sglang.launch_server"]
         assert "--chat-template=chatml" in container["args"]
         assert "--random-seed=0" in container["args"]
         assert "nvidia.com/gpu" not in container["resources"].get("requests", {})

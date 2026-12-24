@@ -146,8 +146,8 @@ only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
 
 ## Upgrade and rollback
 
-`helm upgrade` and `helm rollback` roll the gateway and the router
-(`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
+A change to the pod template during `helm upgrade` or `helm rollback`
+rolls the affected gateway or router (`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
 and the gateway's router Service (`router-headless`) keep their names across
 releases, so the old router serves until the new one is Ready. The old
 router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
@@ -156,8 +156,10 @@ lets running requests finish for `router.shutdownGraceSeconds` (900, raised to a
 least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
-rolls that pod. A release that changes neither the gateway image nor its
-settings does not roll the gateway.
+rolls that pod. The gateway also pins the framework version and bundle
+digest. A new release normally changes both fields and rolls the gateway
+even when the image stays the same. Check the rendered environment for
+stale overrides.
 
 The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
 `inference-worker`, runs every worker: pods `inference-worker-0` to
@@ -690,6 +692,57 @@ writable disk is dm-crypt with a per-boot key and no integrity, so the host
 could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
+
+### Drain one pair
+
+Enable `replicaControl.enabled` only with the pair layout and one discovery
+router. The chart adds a PodTemplate and three NetworkPolicies. It starts no
+server. The operator runs [scripts/ci](../../scripts/ci) with a kubeconfig.
+Even `status` creates a short-lived Job. The client has no service account
+token. It uses the router's internal
+[`/workers/{worker_id}/drain` API](https://github.com/confidential-dot-ai/confidential-sglang/blob/945d1e37d3ae6e851f7e4d1f8da7708653beaaeb/sgl-model-gateway/src/server.rs#L1066-L1069).
+No public admin endpoint is needed.
+
+Include the exact `replica-control` workload in the signed C8s policy. Check
+the allowed model and replica list after a scale or a pool change. Before
+installing over a manual control, check its Helm ownership and rollback
+plan. Grant Job creation and PD pod label changes only to trusted operators.
+
+For example, set `CTX` and `NS` for the reviewed cluster and namespace.
+Replica `0` is the primary pool's first pair. For a named pool `blue`, use
+`blue-0`. Use a separate command for each decision.
+
+```sh
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+scripts/ci replica status blue-1 --context "$CTX" -n "$NS"
+```
+
+Check that another replica of the same model can carry the load. Stop if
+another operation holds `Job/replica-drain`. The control probes a peer,
+asks the router to stop new requests to the selected pair, disables its
+discovery label and waits for active requests to finish.
+
+```sh
+scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 300
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+```
+
+Only `drained` with zero active requests and a healthy peer permits planned
+maintenance. The command never deletes a worker. Keep the PD pod and the
+discovery router stable. Keep both engine policies through the rollback
+window. After the worker is Ready, or to cancel a completed drain, run
+
+```sh
+scripts/ci replica resume blue-0 --context "$CTX" -n "$NS"
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+```
+
+The client verifies the pair before restoring traffic. Confirm `serving`,
+ordinary and streaming requests, logs and metrics before any other drain.
+On a timeout or incomplete drain, keep the worker up. Inspect status and
+the retained Job. It preserves the worker ID and excludes another drain.
+If the router or PD identity has changed, stop and reconcile the live
+registration and eligibility label. Never clear a stale Job just to retry.
 
 ## C8s front door load balancer
 
