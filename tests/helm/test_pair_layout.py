@@ -1088,7 +1088,7 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
                 self.assertIn(number, egress & ingress)
                 domain = f"{service}.{NAMESPACE}.svc.cluster.local"
                 job = srv.pop(f"_{name}._tcp.{domain}")
-                keep, replica, role, served = job["relabel_configs"]
+                keep, replica, role, served, job_label = job["relabel_configs"]
                 self.assertEqual(keep["source_labels"], ["__address__"])
                 self.assertEqual(keep["action"], "keep")
                 self.assertEqual(replica, {"source_labels": ["__address__"], "regex": keep["regex"],
@@ -1101,6 +1101,12 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
                 component = "gpu" if name == "gpu-metrics" else name.rstrip("0123456789")
                 self.assertEqual(role, {"target_label": "component", "replacement": "inference-" + component})
                 self.assertEqual(served, {"target_label": "model_name", "replacement": model})
+                self.assertEqual(job_label["source_labels"], ["replica"])
+                self.assertEqual(job_label["target_label"], "job")
+                group = re.fullmatch(job_label.get("regex", "(.*)"), f"{pod}-13")[1]
+                exported = job_label["replacement"].replace("$$1", group)
+                expected = f"inference-gpu{suffix}-13" if component == "gpu" else f"{pod}-13-{name}"
+                self.assertEqual(exported, expected)
                 for label in ("replica", "component", "model_name"):
                     self.assertIsNotNone(re.fullmatch(job["metric_relabel_configs"][0]["regex"], label))
         self.assertTrue(all(".inference-pairs-idle." in key for key in srv))
