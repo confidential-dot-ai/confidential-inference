@@ -35,12 +35,15 @@ Each configured pair pool supplies its own worker, GPU and log sources.
 The collector reads the named ports of the headless Services through DNS
 SRV records. It accepts only the expected pod name, service, namespace
 and port. The discovery job stays fixed as replicas change. The pod name
-is the `replica` label. The exported `job` label keeps the previous per-replica
-name so existing workers keep their time series when discovery starts.
-Adding `model_name` to a previously unlabeled series, such as a GPU gauge
-or `up`, creates a new series. During the transition, use the most recent
-sample per target when a query can see both. The chart sets `model_name` to the served model
-for both workers and GPUs. The GPU hardware label stays `modelName`.
+is the `replica` label. The exported `job` keeps its per-replica name.
+A series continues only if its full label set stays the same. Adding
+`model_name` to a GPU gauge or `up` creates a new series if the label
+was absent. During overlap use the most recent sample per target.
+
+The chart sets `model_name` from the configured served model on worker
+and GPU targets. The collector template includes it in `labelkeep`
+and `keep_keys` even when the deployment overrides the label lists.
+The GPU hardware label stays `modelName`.
 A pool with zero replicas has no active targets. Removing a pool removes
 its discovery rules. A new model or port needs a new signed render.
 
@@ -53,9 +56,17 @@ inherit the chart's `environment` and `deployment`, respectively.
 | `telemetry.identity.deploymentName` | `deployment_name` | `k8s.cluster.name` | `deployment` |
 | `telemetry.deployment` | `cluster` | `service.namespace` | None |
 
-Select one deployment with `deployment_name`. The ingest certificate
-still binds that name. Workload settings stay unchanged. For example,
-the gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label still use
+Keep both identities stable during an upgrade. Override
+`telemetry.identity.environment` only to preserve the intended telemetry
+identity when the chart environment differs. The relay dashboards,
+recording rules and alerts can group by `environment` alone. Use a
+distinct value for each deployment that shares those rules. Reusing
+one can combine unrelated series. Changing it splits history and can
+exclude the deployment from existing selectors.
+
+Select one deployment with `deployment_name`. For direct ingest, the
+certificate also binds that name. Workload settings stay unchanged.
+The gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label still use
 the chart environment. Changing the collector identity changes its
 arguments. Render and sign the new C8s allowlist before rollout. Keep
 the generated arguments intact.
@@ -114,7 +125,7 @@ output against the worker log policy.
 | Collector | Removes a `level` that is no level code and a `node` that is no Kubernetes name. Sets `service` in every body from `service.name`, and `namespace`, `pod` and `container` from the checked `k8s.namespace.name`, `k8s.pod.name` and `k8s.container.name`. A `node` stays the name that the sender wrote. Adds `environment`, `deployment` and `framework_release`. | `transform/logs` |
 | Collector | Replaces Bearer tokens and IPv4 and IPv6 addresses in all log bodies. | `transform/logs` |
 | Collector | Cuts log times to whole seconds. | `transform/logs` |
-| Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`). | `telemetry.labels` in `values.yaml` |
+| Collector | Keeps only the listed metric labels (Prometheus `labelkeep` and `keep_keys`). | `telemetry.commonLabels` and `telemetry.labels` in `values.yaml`, plus the fixed discovery label `model_name` in `templates/telemetry-collector.yaml` |
 | Collector | Sends spans only as span metrics. Span attributes and span event attributes are removed first. | `transform/traces` |
 | Tests | Run the real agent and collector with the rendered configuration on log files with a canary marker, a client address, a user agent and a Bearer token, and check the output. | `tests/telemetry/test_node_log_agent.py`, `tests/telemetry/test_collector.py`, `tests/helm/test_render.py` |
 
@@ -138,8 +149,8 @@ Cloud (3.4). The maintenance gateway has no exit.
   (there is no port setting) that authenticates the collector by client
   certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
   host name must differ from the relay's. Logs still go to the relay.
-  What leaves the cluster is the same in both modes: `telemetry.labels` and
-  the table below bind the collector. The receiver must accept at least
+  Both modes use the same label lists and fixed discovery label
+  described in the table below. The receiver must accept at least
   the series the acceptance checks read (`gateway_requests`,
   `node_log_agent_records` and `otelcol_process_memory_rss`;
   docs/plans/logging-acceptance.md and this section); it may drop only
@@ -210,10 +221,11 @@ Cloud (3.4). The maintenance gateway has no exit.
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
 | `model` | `deepseek-ai/...` | Usage and latency for each model. |
+| `model_name` | `deepseek-ai/...` | The configured served model groups worker and GPU metrics by model. The collector sets it on the target before scraping. It also labels `up`. It comes from the signed configuration, independently of request fields. |
 | `key_id` | `key_fa83...` | The opaque record ID of an API key (no name, no email). The admin console shows each customer the metrics of its own keys, and the deploy checks read one key's counter. See the open item below. |
 | `status`, `reason`, `type`, `cache_status`, `event`, `router`, `le`, `quantile`, `api` | `200`, `stop` | Fixed values from the gateway code. `api` is the `Api::metric_label` enum (`completions`, `chat_completions`, `responses`, `messages`); `reason` is a fixed enum (`gateway_stopping`, `upstream_error`, `interrupted`, `upstream_failed`, `timeout`, `upstream_unreachable`, `upstream_refused`). |
 | Metric name | `gateway_stream_errors` | 200 responses that failed after the gateway sent its 200 — a pre-relay refusal, or a mid-stream or body-rewrite error — labelled `api` and `reason` (above). The same request is also counted in `gateway_requests` with its 200 status, so do not sum the two. It is a raw counter queried directly by the alert (`confidential-inference-internal#1147`); it has no recording rule, so it is not in `docs/observability-metrics.yaml`. |
-| Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.labels`. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. They hold no client address and no request data. |
+| Router, worker, GPU, collector, and kube-state-metrics labels | `tp_rank`, `gpu` | The lists in `telemetry.commonLabels` and `telemetry.labels` plus the fixed `model_name` described above. They name code paths, ranks, GPUs, workers in the cluster, and Kubernetes objects. They hold no client address and no request data. |
 | Span metrics | `traces.span.metrics.duration` | SGLang latency histograms. Labels: `service.name`, span name, span kind, and status code. |
 
 Open item: `key_id` is kept as is. To use a pseudonym in metrics, the admin
@@ -227,9 +239,10 @@ console must compute the same pseudonym for the keys of a customer.
 - **Authentication**: HTTP basic authentication, user `telemetry.logs.username`.
 - **Log sources in the cluster**: every container writes to its stdout. The
   node log agent on each node reads them and keeps the records of these
-  sources: `gateway`, `sglang-router` (also each `pd-router-<i>`), `inference-worker`,
-  `inference-pair` (both also in the pools of `inference.additionalPairPools`,
-  matched by their configured names), `c8s` (the
+  sources: `gateway`, `sglang-router`, `inference-worker`, `inference-pair-<i>`
+  and `pd-router-<i>`. Each configured additional pool contributes
+  `inference-pair-<pool>-<i>` and `pd-router-<pool>-<i>`. The agent matches
+  only configured pool names and router prefixes. It also reads `c8s` (the
   containers C8s injects into a pod, and the pods in `c8s-router` and
   `c8s-system`), `telemetry-collector` and `node-log-agent`. It drops the
   records of every other container (for example kube-system pods) and counts
@@ -475,8 +488,10 @@ events keep millisecond time for billing.
   deployments differ only in the identity labels (`tests/helm/test_render.py`);
   the metrics exporter also differs when one of them sets
   `telemetry.metrics.ingest`.
-- A new metric label must be added to `telemetry.labels`, and this document
-  must give its reason.
+- Add new exporter labels to `telemetry.labels` and explain each one
+  in this document. Audit `telemetry.commonLabels` separately. The fixed
+  worker and GPU discovery label `model_name` is the exception. The worker
+  defaults also list it. The GPU defaults list `modelName` for hardware.
 - A new metric name must be documented in §3.1. If it has no recording rule
   (an alert queries the raw counter), say so there; otherwise add it to
   `docs/observability-metrics.yaml` (relay-path rules; the receiver's

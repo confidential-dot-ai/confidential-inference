@@ -1125,6 +1125,23 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
         self.assertTrue(all(".inference-pairs-idle." in key for key in srv))
         self.assertNotIn(8063, egress)
 
+    def test_model_discovery_survives_older_exporter_label_lists(self):
+        found = documents(render(*VOLUME, *TELEMETRY, "--set-json", 'telemetry.labels.worker=["tp_rank"]',
+                                 "--set-json", 'telemetry.labels.gpu=["gpu","modelName"]', values=self.values))
+        pipeline = self.pipeline(found, "Deployment", "telemetry-collector")
+        jobs = pipeline["receivers"]["prometheus"]["config"]["scrape_configs"]
+        sources = set()
+        for job in jobs:
+            if not any(sd["type"] == "SRV" for sd in job.get("dns_sd_configs", [])):
+                continue
+            sources.add("gpu" if job["job_name"].startswith("inference-gpu") else "worker")
+            labels = job["metric_relabel_configs"][0]["regex"]
+            self.assertRegex("model_name", f"^{labels}$")
+            self.assertIsNone(re.fullmatch(labels, "prompt"))
+        self.assertEqual(sources, {"worker", "gpu"})
+        keep, = pipeline["processors"]["transform/metrics"]["metric_statements"]
+        self.assertIn('"model_name"', keep)
+
     def test_scaling_does_not_change_either_signed_pipeline(self):
         baseline = self.render_pools(self.canary)
         for replicas in (0, 1, 3):

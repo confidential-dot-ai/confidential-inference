@@ -393,6 +393,47 @@ class EngineContractTests(unittest.TestCase):
         self.assertEqual(outcome["chat"], {"status": 200, "choices": 1, "content": True}, outcome)
 
 
+@unittest.skipUnless(IMAGE and os.environ.get("RECORD_KEY") == "secondaryRecord",
+                     "the secondary engine contract checks the shared PD router")
+class SharedRouterTests(unittest.TestCase):
+    def test_primary_router_accepts_the_secondary_pools_rendered_flags(self):
+        pair = load("contract_pair", ROOT / "tests/helm/test_pair_layout.py")
+        csr = pair.RV.confidential_sglang_release
+        pin = csr.release_pin(yaml.safe_load((ROOT / "release/spec.yaml").read_text())["confidentialSglang"])
+        images = csr.chart_images(pin)
+        self.assertEqual(images[csr.SECONDARY_ENGINE_KEY], IMAGE)
+        router = images["confidentialSglangRouter"]
+        commands = {}
+        for path in sorted((ROOT / "recipes").glob("*/recipe.yaml")):
+            recipe = pair.RV.load(path)
+            if recipe["replica"]["layout"] != "pair" or recipe["replica"]["plan"] not in pin.get("secondaryLayouts", {}):
+                continue
+            bundle = {"images": images, "confidentialSglang": pin,
+                      "recipes": {"recipes": {recipe["name"]: csr.sha256(path.read_bytes())}}}
+            values = pair.RV.secondary_values(path, bundle)["inference"]
+            pool = {key: values[key] for key in ("engineImage", "model", "pair")}
+            pool.update(name="second", replicas=1, servedModelName="second")
+            found = pair.documents(pair.render(
+                *pair.VOLUME, "--set-string", f"images.confidentialSglangRouter={router}",
+                "--set-string", f"images.confidentialSglangEngineSecondary={IMAGE}",
+                "--set-json", f"inference.additionalPairPools={json.dumps([pool])}"))
+            pd = pair.named(found, "Deployment", "pd-router-second-0")
+            container, = pd["spec"]["template"]["spec"]["containers"]
+            self.assertEqual(container["image"], router)
+            commands[recipe["name"]] = container["args"]
+        self.assertTrue(commands, "no pair recipe uses a layout from the secondary engine")
+        # Use the actual parser and validation in the primary router image. No workers or network needed.
+        check = """
+import json, sys
+from sglang_router.launch_router import parse_router_args
+for recipe, flags in json.loads(sys.argv[1]).items():
+    print(recipe, flush=True)
+    parse_router_args(flags)._validate_router_args()
+"""
+        result = docker(*run_args("--entrypoint", "python3"), router, "-c", check, json.dumps(commands))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class PolicyCheckTests(unittest.TestCase):
     """The checks of this file, without Docker."""
 

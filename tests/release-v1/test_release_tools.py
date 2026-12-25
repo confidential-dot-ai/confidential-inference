@@ -933,6 +933,19 @@ class FrameworkReleaseTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(MAN.ManifestError, message):
                 MAN.validate_spec({**spec, "images": images})
 
+    def test_the_secondary_record_must_differ_in_both_spec_and_manifest(self):
+        spec = MAN.read_spec()
+        pin = spec["confidentialSglang"]
+        pin["secondaryRecord"] = pin["record"]
+        with self.assertRaisesRegex(MAN.ManifestError, "must differ"):
+            MAN.validate_spec(spec)
+        manifest = framework_manifest()
+        pin = manifest["confidentialSglang"]
+        pin.update(secondaryRecord=pin["record"], secondaryRecordSha256=pin["recordSha256"],
+                   secondaryEngine=pin["images"]["engine"])
+        with self.assertRaisesRegex(MAN.ManifestError, "must differ"):
+            MAN.validate_schema(manifest)
+
     def test_the_tag_names_the_release(self):
         files = build_framework(publication(published_release_images()), tag="v0.14.9")
         manifest = json.loads(files["release-bundle.json"])
