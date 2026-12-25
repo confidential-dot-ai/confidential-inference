@@ -124,6 +124,23 @@ class ImagePublicationTests(unittest.TestCase):
             self.assertNotIn("concurrency", job, name)
         self.assertIn("github.run_id", workflow["jobs"]["reproducibility"]["steps"][2]["with"]["name"])
 
+    def test_publication_installs_the_pinned_validator_before_use(self):
+        import yaml
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-images.yml").read_text())
+        for job in ("publish", "publication-manifest"):
+            with self.subTest(job=job):
+                steps = workflow["jobs"][job]["steps"]
+                install = next(i for i, step in enumerate(steps) if "pip install" in step.get("run", ""))
+                command = steps[install]["run"]
+                self.assertIn("python3 -I -B -m pip install --require-hashes --only-binary=:all:", command)
+                self.assertIn("--requirement scripts/requirements-release-signing.txt", command)
+                use = next(i for i, step in enumerate(steps)
+                           if "scripts/image-publication-manifest.py" in step.get("run", ""))
+                self.assertLess(install, use)
+                if job == "publish":
+                    self.assertLess(install, next(i for i, step in enumerate(steps)
+                                                  if "crane push " in step.get("run", "")))
+
     def test_images_publish_the_audited_archive(self):
         images = (ROOT / ".github/workflows/release-images.yml").read_text()
         publish = images[images.index("\n  publish:\n"):images.index("  publication-manifest:")]
@@ -179,6 +196,7 @@ class PublicationRunLookupTests(unittest.TestCase):
         self.image = self.commit("images/gateway/Dockerfile", "FROM scratch\n")
         self.docs = self.commit("docs/notes.md", "notes\n")
         self.head = self.commit("docs/notes.md", "more notes\n")
+        self.git("update-ref", "refs/remotes/origin/main", self.head)
         self.original = FINDER.gh_api
 
     def tearDown(self):
@@ -218,7 +236,27 @@ class PublicationRunLookupTests(unittest.TestCase):
         FINDER.gh_api = run_response({73: self.image}, {name: [73]})
         self.assertEqual(FINDER.find_nearest("confidential-dot-ai/confidential-inference", selector, self.repo), (self.image, 73))
 
-    def test_line_evidence_before_a_policy_fix_cannot_authorize_the_release(self):
+    def test_signing_and_product_tools_do_not_expire_line_image_evidence(self):
+        self.commit("scripts/bump-c8s.py", "# unrelated product command\n")
+        tip = self.commit("scripts/build-release-manifest.py", "# reviewed signing change\n")
+        name = FINDER.artifact_name(self.image)
+        FINDER.gh_api = run_response({73: self.image}, {name: [73]}, branch="release/10.3")
+        self.assertEqual(FINDER.find_nearest(
+            "confidential-dot-ai/confidential-inference", tip, self.repo,
+            branches=("main", "release/10.3")), (self.image, 73))
+
+    def test_a_run_named_main_must_be_on_the_main_history(self):
+        tip = self.commit("images/gateway/Dockerfile", "FROM scratch\n# line only\n")
+        name = FINDER.artifact_name(tip)
+        FINDER.gh_api = run_response({73: tip}, {name: [73]}, branch="main")
+        with self.assertRaisesRegex(FINDER.LookupError, "changes an image build input"):
+            FINDER.find_nearest("confidential-dot-ai/confidential-inference", tip, self.repo,
+                                branches=("main", "release/10.3"))
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        with self.assertRaisesRegex(FINDER.LookupError, "origin/main"):
+            FINDER.find_nearest("confidential-dot-ai/confidential-inference", tip, self.repo)
+
+    def test_line_evidence_before_an_image_policy_fix_cannot_authorize_the_release(self):
         guarded = self.commit("scripts/check-image-build-output.sh", "# updated check\n")
         name = FINDER.artifact_name(self.image)
         FINDER.gh_api = run_response({73: self.image}, {name: [73]}, branch="release/10.3")

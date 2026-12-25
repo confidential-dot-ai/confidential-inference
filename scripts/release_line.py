@@ -15,14 +15,25 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 LINE = re.compile(rf"release/{NUMBER}\.{NUMBER}")
 TAG = re.compile(rf"v({NUMBER}\.{NUMBER})\.({NUMBER})")
 ACTIONS_APP = 15368
-# Check the entire Python search directory, including new packages, bytecode,
-# extension modules and file modes. An enumeration of known modules is not
-# sufficient. Only the two release workflows and schemas below run the build.
-POLICY = (
-    ".github/workflows/release-bundle.yml",
+# Publication uses isolated Python, explicit files and the guard from main.
+# Changes to signing tools alone do not invalidate earlier image evidence.
+IMAGE_POLICY = (
     ".github/workflows/release-images.yml",
     ".gitattributes",
     "api/.gitattributes",
+    "scripts/.gitattributes",
+    "api/image-publication-manifest.schema.json",
+    "scripts/affected-release-images.py",
+    "scripts/release_spec.py",
+    "scripts/image-publication-manifest.py",
+    "scripts/requirements-release-signing.txt",
+    "scripts/check-image-build-output.sh",
+)
+# Check the entire Python search directory, including new packages, bytecode,
+# extension modules and file modes before signing.
+POLICY = (
+    *IMAGE_POLICY,
+    ".github/workflows/release-bundle.yml",
     "release/.gitattributes",
     "scripts",
     "release/trust",
@@ -30,17 +41,21 @@ POLICY = (
     ":(top,glob)*.py",
     ":(top,glob)*.pyc",
     ":(top,glob)*.so",
-    "api/image-publication-manifest.schema.json",
     "api/release-manifest.schema.json",
     "api/release-manifest-v2.schema.json",
 )
 # Standalone deployment and test commands. None is importable as a Python
 # module or called by the release tools. Match exact paths, never subtrees.
 PRODUCT_COMMANDS = frozenset({
+    "scripts/bump-c8s.py",
     "scripts/check-c8s-admission.py",
     "scripts/ci",
+    "scripts/fetch-node-manifest.py",
     "scripts/gateway-harness-ci.py",
     "scripts/generate-release-allowlist.py",
+    "scripts/kernel-cache-manifest.py",
+    "scripts/smoke-images.py",
+    "scripts/validate-kubernetes.sh",
 })
 
 
@@ -94,13 +109,23 @@ def check_branch(branch: str, commit: str) -> None:
     require_protection(api("rules/branches/" + quote(branch, safe="")))
 
 
-def policy_changes(policy: str, commit: str, *, repo=".") -> list[str]:
+def policy_changes(policy: str, commit: str, *, repo=".", images_only: bool = False) -> list[str]:
     """Compare Git objects, never the contents of an untrusted working tree."""
-    paths = subprocess.check_output([
-        "git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-        "--name-only", "-z", policy, commit, "--", *POLICY,
-    ], cwd=repo).decode().split("\0")
-    return [p for p in paths if p and p not in PRODUCT_COMMANDS]
+    root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=repo, text=True).rstrip("\n")
+
+    def changes(paths, *options):
+        diff = subprocess.check_output([
+            "git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+            "--name-only", "-z", *options, policy, commit, "--", *paths,
+        ], cwd=root)
+        return set(diff.decode().split("\0")) - {""}
+
+    if images_only:
+        return sorted(changes(IMAGE_POLICY))
+    # Keep product CI independent, but never introduce a new workflow only
+    # on the branch that will supply the release tag.
+    added = changes([".github/workflows"], "--diff-filter=A")
+    return sorted(added | (changes(POLICY) - PRODUCT_COMMANDS))
 
 
 def require_policy(branch: str, commit: str, *, checkout: str = "HEAD") -> str:

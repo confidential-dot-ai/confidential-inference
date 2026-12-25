@@ -7,13 +7,14 @@ import argparse
 import fnmatch
 import json
 import re
+import runpy
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path.append(str(Path(__file__).resolve().parent))
-import release_spec
+# Image publication runs under isolated Python. Load only the exact file
+# checked by the evidence lookup. Never search the checkout for modules.
+SPEC = runpy.run_path(str(Path(__file__).with_name("release_spec.py")))
 
 
 @dataclass(frozen=True)
@@ -45,8 +46,8 @@ RUST_IMAGE_INPUTS = (
 # A base is a commit, a release tag (also of the earlier -staging and
 # -transition forms), or a legacy release candidate tag.
 BASE_REF = re.compile(
-    f"[0-9a-f]{{40}}|{release_spec.HISTORICAL_TAG.pattern}"
-    f"|{release_spec.VERSION}-rc\\.[1-9][0-9]*"
+    f"[0-9a-f]{{40}}|{SPEC['HISTORICAL_TAG'].pattern}"
+    f"|{SPEC['VERSION']}-rc\\.[1-9][0-9]*"
 )
 IMAGES = (
     Image(

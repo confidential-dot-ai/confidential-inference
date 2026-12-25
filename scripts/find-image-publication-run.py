@@ -7,8 +7,8 @@ that a successful release-images run on main or the matching protected
 release branch published. The walk stops at a
 commit that changes an image build input: older evidence cannot hold the
 images of the release. build-release-manifest.py checks the same boundary.
-The selector of the release commit decides what an input is, so a change of
-the selector alone is no boundary.
+The selector of the release commit decides what an input is. Reuse an
+earlier line build only if its image publication tools are unchanged.
 
 A commit can have more than one trusted run, for example a run by hand and
 a run by staging with another base. The lookup then fails, unless the
@@ -93,10 +93,16 @@ def trusted_runs(
             and run.get("head_sha") == source_commit
             and (run.get("repository") or {}).get("full_name") == repository
         ):
-            # A line could have published evidence before the policy backport.
-            # Recheck that source even if the line now carries the right tools.
-            if run["head_branch"] != "main" and RELEASE_LINE["policy_changes"](
-                    release_commit, source_commit, repo=repo):
+            # A branch name in the run metadata alone does not establish
+            # ancestry. A tag named main must not qualify a line-only commit.
+            if run["head_branch"] == "main":
+                result = subprocess.run(["git", "merge-base", "--is-ancestor", source_commit,
+                                         "refs/remotes/origin/main"], cwd=repo, capture_output=True)
+                if result.returncode == 1:
+                    continue
+                if result.returncode:
+                    raise LookupError("fetch the full origin/main history to verify image evidence")
+            elif RELEASE_LINE["policy_changes"](release_commit, source_commit, repo=repo, images_only=True):
                 continue
             trusted.append(run_id)
     return trusted

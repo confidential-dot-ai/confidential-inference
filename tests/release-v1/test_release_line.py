@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -169,11 +170,13 @@ esac
         for path in ("scripts/json.py", "scripts/release_signature/__init__.py", "scripts/c8s_release/__init__.py",
                      "scripts/release_spec.so", "scripts/__pycache__/release_spec.cpython-312.pyc",
                      "yaml.py", "pip.py", "scripts/check-image-build-output.sh",
-                     "scripts/ci/__init__.py", ".gitattributes", "dist/release-bundle.json"):
+                     "scripts/ci/__init__.py", ".gitattributes", "dist/release-bundle.json",
+                     ".github/workflows/unreviewed.yml"):
             with self.subTest(path=path):
                 self.git("switch", "-q", "--detach", "release/12.34")
                 self.tip = self.save(path)
                 self.git("switch", "-q", "main")
+                self.assertIn(path, policy.policy_changes(self.main, self.tip, repo="scripts"))
                 with self.assertRaisesRegex(ValueError, "backport the current release policy"):
                     policy.authorize("v12.34.5", self.tip, pushed=True)
                 env = dict(os.environ, PATH=f"{Path.cwd()}:{os.environ['PATH']}",
@@ -184,6 +187,17 @@ esac
                                          "v12.34.5", self.tip, "42"], env=env, text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(path, result.stderr)
+
+    def test_all_image_publication_scripts_are_checked_for_evidence_reuse(self):
+        workflow = (ROOT / ".github/workflows/release-images.yml").read_text()
+        scripts = set(re.findall(r"scripts/[a-zA-Z0-9._/-]+", workflow))
+        # This one comes from main, never the source of the image build.
+        self.assertIn("git show refs/remotes/origin/main:scripts/release_line.py", workflow)
+        scripts.remove("scripts/release_line.py")
+        self.assertTrue(scripts)
+        self.assertFalse(scripts - set(policy.IMAGE_POLICY))
+        self.assertIn("scripts/release_spec.py", policy.IMAGE_POLICY)
+        self.assertFalse(set(policy.IMAGE_POLICY) & policy.PRODUCT_COMMANDS)
 
     def test_product_inputs_and_standalone_commands_can_differ(self):
         self.git("switch", "-q", "release/12.34")
