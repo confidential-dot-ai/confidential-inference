@@ -106,13 +106,13 @@ built until the record is pinned.
 
 Only an additional pair pool can select `confidentialSglangEngineSecondary`.
 The top-level `inference.engineImage` accepts `confidentialSglangEngine`.
-The commands below require the [release tools for secondary records](https://github.com/confidential-dot-ai/confidential-inference/pull/537)
-or their [0.26 backport](https://github.com/confidential-dot-ai/confidential-inference/pull/538).
-In a clean checkout confirm both commands support `--secondary`. Stop
-if either check fails. Plain `pin` replaces the primary record.
+Use the tools in the same checkout as the release inputs. Older checkouts
+can lack `--secondary`. Stop if either help check fails. Plain `pin`
+replaces the primary record.
 
-Set `SECONDARY` to the published record name. The secondary pin preserves
-the primary engine, CPU image, router and layouts.
+Start with a clean checkout. Set `SECONDARY` to the published record name.
+The secondary pin preserves the primary engine, CPU image, router and layouts.
+Run the same pin command to restore missing layouts for that record.
 
 ```sh
 set -eu
@@ -125,9 +125,15 @@ git diff -- release/spec.yaml
 git status --short -- release/inputs/confidential-sglang
 ```
 
-Check that only `secondaryRecord` changed in the spec. Review and commit
+Only `secondaryRecord` may change in the spec. Review and commit
 the new record and its layout files with the spec. The image check reads
 both pinned digests. The contract test runs separately for each image.
+
+All pair pools use the primary record's `confidentialSglangRouter` image.
+The second engine supplies its own PD router arguments. The secondary
+engine contract renders the additional pools and checks those arguments
+with the primary router's parser and configuration validator. This checks
+the flags without a GPU. Also test routing and completions in staging.
 
 For deployment, verify the release signature and use its source checkout.
 Set `BUNDLE` to that release's `release-bundle.json` and `RECIPE` to the
@@ -152,12 +158,28 @@ actual pod template and signed workload entry before replacing a replica.
 An `OnDelete` StatefulSet can retain older pods. Check each live image
 digest and launch plan before removing an old record.
 
-To replace the primary engine, prepare a separate release. First
-remove or rotate a secondary pin that would duplicate the new primary.
-Ensure every pool has a valid plan in the proposed release. Then use
-the ordinary primary pin procedure and render the primary recipe
-without `--secondary`. Verify all affected pools, the CPU image,
-the router and both sets of workload entries before switching a worker.
+### Promote or retire the second engine
+
+Prepare a separate release. Confirm all deployments can stop selecting
+the engine key that will disappear. Keep the previous signed release
+and workload entries for rollback.
+
+1. To promote, edit `release/spec.yaml` in one change. Copy the validated
+   `secondaryRecord` value to `record` and delete the `secondaryRecord`
+   line. To retire without promotion, only delete that line. The tools
+   reject a duplicate record. Promotion also changes the primary CPU
+   image and router if the promoted record supplies different digests.
+2. Keep the selected record and layouts. Search the tree for the old
+   record name. Remove its JSON file and layout directory from
+   `release/inputs/confidential-sglang/` only when no remaining input,
+   test or compatibility fixture needs them.
+3. Run `python3 -I scripts/confidential_sglang_release.py check-image`.
+   Check the chosen primary and the absence of `secondaryRecord`,
+   `secondaryEngine` and `secondaryLayouts` in the release manifest.
+   The image map must omit `confidentialSglangEngineSecondary`.
+4. Render each affected recipe without `--secondary` against the new
+   verified release. Review all worker and router changes and both sets
+   of workload entries. Test the transition and rollback on staging.
 
 ## In a framework release
 
