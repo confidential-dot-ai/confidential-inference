@@ -59,12 +59,21 @@ a release branch. Never merge an entire maintenance branch back into `main`.
 4. Add the exact branch to the active `release-line-linear-history` ruleset.
    Keep the other lines in the rule. Older releases can contain historical
    merges, so apply this additional rule after creation. Create the label
-   `backport/X.Y` for this line. Confirm the branch tip and all six protections
-   before accepting work. From the current `main` checkout, run
+   `backport/X.Y` for this line.
+5. **Install the release policy first.** A historical tag can contain an
+   older signing workflow. Merge the reviewed policy into `main`, then
+   backport the two release workflows, signing tools, trust files, schemas
+   and tests in a PR on the line. Leave product inputs on their own version.
+   Before accepting product fixes or publishing images, verify the tip,
+   all six branch protections and policy parity from a clean checkout of
+   current `main`. For example, with `v0.26.6` as the planned next release,
 
    ```sh
    git fetch origin
+   git switch --detach origin/main
    python3 -I scripts/release_line.py --image-ref refs/heads/release/0.26 \
+     --commit "$(git rev-parse origin/release/0.26)"
+   python3 -I scripts/release_line.py --tag v0.26.6 \
      --commit "$(git rev-parse origin/release/0.26)"
    ```
 
@@ -78,7 +87,7 @@ line by stopping backports and locking updates. Keep the release history.
 
 A backport applies one fix from `main` to an older version. Label the source
 PR `backport/X.Y` only if that version needs the fix. After it merges, a
-maintainer can use Git, Python and an authenticated GitHub CLI. For example,
+maintainer can use Git 2.43 or later, Python and an authenticated GitHub CLI. For example,
 replace 123 with the merged PR number.
 
 ```sh
@@ -86,8 +95,9 @@ python3 -I scripts/backport.py 123 0.26          # preview in a temporary clone
 python3 -I scripts/backport.py 123 0.26 --open   # open the PR against release/0.26
 ```
 
-The label records intent. The command uses the maintainer's credentials,
-checks the full patch and runs `git cherry-pick -x`. It never merges.
+The label records intent. The command uses the maintainer's credentials.
+It checks the complete PR against the merged change in both directions
+and runs `git cherry-pick -x`. It never merges.
 Review the diff, run the tests on that line and get independent approval.
 If the pick conflicts or the source spans multiple commits, start a topic
 branch at `origin/release/X.Y`, port the full fix by hand and link the
@@ -117,6 +127,50 @@ a policy backport before tagging. Never add a special case for one tag.
 Only the signing job can request the signing token. Keep the existing
 signature identity, C8s checks, image checks and publication checks.
 
+### Supported formats
+
+The shared signing tools must read every supported line's existing inputs.
+The current worker and pair recipes use `confidential.ai/recipe/v2`.
+The signer also reads older signed v1 manifests as base releases.
+When changing a format, keep its existing reader and add a separate reader
+for the new format. Select by the declared schema. Reject unknown versions.
+Keep a frozen example of each supported format in the release tests. The
+v2 example under `tests/release-v1/fixtures/supported-recipes/` comes from
+v0.26.5. Its test checks that the build preserves the original bytes.
+
+Test the shared change on `main` and with the inputs of each supported
+line. Run the release tests, build twice and compare the recipes and
+image pins. If an older line cannot pass, add compatibility to the shared
+tools on `main` before backporting them. Never migrate an older model,
+chart or recipe just to obtain a patch. When resuming an unsupported
+line, restore its input support and tests first. Remove a reader only
+after its last supported line and base release no longer need it.
+
+The release check compares the entire `scripts/` directory, including
+new modules and packages. Only the exact standalone product commands in
+`PRODUCT_COMMANDS` can differ. Keep unrelated new tools outside that
+directory. Both release workflows and the preflight use isolated Python.
+Install dependencies into the interpreter or a virtual environment.
+
+### Tag permissions
+
+Before creating a line or pushing a version tag, an administrator checks
+the active tag rules under **Settings → Rules → Rulesets** and the
+signing environment under **Settings → Environments**. Record the check.
+
+- `production-release-tag-creation` covers `refs/tags/v*` except historical
+  `v*-staging` tags. Only repository administrators and the authorized
+  release app can bypass the creation block. Check both the app identity
+  and the current administrators. Stop if another actor can create a tag.
+- `production-release-tag-immutability` blocks updates and deletions for
+  all `refs/tags/v*` with no bypass. Check that the planned tag matches.
+- `signed-release-production` currently has no additional required reviewer.
+  The independent review happens on the release branch. The tag creator
+  remains trusted because they can select an old tree with an old workflow.
+  A passing branch check alone cannot certify these repository settings.
+
+### Release history
+
 Published tags and assets are permanent. If the code needs a fix or the
 version is taken, use a higher patch number. The tools can still read older
 `-staging` and `-transition` base releases. Clients verify the signed release
@@ -138,11 +192,11 @@ release line. The signer accepts evidence only from `main` or its own line.
 Staging and production release tools can request these builds. A request does
 not deploy a cluster, and it does not require a staging deployment first.
 
-Each request runs independently. Do not add a shared workflow or job
-concurrency group. GitHub can cancel a running request with
-`cancel-in-progress: true`. A shared group with that option set to `false`
-can still replace an older pending request. Staging must not stop a public
-release build in either state.
+Each image build runs independently. A staging request must never cancel
+a release build. Only the final framework publication jobs share a
+[queue](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency).
+This keeps a slower maintenance release from replacing a newer release
+as Latest.
 
 Each audit uses isolated runners. Builder names include the run ID. Keep the
 clean rebuild audit, digest checks, and publication evidence. If several
@@ -170,8 +224,9 @@ artifacts.
 
 Example for a patch on 0.26. Start in a clean public repository clone with
 GitHub CLI access. Confirm the line's changes, CI, review and test evidence
-before creating the tag. Freeze merges on the line and changes to the signing policy on `main`
-until signing finishes.
+before creating the tag. Complete the [tag audit](#tag-permissions).
+Freeze merges on the line and changes to the signing policy on `main`
+until publication finishes and the release has been verified.
 Use the same tag and commit in both commands below.
 
 ```sh
@@ -182,7 +237,7 @@ tag=v0.26.6
 commit=$(git rev-parse 'refs/remotes/origin/release/0.26^{commit}')
 git log --oneline v0.26.5.."$commit"
 python3 -I scripts/release_line.py --tag "$tag" --commit "$commit"
-python3 scripts/find-image-publication-run.py \
+python3 -I -B scripts/find-image-publication-run.py \
   --repository confidential-dot-ai/confidential-inference \
   --release-commit "$commit" --proposed-tag "$tag"
 ```
@@ -197,8 +252,8 @@ Set `run_id` to the verified numeric `run_id` from the lookup. Use Git, the
 GitHub CLI, Cosign and the dependencies in `scripts/requirements-release-signing.txt`.
 The preflight checks the exact commit in a temporary clone. It checks the
 C8s source lock, verifies image evidence, rebuilds the unsigned bundle twice
-and checks public image access. Save the output and compare the bundle and
-chart hashes with the published files. Stop on any failure.
+and checks public image access. Check that the two builds match. Save
+the bundle and chart hashes from the output. Stop on any failure.
 
 ```sh
 : "${run_id:?set run_id to the verified image publication run}"
@@ -207,10 +262,19 @@ git tag -a "$tag" "$commit" -m "Release $tag" -m "Image-Publication-Run: $run_id
 git push origin "refs/tags/$tag"
 ```
 
-Wait for `Signed release bundle`. If a runner fails, recheck the branch
-and policy and rerun all jobs. Verify its signature, source commit, image
-evidence and chart digest before selecting the release in the deployment
-repository. A tag has no effect on a running cluster.
+Wait for `Signed release bundle`. If a runner fails, fetch the remote refs,
+return to current `origin/main` and repeat the authorization with the
+original commit and `--pushed`. A retry of failed jobs skips earlier
+successful checks. Retry only a transient failure with the same tag,
+tip and signing policy. If the branch or policy changed, leave the tag
+and any published artifacts intact. Review the change, backport the policy
+if needed, and start again at the next patch number.
+
+After publication, download the release assets and compare the hashes of
+`release-bundle.json` and the chart archive with both saved hashes. Verify
+the signature, source commit and image evidence. Stop on any mismatch
+before selecting the release in the deployment repository. A tag has no
+effect on a running cluster.
 
 ## 6. Rehearse a patch upgrade
 

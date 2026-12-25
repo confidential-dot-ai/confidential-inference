@@ -58,6 +58,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: require audit
         env:
@@ -73,7 +74,10 @@ jobs:
         if: inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I scripts/release_line.py --image-ref "$GITHUB_REF" --commit "$GITHUB_SHA"
+        run: |
+          # A maintenance branch cannot decide which controls are required.
+          git show refs/remotes/origin/main:scripts/release_line.py > "$RUNNER_TEMP/release_line.py"
+          python3 -I "$RUNNER_TEMP/release_line.py" --image-ref "$GITHUB_REF" --commit "$GITHUB_SHA"
 
       - name: verify base ref
         id: base
@@ -92,7 +96,7 @@ jobs:
         env:
           BASE_REF: ${{ steps.base.outputs.base_ref }}
         run: >-
-          python3 scripts/affected-release-images.py
+          python3 -I -B scripts/affected-release-images.py
           --base-ref "$BASE_REF"
           --head "$GITHUB_SHA"
           >> "$GITHUB_OUTPUT"
@@ -264,6 +268,8 @@ jobs:
     steps:
       - name: checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: download digest
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -317,7 +323,7 @@ jobs:
           BASE_REF_COMMIT: ${{ needs.select-images.outputs.base_ref_commit }}
         run: |
           scripts/check-image-build-output.sh "$IMAGE_DIGEST"
-          python3 scripts/image-publication-manifest.py record \
+          python3 -I -B scripts/image-publication-manifest.py record \
             --image "$IMAGE_NAME" \
             --pushed-digest "$IMAGE_DIGEST" \
             --reproducibility-digest "$(tr -d '\n' < /tmp/verified-digest/${{ matrix.image }}.platform-digest)" \
@@ -373,7 +379,7 @@ jobs:
             test -f "$record"
             args+=(--record "$record" --expected-image "$image")
           done
-          python3 scripts/image-publication-manifest.py merge "${args[@]}" \
+          python3 -I -B scripts/image-publication-manifest.py merge "${args[@]}" \
             --output dist/image-publication-manifest.json
 
       - name: upload publication manifest

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -81,7 +82,8 @@ class ReleaseTests(unittest.TestCase):
         self.git("config", "user.email", "test@example.com")
         self.git("config", "user.name", "Test")
         self.git("config", f"url.{Path.cwd()}.insteadOf", f"https://github.com/{policy.REPOSITORY}.git")
-        self.main = self.save("scripts/release_line.py")
+        self.main = self.save("scripts/release_line.py", (ROOT / "scripts/release_line.py").read_text())
+        self.git("update-ref", "refs/remotes/origin/main", self.main)
         self.git("switch", "-qc", "release/12.34")
         self.tip = self.save("chart")
         self.git("switch", "-q", "main")
@@ -103,10 +105,10 @@ class ReleaseTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", *args], text=True).strip()
 
-    def save(self, filename):
+    def save(self, filename, content="test\n"):
         path = Path(filename)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("test\n")
+        path.write_text(content)
         self.git("add", filename)
         self.git("commit", "-qm", filename)
         return self.git("rev-parse", "HEAD")
@@ -149,6 +151,58 @@ class ReleaseTests(unittest.TestCase):
                 self.git("switch", "-q", "main")
                 with self.assertRaisesRegex(ValueError, path):
                     policy.authorize("v12.34.5", self.tip, pushed=False)
+
+    def test_unreviewed_modules_and_image_checks_stop_preflight_before_download(self):
+        # Feed the shell preflight the same local refs and protection rules.
+        # Its real authorization script must exit before cloning the product.
+        gh = Path("gh")
+        gh.write_text("""#!/bin/sh
+set -eu
+case "$2" in
+  */git/ref/heads/main) echo "$MAIN_REF" ;;
+  */git/ref/heads/release/12.34) echo "$LINE_REF" ;;
+  */rules/branches/release%2F12.34) echo "$RULES" ;;
+  *) exit 2 ;;
+esac
+""")
+        gh.chmod(0o755)
+        for path in ("scripts/json.py", "scripts/release_signature/__init__.py", "scripts/c8s_release/__init__.py",
+                     "scripts/release_spec.so", "scripts/__pycache__/release_spec.cpython-312.pyc",
+                     "yaml.py", "pip.py", "scripts/check-image-build-output.sh",
+                     "scripts/ci/__init__.py", ".gitattributes", "dist/release-bundle.json"):
+            with self.subTest(path=path):
+                self.git("switch", "-q", "--detach", "release/12.34")
+                self.tip = self.save(path)
+                self.git("switch", "-q", "main")
+                with self.assertRaisesRegex(ValueError, "backport the current release policy"):
+                    policy.authorize("v12.34.5", self.tip, pushed=True)
+                env = dict(os.environ, PATH=f"{Path.cwd()}:{os.environ['PATH']}",
+                           MAIN_REF=json.dumps(policy.api("git/ref/heads/main")),
+                           LINE_REF=json.dumps(policy.api("git/ref/heads/release/12.34")),
+                           RULES=json.dumps(RULES))
+                result = subprocess.run(["bash", ROOT / "scripts/preflight-release.sh",
+                                         "v12.34.5", self.tip, "42"], env=env, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(path, result.stderr)
+
+    def test_product_inputs_and_standalone_commands_can_differ(self):
+        self.git("switch", "-q", "release/12.34")
+        for path in ("helm/chart.yaml", "recipes/older/recipe.yaml", "release/spec.yaml",
+                     "release/inputs/pin.json", "services/gateway/src/main.rs", "images/gateway/Dockerfile",
+                     "api/gateway-inference.openapi.json", *sorted(policy.PRODUCT_COMMANDS)):
+            self.tip = self.save(path)
+        self.git("switch", "-q", "main")
+        policy.authorize("v12.34.5", self.tip, pushed=False)
+
+    def test_image_publication_requires_policy_parity_before_the_first_build(self):
+        args = ["guard", "--image-ref", "refs/heads/release/12.34", "--commit", self.tip]
+        with patch.object(sys, "argv", args):
+            self.assertEqual(policy.main(), 0)
+        self.git("switch", "-q", "release/12.34")
+        self.tip = self.save("scripts/check-image-build-output.sh")
+        args[-1] = self.tip
+        with patch.object(sys, "argv", args), patch("sys.stderr"):
+            self.assertEqual(policy.main(), 1)
 
     def test_protection_is_checked_again_after_a_push(self):
         policy.authorize("v12.34.5", self.tip, pushed=False)

@@ -90,7 +90,7 @@ from typing import Any
 import jsonschema
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
 import c8s_release
 import confidential_sglang_release
 import release_signature

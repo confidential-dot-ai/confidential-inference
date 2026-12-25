@@ -47,7 +47,7 @@ RUN_TRAILER = re.compile(r"^Image-Publication-Run: *([0-9]+) *$", re.MULTILINE)
 ROOT = Path(__file__).resolve().parents[1]
 SELECTOR = "scripts/affected-release-images.py"
 IMAGE_SELECTOR = runpy.run_path(str(ROOT / SELECTOR))
-branch_for = runpy.run_path(str(ROOT / "scripts/release_line.py"))["branch_for"]
+RELEASE_LINE = runpy.run_path(str(ROOT / "scripts/release_line.py"))
 # The walk gives up after this many commits without evidence.
 MAX_COMMITS = 200
 
@@ -67,7 +67,9 @@ def trusted_runs(
     repository: str,
     artifact_name: str,
     source_commit: str,
-    branches: tuple[str, ...] = ("main",),
+    branches: tuple[str, ...],
+    release_commit: str,
+    repo: Path,
 ) -> list[int]:
     if COMMIT.fullmatch(source_commit) is None:
         raise LookupError("source commit must be a full lowercase Git commit")
@@ -91,6 +93,11 @@ def trusted_runs(
             and run.get("head_sha") == source_commit
             and (run.get("repository") or {}).get("full_name") == repository
         ):
+            # A line could have published evidence before the policy backport.
+            # Recheck that source even if the line now carries the right tools.
+            if run["head_branch"] != "main" and RELEASE_LINE["policy_changes"](
+                    release_commit, source_commit, repo=repo):
+                continue
             trusted.append(run_id)
     return trusted
 
@@ -139,7 +146,7 @@ def find_nearest(
     commits = git("rev-list", "--first-parent", f"--max-count={MAX_COMMITS}", release_commit,
                   repo=repo).split()
     for commit in commits:
-        runs = trusted_runs(repository, artifact_name(commit), commit, branches)
+        runs = trusted_runs(repository, artifact_name(commit), commit, branches, release_commit, repo)
         if runs and selected_run is not None:
             if selected_run not in runs:
                 raise LookupError(f"the tag names run {selected_run}, which is not a trusted "
@@ -171,7 +178,7 @@ def main() -> int:
         parser.error("--proposed-run requires --proposed-tag")
     try:
         tag = args.tag or args.proposed_tag
-        branches = ("main", branch_for(tag)) if tag else ("main",)
+        branches = ("main", RELEASE_LINE["branch_for"](tag)) if tag else ("main",)
         selected = named_run(args.repository, args.tag) if args.tag else args.proposed_run
         commit, run_id = find_nearest(
             args.repository, args.release_commit, selected_run=selected, branches=branches,
