@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any
 from collections.abc import Callable
 
+ROOT = Path(__file__).resolve().parents[1]
+TRUSTED_ROOT = ROOT / "release/trust/sigstore-public-good-trusted-root.json"
 C8S_REPOSITORY = "confidential-dot-ai/confidential-kubernetes"
 C8S_STATEMENT = "release-statement.json"
 C8S_BUNDLE = "release-statement.sigstore.json"
@@ -51,20 +53,18 @@ class ReleaseError(RuntimeError):
 
 def verify_c8s_tag(tag: str, run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
                    cosign: str | None = None, allow_beta: bool = False) -> dict[str, Any]:
-    """Check a c8s release tag and, when it has one, its release signature.
+    """Check a c8s release tag and its signed release statement.
 
     The tag commit must have a GitHub-verified signature and be on its channel branch.
-    Beta commits must not be on main. Beta releases require signed assets.
-    Since c8s#760, the c8s semver-tag workflow also signs a statement
+    Beta commits must not be on main. Both main and beta releases require signed
+    statement assets: the c8s semver-tag workflow signs a statement
     {repository, tag, commit[, chart]} keyless with Sigstore and attaches it and its
-    bundle to the GitHub release of the tag. When both assets exist, cosign
-    must verify the bundle against the exact workflow identity and issuer, and
-    the statement must name this repository, this tag and its commit. Then
-    releaseSignature is "verified" and the pipeline merges the public bump.
+    bundle to the GitHub release of the tag. cosign verifies the bundle offline
+    against the pinned Sigstore trusted root and the exact workflow identity and
+    issuer, and the statement must name this repository, this tag and its commit.
 
-    A tag without the assets (all tags up to v0.35.0) gives releaseSignature
-    "absent": a person merges the bump. A signature that is present but
-    does not verify, or only one of the two assets, stops the bump.
+    Missing releases, missing assets, or invalid signatures fail closed with
+    ReleaseError.
     """
     try:
         branch = channel(tag, allow_beta)
@@ -96,9 +96,7 @@ def verify_c8s_tag(tag: str, run: Callable[..., subprocess.CompletedProcess[str]
 
     release = gh("api", f"repos/{C8S_REPOSITORY}/releases/tags/{tag}")
     if release.returncode and "HTTP 404" in release.stderr:
-        if branch == "beta":
-            raise ReleaseError("a beta requires a signed prerelease with both statement assets")
-        return {**result, "releaseSignature": "absent"}
+        raise ReleaseError(f"the c8s {tag} tag has no GitHub release with signed statement assets")
     if release.returncode:
         raise ReleaseError(f"cannot read the c8s {tag} release: {release.stderr.strip()}")
     release_data = json.loads(release.stdout)
@@ -107,9 +105,7 @@ def verify_c8s_tag(tag: str, run: Callable[..., subprocess.CompletedProcess[str]
     names = {asset["name"] for asset in release_data.get("assets", [])}
     present = names & {C8S_STATEMENT, C8S_BUNDLE}
     if not present:
-        if branch == "beta":
-            raise ReleaseError("a beta requires a signed prerelease with both statement assets")
-        return {**result, "releaseSignature": "absent"}
+        raise ReleaseError(f"the c8s {tag} release has no signed statement assets ({C8S_STATEMENT} and {C8S_BUNDLE})")
     if present != {C8S_STATEMENT, C8S_BUNDLE}:
         raise ReleaseError(f"the c8s {tag} release has {sorted(present)} but needs both "
                              f"{C8S_STATEMENT} and {C8S_BUNDLE}")
@@ -131,13 +127,17 @@ def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.Co
     cosign = cosign or shutil.which("cosign")
     if not cosign:
         raise ReleaseError(f"the c8s {tag} release is signed, but cosign is not installed")
+    if not TRUSTED_ROOT.is_file():
+        raise ReleaseError(f"missing pinned Sigstore trusted root: {TRUSTED_ROOT}")
     patterns = [arg for name in (C8S_STATEMENT, C8S_BUNDLE) for arg in ("--pattern", name)]
     download = run(["gh", "release", "download", tag, "--repo", C8S_REPOSITORY, "--dir", str(directory), *patterns],
                    text=True, capture_output=True, check=False)
     if download.returncode:
         raise ReleaseError(f"cannot download the c8s {tag} release statement: {download.stderr.strip()}")
     statement = directory / C8S_STATEMENT
-    checked = run([cosign, "verify-blob", "--bundle", str(directory / C8S_BUNDLE),
+    checked = run([cosign, "verify-blob", "--offline",
+                   "--trusted-root", str(TRUSTED_ROOT),
+                   "--bundle", str(directory / C8S_BUNDLE),
                    "--certificate-identity", signer(tag, allow_beta),
                    "--certificate-oidc-issuer", C8S_SIGNER_ISSUER, str(statement)],
                   text=True, capture_output=True, check=False)
@@ -209,6 +209,33 @@ def signed_allowlist_seed(tag: str, commit: str, directory: Path,
         raise ReleaseError(f"the signed c8s {tag} statement does not name commit {commit}")
     entry = signed_entry(signed, "allowlistSeeds", platform, f"allowlist-seed-{platform}.json", "allowlist seed")
     return signed, download_signed_asset(tag, entry, directory, run)
+
+
+def verified_seed(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read the seed only after verifying its release, commit and asset digest."""
+    with tempfile.TemporaryDirectory(prefix="c8s-release-") as directory:
+        try:
+            statement, path = signed_allowlist_seed(
+                c8s["release"], c8s["sourceCommit"], Path(directory), allow_beta="-beta." in c8s["release"])
+            seed = json.loads(path.read_text(encoding="utf-8"))
+        except (ReleaseError, OSError, ValueError) as error:
+            raise ReleaseError(f"no signed C8s allowlist seed for {c8s['release']}: {error}") from error
+    if (not isinstance(seed, dict) or seed.get("schema") != "c8s.allowlist/v1"
+            or not isinstance(seed.get("workloads"), dict)):
+        raise ReleaseError("the C8s node seed has no valid allowlist")
+    return statement, seed
+
+
+def component_set_file(c8s: dict[str, Any], root: Path) -> bytes:
+    path = root / "release/inputs/c8s-component-sets" / (c8s["sourceCommit"] + ".json")
+    if not path.exists():
+        raise ReleaseError(f"no C8s component set file for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
+    return path.read_bytes()
+
+
+def component_set_pin(c8s: dict[str, Any], root: Path) -> dict[str, str]:
+    return {"version": c8s["release"].removeprefix("v"), "asset": f"component-set-{PLATFORM}.json",
+            "sha256": "sha256:" + hashlib.sha256(component_set_file(c8s, root)).hexdigest()}
 
 
 def host_platform() -> str:

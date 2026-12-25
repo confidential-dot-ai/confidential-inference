@@ -372,6 +372,30 @@ class MountTests(unittest.TestCase):
         with self.assertRaisesRegex(GEN.GenerationError, "below /mnt/c8s-data/"):
             GEN.container_mounts(obj, container, None)
 
+    def test_volumes_a_node_may_classify_as_host_are_refused(self):
+        cases = {
+            "subPath of hostPath": ({"hostPath": {"path": "/srv"}}, {"subPath": "x"}),
+            "subPathExpr of hostPath": ({"hostPath": {"path": "/srv"}}, {"subPathExpr": "$(POD)"}),
+            "subPath of claim": ({"persistentVolumeClaim": {"claimName": "c"}}, {"subPath": "x"}),
+            "claim": ({"persistentVolumeClaim": {"claimName": "c"}}, {}),
+        }
+        for name, (source, extra) in cases.items():
+            with self.subTest(name):
+                container = {"name": "app", "image": IMAGE,
+                             "volumeMounts": [{"name": "v", "mountPath": "/mnt/c8s-data/v", **extra}]}
+                obj = controller(container=container, volumes=[{"name": "v", **source}])
+                with self.assertRaises(GEN.GenerationError):
+                    GEN.container_mounts(obj, container, None)
+
+    def test_subpath_of_a_pod_volume_is_data(self):
+        for source in ({"emptyDir": {}}, {"configMap": {"name": "c"}}, {"csi": {"driver": "d"}}):
+            with self.subTest(next(iter(source))):
+                container = {"name": "app", "image": IMAGE,
+                             "volumeMounts": [{"name": "v", "mountPath": "/mnt/c8s-data/v/f", "subPath": "f"}]}
+                obj = controller(container=container, volumes=[{"name": "v", **source}])
+                self.assertEqual(GEN.container_mounts(obj, container, None),
+                                 [{"destination": "/mnt/c8s-data/v/f", "kind": "data"}])
+
     def test_declared_attestation_sidecar_pins_the_nri_socket_mount(self):
         container = {"name": "cds-attest", "image": IMAGE,
                      "command": ["/c8s"], "args": ["cds-attest"]}
@@ -656,6 +680,13 @@ class ProcessTests(unittest.TestCase):
                 core_seed({**statement, "allowlistSeeds": {"tdx": {"asset": "allowlist-seed-tdx.json",
                                                                     "sha256": hashlib.sha256(invalid).hexdigest()}}},
                           {"allowlist-seed-tdx.json": invalid})
+
+    def test_manifest_build_rejects_an_unverified_seed(self):
+        spec = {"release": "v0.120.5", "sourceCommit": "a" * 40}
+        with mock.patch.object(C8S_RELEASE, "signed_allowlist_seed",
+                               side_effect=C8S_RELEASE.ReleaseError("unverified statement")):
+            with self.assertRaisesRegex(MAN.ManifestError, "unverified statement"):
+                MAN.seed_images(spec)
 
     def test_one_render_reads_the_signed_c8s_release_once(self):
         spec = {"release": "v0.120.5", "sourceCommit": "a" * 40, "coreImages": [CORE]}
