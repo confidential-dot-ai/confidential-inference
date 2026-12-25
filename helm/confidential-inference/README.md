@@ -28,8 +28,9 @@ requests and signed admin requests use that same entry path. The gateway reads
 its API-key pepper (and, with `gateway.keySource: admin`, its admin client
 configuration) from C8s application-secret memory. It keeps no state on disk. With
 `gateway.keySource: admin` (the default), it pulls the API keys from the admin
-(`gateway.admin` is its egress), is Ready only once it holds them, and sends
-usage events back to the admin (`gateway.usage.enabled`).
+(`gateway.admin` is its egress), is Ready only once it holds them (and, with a
+live catalog, once it accepted a catalog), and sends usage events back to the
+admin (`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -81,14 +82,15 @@ reference for that contract.
   allowlist shows it. Its traffic carries its key ID in the per-key metrics
   and logs like any key. A monitoring key is trusted by identity, not by org:
   moving it to another org does not change its access; rotating it means
-  editing `monitoringKeyIds` and rolling.
+  editing `monitoringKeyIds` and moving to a new gateway slot.
 - `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
   the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
   must be Cloud's routable IPv4 address: the chart refuses the example url and
   address and `0.0.0.0`. It must be a stable address that Cloud publishes for
   the API origin (one that does not change without an operator action): a
   moved address makes every new key `503` until the value is updated and the
-  gateway rolled (`docs/runbooks/cloud-key-source.md`).
+  gateway moved to a new gateway slot (`docs/runbooks/cloud-key-source.md`,
+  "Cloud's address changes").
 - `hostAliases` pins the origin's host to `gateway.cloud.address`; the
   `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
   TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
@@ -166,7 +168,7 @@ reference for that contract.
   60 s of backoff) then catches up faster than new traffic arrives, and only
   within Cloud's window: Cloud accepts a request until shortly after its hour
   ends (the hour plus its grace, 15 minutes today) and refuses it for good after
-  (`closed_hour`), so bind the reporter key before the roll. Usage is lost when it overflows
+  (`closed_hour`), so bind the reporter key before a gateway that reports starts. Usage is lost when it overflows
   (`gateway_usage_events_dropped_total`), when a `2xx` answer cannot be read
   (`gateway_usage_send_failed_total{reason="unreadable_answer"}`), and when a pod stops with events still
   queued (the log line "usage events were not delivered before shutdown"; the
@@ -187,16 +189,20 @@ reference for that contract.
   refuses it (`missing_deployment_id`), so a gateway pointed at it never gets
   a catalog and serves no model.
 - With usage events, each catalog `backendModel` must be its model's
-  `served_model` in `gateway.usage.models`; the catalog refuses another.
+  `served_model` in `gateway.usage.models`; one item that is not refuses the
+  whole catalog (see below).
 - A refused catalog, like a failed poll, leaves the last good one serving,
   with no age limit, and counts in
   `gateway_pricing_fetch_failed_total{reason}`; a gateway that never had a
   good one stays not ready (`/ready` `503` `catalog_not_ready`), so a new
-  rollout does not replace ready pods. Alert on that counter rising.
+  pod or gateway slot takes no traffic. Alert on that counter rising.
 - Cloud leaves out a deployment without a usable price, with no error, so its
   catalog can be empty. An empty catalog is refused (`empty_catalog`): it
-  would serve no model. So a model whose deployment is removed or loses its
-  price stays callable at the last good catalog. To take a model out of
+  would serve no model. So removing the endpoint's last deployment, or its
+  price, leaves its model callable at the last good catalog. Removing a
+  deployment while another priced one is left gives a catalog that is
+  accepted, and the removed model answers `404` from the next poll, with
+  requests still running on it. To take a model out of
   service on purpose, the last one included, set its deployment to
   `draining` with `trafficPercent: 0` in the endpoint's record while it still
   has its price: the catalog is accepted and the model, with its aliases, is
@@ -204,8 +210,15 @@ reference for that contract.
   ready. Or stop the router serving its backend model, which the health
   check drops within a poll. Only then remove the deployment. To stop the
   whole gateway, scale it down or remove it; an empty catalog never does.
-  Before pointing a gateway at an
-  endpoint, check that its catalog lists every model in
+  With usage on, every catalog item, its requested model with its backend
+  model, must be a pair of `gateway.usage.models`: one unbound item makes
+  the gateway refuse the whole catalog
+  (`backend_model_mismatch_with_usage_binding`), so a serving gateway keeps
+  its last good one and a new or replaced pod never becomes ready. Add the
+  pair (a new gateway slot) before the deployment joins the endpoint's
+  record, and remove it only after the deployment left. A pair the catalog
+  does not list is only not advertised, so before pointing a gateway at an
+  endpoint, also check that its catalog lists every model in
   `gateway.usage.models`.
 
 ### Revocation
@@ -244,7 +257,8 @@ least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
-settings does not roll the gateway.
+settings does not roll the gateway. Under C8s a rolled gateway is an outage:
+move it with a gateway slot instead (below).
 
 The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
 `inference-worker`, runs every worker: pods `inference-worker-0` to

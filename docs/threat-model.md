@@ -279,7 +279,7 @@ listed by record ID in `gateway.cloud.monitoringKeyIds` (the operator's
 monitoring keys), whatever their org; the list is pinned in the allowlist, so
 a verifier sees which operator keys can reach the deployment. A monitoring key is trusted by
 identity, not by org: moving it to another org does not change its access,
-and rotating it means editing `monitoringKeyIds` and rolling. The gateway keeps per-key state (rate buckets, pruned at
+and rotating it means editing `monitoringKeyIds` and moving to a new gateway slot. The gateway keeps per-key state (rate buckets, pruned at
 100,000 when refilled; concurrency slots, not pruned) for each key ID it has
 served; in cloud mode the IDs are Cloud's record IDs of the live keys of the allowed
 orgs (every live key of each listed org; with `allOrgs`, every live key of
@@ -323,8 +323,8 @@ a request only for a key it knows, under that key's org, and keeps the
 reporter's name on each request, so forged usage is attributable to the
 binding that sent it. The secret is released through the allowlist
 like the pepper (its name and path are pinned there), so adding it or
-changing its name or path is an allowlist change; a roll before the
-allowlist releases it leaves every replica refusing to start. Bind only a public key read through an
+changing its name or path is an allowlist change; a gateway slot started before the
+allowlist releases it leaves every replica of that slot refusing to start. Bind only a public key read through an
 attested connection or derived from the secret on a trusted host: a key read
 over plain TLS from the public name could be an attacker's. The unauthenticated
 `/usage-reporter-key` route shares the public request limits; sustained

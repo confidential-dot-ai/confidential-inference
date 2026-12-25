@@ -1155,11 +1155,11 @@ def main() -> None:
     assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
     cloud_catalog = Gateway(render(
         *cloud_args,
-        "--set", "gateway.providerFeed.pricingUrl=https://api.example.com/v1/inference-deployments/dep-1/catalog",
+        "--set", "gateway.providerFeed.pricingUrl=https://api.example.com/v1/inference-endpoints/ep-1/catalog",
         "--set", "gateway.c8sSecrets.catalogToken.name=GATEWAY_CATALOG_TOKEN",
         "--set", "gateway.c8sSecrets.catalogToken.sourcePath=/confidential-inference/gateway/catalog-token",
     ))
-    assert cloud_catalog.env["GATEWAY_PRICING_URL"] == "https://api.example.com/v1/inference-deployments/dep-1/catalog"
+    assert cloud_catalog.env["GATEWAY_PRICING_URL"] == "https://api.example.com/v1/inference-endpoints/ep-1/catalog"
     assert cloud_catalog.env["GATEWAY_CATALOG_TOKEN_FILE"] == "/run/c8s/secrets/GATEWAY_CATALOG_TOKEN"
     assert cloud_catalog.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
         "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
