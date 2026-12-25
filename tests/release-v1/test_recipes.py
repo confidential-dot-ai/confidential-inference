@@ -175,8 +175,13 @@ class ConfidentialSglangPinTests(unittest.TestCase):
                 self.assertEqual(spec.read_text(), original + f"  secondaryRecord: {second}\n")
                 self.assertEqual(CSR.read_layouts(RECORD, source, inputs), primary)
                 self.assertEqual((inputs / f"{RECORD}.json").read_bytes(), (FIXTURES / f"{RECORD}.json").read_bytes())
+            before = spec.read_bytes()
+            for name, secondary in ((RECORD, True), (second, False)):
+                with self.subTest(name=name), self.assertRaisesRegex(CSR.RecordError, "must differ"):
+                    CSR.pin(name, spec, inputs, secondary=secondary, fetch=lambda *_: self.fail("unexpected download"))
+                self.assertEqual(spec.read_bytes(), before)
             with self.assertRaisesRegex(CSR.RecordError, "must differ"):
-                CSR.pin(RECORD, spec, inputs, secondary=True)
+                CSR.release_pin({"record": RECORD, "secondaryRecord": RECORD}, inputs)
             pin = CSR.release_pin(yaml.safe_load(spec.read_text())["confidentialSglang"], inputs)
             key = CSR.SECONDARY_ENGINE_KEY
             release = {"images": CSR.chart_images(pin), "confidentialSglang": pin,
