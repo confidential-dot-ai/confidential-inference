@@ -28,9 +28,10 @@ requests and signed admin requests use that same entry path. The gateway reads
 its API-key pepper (and, with `gateway.keySource: admin`, its admin client
 configuration) from C8s application-secret memory. It keeps no state on disk. With
 `gateway.keySource: admin` (the default), it pulls the API keys from the admin
-(`gateway.admin` is its egress), is Ready only once it holds them (and, with a
-live catalog, once it accepted a catalog), and sends usage events back to the
-admin (`gateway.usage.enabled`).
+(`gateway.admin` is its egress), is Ready only once it holds them (and, with an
+inference endpoint's catalog, once it accepted one; the admin's price feed is
+not waited for), and sends usage events back to the admin
+(`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -80,7 +81,10 @@ reference for that contract.
   with the same caching, expiry, revocation and `keyDefaults`; any other key
   of the operator's org is refused. The list is in `cloudKeys`, so the
   allowlist shows it. Its traffic carries its key ID in the per-key metrics
-  and logs like any key. A monitoring key is trusted by identity, not by org:
+  and logs like any key, and with usage events its requests are reported
+  like any key's: every Cloud key belongs to an org, so Cloud records them
+  under the monitoring key's own org, and they are not refused. A monitoring
+  key is trusted by identity, not by org:
   moving it to another org does not change its access; rotating it means
   editing `monitoringKeyIds` and moving to a new gateway slot.
 - `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
@@ -120,7 +124,9 @@ reference for that contract.
   whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
   production. With `allOrgs` it is required (the chart and the gateway refuse
   it without), since every org's keys are served; leaving it out is an
-  accepted risk only for a deployment of listed, trusted orgs.
+  accepted risk only for a deployment of listed, trusted orgs. The rate is
+  per key, and there is no limit per org: an org with N keys gets N times
+  it.
 - A check holds the request's global and per-address permits for at most
   10 s, so a Cloud outage or a spray of new keys is bounded by
   `gateway.protection`. Each request with a key that has no kept answer makes
@@ -151,6 +157,9 @@ reference for that contract.
   decides which regions and models it prices: a wrong `location` or an
   unpriced model is refused for good in a `2xx` answer
   (`gateway_usage_events_rejected_total{status="200"}`), not at startup.
+  `location` is one value, and every usage report names it, so one
+  deployment reports one region: a gateway serving another region is a
+  deployment of its own, with its own `location` and reporter.
   The chart refuses the example usage url. `hostAliases` pins the usage host to
   `gateway.cloud.address` with the API host, so the gateway keeps one exit;
   Cloud must serve the usage host there.
