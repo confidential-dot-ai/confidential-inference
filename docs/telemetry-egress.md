@@ -102,7 +102,8 @@ The collector has two exporters and no others (it is the only workload with a
 telemetry exit). The gateway also has exits to the admin service (key
 snapshots and usage events), or with `gateway.keySource: cloud` to
 Confidential Cloud (3.4); to the live catalog endpoint when
-`gateway.providerFeed.pricingUrl` is set; to
+`gateway.providerFeed.pricingUrl` is set (Confidential Cloud's catalog, 3.4,
+when `gateway.c8sSecrets.catalogToken` is also set, with either key source); to
 `attestationReceipts.evidenceEgressCidrs` on TCP 443 when configured; and to
 the C8s front door on TCP 443. The maintenance gateway has no application
 exit; like every pod it reaches DNS and the Trust Authority.
@@ -391,8 +392,10 @@ names and these labels.
 - **Destination**: `GATEWAY_ADMIN_ENDPOINT` (`gateway.admin.url`, an external
   admin service endpoint outside the TEE unless deployed in-TEE), over TLS
   with a bearer token from the Trust Authority secret `product-usage`. When
-  `gateway.providerFeed.pricingUrl` (`GATEWAY_PRICING_URL`) is set, the gateway
-  also polls that endpoint for live model pricing.
+  `gateway.providerFeed.pricingUrl` (`GATEWAY_PRICING_URL`) is set without
+  `gateway.c8sSecrets.catalogToken`, the gateway also polls that endpoint for
+  live model pricing. With the catalog token it polls Confidential Cloud's
+  catalog instead, also with this key source (3.4).
 - **Data in**: the API key snapshot (key record IDs and key hashes — HMAC under
   the pepper, or plain SHA-256 rows) and, when enabled, the pricing feed.
 - **Data out** (only with `gateway.usage.enabled`): one event for each
@@ -414,7 +417,10 @@ names and these labels.
 
 ### 3.4 Key checks and usage reports to Confidential Cloud
 
-- **Sender**: the gateway, directly, with `gateway.keySource: cloud`.
+- **Sender**: the gateway, directly: the key checks and usage reports with
+  `gateway.keySource: cloud`, and the catalog poll whenever
+  `gateway.providerFeed.pricingUrl` and `gateway.c8sSecrets.catalogToken` are
+  set, with either key source.
 - **Destination**: `cloudKeys.origin` (`gateway.cloud.url`) at
   `/inference/whoami` and, with `gateway.usage.enabled`,
   `gateway.cloud.usageUrl` (a bare origin) at `/inference/usage`, and with
@@ -422,7 +428,9 @@ names and these labels.
   the catalog poll at that URL (Cloud's
   `/v1/inference-endpoints/{id}/catalog`), every 30 s, with the catalog token
   as its bearer (it receives the endpoint's deployments, models and prices). The pod's `hostAliases` pin
-  those hosts to `gateway.cloud.address`, TCP 443, the one exit.
+  those hosts to `gateway.cloud.address`, TCP 443, the one exit with this key
+  source; with `gateway.keySource: admin` the catalog poll is the one exit
+  beside the admin's (3.3).
 - **Key checks, data out**: the caller's API key, only of the inference-key
   form (also one Cloud then refuses or places in another org), as the bearer
   token, over TLS checked against the image's public

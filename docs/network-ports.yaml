@@ -159,7 +159,7 @@ rules:
   - The managed public entry must publish the router pod while it is not ready (publishNotReadyAddresses), because the router gets its ACME certificate over port 80 of the same Service and is ready only after that.
   - The gateway pod must map CVM port 443 to pod port 9443.
   - The gateway serves one application port, 9443, inside the c8s per-pod mesh. It has no second TLS listener and no port 9444.
-  - With gateway.keySource admin (the default), the gateway must pull the key snapshot and send usage events outbound through HTTPS to the admin origin.
+  - With gateway.keySource admin (the default), the gateway must pull the key snapshot and send usage events outbound through HTTPS to the admin origin; with gateway.providerFeed.pricingUrl and gateway.c8sSecrets.catalogToken also set, it also polls Confidential Cloud's catalog on the gateway.cloud.url host at the pinned gateway.cloud.address, TCP 443, HTTPS.
   - With gateway.keySource cloud (selected only by cloudKeys in the pinned GATEWAY_RUNTIME_CONFIG), the gateway's one exit is instead the pinned Confidential Cloud API address, TCP 443, HTTPS, for the key checks at cloudKeys.origin /inference/whoami, with gateway.usage.enabled also the usage reports at cloudKeys.usageUrl /inference/usage (its host pinned in hostAliases to the same address), and with gateway.providerFeed.pricingUrl on that host the catalog poll; gateway.admin.* is then no allowlist input.
   - Signed admin requests must use the public C8s router path and the gateway listener on port 9443.
   - An external admin service must not open an inbound metrics route to the CVM.
