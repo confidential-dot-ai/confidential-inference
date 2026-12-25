@@ -57,9 +57,17 @@ inherit the chart's `environment` and `deployment`, respectively.
 | `telemetry.identity.deploymentName` | `deployment_name` | `k8s.cluster.name` | `deployment` |
 | `telemetry.deployment` | `cluster` | `service.namespace` | None |
 
-Select one deployment with `deployment_name`. The ingest certificate
-still binds that name. Workload settings stay unchanged. For example,
-the gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label still use
+Keep both identities stable during an upgrade. Override
+`telemetry.identity.environment` only to preserve the intended telemetry
+identity when the chart environment differs. The relay dashboards,
+recording rules and alerts can group by `environment` alone. Use a
+distinct value for each deployment that shares those rules. Reusing
+one can combine unrelated series. Changing it splits history and can
+exclude the deployment from existing selectors.
+
+Select one deployment with `deployment_name`. For direct ingest, the
+certificate also binds that name. Workload settings stay unchanged.
+The gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label still use
 the chart environment. Changing the collector identity changes its
 arguments. Render and sign the new C8s allowlist before rollout. Keep
 the generated arguments intact.
@@ -243,9 +251,10 @@ exit; like every pod it reaches DNS and the Trust Authority.
 - **Authentication**: HTTP basic authentication, user `telemetry.logs.username`.
 - **Log sources in the cluster**: every container writes to its stdout. The
   node log agent on each node reads them and keeps the records of these
-  sources: `gateway`, `sglang-router` (also each `pd-router-<i>`), `inference-worker`,
-  `inference-pair` (both also in the pools of `inference.additionalPairPools`,
-  matched by their configured names), `c8s` (the
+  sources: `gateway`, `sglang-router`, `inference-worker`, `inference-pair-<i>`
+  and `pd-router-<i>`. Each configured additional pool contributes
+  `inference-pair-<pool>-<i>` and `pd-router-<pool>-<i>`. The agent matches
+  only configured pool names and router prefixes. It also reads `c8s` (the
   containers C8s injects into a pod, and the pods in `c8s-router` and
   `c8s-system`), `telemetry-collector` and `node-log-agent`. It drops the
   records of every other container (for example kube-system pods) and counts

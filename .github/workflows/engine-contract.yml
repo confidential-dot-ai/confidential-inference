@@ -17,6 +17,10 @@ on:
     paths:
       - tests/images/engine-contract/**
       - helm/confidential-inference/templates/inference-workers.yaml
+      - helm/confidential-inference/templates/inference-pairs.yaml
+      - recipes/*/recipe.yaml
+      - scripts/confidential_sglang_release.py
+      - scripts/recipe-values.py
       - release/spec.yaml
       - release/inputs/confidential-sglang/**
       - .github/workflows/engine-contract.yml
@@ -118,7 +122,10 @@ jobs:
         run: |
           record=$(python3 -c 'import os, yaml; print(yaml.safe_load(open("release/spec.yaml"))["confidentialSglang"][os.environ["RECORD_KEY"]])')
           directory="release/inputs/confidential-sglang/layouts/$record"
-          test -d "$directory" || { echo "::error::$directory is missing: pin the record with scripts/confidential_sglang_release.py pin $record"; exit 1; }
+          if [ ! -d "$directory" ]; then
+            echo "::error::Missing $directory for $RECORD_KEY. Restore the matching layouts as described in docs/confidential-sglang-images.md."
+            exit 1
+          fi
           baked=$(docker run --rm --network none --entrypoint /bin/ls "$ENGINE_IMAGE" /opt/sglang/layouts | sort)
           committed=$(find "$directory" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           test "$baked" = "$committed" || { echo "::error::the image's layouts ($baked) differ from $directory ($committed)"; exit 1; }
