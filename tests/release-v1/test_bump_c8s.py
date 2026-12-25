@@ -575,6 +575,11 @@ class BetaCompatibilityTests(unittest.TestCase):
             import subprocess
             calls.append(argv)
             if argv[0] == 'cosign':
+                self.assertIn('--offline', argv)
+                self.assertEqual(
+                    Path(argv[argv.index('--trusted-root') + 1]),
+                    ROOT / 'release/trust/sigstore-public-good-trusted-root.json',
+                )
                 self.assertEqual(argv[argv.index('--certificate-identity') + 1], release.signer(tag, True))
                 value = ''
             elif argv[1] == 'release':
@@ -631,3 +636,36 @@ class BetaCompatibilityTests(unittest.TestCase):
         statement['commit'] = 'b' * 40
         with self.assertRaisesRegex(release.ReleaseError, 'does not name'):
             release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)
+
+    def test_missing_release_or_signature_assets_fail_closed(self):
+        import subprocess
+        release = BUMP.c8s_release
+        tag, commit = 'v0.142.0', 'a' * 40
+
+        def make_run(release_response):
+            def run(argv, **kwargs):
+                path = argv[2]
+                if '/git/ref/' in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'object': {'type': 'commit', 'sha': commit}}), '')
+                if '/commits/' in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'commit': {'verification': {'verified': True}}}), '')
+                if path.endswith('...main'):
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'status': 'ahead'}), '')
+                if '/releases/tags/' in path:
+                    return release_response(argv)
+                raise AssertionError(argv)
+            return run
+
+        with self.assertRaisesRegex(release.ReleaseError, 'no GitHub release'):
+            release.verify_c8s_tag(
+                tag,
+                run=make_run(lambda argv: subprocess.CompletedProcess(argv, 1, '', 'gh: Not Found (HTTP 404)')),
+                cosign='cosign',
+            )
+
+        with self.assertRaisesRegex(release.ReleaseError, 'no signed statement assets'):
+            release.verify_c8s_tag(
+                tag,
+                run=make_run(lambda argv: subprocess.CompletedProcess(argv, 0, json.dumps({'assets': []}), '')),
+                cosign='cosign',
+            )
