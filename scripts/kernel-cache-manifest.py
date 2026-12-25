@@ -15,9 +15,13 @@ revision is not that of the engine image and plan it renders.
 
 The manifest has the schema of fetch-model (confidential-sglang
 confidential/helpers/fetch_model.py), which checks every file's SHA-256 and
-size. Lock files, partial writes and the manifest's own name are left out, and
-the tool refuses a symbolic link or a special file: fetch-model writes every
-file read-only (0444), and a seeded lock file could not be opened for writing.
+size. Lock files, partial writes, run logs, pid files and the manifest's own
+name are left out, and the tool refuses a symbolic link or a special file.
+A seeded lock blocks the worker: torch waits for as long as
+torch_extensions/<name>/lock exists. A seeded run log breaks it: fetch-model
+writes every file read-only (0444) and FlashInfer appends to
+flashinfer_jit.log when it is imported. Commit markers (DeepGEMM's .committed)
+and ninja's .ninja_log and .ninja_deps are kept.
 """
 
 from __future__ import annotations
@@ -35,7 +39,8 @@ REVISION_METADATA = ".kernel-cache-manifest.json"
 IMAGE = re.compile(r"^[^@\s]+@sha256:(?P<digest>[0-9a-f]{64})$")
 PLAN = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 REPOSITORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
-SKIPPED_SUFFIXES = (".lock", ".partial", ".tmp")
+SKIPPED_NAMES = frozenset({"lock"})
+SKIPPED_SUFFIXES = (".lock", ".partial", ".tmp", ".log", ".pid")
 BLOCK = 8 * 1024 * 1024
 
 
@@ -57,8 +62,12 @@ def revision(engine_image: str, plan: str) -> str:
 
 
 def skipped(relative: Path) -> bool:
-    return (relative.name == REVISION_METADATA or relative.name.endswith(SKIPPED_SUFFIXES)
-            or "locks" in relative.parts[:-1])
+    """Run-time state of the warm cache, not cache: locks, partial writes, logs and pid files."""
+    directories = relative.parts[:-1]
+    return (relative.name == REVISION_METADATA or relative.name in SKIPPED_NAMES
+            or relative.name.endswith(SKIPPED_SUFFIXES) or "locks" in directories
+            # Triton writes a kernel to tmp.pid_<pid>_<id>/ and then renames it.
+            or any(part.startswith("tmp.") for part in directories))
 
 
 def sha256_file(path: Path) -> str:
