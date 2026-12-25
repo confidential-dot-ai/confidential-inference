@@ -157,6 +157,14 @@ class ConfidentialSglangPinTests(unittest.TestCase):
                 CSR.pin(RECORD, spec, inputs, fetch=lambda name, _directory: data,
                         extract=lambda _reference: {LAYOUT: other})
 
+    def test_local_image_keys_follow_the_secondary_pin(self):
+        spec = MAN.read_spec()
+        spec["confidentialSglang"] = {"record": RECORD}
+        with mock.patch.object(MAN.release_spec, "read_spec", return_value=spec):
+            self.assertNotIn(CSR.SECONDARY_ENGINE_KEY, RV.release_image_keys(None))
+            spec["confidentialSglang"]["secondaryRecord"] = "images-aaaaaaaaaaaa"
+            self.assertIn(CSR.SECONDARY_ENGINE_KEY, RV.release_image_keys(None))
+
     def test_secondary_pin_and_render_preserve_the_primary_and_use_the_correct_plan(self):
         source = fixture_record()["sourceCommit"]
         second = "images-" + "a" * 12

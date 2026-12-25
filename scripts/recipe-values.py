@@ -562,7 +562,10 @@ def release_image_keys(release: dict[str, Any] | None) -> dict[str, Any]:
     import release_spec
 
     spec = release_spec.read_spec()
-    return {**spec["images"], **{key: None for key in confidential_sglang_release.CHART_KEYS.values()}}
+    keys = {key: None for key in confidential_sglang_release.CHART_KEYS.values()}
+    if "secondaryRecord" in spec["confidentialSglang"]:
+        keys[confidential_sglang_release.SECONDARY_ENGINE_KEY] = None
+    return {**spec["images"], **keys}
 
 
 # Helm reads YAML 1.1, where these bare words are booleans (a parameter n).
