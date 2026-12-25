@@ -32,9 +32,7 @@ git clone --quiet --no-checkout --no-local "https://github.com/$repo.git" "$work
   c8s=$(python3 -I -B -c 'import yaml; print(yaml.safe_load(open("release/spec.yaml"))["c8s"]["sourceCommit"])')
   [[ "$c8s" =~ ^[0-9a-f]{40}$ ]]
   git init -q "$work/c8s"
-  git -C "$work/c8s" fetch --quiet --depth 1 --no-tags \
-    https://github.com/confidential-dot-ai/confidential-kubernetes.git "$c8s"
-  python3 -I -B scripts/verify-c8s-admission-source.py --repository "$work/c8s" \
+  python3 -I -B scripts/verify-c8s-admission-source.py --fetch --repository "$work/c8s" \
     --lock release/inputs/c8s-source-lock.json --commit "$c8s"
   build=(python3 -I -B scripts/build-release-manifest.py --tag "$tag" --source-commit "$commit"
          --image-publication "$publication" --output-dir "$work/dist")

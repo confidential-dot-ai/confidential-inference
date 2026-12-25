@@ -133,8 +133,10 @@ changes do not start documentation checks.
 
 `.github/workflows/release-images.yml` is manual. It selects affected images for
 an intended release candidate. It does not run on pull requests or pushes to
-`main`. `.github/workflows/release-bundle.yml` runs only for protected release
-tags. Each new `vX.Y.Z` must point at the reviewed tip of `release/X.Y`.
+`main`. `.github/workflows/release-bundle.yml` starts on a pushed tag
+matching `v[0-9]*`. The `authorize-release` job must pass before signing.
+It checks that `vX.Y.Z` points to the exact protected `release/X.Y` tip
+and that the release policy matches `main`. Check tag protection separately.
 See [how to cut a release and backport a fix](docs/runbooks/developer-workflow.md#2-branch-model).
 
 ## Project policy

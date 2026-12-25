@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -174,6 +175,24 @@ class SourceLockTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("do not cover every file", result.stderr)
 
+    def fetch_and_check(self) -> subprocess.CompletedProcess[str]:
+        target = Path(tempfile.mkdtemp(dir=self.root))
+        subprocess.run(["git", "init", "-q", str(target)], check=True)
+        upstream = "https://github.com/confidential-dot-ai/confidential-kubernetes.git"
+        subprocess.run(["git", "-C", str(target), "config", f"url.{self.repository.as_uri()}.insteadOf", upstream],
+                       check=True)
+        return subprocess.run(
+            ["python3", "-I", "-B", str(SCRIPT), "--fetch", "--repository", str(target),
+             "--lock", str(self.lock), "--commit", self.commit],
+            env=dict(os.environ, GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_GLOBAL=os.devnull,
+                     GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_COUNT="0"),
+            text=True, capture_output=True,
+        )
+
+    def test_fetch_skips_the_unavailable_staging_candidate(self) -> None:
+        result = self.fetch_and_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_release_candidate_checks_source_markers(self) -> None:
         candidate_file = self.repository / "candidate.go"
         candidate_file.write_text("package candidate\n", encoding="utf-8")
@@ -203,6 +222,19 @@ class SourceLockTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["candidateSourceStatus"], "verified")
 
+        result = self.fetch_and_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["candidateSourceStatus"], "verified")
+        value["candidate"]["sourceChecks"]["content"]["candidate.go"] = ["missing marker"]
+        self.lock.write_text(json.dumps(value), encoding="utf-8")
+        result = self.fetch_and_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lacks", result.stderr)
+        value["candidate"]["commit"] = "c" * 40
+        self.lock.write_text(json.dumps(value), encoding="utf-8")
+        result = self.fetch_and_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not read", result.stderr)
 
     def test_each_listed_commit_resolves_to_its_own_entry(self) -> None:
         second_commit = self.add_second_commit()
@@ -245,7 +277,9 @@ class SourceLockTests(unittest.TestCase):
 
     def test_release_bundle_workflow_verifies_c8s_source_lock(self) -> None:
         workflow = (ROOT / ".github/workflows/release-bundle.yml").read_text(encoding="utf-8")
-        self.assertIn("scripts/verify-c8s-admission-source.py", workflow)
+        preflight = (ROOT / "scripts/preflight-release.sh").read_text(encoding="utf-8")
+        for path in (workflow, preflight):
+            self.assertIn("scripts/verify-c8s-admission-source.py --fetch", path)
         self.assertIn("--lock release/inputs/c8s-source-lock.json", workflow)
         self.assertIn('--commit "$c8s_commit"', workflow)
 

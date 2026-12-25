@@ -236,6 +236,14 @@ class PublicationRunLookupTests(unittest.TestCase):
         FINDER.gh_api = run_response({73: self.image}, {name: [73]})
         self.assertEqual(FINDER.find_nearest("confidential-dot-ai/confidential-inference", selector, self.repo), (self.image, 73))
 
+    def test_main_build_survives_reviewed_publication_tool_changes(self):
+        tip = self.commit(".github/workflows/release-images.yml", "# updated publication controls\n")
+        name = FINDER.artifact_name(self.image)
+        FINDER.gh_api = run_response({73: self.image}, {name: [73]}, branch="main")
+        self.assertEqual(FINDER.find_nearest(
+            "confidential-dot-ai/confidential-inference", tip, self.repo,
+            branches=("main", "release/10.3")), (self.image, 73))
+
     def test_signing_and_product_tools_do_not_expire_line_image_evidence(self):
         self.commit("scripts/bump-c8s.py", "# unrelated product command\n")
         tip = self.commit("scripts/build-release-manifest.py", "# reviewed signing change\n")
