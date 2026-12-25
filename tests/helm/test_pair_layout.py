@@ -1070,6 +1070,19 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
         (argument,) = named(found, kind, name)["spec"]["template"]["spec"]["containers"][0]["args"]
         return json.loads(argument.removeprefix("--config=yaml:"))
 
+    def test_c8s_can_pin_collector_args_in_both_gpu_layouts(self):
+        # The signed simulator fixture has no GPU job. Exercise the same
+        # kubelet expansion guard as a real GPU deployment before signing.
+        generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
+        configs = json.loads((ROOT / "release/inputs/image-config.json").read_text())
+        for layout, found in (("pair", self.render_pools(self.canary)), ("worker", worker_layout())):
+            with self.subTest(layout=layout):
+                collector = named(found, "Deployment", "telemetry-collector")
+                container, = collector["spec"]["template"]["spec"]["containers"]
+                self.assertIn("inference-gpu", container["args"][0])
+                process = generator["effective_process"](container, configs[container["image"]])
+                self.assertEqual(process["args"], container["args"])
+
     def test_each_service_port_maps_to_one_job_and_only_its_own_pods(self):
         found = self.render_pools(self.canary, self.single, self.idle)
         pipeline = self.pipeline(found, "Deployment", "telemetry-collector")
@@ -1110,7 +1123,7 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
                 self.assertEqual(job_label["source_labels"], ["replica"])
                 self.assertEqual(job_label["target_label"], "job")
                 group = re.fullmatch(job_label.get("regex", "(.*)"), f"{pod}-13")[1]
-                exported = job_label["replacement"].replace("$$1", group)
+                exported = job_label["replacement"].replace("$1", group)
                 expected = f"inference-gpu{suffix}-13" if component == "gpu" else f"{pod}-13-{name}"
                 self.assertEqual(exported, expected)
                 for label in ("replica", "component", "model_name"):
