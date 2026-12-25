@@ -1192,9 +1192,12 @@ def main() -> None:
     all_orgs_args = cloud_args[:org_at - 1] + cloud_args[org_at + 1:]
     billed = ("--set", "gateway.usage.enabled=true", "--set-json", 'gateway.usage.models={"m":{"served_model":"m","model_revision":"r"}}',
               "--set", "gateway.cloud.usageUrl=https://usage.example.com", "--set", "gateway.cloud.location=us-southwest-1")
-    shared = json.loads(Gateway(render(*all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed)).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
-    assert (shared["allOrgs"], shared["allowedOrgs"]) == (True, []), shared
-    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", success=False)
+    limited = ("--set", "gateway.cloud.keyDefaults.rateLimit.requestsPerMinute=600")
+    shared = json.loads(Gateway(render(*all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, *limited)).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert (shared["allOrgs"], shared["allowedOrgs"], shared["rateLimit"]) == (True, [], {"requestsPerMinute": 600}), shared
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *limited, success=False)
+    # Every org's keys need a limit per key, so no one key takes the shared capacity.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, success=False)
     assert "allOrgs" not in json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, "--set", "gateway.cloud.allOrgs=true", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, success=False)

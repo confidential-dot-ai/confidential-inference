@@ -419,8 +419,9 @@ names and these labels.
   `/inference/whoami` and, with `gateway.usage.enabled`,
   `gateway.cloud.usageUrl` (a bare origin) at `/inference/usage`, and with
   `gateway.providerFeed.pricingUrl` and `gateway.c8sSecrets.catalogToken` set,
-  the catalog poll at that URL, every 30 s, with the catalog token as its
-  bearer (it receives the model list and prices). The pod's `hostAliases` pin
+  the catalog poll at that URL (Cloud's
+  `/v1/inference-endpoints/{id}/catalog`), every 30 s, with the catalog token
+  as its bearer (it receives the endpoint's deployments, models and prices). The pod's `hostAliases` pin
   those hosts to `gateway.cloud.address`, TCP 443, the one exit.
 - **Key checks, data out**: the caller's API key, only of the inference-key
   form (also one Cloud then refuses or places in another org), as the bearer

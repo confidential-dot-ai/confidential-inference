@@ -124,7 +124,11 @@ async fn store_of(
         },
         all_orgs,
         monitoring_key_ids: vec!["ik-monitor".into()],
-        rate_limit: None,
+        // Every org's keys are served only with a limit per key.
+        rate_limit: all_orgs.then_some(RateLimit {
+            requests_per_minute: 1_000_000,
+            burst: None,
+        }),
         concurrency: None,
         usage_url: None,
         location: None,

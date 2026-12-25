@@ -45,7 +45,14 @@ class GatewayInferenceContractTests(unittest.TestCase):
         "/allowlist/objects/sha256/{digest}",
         "/readyz",
         "/healthz",
+        "/usage-reporter-key",
     }
+
+    # Every module that adds routes to the public listener, not only lib.rs.
+    PUBLIC_ROUTE_SOURCES = (
+        "services/gateway/src/lib.rs",
+        "services/gateway/src/cloud_usage.rs",
+    )
 
     @classmethod
     def setUpClass(cls):
@@ -53,6 +60,10 @@ class GatewayInferenceContractTests(unittest.TestCase):
         cls.gateway_source = (
             ROOT / "services/gateway/src/lib.rs"
         ).read_text(encoding="utf-8")
+        cls.public_route_sources = [
+            (ROOT / path).read_text(encoding="utf-8")
+            for path in cls.PUBLIC_ROUTE_SOURCES
+        ]
 
     def test_contract_is_valid_json(self):
         self.assertEqual(self.contract["openapi"], "3.1.0")
@@ -73,11 +84,19 @@ class GatewayInferenceContractTests(unittest.TestCase):
         self.assertEqual(set(self.contract["paths"]), self.EXPECTED_PATHS)
 
     def test_paths_match_the_gateway_route_table(self):
-        """The Rust-served paths in the spec must equal the .route(...) table in lib.rs."""
-        routed_paths = set(
-            re.findall(r'\.route\(\s*"([^"]+)"', self.gateway_source)
-        )
-        self.assertTrue(routed_paths, "no .route(...) calls found in lib.rs")
+        """The Rust-served paths in the spec must equal the .route(...) calls of
+        the public listener's modules, by literal or by a path constant."""
+        routed_paths = set()
+        for source in self.public_route_sources:
+            constants = dict(
+                re.findall(r'const ([A-Z_]+): &str = "([^"]+)";', source)
+            )
+            for literal, constant in re.findall(
+                r'\.route\(\s*(?:"([^"]+)"|([A-Z_]+)\s*,)', source
+            ):
+                self.assertTrue(literal or constant in constants, constant)
+                routed_paths.add(literal or constants[constant])
+        self.assertTrue(routed_paths, "no .route(...) calls found")
 
         rust_served_spec_paths = {
             path

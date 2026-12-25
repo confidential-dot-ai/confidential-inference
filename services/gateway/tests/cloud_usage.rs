@@ -226,6 +226,18 @@ async fn every_replica_serves_the_reporter_public_key_without_a_credential()
     Ok(())
 }
 
+/// The public key that `docs/runbooks/cloud-key-source.md` derives from a
+/// secret of 32 bytes of 0x07: the documented derivation stays the gateway's.
+#[test]
+fn the_documented_derivation_gives_the_reporter_public_key() -> Result<(), String> {
+    let key = ReporterKey::from_secret(&[7; 32])?;
+    assert_eq!(
+        key.public_key_pem.trim_end(),
+        "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7WbmhgeKjSU9/2x8Wl5BTiPC+lPlADUvttlx9nJIaeA=\n-----END PUBLIC KEY-----"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_unreachable_cloud_keeps_the_events() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

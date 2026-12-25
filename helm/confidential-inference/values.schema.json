@@ -383,7 +383,7 @@
       "if": {"properties": {"keySource": {"const": "cloud"}}, "required": ["keySource"]},
       "then": {"properties": {"cloud": {"required": ["url", "address"], "oneOf": [
         {"required": ["allowedOrgs"], "properties": {"allowedOrgs": {"minItems": 1}, "allOrgs": {"const": false}}},
-        {"required": ["allOrgs"], "properties": {"allowedOrgs": {"maxItems": 0}, "allOrgs": {"const": true}}}
+        {"required": ["allOrgs", "keyDefaults"], "properties": {"allowedOrgs": {"maxItems": 0}, "allOrgs": {"const": true}, "keyDefaults": {"required": ["rateLimit"]}}}
       ]}}},
       "properties": {
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},

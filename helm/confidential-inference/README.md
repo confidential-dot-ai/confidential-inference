@@ -114,7 +114,9 @@ reference for that contract.
 - With `keyDefaults: {}` (the default) a key has no request rate limit of its
   own, only `gateway.protection`: one key from many addresses can use the
   whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
-  production; leaving it out is an accepted risk only for trusted orgs.
+  production. With `allOrgs` it is required (the chart and the gateway refuse
+  it without), since every org's keys are served; leaving it out is an
+  accepted risk only for a deployment of listed, trusted orgs.
 - A check holds the request's global and per-address permits for at most
   10 s, so a Cloud outage or a spray of new keys is bounded by
   `gateway.protection`. Each request with a key that has no kept answer makes
@@ -138,7 +140,11 @@ reference for that contract.
   (every requested model; another is refused `usage_capacity`) are required.
   Each `served_model` must be the model the backend serves, as upstream names
   it (and the catalog's `backendModel` with an endpoint catalog), as with the
-  admin; it and `model_revision` are not sent to Cloud.
+  admin; it and `model_revision` (required, non-empty, in both modes) are not
+  sent to Cloud, and `model_revision` is not in the admin event either. Cloud
+  decides which regions and models it prices: a wrong `location` or an
+  unpriced model is refused for good in a `2xx` answer
+  (`gateway_usage_events_rejected_total{status="200"}`), not at startup.
   The chart refuses the example usage url. `hostAliases` pins the usage host to
   `gateway.cloud.address` with the API host, so the gateway keeps one exit;
   Cloud must serve the usage host there.
@@ -165,6 +171,31 @@ reference for that contract.
   `gateway_usage_send_failed_total{reason}` rising (`unauthorized` for an
   unbound key).
 
+### Live catalog (`gateway.providerFeed.pricingUrl`)
+
+- Optional. Set it to Cloud's endpoint catalog,
+  `GET /v1/inference-endpoints/{id}/catalog` on the `gateway.cloud.url` host,
+  with `gateway.c8sSecrets.catalogToken`, a Cloud API key that may read that
+  endpoint's deployments (the chart requires both). Each item names its
+  deployment, public and backend model, state, traffic and price, and the
+  gateway routes and prices by it.
+- Cloud's `GET /v1/models` is a price list without deployments: the catalog
+  refuses it (`missing_deployment_id`), so a gateway pointed at it never gets
+  a catalog and serves no model.
+- With usage events, each catalog `backendModel` must be its model's
+  `served_model` in `gateway.usage.models`; the catalog refuses another.
+- A refused catalog, like a failed poll, leaves the last good one serving,
+  with no age limit, and counts in
+  `gateway_pricing_fetch_failed_total{reason}`; a gateway that never had a
+  good one stays not ready (`/ready` `503` `catalog_not_ready`), so a new
+  rollout does not replace ready pods. Alert on that counter rising.
+- Cloud leaves out a deployment without a usable price, with no error, so its
+  catalog can be empty. An empty catalog is refused (`empty_catalog`): it
+  would serve no model. To stop serving on purpose, scale the gateway down or
+  remove it; an empty catalog never does. Before pointing a gateway at an
+  endpoint, check that its catalog lists every model in
+  `gateway.usage.models`.
+
 ### Revocation
 
 A key revoked at Confidential Cloud is served for at most a minute, extended
@@ -175,7 +206,7 @@ expiry bound at the gateway: only those windows apply.
 
 ### Operations
 
-`/ready` stays 200 in this mode. A Cloud outage or `429`, a wrong
+`/ready` does not follow the key checks in this mode (only a live catalog never loaded makes it `503`). A Cloud outage or `429`, a wrong
 `gateway.cloud.address` or `url` host, or a TLS failure shows only as requests
 refused `503 key_registry_not_ready`; alert on
 `gateway_rejections{reason="key_registry_not_ready"}`, which is normally zero

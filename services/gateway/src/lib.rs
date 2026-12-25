@@ -553,6 +553,7 @@ async fn messages_errors(request: Request, next: Next) -> Response<Body> {
 
 #[allow(clippy::too_many_lines)]
 async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Response<Body> {
+    let started_at_ms = usage::now_ms();
     let route = api.route();
     let config = &state.config;
     let request_id = request
@@ -782,7 +783,11 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
                     .record_key_rejection("usage_capacity", &key_id);
                 return protection::overload("usage_capacity");
             };
-            Some(guard.charge_to(state.keys.clone()))
+            Some(
+                guard
+                    .charge_to(state.keys.clone())
+                    .started_at(started_at_ms),
+            )
         }
         None => None,
     };

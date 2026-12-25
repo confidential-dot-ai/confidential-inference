@@ -207,10 +207,13 @@ gateway:
   # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,
   # they hold per gateway replica: N replicas admit up to N times the rate.
   # keyDefaults: {} sets no per-key limit (only gateway.protection applies);
-  # set at least rateLimit.requestsPerMinute for production.
+  # set at least rateLimit.requestsPerMinute for production. allOrgs requires
+  # it (the chart and the gateway refuse it without).
   # No admin. With usage.enabled, usage reports go to /inference/usage on
   # cloud.usageUrl (a bare https origin), naming
-  # cloud.location, signed in by the reporter key of c8sSecrets.usageReporter;
+  # cloud.location (Cloud decides which regions it bills: a valid-looking
+  # wrong region makes it refuse every request for good, while requests are
+  # still served), signed in by the reporter key of c8sSecrets.usageReporter;
   # the pod's hostAliases pin usageUrl's host to cloud.address with url's
   # host, so the gateway keeps one exit: the operator must make sure Cloud
   # serves the usage host there (the chart cannot check it); if not, reports
@@ -219,8 +222,10 @@ gateway:
   # gateway_usage_events_dropped_total), and requests are still served.
   # All of it is allowlist input.
   # With cloud, gateway.admin.* is not read, pinned or checked.
-  # With cloud, /ready is 200 at once: a Cloud outage or a wrong cloud.url or
-  # cloud.address shows only as 503 key_registry_not_ready on requests.
+  # With cloud, /ready does not follow the key checks: a Cloud outage or a
+  # wrong cloud.url or cloud.address shows only as 503 key_registry_not_ready
+  # on requests. A live catalog (providerFeed.pricingUrl) still keeps a new
+  # pod at 503 catalog_not_ready until it accepts a first catalog.
   keySource: admin
   cloud:
     url: https://api.example.invalid
@@ -281,11 +286,14 @@ gateway:
   canaryKeyIds: []
   providerFeed:
     models: []
-    # Optional pinned https:// URL polled every 30s for live model pricing
-    # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
-    # Empty disables live pricing updates and serves only the pinned defaults.
-    # Admin key source only: the poll uses the admin client and its token,
-    # so the chart refuses it with gateway.keySource cloud.
+    # Optional pinned https:// URL polled every 30s for the live catalog:
+    # each item's deployment, backend model, state, traffic and price. With
+    # gateway.c8sSecrets.catalogToken (required with keySource cloud) it must
+    # be on the gateway.cloud.url host, and is Cloud's endpoint catalog,
+    # GET /v1/inference-endpoints/{id}/catalog; Cloud's /v1/models is a price
+    # list without deployments, which the catalog refuses. Without a catalog
+    # token it is the admin's GET /api/gateway/pricing. Empty disables live
+    # updates and serves only the pinned defaults.
     pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
@@ -317,13 +325,17 @@ gateway:
     enabled: false
     # The requested models usage is recorded for, each with its backend
     # model: {"<requested>": {"served_model": ..., "model_revision": ...}}.
-    # Required in both modes: list every requested model (another is refused
-    # usage_capacity). In both modes served_model must be the model the
+    # List every requested model (another is refused usage_capacity); with
+    # keySource cloud the chart refuses an empty map. Both fields are required
+    # in both modes. In both modes served_model must be the model the
     # backend serves, as upstream names it in its answers (and the catalog's
     # backendModel with an endpoint catalog): an answer of another model
     # counts no usage, and a catalog entry of another backend model is
-    # refused. Cloud reports carry only the requested model; model_revision
-    # is read only with the admin.
+    # refused. model_revision is required, non-empty, in both modes, and is
+    # sent in neither the admin event nor Cloud reports; Cloud reports carry
+    # only the requested model. Cloud prices the requested model in
+    # cloud.location: a model Cloud does not price there is a silent,
+    # permanent billing loss, not a startup error.
     models: {}
   protection:
     maximumHeaders: 64

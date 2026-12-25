@@ -344,7 +344,7 @@ impl GatewayMetrics {
             usage_events_rejected: counter(
                 r,
                 "gateway_usage_events_rejected_total",
-                "Usage events dropped because the admin refused them, by HTTP status",
+                "Usage events dropped because their receiver (the admin or Confidential Cloud) refused them, by HTTP status",
                 &["status"],
             ),
             registry,
