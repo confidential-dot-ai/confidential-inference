@@ -429,8 +429,9 @@ names and these labels.
   roots. Reason: key validation; Confidential Cloud owns the key set. At most
   one check per new key per answer time (60 s), plus retries while Cloud gives
   no answer. No prompt or client address leaves.
-- **Key checks, data in**: `keyId` (Cloud's opaque key record ID, which
-  becomes the key ID in logs, metrics and usage like an admin record ID),
+- **Key checks, data in**: `keyId` (Cloud's opaque key record ID, used like
+  an admin record ID: logs and metrics carry only its pseudonym `kp_...`,
+  and the raw ID leaves only in usage reports),
   `orgId`, `expiresAt`; any other field is ignored, not stored, logged or
   sent on.
 - **Usage reports**: `POST /inference/usage` over TLS with the same server

@@ -5,9 +5,10 @@
 //! `request_id`, the key ID, the requested model, the outcome and the token
 //! counts. Request bodies, headers, addresses and credentials are never part
 //! of an event. Events wait in a bounded in-memory queue and are sent in
-//! batches (`crate::admin_client`). An event leaves the queue only after the
-//! admin acknowledged its batch; the admin stores each `request_id` once, so
-//! a batch may be sent again after any failure.
+//! batches (`crate::admin_client` or `crate::cloud_usage`). An event leaves
+//! the queue only after the receiver, the admin or Cloud, acknowledged its
+//! batch; each stores a `request_id` once, so a batch may be sent again after
+//! any failure.
 //!
 //! When the queue is full the oldest event is dropped, the request is still
 //! served, and `gateway_usage_events_dropped_total` grows. On shutdown the
@@ -79,8 +80,8 @@ pub struct Observation {
     pub reasoning: Option<u64>,
     pub final_usage: bool,
     /// The upstream named a model other than the approved served model. The
-    /// event then carries no counts, because the admin attributes them to
-    /// the approved model; the key's budget is still charged.
+    /// event then carries no counts, because the receiver would attribute
+    /// them to the approved model; the key's budget is still charged.
     pub model_mismatch: bool,
 }
 
@@ -227,7 +228,7 @@ impl Recorder {
     /// Send queued events in batches until the queue is empty or a send
     /// fails in a way that can pass later.
     ///
-    /// A batch the admin refuses (400, 413, 422) never blocks the queue: it
+    /// A batch the receiver refuses (400, 413, 422) never blocks the queue: it
     /// is split in halves until the refused events stand alone, and each
     /// refused single event is dropped, counted and logged.
     ///
