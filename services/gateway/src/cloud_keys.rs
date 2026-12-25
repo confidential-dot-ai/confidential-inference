@@ -15,8 +15,9 @@
 //!   live within [`STALE_TTL`] stays live. Any other key gets no answer: `503`, not
 //!   `401`, since the key may be fine.
 //! - Credits pay for tokens. A gateway that serves only some orgs and reports
-//!   no usage asks with `checkCredits=false`, so its orgs need none, and no
-//!   billing system has to answer. Any other asks for them.
+//!   no usage asks with `checkCredits=false` for every key, a monitoring key
+//!   too, so none needs credits, and no billing system has to answer. Any
+//!   other asks for them.
 //! - `401` and `402` (a prepaid org out of credits) are refusals, as is a
 //!   live key of an org that is not allowed, unless its record ID is one of
 //!   `monitoring_key_ids` (the operator's monitoring keys). A `429` is no answer, and the

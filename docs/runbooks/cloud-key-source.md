@@ -42,7 +42,7 @@ A restart with the same entry, for example to drop the in-memory key cache, is n
 
 ## Usage reports (`gateway.usage.enabled`)
 
-To turn usage on for a cloud deployment, bind the reporter key before the new slot starts: Cloud accepts a request only until shortly after its hour ends (the hour plus its grace, 15 minutes today) and refuses it for good after that, so usage queued while the key is unbound for longer is lost.
+To turn usage on for a cloud deployment, bind the reporter key before the new slot starts: Cloud accepts a request only until shortly after its hour ends (the hour plus its grace, 15 minutes today) and refuses it for good after that, so usage queued while the key is unbound for longer is lost. Without `allOrgs`, usage also brings the check of credits back: from the new slot on, a key whose org is out of credits gets 401. So first see that no org in `allowedOrgs`, and no org of a key in `monitoringKeyIds`, is out of credits: Cloud's `/inference/whoami` answers its live keys with `200`, not `402`.
 
 1. Write the reporter secret, 32 or more random bytes, to `/confidential-inference/gateway/usage-reporter` in the Trust Authority input.
 2. On a trusted host that holds the secret (in a file `secret`, exactly the bytes written in step 1), derive its public key:
