@@ -59,8 +59,10 @@ names, or resource sizes. Keep those values in the operator repository.
 With `gateway.keySource: cloud`, Confidential Cloud keeps the keys instead
 (`services/gateway/src/cloud_keys.rs`). The gateway checks each new key at
 `gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, or of
-every org with `gateway.cloud.allOrgs: true` (the shared endpoint, never with
-`allowedOrgs`), plus the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
+every org with `gateway.cloud.allOrgs: true` (the shared endpoint: never with a
+non-empty `allowedOrgs`, though the pinned settings still carry
+`allowedOrgs: []`, and only with `gateway.usage.enabled`, which the chart and
+the gateway require so that each org is billed for its own keys' requests), plus the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
 each whoami answer means (`401 invalid_api_key`, `503
 key_registry_not_ready`) is in
 [api/README.md](../../api/README.md#confidential-cloud-whoami), the one
@@ -131,6 +133,8 @@ reference for that contract.
 
 ### Usage reports (`gateway.usage.enabled`)
 
+- `gateway.cloud.allOrgs` needs them: the chart and the gateway refuse
+  `allOrgs` without `gateway.usage.enabled`.
 - The usage events go to `/inference/usage` on `gateway.cloud.usageUrl` (a
   bare `https://` origin) as Confidential Cloud usage reports
   (`services/gateway/src/cloud_usage.rs`): key ID, model,
@@ -191,8 +195,16 @@ reference for that contract.
   rollout does not replace ready pods. Alert on that counter rising.
 - Cloud leaves out a deployment without a usable price, with no error, so its
   catalog can be empty. An empty catalog is refused (`empty_catalog`): it
-  would serve no model. To stop serving on purpose, scale the gateway down or
-  remove it; an empty catalog never does. Before pointing a gateway at an
+  would serve no model. So a model whose deployment is removed or loses its
+  price stays callable at the last good catalog. To take a model out of
+  service on purpose, the last one included, set its deployment to
+  `draining` with `trafficPercent: 0` in the endpoint's record while it still
+  has its price: the catalog is accepted and the model, with its aliases, is
+  neither advertised nor callable (`404 model_not_found`); the gateway stays
+  ready. Or stop the router serving its backend model, which the health
+  check drops within a poll. Only then remove the deployment. To stop the
+  whole gateway, scale it down or remove it; an empty catalog never does.
+  Before pointing a gateway at an
   endpoint, check that its catalog lists every model in
   `gateway.usage.models`.
 

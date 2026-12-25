@@ -333,7 +333,7 @@ impl GatewayMetrics {
             usage_events_pending: gauge(
                 r,
                 "gateway_usage_events_pending",
-                "Usage events waiting for the admin to acknowledge them",
+                "Usage events waiting for their receiver (the admin or Confidential Cloud) to acknowledge them",
             ),
             usage_send_failures: counter(
                 r,

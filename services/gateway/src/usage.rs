@@ -258,8 +258,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// Send queued events every 5 s, backing off to 60 s while the admin
-    /// fails.
+    /// Send queued events every 5 s, backing off to 60 s while the receiver
+    /// (the admin or Confidential Cloud) fails.
     pub async fn deliver(self: Arc<Self>, client: Arc<dyn UsageSink>) {
         let mut delay = SEND_INTERVAL;
         loop {

@@ -456,7 +456,7 @@ names and these labels.
 | `key` | Usage for each API key (Cloud's key record ID). |
 | `model` | Usage for each model. |
 | `location` | Where it ran (`gateway.cloud.location`). |
-| `startedAt`, `finishedAt` | The request's start and finish, RFC 3339 with milliseconds; Cloud sums them into hours. For a request cut off by a disconnect or shutdown, `finishedAt` is when the gateway stopped observing it. |
+| `startedAt`, `finishedAt` | The request's start and finish, RFC 3339 in UTC with exactly three fraction digits (`2026-11-13T12:00:00.000Z`); Cloud sums them into hours. For a request cut off by a disconnect or shutdown, `finishedAt` is when the gateway stopped observing it. |
 | `inputTokens`, `cachedInputTokens`, `outputTokens` | Usage. `inputTokens` excludes the cached tokens, so the three sum to the observed total. |
 
 Events with no tokens are not sent. The gateway builds each report from these fields only; Cloud should ignore fields it does not know and deduplicate by `id` alone.
