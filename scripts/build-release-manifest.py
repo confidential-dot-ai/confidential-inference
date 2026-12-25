@@ -171,6 +171,8 @@ def validate_spec(spec: Any) -> dict[str, Any]:
         confidential_sglang_release.validate_name(section["record"])
         if "secondaryRecord" in section:
             confidential_sglang_release.validate_name(section["secondaryRecord"])
+            require(section["secondaryRecord"] != section["record"],
+                    "the secondary record must differ from the primary record")
     except confidential_sglang_release.RecordError as error:
         raise ManifestError(str(error)) from error
     c8s = spec["c8s"]
@@ -433,6 +435,10 @@ def validate_schema(manifest: dict[str, Any]) -> None:
     if errors:
         location = ".".join(str(part) for part in errors[0].path) or "manifest"
         raise ManifestError(f"the manifest does not match {path.name}: {location}: {errors[0].message}")
+    if manifest["schema"] == SCHEMA:
+        pin = manifest["confidentialSglang"]
+        require(pin.get("secondaryRecord") != pin["record"],
+                "the secondary record must differ from the primary record")
 
 
 def signed_release(tag: str, directory: Path, what: str) -> dict[str, Any]:
