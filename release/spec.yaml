@@ -49,3 +49,4 @@ images:
 # its first record. The release build refuses to build a release with it.
 confidentialSglang:
   record: images-945d1e37d3ae
+  secondaryRecord: images-2f18f91b70fd

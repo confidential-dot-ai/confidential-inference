@@ -1,0 +1,106 @@
+{{- if .Values.replicaControl.enabled }}
+{{- $inf := .Values.inference }}
+{{- if not (and $inf.enabled (eq $inf.layout "pair") .Values.router.enabled (not .Values.router.previousDeployment) (eq (int .Values.router.replicas) 1)) }}
+{{- fail "replicaControl requires pair layout and exactly one discovery router" }}
+{{- end }}
+{{- $targets := dict }}
+{{- range $pool := include "confidential-inference.pairPools" . | fromJsonArray }}
+{{- range $index := until (int $pool.replicas) }}
+{{- $id := trimPrefix "-" (printf "%s-%d" $pool.suffix $index) }}
+{{- $_ := set $targets $id (list (printf "%s-%d" $pool.router $index) $pool.model) }}
+{{- end }}
+{{- end }}
+# This object starts nothing. scripts/ci copies the template into a batch/v1 Job.
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: replica-control
+  labels:
+    {{- include "confidential-inference.labels" . | nindent 4 }}
+template:
+  metadata:
+    labels:
+      app.kubernetes.io/component: replica-control
+      {{- include "confidential-inference.labels" . | nindent 6 }}
+    annotations:
+      confidential.ai/cw: replica-control
+  spec:
+    hostname: replica-control
+    automountServiceAccountToken: false
+    enableServiceLinks: false
+    restartPolicy: Never
+    {{- with .Values.imagePullSecret.name }}
+    imagePullSecrets:
+      - name: {{ . | quote }}
+    {{- end }}
+    nodeSelector:
+      {{- include "confidential-inference.gatewayNodeSelector" . | nindent 6 }}
+    securityContext:
+      seccompProfile: {type: RuntimeDefault}
+    containers:
+      - name: client
+        image: {{ required "replicaControl requires images.rolloutClient" .Values.images.rolloutClient | quote }}
+        command: [/usr/local/bin/python3]
+        args:
+          - -I
+          - -B
+          - -c
+          - {{ required "missing replica client" (.Files.Get "files/replica-control.py") | quote }}
+        env:
+          - {name: NAMESPACE, value: {{ .Release.Namespace | quote }}}
+          - {name: ROUTER, value: {{ include "confidential-inference.routerService" . | quote }}}
+          - {name: ROUTER_PORT, value: {{ .Values.router.port | quote }}}
+          - {name: PD_PORT, value: {{ $inf.pair.router.port | quote }}}
+          - {name: TARGETS, value: {{ toJson $targets | quote }}}
+          - name: REPLICA_REQUEST
+            valueFrom:
+              fieldRef:
+                fieldPath: "metadata.annotations['confidential.ai/replica-request']"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          capabilities: {drop: [ALL]}
+        resources:
+          requests: {cpu: 20m, memory: 32Mi}
+          limits: {cpu: 250m, memory: 96Mi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: replica-control
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: replica-control}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/component: sglang-router}
+      ports: [{protocol: TCP, port: {{ .Values.router.port }}}]
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/component: pd-router}
+      ports: [{protocol: TCP, port: {{ $inf.pair.router.port }}}]
+    {{- include "confidential-inference.taEgress" . | nindent 4 }}
+    - ports: [{protocol: TCP, port: 15001}]
+{{- range $name, $port := (dict "sglang-router" .Values.router.port "pd-router" $inf.pair.router.port) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: replica-control-to-{{ $name }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/component: {{ $name }}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/component: replica-control}
+      ports: [{protocol: TCP, port: {{ $port }}}]
+{{- end }}
+{{- end }}

@@ -146,8 +146,8 @@ only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
 
 ## Upgrade and rollback
 
-`helm upgrade` and `helm rollback` roll the gateway and the router
-(`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
+A change to the pod template during `helm upgrade` or `helm rollback`
+rolls the affected gateway or router (`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
 and the gateway's router Service (`router-headless`) keep their names across
 releases, so the old router serves until the new one is Ready. The old
 router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
@@ -156,8 +156,10 @@ lets running requests finish for `router.shutdownGraceSeconds` (900, raised to a
 least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
-rolls that pod. A release that changes neither the gateway image nor its
-settings does not roll the gateway.
+rolls that pod. The gateway also pins the framework version and bundle
+digest. A new release normally changes both fields and rolls the gateway
+even when the image stays the same. Check the rendered environment for
+stale overrides.
 
 The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
 `inference-worker`, runs every worker: pods `inference-worker-0` to
@@ -693,6 +695,110 @@ writable disk is dm-crypt with a per-boot key and no integrity, so the host
 could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
+
+### Drain one pair
+
+Enable `replicaControl.enabled` only with the pair layout and one discovery
+router. The chart adds a PodTemplate and three NetworkPolicies. It starts no
+server. The operator runs [scripts/ci](../../scripts/ci) with a kubeconfig.
+Even `status` creates a short-lived Job. The client has no service account
+token. It uses the router's internal
+[`/workers/{worker_id}/drain` API](https://github.com/confidential-dot-ai/confidential-sglang/blob/945d1e37d3ae6e851f7e4d1f8da7708653beaaeb/sgl-model-gateway/src/server.rs#L1066-L1069).
+No public admin endpoint is needed.
+
+Include the exact `replica-control` workload in the signed C8s policy. Check
+the allowed model and replica list after a scale or a pool change. Before
+installing over a manual control, check its Helm ownership and rollback
+plan. Grant Job creation and PD router pod label changes only to trusted operators.
+
+For example, set `CTX` and `NS` for the reviewed cluster and namespace.
+Replica `0` is the primary pool's first pair. For a named pool `blue`, use
+`blue-0`. Use a separate command for each decision.
+
+```sh
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+scripts/ci replica status blue-1 --context "$CTX" -n "$NS"
+```
+
+Check that another replica of the same model can carry the load. Stop if
+another operation holds `Job/replica-drain`. The control probes a peer,
+asks the router to stop new requests to the selected pair, disables its
+discovery label and waits for active requests to finish. Set the drain
+timeout above the maximum router request time for the deployment.
+
+```sh
+scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 3900
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+```
+
+Only `drained` with zero active requests and a healthy peer permits planned
+maintenance. The command never deletes a worker. Keep the PD router pod and the
+discovery router stable. Keep the signed C8s allowlist entries for both
+the old and the replacement worker templates through the rollback window.
+Each must authorize its own image digest and process arguments. Keep the
+pool's `pair-ingress` and `pd-router-paths` NetworkPolicies in place
+(append `-<pool>` for an additional pool). After the worker is Ready,
+or to cancel a completed drain, run
+
+```sh
+scripts/ci replica resume blue-0 --context "$CTX" -n "$NS"
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+```
+
+The client verifies the pair before restoring traffic. Confirm `serving`,
+ordinary and streaming requests, logs and metrics before any other drain.
+On a timeout or incomplete drain, keep the worker up. Inspect status and
+the retained Job. It preserves the worker ID and excludes another drain.
+If the router or PD router identity has changed, stop and reconcile the live
+registration and eligibility label. Never clear a stale Job just to retry.
+
+Before a planned Helm upgrade or rollback, finish or resume every drain. A
+rollback can remove the PodTemplate while a live PD router pod still has
+`confidential.ai/traffic-eligible=false`. In that case the CLI cannot
+launch its resume Job. Check that the retained Job is absent and every
+PD router pod is eligible. Stop on any error.
+
+```bash
+set -euo pipefail
+k=(kubectl --context "$CTX" -n "$NS")
+hold=$("${k[@]}" get job replica-drain --ignore-not-found -o name)
+test -z "$hold"
+"${k[@]}" get pod -l app.kubernetes.io/component=pd-router -o json |
+  jq -e '(.items | length) > 0 and all(.items[];
+    .metadata.labels["confidential.ai/traffic-eligible"] == "true")'
+```
+
+If a replacement fails while drained, keep the hold and the healthy peer.
+For this recovery only, use a reviewed forward Helm upgrade that restores
+just the previous approved worker template. Verify the diff first. Keep
+the `OnDelete` strategy, both worker allowlist entries, the replica control
+template and its allowlist entry, all NetworkPolicies, the gateway,
+the PD routers and the discovery router unchanged. Never roll back to a
+revision that removes the control. Replace only the failed pod after
+checking its UID. Once it is Ready, use `resume` to test it and restore
+traffic. Confirm `serving` and repeat the check above.
+
+If the check fails, keep the current control and its signed policy.
+Read the saved target, pod UIDs and router process ID. Compare them with
+the live pods. These commands do not change discovery.
+
+```bash
+"${k[@]}" get job replica-drain -o json |
+  jq -er '.spec.template.metadata.annotations["confidential.ai/replica-request"] |
+          fromjson | {replica,worker,pd_uid,router_uid,router_start}'
+"${k[@]}" get pods -l 'app.kubernetes.io/component in (pd-router,sglang-router)' -o json |
+  jq '.items[] | {name:.metadata.name,uid:.metadata.uid,
+      eligible:.metadata.labels["confidential.ai/traffic-eligible"],
+      processes:[.status.containerStatuses[] | {name,containerID,ready}]}'
+```
+
+With matching identities, use `status` and then `resume` as shown above.
+If the template was removed, restore the reviewed control and policy
+before using those commands. If identities differ, the old registration
+cannot establish the state of a new process. Verify the current router
+registry and the target's readiness under the incident procedure before
+any manual change. Do not delete the hold or force eligibility to make
+the preflight pass.
 
 ## C8s front door load balancer
 

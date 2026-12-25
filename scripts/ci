@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Manually drain, inspect or resume one pair through short-lived Kubernetes Jobs."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+REQUEST = "confidential.ai/replica-request"
+ELIGIBLE = "confidential.ai/traffic-eligible"
+HOLD = "replica-drain"
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+class Control:
+    def __init__(self, namespace, context, replica):
+        require(re.fullmatch(r"[a-z0-9][a-z0-9-]*", namespace), "invalid namespace")
+        self.namespace = namespace
+        self.cmd = ["kubectl", "--request-timeout=20s", "-n", namespace]
+        if context:
+            self.cmd += ["--context", context]
+        self.template = self.kube("get", "podtemplate", "replica-control")["template"]
+        client, = self.template["spec"]["containers"]
+        targets = json.loads(next(v["value"] for v in client["env"] if v["name"] == "TARGETS"))
+        require(replica in targets, "unknown replica. Choose one of " + ", ".join(sorted(targets)))
+        self.replica = replica
+        self.pd_name = targets[replica][0]
+
+    def kube(self, *args, data=None):
+        output = subprocess.check_output(
+            [*self.cmd, *args, *([] if "--raw" in args else ["-o", "json"])],
+            input=json.dumps(data) if data else None, text=True, timeout=30)
+        return json.loads(output) if output.strip() else None
+
+    def snapshot(self):
+        pods = self.kube("get", "pods", "-l", "app.kubernetes.io/component in (pd-router,sglang-router)")["items"]
+
+        def single(component):
+            matches = [p for p in pods if p["metadata"]["labels"]["app.kubernetes.io/component"] == component
+                       and (component == "sglang-router" or
+                            p["metadata"]["labels"].get("confidential.ai/replica") == self.replica)]
+            require(len(matches) == 1 and not matches[0]["metadata"].get("deletionTimestamp"),
+                    f"need exactly one stable {component} pod")
+            return matches[0]
+
+        router, pd = single("sglang-router"), single("pd-router")
+        require(pd["metadata"]["annotations"]["confidential.ai/cw"] == self.pd_name, "PD identity changed")
+        router_process, = [c for c in router["status"]["containerStatuses"] if c["name"] == "sglang-router"]
+        require(router_process.get("containerID") and router_process.get("ready"), "router process is not ready")
+        require(any(c["type"] == "Ready" and c["status"] == "True"
+                    for c in router["status"]["conditions"]), "router is not Ready")
+        return {
+            "replica": self.replica, "router": router["status"]["podIP"], "ip": pd["status"]["podIP"],
+            "router_uid": router["metadata"]["uid"], "pd_uid": pd["metadata"]["uid"],
+            "router_start": router_process["containerID"],
+        }, pd
+
+    def check(self, identity):
+        current, pd = self.snapshot()
+        require(current == identity, "router or PD pod changed. Stop and inspect the drain record")
+        return pd
+
+    def eligibility(self, identity, value):
+        pd = self.check(identity)
+        current = pd["metadata"]["labels"][ELIGIBLE]
+        if current == value:
+            return
+        patch = [{"op": "test", "path": "/metadata/uid", "value": identity["pd_uid"]},
+                 {"op": "test", "path": "/metadata/labels/confidential.ai~1traffic-eligible", "value": current},
+                 {"op": "replace", "path": "/metadata/labels/confidential.ai~1traffic-eligible", "value": value}]
+        self.kube("patch", "pod", pd["metadata"]["name"], "--type=json", "-p", json.dumps(patch))
+
+    def launch(self, identity, action, worker=None, wait=0):
+        # The retained Job is both the namespace-wide lock and the immutable
+        # worker ID needed after POST removes the URL from GET /workers.
+        hold = action == "drain"
+        task = dict(identity, action=action, worker=worker, wait=wait)
+        self.template["metadata"]["annotations"][REQUEST] = json.dumps(task)
+        job = {"apiVersion": "batch/v1", "kind": "Job",
+               "metadata": {"name": HOLD} if hold else {"generateName": "replica-" + action + "-"},
+               "spec": {"template": self.template, "activeDeadlineSeconds": 180, "backoffLimit": 0}}
+        if not hold:
+            job["spec"]["ttlSecondsAfterFinished"] = 300
+        created = self.kube("create", "-f", "-", data=job)
+        uid = created["metadata"]["uid"]
+        deadline = time.monotonic() + 200
+        while time.monotonic() < deadline:
+            pods = self.kube("get", "pods", "-l", "batch.kubernetes.io/controller-uid=" + uid)["items"]
+            require(len(pods) <= 1, "ambiguous Job result")
+            if pods:
+                pod = pods[0]
+                require(any(ref["uid"] == uid and ref.get("controller")
+                            for ref in pod["metadata"]["ownerReferences"]), "wrong Job owner")
+                for container in pod["status"].get("containerStatuses", []):
+                    end = container["state"].get("terminated")
+                    if container["name"] == "client" and end:
+                        result = json.loads(end.get("message") or "{}")
+                        require(end["exitCode"] == 0 and "state" in result,
+                                result.get("error", "Job failed without a result"))
+                        self.check(identity)
+                        return result
+                require(pod["status"]["phase"] not in ("Succeeded", "Failed"), "no client result")
+            time.sleep(1)
+        raise RuntimeError("Job timed out. Inspect the Job and recheck status before proceeding")
+
+    def operate(self, action, timeout):
+        identity, pd = self.snapshot()
+        hold = self.kube("get", "job", HOLD, "--ignore-not-found")
+        worker = None
+        if hold:
+            saved = json.loads(hold["spec"]["template"]["metadata"]["annotations"][REQUEST])
+            if saved["replica"] != self.replica and action == "status":
+                return self.launch(identity, "status")
+            require(saved["replica"] == self.replica, f"drain already held for {saved['replica']}")
+            require(all(saved[k] == v for k, v in identity.items()), "stale drain record. Stop and inspect")
+            worker = saved["worker"]
+            require(any(c["type"] in ("Complete", "Failed") and c["status"] == "True"
+                        for c in hold["status"].get("conditions", [])), "drain Job still running. Retry shortly")
+        eligible = pd["metadata"]["labels"][ELIGIBLE] == "true"
+        if action == "resume" and hold:
+            self.launch(identity, "resume", worker)
+            self.eligibility(identity, "true")
+            # Discovery is asynchronous. Retry only an absent registration.
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    result = self.launch(identity, "status")
+                    break
+                except RuntimeError as error:
+                    if str(error) != "route_not_healthy" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(2)
+            require(result["state"] == "serving", "registration not confirmed. Retry resume")
+            self.kube("delete", "--raw", f"/apis/batch/v1/namespaces/{self.namespace}/jobs/{HOLD}",
+                      "-f", "-", data={"kind": "DeleteOptions", "apiVersion": "v1",
+                                        "preconditions": {"uid": hold["metadata"]["uid"]},
+                                        "propagationPolicy": "Background"})
+            return result
+        result = self.launch(identity, "status", worker)
+        if action != "drain":
+            if result["state"] == "drained" and eligible:
+                result["state"] = "incomplete"
+            if result["state"] == "serving":
+                require(eligible, "registration exists but discovery is disabled. Inspect first")
+            return result
+
+        if not hold:
+            require(eligible and result["state"] == "serving", "target is not serving")
+            require(result["peer"], "refused to drain the last healthy replica of this model")
+            worker = result["worker"]
+            result = self.launch(identity, "drain", worker)
+        require(result["state"] in ("drained", "draining"), "no drain confirmed. Run resume and retry")
+        self.eligibility(identity, "false")
+        deadline = time.monotonic() + timeout
+        while True:
+            if result["state"] == "draining":
+                print(f"Waiting for {result['active']} active requests", file=sys.stderr)
+            remaining = max(0, int(deadline - time.monotonic()))
+            result = self.launch(identity, "status", worker, min(60, remaining))
+            require(result["peer"], "lost the healthy peer. Keep the target up. Resume requires zero active requests")
+            if result["state"] == "drained":
+                require(self.check(identity)["metadata"]["labels"][ELIGIBLE] == "false", "eligibility changed")
+                return result
+            require(result["state"] == "draining" and time.monotonic() < deadline,
+                    "drain incomplete. Keep the pod running and check status")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("resource", choices=["replica"])
+    parser.add_argument("action", choices=["drain", "status", "resume"])
+    parser.add_argument("replica")
+    parser.add_argument("-n", "--namespace", default=os.environ.get("CI_NAMESPACE"),
+                        required=not os.environ.get("CI_NAMESPACE"))
+    parser.add_argument("--context")
+    parser.add_argument("--timeout", type=int, default=300, help="seconds to wait for active requests")
+    args = parser.parse_args()
+    if args.timeout < 0:
+        parser.error("--timeout must be non-negative")
+    control = Control(args.namespace, args.context, args.replica)
+    result = control.operate(args.action, args.timeout)
+    print(json.dumps({"replica": control.replica, **result}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError, LookupError, TypeError, StopIteration, OSError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Stopped. {exc}")
