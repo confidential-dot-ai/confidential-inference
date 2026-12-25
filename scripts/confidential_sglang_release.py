@@ -241,6 +241,8 @@ def release_pin(spec_section: Any, inputs: Path = INPUTS) -> dict[str, Any]:
         and set(spec_section) <= {"record", "secondaryRecord"},
         "confidentialSglang holds record and optional secondaryRecord",
     )
+    require("secondaryRecord" not in spec_section or spec_section["secondaryRecord"] != spec_section["record"],
+            "the secondary record must differ from the primary record")
     data, record = read_record(spec_section["record"], inputs)
     layouts = read_layouts(spec_section["record"], record["sourceCommit"], inputs)
     pin: dict[str, Any] = {
@@ -392,8 +394,8 @@ def pin(name: str, spec: Path = SPEC, inputs: Path = INPUTS,
     section = expected["confidentialSglang"]
     require(len(SPEC_LINE.findall(text)) == 1, f"{spec} must set confidentialSglang.record on one line")
     key = "secondaryRecord" if secondary else "record"
-    if secondary:
-        require(name != section["record"], "the secondary record must differ from the primary record")
+    other = "record" if secondary else "secondaryRecord"
+    require(name != section.get(other), "the secondary record must differ from the primary record")
     if secondary and key not in section:
         updated = SPEC_LINE.sub(lambda m: f"{m[0]}\n  secondaryRecord: {name}", text)
     else:
