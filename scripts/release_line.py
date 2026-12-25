@@ -33,7 +33,8 @@ IMAGE_POLICY = (
 # extension modules and file modes before signing.
 POLICY = (
     *IMAGE_POLICY,
-    ".github/workflows/release-bundle.yml",
+    ".github/workflows",
+    ".github/actions",
     "release/.gitattributes",
     "scripts",
     "release/trust",
@@ -44,15 +45,14 @@ POLICY = (
     "api/release-manifest.schema.json",
     "api/release-manifest-v2.schema.json",
 )
-# Standalone deployment and test commands. None is importable as a Python
-# module or called by the release tools. Match exact paths, never subtrees.
+# Product commands outside the signing and image publication paths.
+# The deployment renderer and its allowlist generator must match as a pair.
 PRODUCT_COMMANDS = frozenset({
     "scripts/bump-c8s.py",
     "scripts/check-c8s-admission.py",
     "scripts/ci",
     "scripts/fetch-node-manifest.py",
     "scripts/gateway-harness-ci.py",
-    "scripts/generate-release-allowlist.py",
     "scripts/kernel-cache-manifest.py",
     "scripts/smoke-images.py",
     "scripts/validate-kubernetes.sh",
@@ -113,19 +113,13 @@ def policy_changes(policy: str, commit: str, *, repo=".", images_only: bool = Fa
     """Compare Git objects, never the contents of an untrusted working tree."""
     root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=repo, text=True).rstrip("\n")
 
-    def changes(paths, *options):
-        diff = subprocess.check_output([
-            "git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
-            "--name-only", "-z", *options, policy, commit, "--", *paths,
-        ], cwd=root)
-        return set(diff.decode().split("\0")) - {""}
-
-    if images_only:
-        return sorted(changes(IMAGE_POLICY))
-    # Keep product CI independent, but never introduce a new workflow only
-    # on the branch that will supply the release tag.
-    added = changes([".github/workflows"], "--diff-filter=A")
-    return sorted(added | (changes(POLICY) - PRODUCT_COMMANDS))
+    paths = IMAGE_POLICY if images_only else POLICY
+    diff = subprocess.check_output([
+        "git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+        "--name-only", "-z", policy, commit, "--", *paths,
+    ], cwd=root)
+    changed = set(diff.decode().split("\0")) - {""}
+    return sorted(changed if images_only else changed - PRODUCT_COMMANDS)
 
 
 def require_policy(branch: str, commit: str, *, checkout: str = "HEAD") -> str:

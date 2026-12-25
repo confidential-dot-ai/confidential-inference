@@ -121,9 +121,7 @@ jobs:
           c8s_dir="$RUNNER_TEMP/c8s-source"
           rm -rf "$c8s_dir"
           git init -q "$c8s_dir"
-          git -C "$c8s_dir" fetch --depth 1 --no-tags \
-            https://github.com/confidential-dot-ai/confidential-kubernetes.git "$c8s_commit"
-          python3 -I -B scripts/verify-c8s-admission-source.py \
+          python3 -I -B scripts/verify-c8s-admission-source.py --fetch \
             --repository "$c8s_dir" \
             --lock release/inputs/c8s-source-lock.json \
             --commit "$c8s_commit"

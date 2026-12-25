@@ -1,8 +1,8 @@
 # The engine image contract (tests/images/engine-contract). It runs the
 # engine image with Docker, without a GPU. On demand, it tests the given
 # image. On a pull request that changes the test or release/spec.yaml, it
-# tests the engine image that release/spec.yaml pins (the `images.engine`
-# of its confidential-sglang record). The placeholder record
+# tests each engine image that release/spec.yaml pins, including an optional
+# secondary engine used during a rollout. The placeholder record
 # images-000000000000, or no pin, skips the image tests with a notice.
 name: Engine image contract
 
@@ -30,9 +30,14 @@ concurrency:
 
 jobs:
   contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        record: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["record"]' || '["record","secondaryRecord"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
+      RECORD_KEY: ${{ matrix.record }}
       TMPDIR: /mnt/tmp
       ENGINE_CONTRACT_TMPDIR: /mnt/tmp
     steps:
@@ -52,7 +57,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             image=$INPUT_IMAGE
           else
-            image=$(python3 tests/images/engine-contract/pinned_engine.py release/spec.yaml)
+            image=$(python3 tests/images/engine-contract/pinned_engine.py release/spec.yaml --key "$RECORD_KEY")
           fi
           if [ -z "$image" ]; then
             echo "::notice::release/spec.yaml pins no engine image (or only the placeholder record): the image tests are skipped"
@@ -111,11 +116,11 @@ jobs:
         env:
           ENGINE_IMAGE: ${{ steps.image.outputs.image }}
         run: |
-          record=$(python3 -c 'import yaml; print(yaml.safe_load(open("release/spec.yaml"))["confidentialSglang"]["record"])')
+          record=$(python3 -c 'import os, yaml; print(yaml.safe_load(open("release/spec.yaml"))["confidentialSglang"][os.environ["RECORD_KEY"]])')
           directory="release/inputs/confidential-sglang/layouts/$record"
           test -d "$directory" || { echo "::error::$directory is missing: pin the record with scripts/confidential_sglang_release.py pin $record"; exit 1; }
           baked=$(docker run --rm --network none --entrypoint /bin/ls "$ENGINE_IMAGE" /opt/sglang/layouts | sort)
-          committed=$(cd "$directory" && ls | sort)
+          committed=$(find "$directory" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
           test "$baked" = "$committed" || { echo "::error::the image's layouts ($baked) differ from $directory ($committed)"; exit 1; }
           for file in $committed; do
             docker run --rm --network none --entrypoint /bin/cat "$ENGINE_IMAGE" "/opt/sglang/layouts/$file" \

@@ -44,6 +44,8 @@ a release branch. Never merge an entire maintenance branch back into `main`.
 1. Choose a reviewed commit on `main` for a new minor. To resume maintenance
    of an older version, verify its latest signed release and use the exact
    commit from `release-tag-commit.txt`. Check the tag resolves to it.
+   Record the branch point, full commit SHA and source tag or parent
+   branch in the line's first review.
 2. A repository administrator checks that the `release-line-creation` and
    `release-line-protection` rules cover the numeric branch. Only an
    administrator can create the ref. Do this once per line, before any PRs.
@@ -62,7 +64,7 @@ a release branch. Never merge an entire maintenance branch back into `main`.
    `backport/X.Y` for this line.
 5. **Install the release policy first.** A historical tag can contain an
    older signing workflow. Merge the reviewed policy into `main`, then
-   backport the two release workflows, signing tools, trust files, schemas
+   backport the workflows, local actions, signing tools, trust files, schemas
    and tests in a PR on the line. Leave product inputs on their own version.
    Before accepting product fixes or publishing images, verify the tip,
    all six branch protections and policy parity from a clean checkout of
@@ -77,11 +79,24 @@ a release branch. Never merge an entire maintenance branch back into `main`.
      --commit "$(git rev-parse origin/release/0.26)"
    ```
 
-Each change requires a PR, a new independent approval after the last push,
-resolved threads and up-to-date GitHub Actions checks `pr` and `tests`.
-Squash or rebase. Direct pushes, force pushes and deletion are blocked.
-Keep admin creation rights separate from the protection rules. Retire a
-line by stopping backports and locking updates. Keep the release history.
+### Required branch protections
+
+Check all six rules for the exact branch at setup and again before
+tagging. Review the effective rules and the bypass lists in the active
+rulesets. The automated check reads branch rules. It cannot certify who
+can bypass them. Only the creation rule permits an administrator bypass.
+Stop on missing protections, exclusions or unexpected bypass actors.
+
+| Ruleset | Rule | Required behavior |
+| --- | --- | --- |
+| `release-line-creation` | `creation` | Restrict creation of numeric release branches to repository administrators. |
+| `release-line-protection` | `pull_request` | Require one independent approval, dismiss stale approvals, require approval of the last push and resolve all review threads. Allow squash or rebase. |
+| `release-line-protection` | `required_status_checks` | Require current `pr` and `tests` from GitHub Actions (app 15368). Enable strict checks for updates. |
+| `release-line-protection` | `non_fast_forward` | Block force pushes. |
+| `release-line-protection` | `deletion` | Block deletion. |
+| `release-line-linear-history` | `required_linear_history` | Require linear history on the exact branch after creation. |
+
+To retire a line, stop backports and lock updates. Keep the release history.
 
 ### Backport a fix
 
@@ -160,18 +175,26 @@ both pins. After verifying the release, use `recipe-values.py --release
 <bundle> --secondary` for the second engine's pair pools. Never copy a
 primary launch plan to a second engine based on the plan name alone.
 
-The release check compares the entire `scripts/` directory, including
-new modules and packages. Only the exact standalone product commands in
-`PRODUCT_COMMANDS` can differ. Keep unrelated new tools outside that
-directory. A workflow introduced only on a release branch also stops the
-release. Both release workflows and the preflight use isolated Python.
-Install dependencies into the interpreter or a virtual environment.
+The release check compares every workflow and local action with `main`.
+A file added, changed, renamed or removed on just one side blocks
+authorization. Update the shared CI first and backport it with any
+required helpers. A workflow diff check at release time cannot prevent
+a workflow from running on a push. Review workflow changes before merge.
+
+The check also covers `scripts/`, including new modules, the deployment
+renderer and its allowlist generator. Only the exact product command
+paths in `PRODUCT_COMMANDS` may differ. The image and signing tools must
+never depend on those exceptions. Keep unrelated new tools outside
+that directory. Both release workflows and the preflight use isolated
+Python. Install dependencies into the interpreter or a virtual environment.
 
 ### Tag permissions
 
 Before creating a line or pushing a version tag, an administrator checks
 the active tag rules under **Settings → Rules → Rulesets** and the
-signing environment under **Settings → Environments**. Record the check.
+signing environment under **Settings → Environments**. For an existing
+line repeat the [branch rules and bypass audit](#required-branch-protections).
+Record both checks.
 
 - `production-release-tag-creation` covers `refs/tags/v*` except historical
   `v*-staging` tags. Only repository administrators and the authorized
@@ -247,14 +270,17 @@ GitHub CLI access. Confirm the line's changes, CI, review and test evidence
 before creating the tag. Complete the [tag audit](#tag-permissions).
 Freeze merges on the line and changes to the signing policy on `main`
 until publication finishes and the release has been verified.
-Use the same tag and commit in both commands below.
+Set `REVIEWED_SHA` from the release review. Use the same full commit
+and tag in both commands below. If the branch moved, review the new
+commit and repeat the checks before proceeding.
 
 ```sh
 set -eu
 git fetch --tags origin
 git switch --detach origin/main
 tag=v0.26.6
-commit=$(git rev-parse 'refs/remotes/origin/release/0.26^{commit}')
+commit=${REVIEWED_SHA:?set the full reviewed release commit}
+test "$(git rev-parse 'refs/remotes/origin/release/0.26^{commit}')" = "$commit"
 git log --oneline v0.26.5.."$commit"
 python3 -I scripts/release_line.py --tag "$tag" --commit "$commit"
 python3 -I -B scripts/find-image-publication-run.py \
@@ -278,6 +304,7 @@ the bundle and chart hashes from the output. Stop on any failure.
 ```sh
 : "${run_id:?set run_id to the verified image publication run}"
 scripts/preflight-release.sh "$tag" "$commit" "$run_id"
+test "$(git ls-remote --exit-code origin refs/heads/release/0.26 | cut -f1)" = "$commit"
 git tag -a "$tag" "$commit" -m "Release $tag" -m "Image-Publication-Run: $run_id"
 git push origin "refs/tags/$tag"
 ```

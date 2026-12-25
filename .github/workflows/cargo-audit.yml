@@ -36,11 +36,12 @@ jobs:
       - name: install rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable, 2026-09-04
         with:
-          toolchain: stable
+          # Must match rust-toolchain.toml.
+          toolchain: "1.94.1"
 
       - name: install cargo-audit
         working-directory: ${{ runner.temp }}
-        run: cargo +stable install cargo-audit --locked --version 0.22.2
+        run: cargo install cargo-audit --locked --version 0.22.2
 
       - name: audit workspace
         run: cargo audit

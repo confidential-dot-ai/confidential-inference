@@ -13,8 +13,8 @@ nothing. Then the contract workflow skips the image tests.
 """
 from __future__ import annotations
 
+import argparse
 import json
-
 import re
 import sys
 from pathlib import Path
@@ -53,10 +53,10 @@ def find(node: Any) -> str | None:
 PLACEHOLDER_RECORD = "images-000000000000"
 
 
-def from_record(spec: dict, inputs: Path) -> str | None:
+def from_record(spec: dict, inputs: Path, key: str = "record") -> str | None:
     """The engine of the pinned confidential-sglang record, or None."""
     section = spec.get("confidentialSglang") if isinstance(spec, dict) else None
-    name = section.get("record") if isinstance(section, dict) else None
+    name = section.get(key) if isinstance(section, dict) else None
     if not isinstance(name, str) or name == PLACEHOLDER_RECORD:
         return None
     # The one record parser and checker: scripts/confidential_sglang_release.py. It returns the
@@ -69,10 +69,17 @@ def from_record(spec: dict, inputs: Path) -> str | None:
 
 
 def main() -> int:
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[3] / "release/spec.yaml"
-    inputs = Path(sys.argv[2]) if len(sys.argv) > 2 else path.parent / "inputs/confidential-sglang"
-    spec = yaml.safe_load(path.read_text())
-    found = from_record(spec, inputs) if isinstance(spec, dict) and "confidentialSglang" in spec else find(spec)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("spec", type=Path, nargs="?", default=Path(__file__).resolve().parents[3] / "release/spec.yaml")
+    parser.add_argument("inputs", type=Path, nargs="?")
+    parser.add_argument("--key", choices=("record", "secondaryRecord"), default="record")
+    args = parser.parse_args()
+    inputs = args.inputs or args.spec.parent / "inputs/confidential-sglang"
+    spec = yaml.safe_load(args.spec.read_text())
+    if isinstance(spec, dict) and "confidentialSglang" in spec:
+        found = from_record(spec, inputs, args.key)
+    else:
+        found = find(spec) if args.key == "record" else None
     if found and not found.endswith(PLACEHOLDER):
         print(found)
     return 0

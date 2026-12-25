@@ -21,10 +21,11 @@ internal release runbook describes:
    version in release/inputs/cdi/.
 
 The script never learns a value from a running container. A value that no
-pinned source can give (for example a node IP) is an error. Two exceptions:
+pinned source can give (for example a node IP) is an error. Exceptions:
 a DaemonSet container may read its node name (`spec.nodeName`), and the pods
 of a StatefulSet differ in HOSTNAME (and a `metadata.name` variable), whatever
-its replica count, so that a scale needs no new allowlist. An entry with such
+its replica count, so that a scale needs no new allowlist. Only the replica-control
+client accepts a per-Job request from its designated Pod annotation. An entry with such
 a variable is `env: match`, with that variable `present` and every other
 variable `exact`. A container that sets its own HOSTNAME has that value.
 
@@ -169,11 +170,16 @@ def render_chart(
 
 
 def controllers(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {
+    result = {
         f"{item['kind']}/{item['metadata']['name']}": item
         for item in documents
         if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet"}
     }
+    for item in documents:
+        if item.get("kind") == "PodTemplate" and item["metadata"]["name"] == "replica-control":
+            # Use the same template path for policy calculations as other controllers.
+            result["PodTemplate/replica-control"] = {**item, "spec": {"template": item["template"]}}
+    return result
 
 
 def slot_workloads(workloads: list[dict[str, Any]], rendered: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -326,6 +332,10 @@ def container_env(
                 value = pod_name(controller)
             elif field == "metadata.namespace":
                 value = policy["chart"]["namespace"]
+            elif (controller["kind"] == "PodTemplate" and controller["metadata"]["name"] == "replica-control"
+                  and container["name"] == "client" and name == "REPLICA_REQUEST"
+                  and field == "metadata.annotations['confidential.ai/replica-request']"):
+                value = OPEN_VALUE
             elif field == "spec.nodeName" and controller["kind"] == "DaemonSet":
                 # A DaemonSet pod runs once on each node, so the node name
                 # differs per pod: the entry requires the variable and admits
@@ -403,6 +413,10 @@ def requests_gpu(container: dict[str, Any]) -> bool:
     return any(GPU_RESOURCE in resources.get(field, {}) for field in ("limits", "requests"))
 
 
+# A node classifies a persistentVolumeClaim by its PV, which a release cannot see, so it is absent.
+POD_DATA_VOLUMES = ("configMap", "secret", "projected", "downwardAPI", "csi")
+
+
 def data_rule(destination: str, label: str) -> dict[str, str]:
     if not destination.startswith(DATA_ROOT):
         raise GenerationError(
@@ -427,6 +441,9 @@ def container_mounts(
         if volume is None:
             raise GenerationError(f"{label}: mount {mount['name']} names no pod volume")
         if mount.get("subPath") or mount.get("subPathExpr"):
+            # A node classifies a subPath as data only inside one of these pod volumes.
+            if not any(key in volume for key in ("emptyDir", *POD_DATA_VOLUMES)):
+                raise GenerationError(f"{label}: mount {mount['name']} takes a subPath of a volume that a node classifies as host")
             rules.append(data_rule(destination, label))
         elif "emptyDir" in volume:
             rules.append({"destination": destination, "kind": "emptyDir"})
@@ -435,7 +452,7 @@ def container_mounts(
             if mount.get("readOnly"):
                 rule["readOnly"] = True
             rules.append(rule)
-        elif any(key in volume for key in ("configMap", "secret", "projected", "downwardAPI", "persistentVolumeClaim", "csi")):
+        elif any(key in volume for key in POD_DATA_VOLUMES):
             rules.append(data_rule(destination, label))
         else:
             raise GenerationError(f"{label}: mount {mount['name']} has a volume type the release cannot classify")
@@ -641,6 +658,9 @@ def derive(
     mount_policies: dict[str, Any],
     secret_reads: list[str],
 ) -> dict[str, Any]:
+    if controller["kind"] == "PodTemplate":
+        # c8s derives from a Pod. Job metadata is never part of the command.
+        controller = {"apiVersion": "v1", "kind": "Pod", **controller["spec"]["template"]}
     with tempfile.TemporaryDirectory(prefix="release-allowlist-") as directory:
         base = Path(directory)
         (base / "object.json").write_text(json.dumps(controller))

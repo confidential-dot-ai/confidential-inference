@@ -83,6 +83,7 @@ class ReleaseTests(unittest.TestCase):
         self.git("config", "user.email", "test@example.com")
         self.git("config", "user.name", "Test")
         self.git("config", f"url.{Path.cwd()}.insteadOf", f"https://github.com/{policy.REPOSITORY}.git")
+        self.save(".github/workflows/pr.yml", "on: pull_request\n")
         self.main = self.save("scripts/release_line.py", (ROOT / "scripts/release_line.py").read_text())
         self.git("update-ref", "refs/remotes/origin/main", self.main)
         self.git("switch", "-qc", "release/12.34")
@@ -142,6 +143,28 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release-bundle.yml"):
             policy.authorize("v12.34.5", self.tip, pushed=False)
 
+    def test_existing_workflows_must_match_main_before_signing_or_publishing_images(self):
+        workflow = ".github/workflows/pr.yml"
+        for operation in ("change", "delete", "rename"):
+            with self.subTest(operation=operation):
+                self.git("switch", "-q", "--detach", "release/12.34")
+                if operation == "change":
+                    self.save(workflow, "on: workflow_dispatch\npermissions: write-all\n")
+                else:
+                    if operation == "rename":
+                        self.git("mv", workflow, ".github/workflows/renamed.yml")
+                    else:
+                        self.git("rm", "-q", workflow)
+                    self.git("commit", "-qm", operation)
+                self.tip = self.git("rev-parse", "HEAD")
+                self.git("switch", "-q", "main")
+                self.assertIn(workflow, policy.policy_changes(self.main, self.tip))
+                with self.assertRaisesRegex(ValueError, "pr.yml"):
+                    policy.authorize("v12.34.5", self.tip, pushed=False)
+                args = ["guard", "--image-ref", "refs/heads/release/12.34", "--commit", self.tip]
+                with patch.object(sys, "argv", args), patch("sys.stderr"):
+                    self.assertEqual(policy.main(), 1)
+
     def test_cannot_change_which_application_inputs_require_new_images(self):
         for path in ("scripts/affected-release-images.py", "scripts/build-release-manifest.py",
                      "scripts/release_spec.py", "scripts/confidential_sglang_release.py",
@@ -171,7 +194,8 @@ esac
                      "scripts/release_spec.so", "scripts/__pycache__/release_spec.cpython-312.pyc",
                      "yaml.py", "pip.py", "scripts/check-image-build-output.sh",
                      "scripts/ci/__init__.py", ".gitattributes", "dist/release-bundle.json",
-                     ".github/workflows/unreviewed.yml"):
+                     ".github/workflows/unreviewed.yml", ".github/actions/local/action.yml",
+                     "scripts/render-allowlist.py", "scripts/generate-release-allowlist.py"):
             with self.subTest(path=path):
                 self.git("switch", "-q", "--detach", "release/12.34")
                 self.tip = self.save(path)

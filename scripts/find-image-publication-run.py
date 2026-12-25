@@ -95,6 +95,9 @@ def trusted_runs(
         ):
             # A branch name in the run metadata alone does not establish
             # ancestry. A tag named main must not qualify a line-only commit.
+            # Keep historical main builds eligible for the same image inputs,
+            # even after publication tooling evolves. For an independent line,
+            # require today's image controls at the original build as well.
             if run["head_branch"] == "main":
                 result = subprocess.run(["git", "merge-base", "--is-ancestor", source_commit,
                                          "refs/remotes/origin/main"], cwd=repo, capture_output=True)
