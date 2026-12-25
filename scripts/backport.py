@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
 import release_line
 
 
@@ -50,11 +50,16 @@ def backport(number: int, line: str, *, publish: bool) -> None:
         release_line.check_branch(target, tip)
         run("git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main")
         run("git", "fetch", "-q", "origin", f"refs/pull/{number}/head")
-        # A multi-commit rebase can make merge_commit_sha the last change
-        # only. Compare the whole patch before accepting a single cherry-pick.
-        opts = ("diff", "--no-ext-diff", "--no-renames", "--binary")
-        if (git("rev-parse", "FETCH_HEAD").decode() != pr["head"]["sha"]
-                or git(*opts, pr["base"]["sha"] + "...FETCH_HEAD") != git(*opts, commit + "^", commit)):
+        if git("rev-parse", "FETCH_HEAD").decode() != pr["head"]["sha"]:
+            raise ValueError("the PR head changed, review the source again")
+        # Replay each change on the other's base. Both trees must match.
+        # This allows unrelated edits in the same file. The reverse check
+        # catches a rebase where merge_commit_sha is only the last change.
+        base = git("merge-base", pr["base"]["sha"], "FETCH_HEAD").decode()
+        parent = commit + "^"
+        merge = ("merge-tree", "--write-tree", "--merge-base")
+        if (git(*merge, base, parent, "FETCH_HEAD") != git("rev-parse", commit + "^{tree}")
+                or git(*merge, parent, base, commit) != git("rev-parse", "FETCH_HEAD^{tree}")):
             raise ValueError("the complete PR does not match one commit, backport it manually")
         run("git", "switch", "-qc", topic, tip)
         run("git", "cherry-pick", "-x", commit)

@@ -52,6 +52,8 @@ with open(os.environ["EVENTS"], "a") as out:
             (root / f"scripts/{name}.py").write_text("""
 import os, sys, subprocess
 from pathlib import Path
+assert sys.flags.isolated and sys.flags.dont_write_bytecode
+assert str(Path.cwd()) not in sys.path and str(Path.cwd() / "scripts") not in sys.path
 assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == os.environ["TIP"]
 step = Path(__file__).stem + (" --check" if "--check" in sys.argv else "")
 with open(os.environ["EVENTS"], "a") as out:

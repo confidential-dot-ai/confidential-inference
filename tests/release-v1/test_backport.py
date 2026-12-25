@@ -67,6 +67,34 @@ class BackportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete PR"):
             backport.backport(42, "1.2", publish=False)
 
+    def test_squash_on_an_updated_file_requires_the_exact_whole_change(self):
+        path = self.repo / "input"
+        original = "".join(f"line {i}\n" for i in range(20))
+
+        def edit(text):
+            path.write_text(text)
+            self.git("add", "input")
+            self.git("commit", "-qm", "edit")
+            return self.git("rev-parse", "HEAD")
+
+        start = edit(original)
+        self.git("branch", "-f", "release/1.2", start)
+        self.git("switch", "-qc", "topic")
+        fix = original.replace("line 15\n", "line 15 fixed\n")
+        head = edit(fix)
+        self.git("update-ref", "refs/pull/42/head", head)
+        self.git("switch", "-q", "main")
+        self.pr["base"]["sha"] = edit("unrelated\n" + original)
+        self.pr["head"]["sha"] = head
+        self.pr["merge_commit_sha"] = edit("unrelated\n" + fix)
+        backport.backport(42, "1.2", publish=False)
+
+        self.git("switch", "-qc", "extra", self.pr["base"]["sha"])
+        self.pr["merge_commit_sha"] = edit("unrelated\n" + fix + "extra\n")
+        self.git("branch", "-f", "main", self.pr["merge_commit_sha"])
+        with self.assertRaisesRegex(ValueError, "complete PR"):
+            backport.backport(42, "1.2", publish=False)
+
     def test_preview_has_no_remote_writes(self):
         before = self.git("show-ref")
         backport.backport(42, "1.2", publish=False)

@@ -218,6 +218,14 @@ class PublicationRunLookupTests(unittest.TestCase):
         FINDER.gh_api = run_response({73: self.image}, {name: [73]})
         self.assertEqual(FINDER.find_nearest("confidential-dot-ai/confidential-inference", selector, self.repo), (self.image, 73))
 
+    def test_line_evidence_before_a_policy_fix_cannot_authorize_the_release(self):
+        guarded = self.commit("scripts/check-image-build-output.sh", "# updated check\n")
+        name = FINDER.artifact_name(self.image)
+        FINDER.gh_api = run_response({73: self.image}, {name: [73]}, branch="release/10.3")
+        with self.assertRaisesRegex(FINDER.LookupError, "changes an image build input"):
+            FINDER.find_nearest("confidential-dot-ai/confidential-inference", guarded, self.repo,
+                                branches=("main", "release/10.3"))
+
     def test_a_branch_run_is_trusted_only_by_a_build_of_that_branch(self):
         name = FINDER.artifact_name(self.head)
         repository = "confidential-dot-ai/confidential-inference"

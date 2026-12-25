@@ -316,6 +316,20 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(RV.RecipeError, "routing.image"):
             RV.values(RV.load(QWEN), images)
 
+    def test_supported_recipe_formats_survive_changes_to_the_live_catalog(self):
+        # Retain this input from the signed v0.26.5 tree while v2 is supported.
+        # Add a new case when the format changes. Do not migrate old fixtures.
+        root = ROOT / "tests/release-v1/fixtures/supported-recipes/v2"
+        name = "qwen35-0.8b-1xb200"
+        data, binding = MAN.recipes_file(release_images(), fixture_pin(), root)
+        self.assertEqual(binding["recipes"], {
+            name: "sha256:644bd243b1bad99739cd8471e3fcd94ae385e30cab6b2ff1ee2b3a2d7e7026fa",
+        })
+        files = json.loads(data)["recipes"][name]
+        self.assertEqual(yaml.safe_load(files["recipe.yaml"])["schema"], "confidential.ai/recipe/v2")
+        for path in (root / name).iterdir():
+            self.assertEqual(files[path.name].encode(), path.read_bytes())
+
     def test_the_release_ships_every_recipe(self):
         with mock.patch.object(CSR, "INPUTS", FIXTURES):
             data, binding = MAN.recipes_file(release_images(), fixture_pin())
@@ -654,6 +668,36 @@ class LayoutImageTests(unittest.TestCase):
             CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {**committed, LAYOUT: committed[LAYOUT] + b" "})
         with self.assertRaisesRegex(CSR.RecordError, "differ from the layouts of its engine image"):
             CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {LAYOUT: committed[LAYOUT]})
+
+    def test_check_image_command_checks_both_engine_digests_and_layout_sets(self):
+        source = fixture_record()["sourceCommit"]
+        second = "images-" + "a" * 12
+        section = {"record": RECORD, "secondaryRecord": second}
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / "inputs"
+            shutil.copytree(FIXTURES, inputs)
+            spec = Path(tmp) / "spec.yaml"
+            spec.write_text(yaml.safe_dump({"confidentialSglang": section}))
+            record = json.dumps(fixture_record()).replace(source, "a" * 40).replace("e" * 64, "b" * 64)
+            (inputs / f"{second}.json").write_text(record)
+            first = CSR.read_layouts(RECORD, source, inputs)
+            other = {name: data.replace(source.encode(), b"a" * 40) for name, data in first.items()}
+            CSR.write_layouts(second, other, "a" * 40, inputs)
+            refs = [CSR.IMAGE_PREFIX + "engine@sha256:" + digit * 64 for digit in ("e", "b")]
+            validate = CSR.check_image
+            pin = CSR.release_pin
+            for bad in (None, 0, 1):
+                images = dict(zip(refs, (first, other)))
+                if bad is not None:
+                    images[refs[bad]] = {}
+                extract = mock.Mock(side_effect=images.__getitem__)
+                with self.subTest(bad=bad), mock.patch.object(CSR, "SPEC", spec), \
+                        mock.patch.object(sys, "argv", ["record", "check-image"]), \
+                        mock.patch.object(CSR, "check_image", side_effect=lambda n: validate(n, inputs, extract)), \
+                        mock.patch.object(CSR, "release_pin", side_effect=lambda s: pin(s, inputs)), \
+                        mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                    self.assertEqual(CSR.main(), int(bad is not None))
+                    self.assertEqual(extract.call_args_list, [mock.call(ref) for ref in refs[:1 if bad == 0 else 2]])
 
 
 if __name__ == "__main__":

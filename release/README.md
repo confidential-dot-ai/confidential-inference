@@ -36,7 +36,9 @@ inputs.
 
 ## The release build
 
-A person pushes the tag `vX.Y.Z` on a main commit. The release workflow
+After [preflight](../docs/runbooks/developer-workflow.md#5-check-and-tag-a-release),
+an authorized maintainer tags the reviewed current tip of the matching
+protected `release/X.Y` branch as `vX.Y.Z`. The release workflow
 (`.github/workflows/release-bundle.yml`) runs `build-release-manifest.py` at
 the tag commit, signs the manifest, and attaches these files to the GitHub
 release with the signature, the tag commit, and the image publication
@@ -85,12 +87,32 @@ so the build does not use it.
 ## Order
 
 1. Follow [the developer workflow](../docs/runbooks/developer-workflow.md#2-branch-model).
-   Cut `release/X.Y` at stabilization or review a patch on an existing line.
+   Cut `release/X.Y` at stabilization or resume it at the last verified tag.
+   First merge the release policy on `main`, then backport it to the line
+   and verify parity. The shared tools must still accept the line's
+   [existing inputs](../docs/runbooks/developer-workflow.md#supported-formats).
+   Review the product patch separately.
 2. Check for audited image evidence. Reuse an eligible run when no image
    input changed. Otherwise run `Release images` on the protected line
-   with `publish` and `rebuild_audit` enabled. Use a reviewed ancestor
-   release as `base_ref` and its full commit as `base_ref_commit`. Verify
-   both clean builds agree and each published digest is public.
+   with `publish` and `rebuild_audit` enabled. For a patch, start with the
+   previous tag on the same line. For a new minor, choose a reviewed tag
+   on the first-parent history of the dispatch commit. If no tag applies,
+   choose a reviewed ancestor commit. A commit base requires fresh evidence
+   for **every** repository image. Use its full SHA for both inputs.
+   Check ancestry before dispatch. For example, for a new minor,
+
+   ```sh
+   git fetch --tags origin
+   head=$(git rev-parse 'origin/release/1.1^{commit}')
+   git log --first-parent --decorate --oneline "$head"
+   # Set base_ref to a reviewed tag or full commit from this history.
+   base_ref_commit=$(git rev-parse --verify "${base_ref:?}^{commit}") &&
+     git merge-base --is-ancestor "$base_ref_commit" "$head"
+   ```
+
+   Stop if either check fails or the dispatch tip changed. Check both
+   clean builds agree and each published digest is public. A build on a
+   maintenance line must pass the same policy checks as the release.
 3. [Check and tag the exact tip](../docs/runbooks/developer-workflow.md#5-check-and-tag-a-release).
    A read-only job checks the line and policy before signing. The tag
    workflow signs and publishes the release. Use the next patch number
@@ -99,7 +121,7 @@ so the build does not use it.
 To build the release again from the tagged tree and compare it:
 
 ```sh
-python3 scripts/build-release-manifest.py \
+python3 -I -B scripts/build-release-manifest.py \
   --tag vX.Y.Z \
   --source-commit "$(git rev-parse vX.Y.Z^{commit})" \
   --image-publication image-publication-manifest.json \

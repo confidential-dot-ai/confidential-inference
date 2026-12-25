@@ -15,31 +15,33 @@ NUMBER = r"(?:0|[1-9][0-9]*)"
 LINE = re.compile(rf"release/{NUMBER}\.{NUMBER}")
 TAG = re.compile(rf"v({NUMBER}\.{NUMBER})\.({NUMBER})")
 ACTIONS_APP = 15368
-# Compare Git trees, including modes. Product code and deployment inputs can
-# differ across minors. Changes to the signing gates need a reviewed backport.
+# Check the entire Python search directory, including new packages, bytecode,
+# extension modules and file modes. An enumeration of known modules is not
+# sufficient. Only the two release workflows and schemas below run the build.
 POLICY = (
     ".github/workflows/release-bundle.yml",
     ".github/workflows/release-images.yml",
-    "scripts/release_line.py",
-    "scripts/find-image-publication-run.py",
-    "scripts/affected-release-images.py",
-    "scripts/build-release-manifest.py",
-    "scripts/release_spec.py",
-    "scripts/confidential_sglang_release.py",
-    "scripts/recipe-values.py",
+    ".gitattributes",
+    "api/.gitattributes",
+    "release/.gitattributes",
+    "scripts",
+    "release/trust",
+    "dist",
+    ":(top,glob)*.py",
+    ":(top,glob)*.pyc",
+    ":(top,glob)*.so",
     "api/image-publication-manifest.schema.json",
     "api/release-manifest.schema.json",
     "api/release-manifest-v2.schema.json",
-    "scripts/verify-c8s-admission-source.py",
-    "scripts/c8s_release.py",
-    "scripts/image-publication-manifest.py",
-    "scripts/check-public-images.py",
-    "scripts/requirements-release-signing.txt",
-    "scripts/release_signature.py",
-    "scripts/verify-release-bundle-signature.py",
-    "release/trust/release-signing-policy.json",
-    "release/trust/sigstore-public-good-trusted-root.json",
 )
+# Standalone deployment and test commands. None is importable as a Python
+# module or called by the release tools. Match exact paths, never subtrees.
+PRODUCT_COMMANDS = frozenset({
+    "scripts/check-c8s-admission.py",
+    "scripts/ci",
+    "scripts/gateway-harness-ci.py",
+    "scripts/generate-release-allowlist.py",
+})
 
 
 def branch_for(tag: str) -> str:
@@ -92,15 +94,31 @@ def check_branch(branch: str, commit: str) -> None:
     require_protection(api("rules/branches/" + quote(branch, safe="")))
 
 
+def policy_changes(policy: str, commit: str, *, repo=".") -> list[str]:
+    """Compare Git objects, never the contents of an untrusted working tree."""
+    paths = subprocess.check_output([
+        "git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+        "--name-only", "-z", policy, commit, "--", *POLICY,
+    ], cwd=repo).decode().split("\0")
+    return [p for p in paths if p and p not in PRODUCT_COMMANDS]
+
+
+def require_policy(branch: str, commit: str, *, checkout: str = "HEAD") -> str:
+    policy = api("git/ref/heads/main")["object"]["sha"]
+    if git("rev-parse", checkout) != policy:
+        raise ValueError("run from a clean checkout of the current main commit")
+    changed = policy_changes(policy, commit)
+    if changed:
+        raise ValueError(f"backport the current release policy to {branch} first: {changed!r}")
+    return policy
+
+
 def authorize(tag: str, commit: str, *, pushed: bool) -> None:
     branch = branch_for(tag)
     check_branch(branch, commit)
-    policy = api("git/ref/heads/main")["object"]["sha"]
-    if git("rev-parse", "HEAD") != policy or git("status", "--porcelain", "--untracked-files=no"):
+    if git("status", "--porcelain", "--untracked-files=no"):
         raise ValueError("run from a clean checkout of the current main commit")
-    changed = git("diff", "--no-ext-diff", "--no-renames", "--name-only", policy, commit, "--", *POLICY)
-    if changed:
-        raise ValueError(f"backport the current release policy to {branch} first:\n{changed}")
+    policy = require_policy(branch, commit)
 
     refs = git("ls-remote", "--tags", "--refs", f"https://github.com/{REPOSITORY}.git",
                f"refs/tags/{tag}", f"refs/tags/{tag}-staging")
@@ -130,7 +148,9 @@ def main() -> int:
             if args.pushed or not args.image_ref.startswith("refs/heads/"):
                 raise ValueError("image publication requires a branch dispatch")
             if args.image_ref != "refs/heads/main":
-                check_branch(args.image_ref.removeprefix("refs/heads/"), args.commit)
+                branch = args.image_ref.removeprefix("refs/heads/")
+                check_branch(branch, args.commit)
+                require_policy(branch, args.commit, checkout="refs/remotes/origin/main")
         else:
             authorize(args.tag, args.commit, pushed=args.pushed)
     except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:
