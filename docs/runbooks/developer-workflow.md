@@ -15,7 +15,7 @@ Keep these concepts separate:
 - An **environment** is one configuration, for example `staging` or
   `production`. The deployment repository keeps it.
 - A **deployment** is an immutable snapshot of one environment at one commit.
-  It has its own cluster.
+  It can run on a new cluster or replace a release on existing infrastructure.
 - An **alias** (`staging`, `candidate`, or `production`) points to one
   deployment. Aliases are not source branches.
 

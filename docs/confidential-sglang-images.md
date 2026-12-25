@@ -104,14 +104,21 @@ built until the record is pinned.
 
 ## Keep two engine versions during an upgrade
 
-Use `confidentialSglang.secondaryRecord` for a pair pool that needs a
-different engine. In a clean checkout, set `SECONDARY` to the published
-record name. Plain `pin` replaces the primary record. Use `--secondary` to
-preserve the primary engine, CPU image, router and layouts.
+Only an additional pair pool can select `confidentialSglangEngineSecondary`.
+The top-level `inference.engineImage` accepts `confidentialSglangEngine`.
+The commands below require the [release tools for secondary records](https://github.com/confidential-dot-ai/confidential-inference/pull/537)
+or their [0.26 backport](https://github.com/confidential-dot-ai/confidential-inference/pull/538).
+In a clean checkout confirm both commands support `--secondary`. Stop
+if either check fails. Plain `pin` replaces the primary record.
+
+Set `SECONDARY` to the published record name. The secondary pin preserves
+the primary engine, CPU image, router and layouts.
 
 ```sh
 set -eu
 : "${SECONDARY:?set the published images-<12hex> record name}"
+python3 -I scripts/confidential_sglang_release.py pin --help | grep -q -- --secondary
+python3 -I scripts/recipe-values.py --help | grep -q -- --secondary
 python3 -I scripts/confidential_sglang_release.py pin --secondary "$SECONDARY"
 python3 -I scripts/confidential_sglang_release.py check-image
 git diff -- release/spec.yaml
@@ -131,18 +138,26 @@ python3 -I scripts/recipe-values.py "$RECIPE" --release "$BUNDLE" \
   --secondary --output secondary-values.yaml
 ```
 
-Use the generated `inference.engineImage`, `inference.model` and complete
-`inference.pair` together for the selected pool. For an additional pool,
-these are the `engineImage`, `model` and `pair` fields of the same
-`inference.additionalPairPools[]` entry. Apply the pool's deployment
-settings separately. Never inherit a primary plan by changing just the image.
-The command checks the recipe, record, engine digest and selected layout
+Copy the generated `inference.engineImage`, `inference.model` and complete
+`inference.pair` into the `engineImage`, `model` and `pair` fields of one
+`inference.additionalPairPools[]` entry. Apply that pool's deployment
+settings separately. Do not pass `secondary-values.yaml` directly to
+Helm as top-level values. Never reuse the primary plan with a new image.
+
+The secondary command checks the recipe, record, engine digest and selected layout
 against the bundle. Compare `pair.layoutSha256` with
 `confidentialSglang.secondaryLayouts[pair.plan]`. The chart uses the
 rendered commands and ports. It does not enforce that hash. Review the
 actual pod template and signed workload entry before replacing a replica.
 An `OnDelete` StatefulSet can retain older pods. Check each live image
 digest and launch plan before removing an old record.
+
+To replace the primary engine, prepare a separate release. First
+remove or rotate a secondary pin that would duplicate the new primary.
+Ensure every pool has a valid plan in the proposed release. Then use
+the ordinary primary pin procedure and render the primary recipe
+without `--secondary`. Verify all affected pools, the CPU image,
+the router and both sets of workload entries before switching a worker.
 
 ## In a framework release
 
