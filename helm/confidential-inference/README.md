@@ -205,6 +205,12 @@ reference for that contract.
   `gateway_pricing_fetch_failed_total{reason}`; a gateway that never had a
   good one stays not ready (`/ready` `503` `catalog_not_ready`), so a new
   pod or gateway slot takes no traffic. Alert on that counter rising.
+- Requests served from the last good catalog are billed as usual: Cloud bills
+  each request at its own price for the model, not at the catalog's. A model
+  with no Cloud price, one priced only by its deployment in the endpoint's
+  record, is listed and served, but Cloud refuses every report of it for good,
+  so it is never billed, whichever catalog serves it. Alert on
+  `gateway_usage_events_rejected_total{status="200"}` above zero.
 - Cloud leaves out a deployment without a usable price, with no error, so its
   catalog can be empty. An empty catalog is refused (`empty_catalog`): it
   would serve no model. So removing the endpoint's last deployment, or its
@@ -312,7 +318,11 @@ To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
 1. Render the allowlist with `gateway.slot: b` and add the entry `gateway-b`.
    Keep the serving entry. Wait for the node delay (90 s).
 2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
-   Wait until `gateway-b` is Ready (it has its key snapshot).
+   Wait until `gateway-b` is Ready: with `gateway.keySource: admin` it has its
+   key snapshot, and with a live catalog it has accepted one. With
+   `gateway.keySource: cloud`, Ready says nothing of the key checks, so right
+   after step 3 send a request with a known key of each kind, and move the
+   route back if one is refused, before step 4.
 3. Publish the new route digest before moving the gateway slot, then move the
    route: `c8s routes add --host <host> --path / --workload gateway-b
    --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
