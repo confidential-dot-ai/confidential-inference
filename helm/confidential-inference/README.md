@@ -678,8 +678,12 @@ To make a seed:
    warmup. Copy its whole `paths.kernel_cache_dir` (`/tmp/dsv41/kernel-cache`).
 2. `scripts/kernel-cache-manifest.py <copy> --repository <owner>/<name>
    --engine-image <engine image@sha256:...> --plan <plan> > manifest.json`.
-   It leaves out lock files and partial writes. fetch-model writes every file
-   read-only, so a seeded lock file could not be opened for writing.
+   It leaves out `*.lock` files, `locks/` and partial writes. Delete every
+   file named `lock` and every `*.log` and `*.pid` from the copy first: this
+   release's script keeps them, and a seeded `torch_extensions/<name>/lock`
+   makes torch wait forever. fetch-model writes files read-only; the seed gate
+   then makes the cache writable, because FlashInfer, ninja and the compilers
+   write into it.
 3. Serve each listed file on the seed host at
    `<repository>/resolve/sha256-<digest>-<plan>/<path>`.
 4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
