@@ -46,7 +46,8 @@ Terms:
    Confidential Cloud as the bearer of the key check (section 3.4).
 4. Gateway audit log records and Prometheus metrics name an API key only by its
    pseudonym (`kp_...`). Usage events sent to the admin service carry the raw
-   `key_id` for billing (section 3.3).
+   `key_id` for billing (section 3.3), and Confidential Cloud usage reports
+   carry the Cloud key record ID (`ik-...`) for billing (section 3.4).
 5. No log record, metric label, trace attribute, or usage event holds a
    request's path parameters, query, header value, or body; a `c8s` message
    leaves only if it is on the reviewed list (`c8sMessages`).
@@ -101,7 +102,8 @@ The collector has two exporters and no others (it is the only workload with a
 telemetry exit). The gateway also has exits to the admin service (key
 snapshots and usage events), or with `gateway.keySource: cloud` to
 Confidential Cloud (3.4); to the live catalog endpoint when
-`gateway.providerFeed.pricingUrl` is set; to
+`gateway.providerFeed.pricingUrl` is set (Confidential Cloud's catalog, 3.4,
+when `gateway.c8sSecrets.catalogToken` is also set, with either key source); to
 `attestationReceipts.evidenceEgressCidrs` on TCP 443 when configured; and to
 the C8s front door on TCP 443. The maintenance gateway has no application
 exit; like every pod it reaches DNS and the Trust Authority.
@@ -390,8 +392,10 @@ names and these labels.
 - **Destination**: `GATEWAY_ADMIN_ENDPOINT` (`gateway.admin.url`, an external
   admin service endpoint outside the TEE unless deployed in-TEE), over TLS
   with a bearer token from the Trust Authority secret `product-usage`. When
-  `gateway.providerFeed.pricingUrl` (`GATEWAY_PRICING_URL`) is set, the gateway
-  also polls that endpoint for live model pricing.
+  `gateway.providerFeed.pricingUrl` (`GATEWAY_PRICING_URL`) is set without
+  `gateway.c8sSecrets.catalogToken`, the gateway also polls that endpoint for
+  live model pricing. With the catalog token it polls Confidential Cloud's
+  catalog instead, also with this key source (3.4).
 - **Data in**: the API key snapshot (key record IDs and key hashes — HMAC under
   the pepper, or plain SHA-256 rows) and, when enabled, the pricing feed.
 - **Data out** (only with `gateway.usage.enabled`): one event for each
@@ -411,21 +415,62 @@ names and these labels.
 | `ended_at_ms` | Billing period. Millisecond time is needed to order and bill the events. |
 | `producer_instance` | A random name for each gateway process. Deduplication. |
 
-### 3.4 Key checks to Confidential Cloud
+### 3.4 Key checks and usage reports to Confidential Cloud
 
-- **Sender**: the gateway, directly, with `gateway.keySource: cloud`.
+- **Sender**: the gateway, directly: the key checks and usage reports with
+  `gateway.keySource: cloud`, and the catalog poll whenever
+  `gateway.providerFeed.pricingUrl` and `gateway.c8sSecrets.catalogToken` are
+  set, with either key source.
 - **Destination**: `cloudKeys.origin` (`gateway.cloud.url`) at
-  `/inference/whoami`, pinned to `gateway.cloud.address`, TCP 443, TLS
-  checked against the image's public roots.
-- **Data out**: the caller's API key, only of the inference-key form (also
-  one Cloud then refuses or places in another org), as the bearer token. Reason: key validation; Confidential Cloud owns the key set.
-  One check for each request whose key has no kept answer (concurrent
-  requests with one new key each make their own); an answer is kept a
-  minute. No prompt, usage or client address leaves.
-- **Data in**: `keyId` (Cloud's opaque key record ID, pseudonymized
-  in logs and metrics like an admin record ID), `orgId`, `expiresAt`; any
-  other field is ignored, not stored, logged or sent on.
+  `/inference/whoami` and, with `gateway.usage.enabled`,
+  `gateway.cloud.usageUrl` (a bare origin) at `/inference/usage`, and with
+  `gateway.providerFeed.pricingUrl` and `gateway.c8sSecrets.catalogToken` set,
+  the catalog poll at that URL (Cloud's
+  `/v1/inference-endpoints/{id}/catalog`), every 30 s, with the catalog token
+  as its bearer (it receives the endpoint's deployments, models and prices). The pod's `hostAliases` pin
+  those hosts to `gateway.cloud.address`, TCP 443, the one exit with this key
+  source; with `gateway.keySource: admin` the catalog poll is the one exit
+  beside the admin's (3.3).
+- **Key checks, data out**: the caller's API key, only of the inference-key
+  form (also one Cloud then refuses or places in another org), as the bearer
+  token, over TLS checked against the image's public
+  roots. Reason: key validation; Confidential Cloud owns the key set. At most
+  one check per new key per answer time (60 s), plus retries while Cloud gives
+  no answer. No prompt or client address leaves.
+- **Key checks, data in**: `keyId` (Cloud's opaque key record ID, used like
+  an admin record ID: logs and metrics carry only its pseudonym `kp_...`,
+  and the raw ID leaves only in usage reports),
+  `orgId`, `expiresAt`; any other field is ignored, not stored, logged or
+  sent on.
+- **Usage reports**: `POST /inference/usage` over TLS with the same server
+  certificate trust as the key checks (address pinned, image public roots,
+  certificate not pinned) and a client certificate of the reporter key, an Ed25519 key derived from the
+  operator-written Trust Authority secret `usage-reporter`. The gateway serves
+  that key's public half, unauthenticated, at `GET /usage-reporter-key`
+  ([api/product-usage.md](../api/product-usage.md#confidential-cloud-usage-reports)).
+- **Source**: the gateway CVM's egress address, to TCP 443 at `gateway.cloud.address`.
+- **Usage host**: only with `gateway.usage.enabled` does the chart add the
+  usage host to `hostAliases`, pinned to `gateway.cloud.address`; the operator
+  must make sure Cloud serves it there. Reports always go to that address; if
+  the server there does not serve the usage name, the TLS name check fails (or
+  the path is not Cloud's), so reports fail or are counted as
+  `unreadable_answer`, then queue and drop (`gateway_usage_send_failed_total`,
+  `gateway_usage_events_dropped_total`); requests are still served and nothing
+  goes to another address.
 - **Retention**: at Confidential Cloud, not known.
+
+| Usage report field | Reason |
+|---|---|
+| `id` | The event's random `request_id`. Cloud stores each request once. |
+| `key` | Usage for each API key (Cloud's key record ID). |
+| `model` | Usage for each model. |
+| `location` | Where it ran (`gateway.cloud.location`). |
+| `startedAt`, `finishedAt` | The request's start and finish, RFC 3339 in UTC with exactly three fraction digits (`2026-11-13T12:00:00.000Z`); Cloud sums them into hours. For a request cut off by a disconnect or shutdown, `finishedAt` is when the gateway stopped observing it. |
+| `inputTokens`, `cachedInputTokens`, `outputTokens` | Usage. `inputTokens` excludes the cached tokens, so the three sum to the observed total. |
+
+Events with no tokens are not sent. The gateway builds each report from these fields only; Cloud should ignore fields it does not know and deduplicate by `id` alone.
+
+Cloud's answer, as the gateway reads it: any `2xx` accepts the batch, with a `{"refused": [{"id", "reason"}]}` body (empty only for a `204`; any other body is counted as `unreadable_answer`); `400`, `413` and `422` refuse the batch because of the requests in it (the gateway halves it); `401` means the reporter key is not bound. `id` is a random UUID v4 per request; `model` is the requested model name; nothing in a report names an org (Cloud maps `key` to its org); which hour a request counts in is Cloud's decision. Unlike the admin events (3.3), the reports carry no `outcome` or `final_usage`.
 
 ## 4. What does not leave
 

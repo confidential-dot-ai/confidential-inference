@@ -5,7 +5,7 @@
 //!    in-cluster `SGLang` router over the mesh (every 15 s) to know which models
 //!    currently have healthy workers.
 //! 2. **Operator rollout policy:** periodic `GET` against a standalone catalog
-//!    URL (Cloud `GET /v1/inference-deployments/{id}/catalog` or Admin
+//!    URL (Cloud `GET /v1/inference-endpoints/{id}/catalog` or Admin
 //!    `/api/gateway/pricing`, every 30 s) carrying per-model rollout state
 //!    (`canary`, `active`, `draining`), optional aliases, and live pricing.
 //!
@@ -345,6 +345,14 @@ impl LiveModelCatalog {
         let mut public_models = BTreeSet::new();
         let mut seen_aliases = BTreeSet::new();
         let endpoint_mode = !self.allow_unlisted_fallback;
+        // An endpoint catalog lists every model the gateway serves, so an
+        // empty one would serve none. Cloud also sends one when it leaves out
+        // its only deployment (one without a usable price), with no error.
+        // Refusing it keeps the last good catalog, as for any refused poll;
+        // a gateway that never had one stays not ready.
+        if endpoint_mode && response.items.is_empty() {
+            return Err("empty_catalog");
+        }
         for item in &response.items {
             if item.id.is_empty() || item.id.len() > 256 || item.id.chars().any(char::is_control) {
                 return Err("invalid_model_id");
@@ -1598,7 +1606,7 @@ mod tests {
         }
         assert!(
             CatalogClient::new(&CatalogClientConfig {
-                url: "https://api.example.com/v1/inference-deployments/dep-1/catalog".to_owned(),
+                url: "https://api.example.com/v1/inference-endpoints/ep-1/catalog".to_owned(),
                 token: Some("tok".to_owned()),
                 api_version: Some("2026-10-15".to_owned()),
                 connect_address: None,
@@ -1762,5 +1770,143 @@ mod tests {
             healthy,
             BTreeSet::from(["model-ok".to_owned(), "model-pd-ok".to_owned()])
         );
+    }
+    #[test]
+    fn an_empty_endpoint_catalog_never_makes_a_new_gateway_ready() {
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["model-1214".to_owned()],
+            vec!["model-1214".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from(["model-1214".to_owned()]));
+        assert_eq!(
+            catalog.apply_catalog(&PricingFeedResponse { items: vec![] }),
+            Err("empty_catalog")
+        );
+        assert!(!catalog.is_ready());
+        assert!(catalog.advertised_model_ids().is_empty());
+    }
+
+    #[test]
+    fn the_last_model_is_withdrawn_on_purpose_by_draining_it_at_no_traffic() {
+        // An empty catalog is refused, so an operator takes the last model out
+        // of service in Cloud's record: its deployment `draining` with
+        // `trafficPercent` 0, which Cloud accepts and still lists with its
+        // price. Or the router stops serving its backend model.
+        let catalog_of = |state: &str, traffic: u8| -> PricingFeedResponse {
+            serde_json::from_str(&format!(
+                r#"{{"items": [{{"deploymentId": "dep-7hd2m4x9qk3a", "id": "deepseek-v4-flash", "backendModel": "deepseek-v4-flash", "state": "{state}", "trafficPercent": {traffic}, "aliases": ["deepseek-flash"], "price": {{"currency": "USD", "startsOn": "2026-01-01", "inputPerMillionTokens": "0.30", "cachedInputPerMillionTokens": "0.03", "outputPerMillionTokens": "1.20"}}}}]}}"#
+            ))
+            .expect("the endpoint catalog parses")
+        };
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["deepseek-v4-flash".to_owned()],
+            vec!["deepseek-v4-flash".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from(["deepseek-v4-flash".to_owned()]));
+        assert_eq!(catalog.apply_catalog(&catalog_of("active", 100)), Ok(1));
+        let callable = |requested: &str| {
+            catalog.accepts_model(requested, "key-customer")
+                && catalog
+                    .resolve_inference_model(requested, "key-customer", None)
+                    .is_some()
+        };
+        assert!(callable("deepseek-v4-flash") && callable("deepseek-flash"));
+        // Draining at no traffic: accepted, so nothing stale is kept, and
+        // the model and its alias are neither advertised nor callable.
+        assert_eq!(catalog.apply_catalog(&catalog_of("draining", 0)), Ok(1));
+        assert!(catalog.is_ready());
+        assert!(catalog.advertised_model_ids().is_empty());
+        assert!(!callable("deepseek-v4-flash") && !callable("deepseek-flash"));
+        // Back in service.
+        assert_eq!(catalog.apply_catalog(&catalog_of("active", 100)), Ok(1));
+        assert!(callable("deepseek-v4-flash"));
+        // The router no longer serving the backend model withdraws it too.
+        catalog.apply_upstream_models(BTreeSet::new());
+        assert!(!callable("deepseek-v4-flash") && !callable("deepseek-flash"));
+        assert!(catalog.advertised_model_ids().is_empty());
+    }
+
+    #[test]
+    fn cloud_endpoint_catalog_is_the_feed_and_its_price_list_is_not() {
+        // Cloud's documented answers (cloud api/openapi.yaml examples): the
+        // endpoint catalog, GET /v1/inference-endpoints/{id}/catalog, and the
+        // price list, GET /v1/models, which names no deployment.
+        let endpoint_catalog: PricingFeedResponse = serde_json::from_str(
+            r#"{"items": [{"deploymentId": "dep-7hd2m4x9qk3a", "id": "deepseek-v4-flash", "backendModel": "deepseek-v4-flash", "name": "DeepSeek V4 Flash", "state": "active", "trafficPercent": 100, "aliases": ["deepseek-flash"], "price": {"currency": "USD", "startsOn": "2026-01-01", "inputPerMillionTokens": "0.30", "cachedInputPerMillionTokens": "0.03", "outputPerMillionTokens": "1.20"}, "nextPrice": {"currency": "USD", "startsOn": "2027-01-01", "inputPerMillionTokens": "0.25", "cachedInputPerMillionTokens": "0.025", "outputPerMillionTokens": "1.00"}}]}"#,
+        )
+        .expect("the endpoint catalog parses");
+        assert_eq!(endpoint_catalog.items[0].aliases, ["deepseek-flash"]);
+        assert!(endpoint_catalog.items[0].next_price.is_some());
+        let price_list: PricingFeedResponse = serde_json::from_str(
+            r#"{"items": [{"id": "example/model-70b", "name": "Example 70B", "price": {"currency": "USD", "startsOn": "2026-12-01", "inputPerMillionTokens": "0.30", "cachedInputPerMillionTokens": "0.03", "outputPerMillionTokens": "1.20"}}]}"#,
+        )
+        .expect("the price list parses");
+        // A gateway with a catalog token is in endpoint mode, with the usage
+        // binding of its served model.
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["deepseek-v4-flash".to_owned()],
+            vec!["deepseek-v4-flash".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        )
+        .with_usage_bindings(BTreeMap::from([(
+            "deepseek-v4-flash".to_owned(),
+            BTreeSet::from(["deepseek-v4-flash".to_owned()]),
+        )]));
+        catalog.apply_upstream_models(BTreeSet::from(["deepseek-v4-flash".to_owned()]));
+        assert_eq!(
+            catalog.apply_catalog(&price_list),
+            Err("missing_deployment_id")
+        );
+        assert!(!catalog.is_ready());
+        assert_eq!(catalog.apply_catalog(&endpoint_catalog), Ok(1));
+        assert!(catalog.is_ready());
+        assert_eq!(
+            catalog
+                .resolve_inference_model("deepseek-flash", "key-customer", None)
+                .map(|r| r.backend_model)
+                .as_deref(),
+            Some("deepseek-v4-flash")
+        );
+        // Cloud leaves out a deployment without a usable price, with no
+        // error, so its list can be empty: refused, and the last good
+        // catalog keeps serving; a good one after it applies again.
+        let empty = PricingFeedResponse { items: vec![] };
+        assert_eq!(catalog.apply_catalog(&empty), Err("empty_catalog"));
+        assert!(catalog.is_ready());
+        assert_eq!(
+            catalog.advertised_model_ids(),
+            ["deepseek-flash", "deepseek-v4-flash"]
+        );
+        assert_eq!(catalog.apply_catalog(&endpoint_catalog), Ok(1));
+        assert!(catalog.is_ready());
+        // A served_model that is not the catalog's backendModel is refused.
+        let mismatched = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["deepseek-v4-flash".to_owned()],
+            vec!["deepseek-v4-flash".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        )
+        .with_usage_bindings(BTreeMap::from([(
+            "deepseek-v4-flash".to_owned(),
+            BTreeSet::from(["deepseek-v4-flash-1017".to_owned()]),
+        )]));
+        assert!(mismatched.apply_catalog(&endpoint_catalog).is_err());
     }
 }

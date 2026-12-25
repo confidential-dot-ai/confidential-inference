@@ -381,7 +381,10 @@
       "type": "object",
       "required": ["attestedWorkload", "shutdownGraceSeconds", "endpointDrainSeconds", "terminationGracePeriodSeconds", "service", "containerPorts", "protection", "c8sSecrets", "secrets", "admin"],
       "if": {"properties": {"keySource": {"const": "cloud"}}, "required": ["keySource"]},
-      "then": {"properties": {"cloud": {"required": ["url", "address", "allowedOrgs"], "properties": {"allowedOrgs": {"minItems": 1}}}}},
+      "then": {"properties": {"cloud": {"required": ["url", "address"], "oneOf": [
+        {"required": ["allowedOrgs"], "properties": {"allowedOrgs": {"minItems": 1}, "allOrgs": {"const": false}}},
+        {"required": ["allOrgs", "keyDefaults"], "properties": {"allowedOrgs": {"maxItems": 0}, "allOrgs": {"const": true}, "keyDefaults": {"required": ["rateLimit"]}}}
+      ]}}},
       "properties": {
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
         "slot": {"type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?$"},
@@ -436,6 +439,15 @@
               "properties": {
                 "name": {"const": "GATEWAY_CATALOG_TOKEN"},
                 "sourcePath": {"type": "string", "minLength": 1}
+              }
+            },
+            "usageReporter": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "sourcePath"],
+              "properties": {
+                "name": {"const": "GATEWAY_USAGE_REPORTER"},
+                "sourcePath": {"const": "/confidential-inference/gateway/usage-reporter"}
               }
             }
           }
@@ -513,6 +525,9 @@
             "url": {"type": "string", "pattern": "^https://[a-z0-9.-]+/?$"},
             "address": {"type": "string", "format": "ipv4"},
             "monitoringKeyIds": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "pattern": "^ik-[A-Za-z0-9_-]{1,64}$"}},
+            "usageUrl": {"type": "string", "pattern": "^https://[a-z0-9.-]+/?$"},
+            "location": {"type": "string", "pattern": "^([a-z0-9-]{1,64})?$"},
+            "allOrgs": {"type": "boolean"},
             "allowedOrgs": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "pattern": "^org-[A-Za-z0-9_-]{1,64}$"}},
             "keyDefaults": {"type": "object", "additionalProperties": false, "properties": {
               "rateLimit": {"type": "object", "additionalProperties": false, "required": ["requestsPerMinute"], "properties": {"requestsPerMinute": {"type": "integer", "minimum": 1, "maximum": 1000000}, "burst": {"type": "integer", "minimum": 1, "maximum": 1000000}}},

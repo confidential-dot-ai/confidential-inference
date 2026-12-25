@@ -28,8 +28,10 @@ requests and signed admin requests use that same entry path. The gateway reads
 its API-key pepper (and, with `gateway.keySource: admin`, its admin client
 configuration) from C8s application-secret memory. It keeps no state on disk. With
 `gateway.keySource: admin` (the default), it pulls the API keys from the admin
-(`gateway.admin` is its egress), is Ready only once it holds them, and sends
-usage events back to the admin (`gateway.usage.enabled`).
+(`gateway.admin` is its egress), is Ready only once it holds them (and, with an
+inference endpoint's catalog, once it accepted one; the admin's price feed is
+not waited for), and sends usage events back to the admin
+(`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -58,8 +60,11 @@ names, or resource sizes. Keep those values in the operator repository.
 
 With `gateway.keySource: cloud`, Confidential Cloud keeps the keys instead
 (`services/gateway/src/cloud_keys.rs`). The gateway checks each new key at
-`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, plus
-the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
+`gateway.cloud.url` and serves only keys of `gateway.cloud.allowedOrgs`, or of
+every org with `gateway.cloud.allOrgs: true` (the shared endpoint: never with a
+non-empty `allowedOrgs`, though the pinned settings still carry
+`allowedOrgs: []`, and only with `gateway.usage.enabled`, which the chart and
+the gateway require so that each org is billed for its own keys' requests), plus the monitoring keys of `gateway.cloud.monitoringKeyIds`. What
 each whoami answer means (`401 invalid_api_key`, `503
 key_registry_not_ready`) is in
 [api/README.md](../../api/README.md#confidential-cloud-whoami), the one
@@ -68,7 +73,7 @@ reference for that contract.
 ### What the chart renders
 
 - Cloud mode is selected only by `cloudKeys` in the pinned
-  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs, key defaults).
+  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs or `allOrgs`, key defaults).
   `gateway.admin.*` is then not read, pinned or checked, and no allowlist
   input; switching back to `admin` checks it again.
 - `gateway.cloud.monitoringKeyIds` lists the operator's monitoring keys by
@@ -76,39 +81,52 @@ reference for that contract.
   with the same caching, expiry, revocation and `keyDefaults`; any other key
   of the operator's org is refused. The list is in `cloudKeys`, so the
   allowlist shows it. Its traffic carries its key ID in the per-key metrics
-  and logs like any key. A monitoring key is trusted by identity, not by org:
+  and logs like any key, and with usage events its requests are reported
+  like any key's: every Cloud key belongs to an org, so Cloud records them
+  under the monitoring key's own org, and they are not refused. A monitoring
+  key is trusted by identity, not by org:
   moving it to another org does not change its access; rotating it means
-  editing `monitoringKeyIds` and rolling.
+  editing `monitoringKeyIds` and moving to a new gateway slot.
 - `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
   the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
   must be Cloud's routable IPv4 address: the chart refuses the example url and
   address and `0.0.0.0`. It must be a stable address that Cloud publishes for
   the API origin (one that does not change without an operator action): a
   moved address makes every new key `503` until the value is updated and the
-  gateway rolled (`docs/runbooks/cloud-key-source.md`).
+  gateway moved to a new gateway slot (`docs/runbooks/cloud-key-source.md`,
+  "Cloud's address changes").
 - `hostAliases` pins the origin's host to `gateway.cloud.address`; the
   `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
   TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
   volumes (`hostname: gateway` and `enableServiceLinks: false` as in admin
   mode). A verifier reads the mode from these.
 - The `confidential.ai/c8s-secrets` annotation releases only the pepper, the
-  secrets grant that C8s enforces.
-- The pod reads only the pepper secret. What leaves it: each new presented key
-  of the inference-key form (also one Cloud then refuses or places in another
-  org), as the bearer token of one whoami over TLS checked against the image's
-  public roots (the address is pinned, the certificate is not); no prompt and
-  no usage.
+  catalog token when `gateway.providerFeed.pricingUrl` and
+  `gateway.c8sSecrets.catalogToken` are set, and the usage reporter secret with
+  usage events on: the secrets grant that C8s enforces.
+- The pod reads only those secrets (the catalog token through
+  `GATEWAY_CATALOG_TOKEN_FILE`). What leaves it: each new presented key of the
+  inference-key form (also one Cloud then refuses or places in another org), as
+  the bearer token of one whoami over TLS checked against the image's public
+  roots (the address is pinned, the certificate is not), no prompt, and with
+  usage events on the usage reports below, which carry each request's Cloud key
+  record ID (`ik-...`). With usage on, the pod also serves the reporter's
+  public key at `/usage-reporter-key` without a credential.
 
 ### Limits
 
 - Every key gets `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`; no
-  token budget, which needs usage events), per gateway replica like the
+  token budget, with or without usage events), per gateway replica like the
   admin's key limits. `keyDefaults.concurrency` replaces
   `gateway.protection.perKeyConcurrency` when set.
 - With `keyDefaults: {}` (the default) a key has no request rate limit of its
   own, only `gateway.protection`: one key from many addresses can use the
   whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
-  production; leaving it out is an accepted risk only for trusted orgs.
+  production. With `allOrgs` it is required (the chart and the gateway refuse
+  it without), since every org's keys are served; leaving it out is an
+  accepted risk only for a deployment of listed, trusted orgs. The rate is
+  per key, and there is no limit per org: an org with N keys gets N times
+  it.
 - A check holds the request's global and per-address permits for at most
   10 s, so a Cloud outage or a spray of new keys is bounded by
   `gateway.protection`. Each request with a key that has no kept answer makes
@@ -121,6 +139,103 @@ reference for that contract.
   keys it answers `429`; then new keys get `503` and kept live keys are
   served only while their answer is under a minute old (an accepted risk).
 
+### Usage reports (`gateway.usage.enabled`)
+
+- `gateway.cloud.allOrgs` needs them: the chart and the gateway refuse
+  `allOrgs` without `gateway.usage.enabled`.
+- The usage events go to `/inference/usage` on `gateway.cloud.usageUrl` (a
+  bare `https://` origin) as Confidential Cloud usage reports
+  (`services/gateway/src/cloud_usage.rs`): key ID, model,
+  `gateway.cloud.location`, times and token counts. The report format is in
+  [api/product-usage.md](../../api/product-usage.md#confidential-cloud-usage-reports).
+- `gateway.cloud.usageUrl`, `gateway.cloud.location` and a non-empty `gateway.usage.models`
+  (every requested model; another is refused `usage_capacity`) are required.
+  Each `served_model` must be the model the backend serves, as upstream names
+  it (and the catalog's `backendModel` with an endpoint catalog), as with the
+  admin; it and `model_revision` (required, non-empty, in both modes) are not
+  sent to Cloud, and `model_revision` is not in the admin event either. Cloud
+  decides which regions and models it prices: a wrong `location` or an
+  unpriced model is refused for good in a `2xx` answer
+  (`gateway_usage_events_rejected_total{status="200"}`), not at startup.
+  `location` is one value, and every usage report names it, so one
+  deployment reports one region: a gateway serving another region is a
+  deployment of its own, with its own `location` and reporter.
+  The chart refuses the example usage url. `hostAliases` pins the usage host to
+  `gateway.cloud.address` with the API host, so the gateway keeps one exit;
+  Cloud must serve the usage host there.
+- The gateway signs in with a TLS client certificate of an Ed25519 key derived
+  from the operator-written secret `gateway.c8sSecrets.usageReporter` (at
+  least 32 bytes from a cryptographically secure random generator, such as
+  `openssl rand -hex 32`; a guessable one could be found offline from the
+  public key). It serves the public key at `/usage-reporter-key`; bind it only after reading
+  it through an attested connection or deriving it from the secret on a trusted
+  host (see the runbook). Cloud's
+  seed binds the key (not the certificate) to a reporter. Until then Cloud
+  answers `401` and the events wait in the usage queue.
+- The queue holds 100,000 events (about 25 MiB) per pod: enough for an outage
+  of 100,000 requests per replica if delivery (batches of 500, after up to
+  60 s of backoff) then catches up faster than new traffic arrives, and only
+  within Cloud's window: Cloud accepts a request until shortly after its hour
+  ends (the hour plus its grace, 15 minutes today) and refuses it for good after
+  (`closed_hour`), so bind the reporter key before a gateway that reports starts. Usage is lost when it overflows
+  (`gateway_usage_events_dropped_total`), when a `2xx` answer cannot be read
+  (`gateway_usage_send_failed_total{reason="unreadable_answer"}`), and when a pod stops with events still
+  queued (the log line "usage events were not delivered before shutdown"; the
+  pod's `gateway_usage_events_pending` goes with it). Alert on the pending
+  count, on dropped events and on that log line, and on
+  `gateway_usage_send_failed_total{reason}` rising (`unauthorized` for an
+  unbound key).
+
+### Live catalog (`gateway.providerFeed.pricingUrl`)
+
+- Optional. Set it to Cloud's endpoint catalog,
+  `GET /v1/inference-endpoints/{id}/catalog` on the `gateway.cloud.url` host,
+  with `gateway.c8sSecrets.catalogToken`, a Cloud API key that may read that
+  endpoint's deployments (the chart requires both). Each item names its
+  deployment, public and backend model, state, traffic and price, and the
+  gateway routes and prices by it.
+- Cloud's `GET /v1/models` is a price list without deployments: the catalog
+  refuses it (`missing_deployment_id`), so a gateway pointed at it never gets
+  a catalog and serves no model.
+- With usage events, each catalog `backendModel` must be its model's
+  `served_model` in `gateway.usage.models`; one item that is not refuses the
+  whole catalog (see below).
+- A refused catalog, like a failed poll, leaves the last good one serving,
+  with no age limit, and counts in
+  `gateway_pricing_fetch_failed_total{reason}`; a gateway that never had a
+  good one stays not ready (`/ready` `503` `catalog_not_ready`), so a new
+  pod or gateway slot takes no traffic. Alert on that counter rising.
+- Requests served from the last good catalog are billed as usual: Cloud bills
+  each request at its own price for the model, not at the catalog's. A model
+  with no Cloud price, one priced only by its deployment in the endpoint's
+  record, is listed and served, but Cloud refuses every report of it for good,
+  so it is never billed, whichever catalog serves it. Alert on
+  `gateway_usage_events_rejected_total{status="200"}` above zero.
+- Cloud leaves out a deployment without a usable price, with no error, so its
+  catalog can be empty. An empty catalog is refused (`empty_catalog`): it
+  would serve no model. So removing the endpoint's last deployment, or its
+  price, leaves its model callable at the last good catalog. Removing a
+  deployment while another priced one is left gives a catalog that is
+  accepted, and the removed model answers `404` from the next poll, with
+  requests still running on it. To take a model out of
+  service on purpose, the last one included, set its deployment to
+  `draining` with `trafficPercent: 0` in the endpoint's record while it still
+  has its price: the catalog is accepted and the model, with its aliases, is
+  neither advertised nor callable (`404 model_not_found`); the gateway stays
+  ready. Or stop the router serving its backend model, which the health
+  check drops within a poll. Only then remove the deployment. To stop the
+  whole gateway, scale it down or remove it; an empty catalog never does.
+  With usage on, every catalog item, its requested model with its backend
+  model, must be a pair of `gateway.usage.models`: one unbound item makes
+  the gateway refuse the whole catalog
+  (`backend_model_mismatch_with_usage_binding`), so a serving gateway keeps
+  its last good one and a new or replaced pod never becomes ready. Add the
+  pair (a new gateway slot) before the deployment joins the endpoint's
+  record, and remove it only after the deployment left. A pair the catalog
+  does not list is only not advertised, so before pointing a gateway at an
+  endpoint, also check that its catalog lists every model in
+  `gateway.usage.models`.
+
 ### Revocation
 
 A key revoked at Confidential Cloud is served for at most a minute, extended
@@ -131,7 +246,7 @@ expiry bound at the gateway: only those windows apply.
 
 ### Operations
 
-`/ready` stays 200 in this mode. A Cloud outage or `429`, a wrong
+`/ready` does not follow the key checks in this mode (only a live catalog never loaded makes it `503`). A Cloud outage or `429`, a wrong
 `gateway.cloud.address` or `url` host, or a TLS failure shows only as requests
 refused `503 key_registry_not_ready`; alert on
 `gateway_rejections{reason="key_registry_not_ready"}`, which is normally zero
@@ -140,7 +255,7 @@ the same counter, indistinguishable from a brief outage (an accepted risk):
 give the alert a `for` duration of a few minutes. The cache is filled per
 presented key string, so a sustained spray of well-formed unknown keys can
 also cause clears, independent of Cloud's `429`. A key of a served org that gets `401 invalid_api_key` can mean
-the pinned `cloudKeys.allowedOrgs` does not list that org (the chart checks
+the pinned `cloudKeys.allowedOrgs` does not list that org, without `allOrgs` (the chart checks
 only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
 [cloud key source](../../docs/runbooks/cloud-key-source.md).
 
@@ -157,7 +272,8 @@ least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
-settings does not roll the gateway.
+settings does not roll the gateway. Under C8s a rolled gateway is an outage:
+move it with a gateway slot instead (below).
 
 The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
 `inference-worker`, runs every worker: pods `inference-worker-0` to
@@ -202,7 +318,11 @@ To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
 1. Render the allowlist with `gateway.slot: b` and add the entry `gateway-b`.
    Keep the serving entry. Wait for the node delay (90 s).
 2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
-   Wait until `gateway-b` is Ready (it has its key snapshot).
+   Wait until `gateway-b` is Ready: with `gateway.keySource: admin` it has its
+   key snapshot, and with a live catalog it has accepted one. With
+   `gateway.keySource: cloud`, Ready says nothing of the key checks, so right
+   after step 3 send a request with a known key of each kind, and move the
+   route back if one is refused, before step 4.
 3. Publish the new route digest before moving the gateway slot, then move the
    route: `c8s routes add --host <host> --path / --workload gateway-b
    --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.

@@ -1155,22 +1155,62 @@ def main() -> None:
     assert "cloudKeys" not in json.loads(Gateway(render("--namespace", "inference")).env["GATEWAY_RUNTIME_CONFIG"])
     cloud_catalog = Gateway(render(
         *cloud_args,
-        "--set", "gateway.providerFeed.pricingUrl=https://api.example.com/v1/inference-deployments/dep-1/catalog",
+        "--set", "gateway.providerFeed.pricingUrl=https://api.example.com/v1/inference-endpoints/ep-1/catalog",
         "--set", "gateway.c8sSecrets.catalogToken.name=GATEWAY_CATALOG_TOKEN",
         "--set", "gateway.c8sSecrets.catalogToken.sourcePath=/confidential-inference/gateway/catalog-token",
     ))
-    assert cloud_catalog.env["GATEWAY_PRICING_URL"] == "https://api.example.com/v1/inference-deployments/dep-1/catalog"
+    assert cloud_catalog.env["GATEWAY_PRICING_URL"] == "https://api.example.com/v1/inference-endpoints/ep-1/catalog"
     assert cloud_catalog.env["GATEWAY_CATALOG_TOKEN_FILE"] == "/run/c8s/secrets/GATEWAY_CATALOG_TOKEN"
     assert cloud_catalog.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
         "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
         "GATEWAY_CATALOG_TOKEN=/confidential-inference/gateway/catalog-token"
     )
-    # No org, a bad org ID, an off-origin pricingUrl, or usage events: refused.
+    # Usage events: reports to Cloud, the reporter secret, both names at the one address.
+    usage = Gateway(render(*cloud_args, "--set", "gateway.usage.enabled=true", "--set-json", 'gateway.usage.models={"m":{"served_model":"m","model_revision":"r"}}',
+                           "--set", "gateway.cloud.usageUrl=https://usage.example.com",
+                           "--set", "gateway.cloud.location=us-southwest-1"))
+    settings = json.loads(usage.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert (settings["usageUrl"], settings["location"]) == ("https://usage.example.com", "us-southwest-1")
+    assert usage.env["GATEWAY_USAGE_ENABLED"] == "true"
+    # The secret the annotation releases is the file the gateway reads.
+    assert usage.env["GATEWAY_USAGE_REPORTER_FILE"] == "/run/c8s/secrets/GATEWAY_USAGE_REPORTER"
+    assert usage.deployment["spec"]["template"]["metadata"]["annotations"]["confidential.ai/c8s-secrets"] == (
+        "GATEWAY_API_KEY_PEPPER=/confidential-inference/gateway/api-key-pepper,"
+        "GATEWAY_USAGE_REPORTER=/confidential-inference/gateway/usage-reporter")
+    assert usage.deployment["spec"]["template"]["spec"]["hostAliases"] == [
+        {"ip": "203.0.113.8", "hostnames": ["api.example.com", "usage.example.com"]}]
+    # No org, a bad org ID, or usage events without a location: refused.
     for extra in (("--set", "gateway.cloud.allowedOrgs={}"), ("--set", "gateway.cloud.allowedOrgs[0]=tenant"),
                   ("--set", "gateway.providerFeed.pricingUrl=https://pricing.example.com/v1/inference-models"),
                   ("--set", "gateway.cloud.address=192.0.2.10"), ("--set", "gateway.cloud.address=0.0.0.0"), ("--set", "gateway.cloud.url=https://api.example.invalid"),
-                  ("--set", "gateway.usage.enabled=true")):
+                  ("--set", "gateway.usage.enabled=true"),
+                  ("--set", "gateway.usage.enabled=true", "--set", "gateway.cloud.location=us-southwest-1")):
         helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *extra, success=False)
+    # Every org's keys (the shared endpoint): allOrgs, never with allowedOrgs,
+    # and only with usage events, so each org is billed for its own.
+    org_at = cloud_args.index("gateway.cloud.allowedOrgs[0]=org-tenant")
+    all_orgs_args = cloud_args[:org_at - 1] + cloud_args[org_at + 1:]
+    billed = ("--set", "gateway.usage.enabled=true", "--set-json", 'gateway.usage.models={"m":{"served_model":"m","model_revision":"r"}}',
+              "--set", "gateway.cloud.usageUrl=https://usage.example.com", "--set", "gateway.cloud.location=us-southwest-1")
+    limited = ("--set", "gateway.cloud.keyDefaults.rateLimit.requestsPerMinute=600")
+    shared = json.loads(Gateway(render(*all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, *limited)).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert (shared["allOrgs"], shared["allowedOrgs"], shared["rateLimit"]) == (True, [], {"requestsPerMinute": 600}), shared
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *limited, success=False)
+    # Every org's keys need a limit per key, so no one key takes the shared capacity.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, success=False)
+    assert "allOrgs" not in json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, "--set", "gateway.cloud.allOrgs=true", success=False)
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, success=False)
+    # Usage events with no models would refuse every request: refused at render.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, "--set", "gateway.usage.enabled=true",
+         "--set", "gateway.cloud.usageUrl=https://usage.example.com",
+         "--set", "gateway.cloud.location=us-southwest-1", success=False)
+    # One host for both: one hostAliases name.
+    same = Gateway(render(*cloud_args, "--set", "gateway.usage.enabled=true", "--set-json", 'gateway.usage.models={"m":{"served_model":"m","model_revision":"r"}}',
+                          "--set", "gateway.cloud.usageUrl=https://api.example.com",
+                          "--set", "gateway.cloud.location=us-southwest-1"))
+    assert same.deployment["spec"]["template"]["spec"]["hostAliases"] == [
+        {"ip": "203.0.113.8", "hostnames": ["api.example.com"]}]
     helm(
         "lint", str(CHART), *NEUTRAL_MODE, "--set-string",
         "images.gateway=example.invalid/gateway:latest", success=False,

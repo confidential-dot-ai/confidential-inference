@@ -16,9 +16,6 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- if and $cloudKeys .Values.gateway.usage.enabled }}
-{{- fail "gateway.usage.enabled needs gateway.keySource admin" }}
-{{- end }}
 {{- if le (int .Values.gateway.terminationGracePeriodSeconds) (add (int .Values.gateway.shutdownGraceSeconds) (int .Values.gateway.endpointDrainSeconds)) }}
 {{- fail "gateway.terminationGracePeriodSeconds must exceed gateway.shutdownGraceSeconds plus gateway.endpointDrainSeconds" }}
 {{- end }}
@@ -89,24 +86,23 @@ spec:
         confidential.ai/cw: {{ include "confidential-inference.gatewayDeployment" . }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.gateway.containerPorts.metrics | quote }}
-        # c8s releases the pepper and the admin client configuration only
-        # after workload attestation, into the c8s memory-backed secret
-        # directory. They never enter a Kubernetes Secret, ConfigMap, image,
-        # or volume.
+        # c8s releases the pepper, the admin client configuration (admin
+        # keys), the catalog token and the usage reporter secret (Cloud usage
+        # reports) only after workload attestation, into the c8s
+        # memory-backed secret directory. They never enter a Kubernetes
+        # Secret, ConfigMap, image, or volume.
         {{- $secrets := .Values.gateway.c8sSecrets }}
-        {{- if $cloudKeys }}
+        {{- $released := list (printf "%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath) }}
+        {{- if not $cloudKeys }}
+        {{- $released = append $released (printf "%s=%s" $secrets.adminConfig.name $secrets.adminConfig.sourcePath) }}
+        {{- end }}
         {{- if and .Values.gateway.providerFeed.pricingUrl $secrets.catalogToken }}
-        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.catalogToken.name $secrets.catalogToken.sourcePath | quote }}
-        {{- else }}
-        confidential.ai/c8s-secrets: {{ printf "%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath | quote }}
+        {{- $released = append $released (printf "%s=%s" $secrets.catalogToken.name $secrets.catalogToken.sourcePath) }}
         {{- end }}
-        {{- else }}
-        {{- if and .Values.gateway.providerFeed.pricingUrl $secrets.catalogToken }}
-        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath $secrets.catalogToken.name $secrets.catalogToken.sourcePath | quote }}
-        {{- else }}
-        confidential.ai/c8s-secrets: {{ printf "%s=%s,%s=%s" $secrets.apiKeyPepper.name $secrets.apiKeyPepper.sourcePath $secrets.adminConfig.name $secrets.adminConfig.sourcePath | quote }}
+        {{- if and $cloudKeys .Values.gateway.usage.enabled }}
+        {{- $released = append $released (printf "%s=%s" $secrets.usageReporter.name $secrets.usageReporter.sourcePath) }}
         {{- end }}
-        {{- end }}
+        confidential.ai/c8s-secrets: {{ join "," $released | quote }}
         confidential.ai/c8s-secret-dir: /run/c8s/secrets
     spec:
       nodeSelector:
@@ -131,7 +127,14 @@ spec:
       {{- end }}
       hostAliases:
         - ip: {{ required (printf "%s.address is required" $sourceName) $source.address | quote }}
-          hostnames: [{{ $sourceURL.host | quote }}]
+          {{- $usageHost := "" }}
+          {{- if and $cloudKeys .Values.gateway.usage.enabled }}
+          {{- $usageHost = (urlParse .Values.gateway.cloud.usageUrl).host }}
+          {{- if hasSuffix ".invalid" $usageHost }}
+          {{- fail "gateway.cloud.usageUrl must be set: the default is an example" }}
+          {{- end }}
+          {{- end }}
+          hostnames: [{{ $sourceURL.host | quote }}{{ if and $usageHost (ne $usageHost $sourceURL.host) }}, {{ $usageHost | quote }}{{ end }}]
         {{- if $hybridCloudCatalog }}
         {{- $cloudHost := (urlParse .Values.gateway.cloud.url).host }}
         {{- if ne $cloudHost $sourceURL.host }}
@@ -224,6 +227,7 @@ spec:
             - name: GATEWAY_ADMIN_CA_PEM
               value: {{ .Values.gateway.admin.caPem | quote }}
             {{- end }}
+            {{- end }}
             {{- if .Values.gateway.usage.enabled }}
             {{- $usageModels := .Values.gateway.usage.models | default dict }}
             {{- $primaryPublicName := .Values.inference.model.name }}
@@ -254,6 +258,9 @@ spec:
               value: "true"
             - name: GATEWAY_USAGE_MODELS
               value: {{ toJson .Values.gateway.usage.models | quote }}
+            {{- if $cloudKeys }}
+            - name: GATEWAY_USAGE_REPORTER_FILE
+              value: {{ printf "/run/c8s/secrets/%s" .Values.gateway.c8sSecrets.usageReporter.name | quote }}
             {{- end }}
             {{- end }}
             - name: GATEWAY_API_KEY_PEPPER_FILE

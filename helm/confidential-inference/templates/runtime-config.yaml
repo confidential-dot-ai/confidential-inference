@@ -70,7 +70,23 @@
 {{- if eq .Values.gateway.keySource "cloud" }}
 {{- $cloud := .Values.gateway.cloud }}
 {{- $keys := merge (dict "origin" $cloud.url "allowedOrgs" $cloud.allowedOrgs) $cloud.keyDefaults }}
+{{- if $cloud.allOrgs }}
+{{- if not .Values.gateway.usage.enabled }}
+{{- fail "gateway.cloud.allOrgs needs gateway.usage.enabled: every org's keys are served only where each org is billed for its own" }}
+{{- end }}
+{{- if not (dig "keyDefaults" "rateLimit" "requestsPerMinute" 0 $cloud) }}
+{{- fail "gateway.cloud.allOrgs needs gateway.cloud.keyDefaults.rateLimit.requestsPerMinute: with every org's keys served, a key without a limit of its own can take the whole shared capacity" }}
+{{- end }}
+{{- $_ := set $keys "allOrgs" true }}
+{{- end }}
 {{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}
+{{- if .Values.gateway.usage.enabled }}
+{{- $_ := set $keys "usageUrl" (required "gateway.cloud.usageUrl is required with usage events" $cloud.usageUrl) }}
+{{- $_ := set $keys "location" (required "gateway.cloud.location is required with usage events" $cloud.location) }}
+{{- if not .Values.gateway.usage.models }}
+{{- fail "gateway.usage.models must list the requested models with usage events: an empty map refuses every request (usage_capacity)" }}
+{{- end }}
+{{- end }}
 {{- $_ := set $settings "cloudKeys" $keys }}
 {{- end }}
 {{- with .Values.gateway.providerFeed }}
