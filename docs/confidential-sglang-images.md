@@ -104,17 +104,45 @@ built until the record is pinned.
 
 ## Keep two engine versions during an upgrade
 
-Use `confidentialSglang.secondaryRecord` when a pool still needs a different
-engine. Commit its published record and layouts alongside the primary record.
-Keep `record` unchanged when the existing router, CPU image and primary engine
-must stay in service. Only the engine from the second record becomes
-`images.confidentialSglangEngineSecondary`. A pool selects it with
-`engineImage: confidentialSglangEngineSecondary`.
+Use `confidentialSglang.secondaryRecord` for a pair pool that needs a
+different engine. In a clean checkout, set `SECONDARY` to the published
+record name. Plain `pin` replaces the primary record. Use `--secondary` to
+preserve the primary engine, CPU image, router and layouts.
 
-Check both records with `python3 scripts/confidential_sglang_release.py check-image`.
-The engine contract runs separately for each pin. Verify the digest and
-launch plan of each live replica before removing an old record. An OnDelete
-StatefulSet can still have pods with the earlier image.
+```sh
+set -eu
+: "${SECONDARY:?set the published images-<12hex> record name}"
+python3 -I scripts/confidential_sglang_release.py pin --secondary "$SECONDARY"
+python3 -I scripts/confidential_sglang_release.py check-image
+git diff -- release/spec.yaml
+git status --short -- release/inputs/confidential-sglang
+```
+
+Check that only `secondaryRecord` changed in the spec. Review and commit
+the new record and its layout files with the spec. The image check reads
+both pinned digests. The contract test runs separately for each image.
+
+For deployment, verify the release signature and use its source checkout.
+Set `BUNDLE` to that release's `release-bundle.json` and `RECIPE` to the
+pair's `recipe.yaml`. Render the second engine's plan explicitly.
+
+```sh
+python3 -I scripts/recipe-values.py "$RECIPE" --release "$BUNDLE" \
+  --secondary --output secondary-values.yaml
+```
+
+Use the generated `inference.engineImage`, `inference.model` and complete
+`inference.pair` together for the selected pool. For an additional pool,
+these are the `engineImage`, `model` and `pair` fields of the same
+`inference.additionalPairPools[]` entry. Apply the pool's deployment
+settings separately. Never inherit a primary plan by changing just the image.
+The command checks the recipe, record, engine digest and selected layout
+against the bundle. Compare `pair.layoutSha256` with
+`confidentialSglang.secondaryLayouts[pair.plan]`. The chart uses the
+rendered commands and ports. It does not enforce that hash. Review the
+actual pod template and signed workload entry before replacing a replica.
+An `OnDelete` StatefulSet can retain older pods. Check each live image
+digest and launch plan before removing an old record.
 
 ## In a framework release
 
@@ -127,6 +155,10 @@ record bytes, the source commit, the run ID, each image with its two
 build digests, and the SHA-256 of each committed layout (`layouts`). A pair
 recipe names one of the layouts; the build refuses a pair recipe whose layout
 the release does not bind.
+
+The optional second record adds only `images.confidentialSglangEngineSecondary`.
+The manifest binds `secondaryRecord`, `secondaryRecordSha256`,
+`secondaryEngine` and the second engine's plans in `secondaryLayouts`.
 
 `scripts/render-allowlist.py` reads the image configuration (`ENV`,
 `ENTRYPOINT`, `CMD`) of a confidential-sglang image from the registry by

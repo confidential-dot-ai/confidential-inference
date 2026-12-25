@@ -787,6 +787,10 @@ def check_telemetry_collector() -> None:
                       "--set", "telemetry.identity.environment=production,telemetry.identity.deploymentName=prod-a")
     expected = render(*TELEMETRY, "--set", "environment=production,deployment=prod-a")
     assert collector_config(override) == collector_config(expected)
+    identity = collector_config(override)["exporters"]["prometheusremotewrite"]["external_labels"]
+    assert identity["environment"] == "production" and identity["deployment_name"] == "prod-a"
+    assert identity["cluster"] == "test-deployment"
+    assert Gateway(override).env["DEPLOYMENT_ENVIRONMENT"] == "candidate"
     assert node_log_agent(override)[1] == node_log_agent(expected)[1]
     assert Gateway(override).env == Gateway(render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a")).env
     for bad in ("telemetry.identity.environment=bad/name", "telemetry.identity.deploymentName=UPPER",
