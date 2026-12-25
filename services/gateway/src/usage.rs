@@ -348,6 +348,14 @@ impl RequestUsage {
         self
     }
 
+    /// Date the request from when the gateway began handling it, before the
+    /// key check and the body read, not from this reservation.
+    #[must_use]
+    pub fn started_at(mut self, started_at_ms: u64) -> Self {
+        self.started_at = started_at_ms;
+        self
+    }
+
     pub fn finish(&mut self, outcome: Outcome) {
         self.outcome = outcome;
         self.ended_at = Some(now_ms());
@@ -439,6 +447,21 @@ mod tests {
         assert_eq!(events[2].outcome, Outcome::Cancelled);
         assert_eq!(events[2].producer_instance, "gateway-0");
         assert!(recorder.reserve("key_a", "model-unknown").is_none());
+    }
+
+    #[test]
+    fn a_request_is_dated_from_when_the_gateway_began_handling_it() {
+        let (recorder, _) = recorder(16);
+        let arrived = now_ms() - 40_000;
+        drop(
+            recorder
+                .reserve("key_a", "model-a")
+                .unwrap()
+                .started_at(arrived),
+        );
+        let (_, events) = recorder.batch(10).unwrap();
+        assert_eq!(events[0].started_at_ms, arrived);
+        assert!(events[0].ended_at_ms >= arrived + 40_000);
     }
 
     #[test]

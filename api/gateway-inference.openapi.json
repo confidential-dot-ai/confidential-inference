@@ -41,6 +41,7 @@
     {"name": "health", "description": "Liveness and readiness."},
     {"name": "models", "description": "The advertised model catalog."},
     {"name": "inference", "description": "OpenAI-compatible chat completions, legacy completions, and stateless Responses API requests."},
+    {"name": "usage", "description": "What a usage receiver needs from the gateway: the usage reporter's public key."},
     {"name": "tls-lb-static", "description": "Paths that the c8s tls-lb nginx process serves directly. Nginx never forwards these to the gateway process."}
   ],
   "paths": {
@@ -72,8 +73,8 @@
       "get": {
         "operationId": "getReady",
         "tags": ["health"],
-        "summary": "Report whether the gateway holds a key snapshot",
-        "description": "With `gateway.keySource: admin` (the default) the gateway reports 503 until it has applied its first key snapshot from the admin, then 200. With Confidential Cloud keys (chart `gateway.keySource: cloud`) there is no snapshot and it reports 200 at once; a key that Confidential Cloud does not answer for gets 503 `key_registry_not_ready`. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
+        "summary": "Report whether the gateway holds a key snapshot and, with a live catalog, a catalog",
+        "description": "With `gateway.keySource: admin` (the default) the gateway reports 503 until it has applied its first key snapshot from the admin, then 200. With Confidential Cloud keys (chart `gateway.keySource: cloud`) there is no snapshot, and a Cloud outage or a wrong `cloud.url` or `cloud.address` shows only on requests, as 503 `key_registry_not_ready`. With a live catalog of an inference endpoint (chart `gateway.providerFeed.pricingUrl` set to it), in either key source, it also reports 503 `catalog_not_ready` until it has accepted a first catalog; a wrong catalog URL or token, or an empty catalog, keeps a new gateway at 503. A gateway that has accepted one stays ready and keeps it when later polls fail. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
         "responses": {
           "200": {
             "description": "Ready: the gateway holds a key snapshot, or (cloud mode) needs none.",
@@ -90,16 +91,35 @@
             }
           },
           "503": {
-            "description": "The gateway holds no key snapshot yet (`status: key_registry_not_ready`).",
+            "description": "The gateway holds no key snapshot yet (`status: key_registry_not_ready`), or no live catalog yet (`status: catalog_not_ready`).",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "additionalProperties": false,
                   "required": ["status"],
-                  "properties": {"status": {"const": "key_registry_not_ready"}}
+                  "properties": {"status": {"enum": ["key_registry_not_ready", "catalog_not_ready"]}}
                 },
                 "example": {"status": "key_registry_not_ready"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/usage-reporter-key": {
+      "get": {
+        "operationId": "getUsageReporterKey",
+        "tags": ["usage"],
+        "summary": "Serve the usage reporter's public key",
+        "description": "Only with Confidential Cloud usage reports (chart `gateway.keySource: cloud` and `gateway.usage.enabled`); otherwise the route does not exist (404). It needs no credential and reveals only the reporter's public key, which Cloud's seed binds so that it accepts the gateway's usage reports (api/product-usage.md, \"The reporter key\"). Read it for a binding only through an attested connection, never over plain TLS to the public name (services/gateway/src/cloud_usage.rs, `public_key_routes`).",
+        "responses": {
+          "200": {
+            "description": "The reporter's Ed25519 public key as a bare PEM `PUBLIC KEY` (SubjectPublicKeyInfo), with no JSON envelope.",
+            "content": {
+              "text/plain": {
+                "schema": {"type": "string", "pattern": "^-----BEGIN PUBLIC KEY-----\\n"},
+                "example": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7WbmhgeKjSU9/2x8Wl5BTiPC+lPlADUvttlx9nJIaeA=\n-----END PUBLIC KEY-----\n"
               }
             }
           }

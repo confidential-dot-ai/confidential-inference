@@ -61,7 +61,8 @@ pub struct Config {
     #[serde(default)]
     pub allowed_orgs: Vec<String>,
     /// Serve every org's live keys, as the shared endpoint does; each org is
-    /// billed for its own keys' requests. Never with `allowed_orgs`.
+    /// billed for its own keys' requests. Never with `allowed_orgs`, and only
+    /// with a `rate_limit`, so no one key takes the whole shared capacity.
     #[serde(default)]
     pub all_orgs: bool,
     /// Keys served whatever their org: the operator's monitoring keys, by
@@ -170,6 +171,7 @@ impl CloudKeys {
         };
         if whoami_url.scheme() != "https"
             || config.all_orgs != config.allowed_orgs.is_empty()
+            || (config.all_orgs && config.rate_limit.is_none())
             || config.allowed_orgs.len() > 64
             || config.monitoring_key_ids.len() > 16
             || !unique(&config.allowed_orgs)
@@ -177,7 +179,7 @@ impl CloudKeys {
             || !config.policy().is_valid()
         {
             return Err(
-                "Confidential Cloud keys need an https origin, 1 to 64 unique allowed orgs or all orgs, at most 16 unique monitoring keys and valid limits"
+                "Confidential Cloud keys need an https origin, 1 to 64 unique allowed orgs or all orgs, at most 16 unique monitoring keys and valid limits, and all orgs a per-key rate limit"
                     .into(),
             );
         }
@@ -628,10 +630,20 @@ mod tests {
         assert!(CloudKeys::new(&config(64, 16, false), None, None).is_ok());
         let all = |orgs| Config {
             all_orgs: true,
+            rate_limit: Some(RateLimit {
+                requests_per_minute: 60,
+                burst: None,
+            }),
             ..config(orgs, 0, false)
         };
         assert!(CloudKeys::new(&all(0), None, None).is_ok());
         assert!(CloudKeys::new(&all(1), None, None).is_err());
+        // Every org's keys only with a limit per key.
+        let unlimited = Config {
+            rate_limit: None,
+            ..all(0)
+        };
+        assert!(CloudKeys::new(&unlimited, None, None).is_err());
         for bad in [
             config(0, 0, false),
             config(65, 0, false),

@@ -292,7 +292,9 @@ across all orgs). Without
 own (its concurrency is `gateway.protection.perKeyConcurrency` unless
 `keyDefaults.concurrency` replaces it), so one key used from many addresses
 can take the shared capacity;
-production sets it, or accepts this only for trusted orgs. The whoami
+production sets it. With `allOrgs` it is required (the chart and the gateway
+refuse it without); a deployment of listed orgs may accept the risk for
+trusted orgs. The whoami
 contract is in [api/README.md](../api/README.md#confidential-cloud-whoami).
 Trust Authority application secrets are distinct from Kubernetes Secrets. Launch checks
 do not establish that approved application code never writes sensitive data

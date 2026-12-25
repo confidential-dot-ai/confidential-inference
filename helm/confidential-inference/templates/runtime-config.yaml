@@ -74,6 +74,9 @@
 {{- if not .Values.gateway.usage.enabled }}
 {{- fail "gateway.cloud.allOrgs needs gateway.usage.enabled: every org's keys are served only where each org is billed for its own" }}
 {{- end }}
+{{- if not ($cloud.keyDefaults.rateLimit).requestsPerMinute }}
+{{- fail "gateway.cloud.allOrgs needs gateway.cloud.keyDefaults.rateLimit.requestsPerMinute: with every org's keys served, a key without a limit of its own can take the whole shared capacity" }}
+{{- end }}
 {{- $_ := set $keys "allOrgs" true }}
 {{- end }}
 {{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}
