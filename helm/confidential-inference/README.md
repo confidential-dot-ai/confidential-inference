@@ -81,7 +81,7 @@ reference for that contract.
   allowlist shows it. Its traffic carries its key ID in the per-key metrics
   and logs like any key. A monitoring key is trusted by identity, not by org:
   moving it to another org does not change its access; rotating it means
-  editing `monitoringKeyIds` and rolling.
+  editing `monitoringKeyIds` and moving to a new gateway slot.
 - `gateway.cloud.url` is a bare `https://` origin (the schema refuses a path);
   the gateway always uses `/inference/whoami` on it. `gateway.cloud.address`
   must be Cloud's routable IPv4 address: the chart refuses the example url and
@@ -166,7 +166,7 @@ reference for that contract.
   60 s of backoff) then catches up faster than new traffic arrives, and only
   within Cloud's window: Cloud accepts a request until shortly after its hour
   ends (the hour plus its grace, 15 minutes today) and refuses it for good after
-  (`closed_hour`), so bind the reporter key before the roll. Usage is lost when it overflows
+  (`closed_hour`), so bind the reporter key before a gateway that reports starts. Usage is lost when it overflows
   (`gateway_usage_events_dropped_total`), when a `2xx` answer cannot be read
   (`gateway_usage_send_failed_total{reason="unreadable_answer"}`), and when a pod stops with events still
   queued (the log line "usage events were not delivered before shutdown"; the
@@ -187,12 +187,13 @@ reference for that contract.
   refuses it (`missing_deployment_id`), so a gateway pointed at it never gets
   a catalog and serves no model.
 - With usage events, each catalog `backendModel` must be its model's
-  `served_model` in `gateway.usage.models`; the catalog refuses another.
+  `served_model` in `gateway.usage.models`; one item that is not refuses the
+  whole catalog (see below).
 - A refused catalog, like a failed poll, leaves the last good one serving,
   with no age limit, and counts in
   `gateway_pricing_fetch_failed_total{reason}`; a gateway that never had a
   good one stays not ready (`/ready` `503` `catalog_not_ready`), so a new
-  rollout does not replace ready pods. Alert on that counter rising.
+  pod or gateway slot takes no traffic. Alert on that counter rising.
 - Cloud leaves out a deployment without a usable price, with no error, so its
   catalog can be empty. An empty catalog is refused (`empty_catalog`): it
   would serve no model. So a model whose deployment is removed or loses its
@@ -204,8 +205,15 @@ reference for that contract.
   ready. Or stop the router serving its backend model, which the health
   check drops within a poll. Only then remove the deployment. To stop the
   whole gateway, scale it down or remove it; an empty catalog never does.
-  Before pointing a gateway at an
-  endpoint, check that its catalog lists every model in
+  With usage on, every catalog item, its requested model with its backend
+  model, must be a pair of `gateway.usage.models`: one unbound item makes
+  the gateway refuse the whole catalog
+  (`backend_model_mismatch_with_usage_binding`), so a serving gateway keeps
+  its last good one and a new or replaced pod never becomes ready. Add the
+  pair (a new gateway slot) before the deployment joins the endpoint's
+  record, and remove it only after the deployment left. A pair the catalog
+  does not list is only not advertised, so before pointing a gateway at an
+  endpoint, also check that its catalog lists every model in
   `gateway.usage.models`.
 
 ### Revocation
@@ -244,7 +252,8 @@ least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
 rolls that pod. A release that changes neither the gateway image nor its
-settings does not roll the gateway.
+settings does not roll the gateway. Under C8s a rolled gateway is an outage:
+move it with a gateway slot instead (below).
 
 The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
 `inference-worker`, runs every worker: pods `inference-worker-0` to
