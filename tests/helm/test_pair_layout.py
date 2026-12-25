@@ -812,7 +812,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                          [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
         service = named(self.documents, "Service", "inference-pairs")
         self.assertEqual([(p["name"], p["port"]) for p in service["spec"]["ports"]],
-                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
+                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043), ("gpu-metrics", 29000)])
 
     def test_each_pd_router_sends_to_both_prefills_of_its_own_pair(self):
         router = self.values["inference"]["pair"]["router"]
@@ -838,13 +838,9 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         (argument,) = collector["spec"]["template"]["spec"]["containers"][0]["args"]
         config = json.loads(argument.removeprefix("--config=yaml:"))
         jobs = {job["job_name"]: job for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]}
-        for index in range(2):
-            host = f"inference-pair-{index}.inference-pairs.{NAMESPACE}.svc.cluster.local"
-            for name, port, component in (("prefill0", 8041, "inference-prefill"), ("prefill1", 8042, "inference-prefill"),
-                                          ("decode", 8043, "inference-decode")):
-                [target] = jobs[f"inference-pair-{index}-{name}"]["static_configs"]
-                self.assertEqual(target["targets"], [f"{host}:{port}"])
-                self.assertEqual(target["labels"]["component"], component)
+        for name in ("prefill0", "prefill1", "decode"):
+            self.assertEqual(jobs[f"inference-pair-{name}"]["dns_sd_configs"], [
+                {"type": "SRV", "names": [f"_{name}._tcp.inference-pairs.{NAMESPACE}.svc.cluster.local"]}])
         collector_policies = {item["metadata"]["name"]: item["spec"] for item in self.two if item["kind"] == "NetworkPolicy"}
         egress = {port["port"] for rule in collector_policies["telemetry-collector-paths"]["egress"]
                   for port in rule.get("ports", [])}
@@ -1043,6 +1039,147 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         for k, backends in routes.items():
             if k != f"{primary_model}-v2":
                 self.assertNotIn(f"{primary_model}-v2", backends)
+
+
+class AdditionalPairPoolTelemetryTests(unittest.TestCase):
+    """The collector scrapes, and the node log agent reads, every pool of inference.additionalPairPools."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.values = RV.recipe_values(RV.load(B300_RECIPE), RV.release_image_keys(None))
+        single = recipe_values()["inference"]["pair"]
+        cls.canary = {"name": "canary", "replicas": 2, "servedModelName": "canary", "pair": {"decode": {"port": 8044}}}
+        cls.single = {"name": "single-prefill", "replicas": 1, "servedModelName": "single",
+                      "pair": {"prefill": {**single["prefill"], "port": 8051}, "decode": {**single["decode"], "port": 8053}}}
+        cls.idle = {"name": "idle", "replicas": 0, "servedModelName": "idle", "pair": {"decode": {"port": 8063}}}
+        cls.prefixed = {"name": "prefixed", "replicas": 1, "servedModelName": "prefixed",
+                        "pair": {"pdRouter": {"attestedWorkloadPrefix": "router-own"}}}
+
+    def render_pools(self, *pools: dict) -> list[dict]:
+        return documents(render(*VOLUME, *TELEMETRY, "--set", "router.maxConcurrentRequests=4096",
+                                "--set-json", f"inference.additionalPairPools={json.dumps(pools)}", values=self.values))
+
+    @staticmethod
+    def pipeline(found: list[dict], kind: str, name: str) -> dict:
+        (argument,) = named(found, kind, name)["spec"]["template"]["spec"]["containers"][0]["args"]
+        return json.loads(argument.removeprefix("--config=yaml:"))
+
+    def test_c8s_can_pin_collector_args_in_both_gpu_layouts(self):
+        # The signed simulator fixture has no GPU job. Exercise the same
+        # kubelet expansion guard as a real GPU deployment before signing.
+        generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
+        configs = json.loads((ROOT / "release/inputs/image-config.json").read_text())
+        for layout, found in (("pair", self.render_pools(self.canary)), ("worker", worker_layout())):
+            with self.subTest(layout=layout):
+                collector = named(found, "Deployment", "telemetry-collector")
+                container, = collector["spec"]["template"]["spec"]["containers"]
+                self.assertIn("inference-gpu", container["args"][0])
+                process = generator["effective_process"](container, configs[container["image"]])
+                self.assertEqual(process["args"], container["args"])
+
+    def test_each_service_port_maps_to_one_job_and_only_its_own_pods(self):
+        found = self.render_pools(self.canary, self.single, self.idle)
+        pipeline = self.pipeline(found, "Deployment", "telemetry-collector")
+        jobs = pipeline["receivers"]["prometheus"]["config"]["scrape_configs"]
+        self.assertEqual(len({job["job_name"] for job in jobs}), len(jobs))
+        srv = {sd["names"][0]: job for job in jobs for sd in job.get("dns_sd_configs", []) if sd["type"] == "SRV"}
+        policies = {item["metadata"]["name"]: item["spec"] for item in found if item["kind"] == "NetworkPolicy"}
+        egress = {port["port"] for rule in policies["telemetry-collector-paths"]["egress"]
+                  if "inference-pair" in json.dumps(rule.get("to")) for port in rule["ports"]}
+        models = {"": self.values["inference"]["model"]["name"], "-canary": "canary", "-single-prefill": "single"}
+        for suffix, model in models.items():
+            service = "inference-pairs" + suffix
+            pod = "inference-pair" + suffix
+            spec = named(found, "Service", service)["spec"]
+            self.assertEqual(spec["clusterIP"], "None")
+            ingress = {port["port"] for rule in policies["pair-ingress" + suffix]["ingress"]
+                       if "collector" in json.dumps(rule["from"]) for port in rule["ports"]}
+            container = named(found, "StatefulSet", pod)["spec"]["template"]["spec"]["containers"][0]
+            ports = {p["name"]: p["containerPort"] for p in container["ports"] if p["name"] != "pair-status"}
+            self.assertEqual(ports, {p["name"]: p["port"] for p in spec["ports"]})
+            for name, number in ports.items():
+                self.assertIn(number, egress & ingress)
+                domain = f"{service}.{NAMESPACE}.svc.cluster.local"
+                job = srv.pop(f"_{name}._tcp.{domain}")
+                keep, replica, role, served, job_label = job["relabel_configs"]
+                self.assertEqual(keep["source_labels"], ["__address__"])
+                self.assertEqual(keep["action"], "keep")
+                self.assertEqual(replica, {"source_labels": ["__address__"], "regex": keep["regex"],
+                                           "target_label": "replica"})
+                pattern = re.compile(keep["regex"])
+                self.assertEqual(pattern.fullmatch(f"{pod}-13.{domain}:{number}")[1], f"{pod}-13")
+                for bad in (f"{pod}-extra-0.{domain}:{number}", f"{pod}-0.other:{number}",
+                            f"{pod}-0.{domain}:1", f"10-0-0-1.{domain}:{number}"):
+                    self.assertIsNone(pattern.fullmatch(bad))
+                component = "gpu" if name == "gpu-metrics" else name.rstrip("0123456789")
+                self.assertEqual(role, {"target_label": "component", "replacement": "inference-" + component})
+                self.assertEqual(served, {"target_label": "model_name", "replacement": model})
+                self.assertEqual(job_label["source_labels"], ["replica"])
+                self.assertEqual(job_label["target_label"], "job")
+                group = re.fullmatch(job_label.get("regex", "(.*)"), f"{pod}-13")[1]
+                exported = job_label["replacement"].replace("$1", group)
+                expected = f"inference-gpu{suffix}-13" if component == "gpu" else f"{pod}-13-{name}"
+                self.assertEqual(exported, expected)
+                for label in ("replica", "component", "model_name"):
+                    self.assertIsNotNone(re.fullmatch(job["metric_relabel_configs"][0]["regex"], label))
+        self.assertTrue(all(".inference-pairs-idle." in key for key in srv))
+        self.assertNotIn(8063, egress)
+
+    def test_model_discovery_survives_older_exporter_label_lists(self):
+        found = documents(render(*VOLUME, *TELEMETRY, "--set-json", 'telemetry.labels.worker=["tp_rank"]',
+                                 "--set-json", 'telemetry.labels.gpu=["gpu","modelName"]', values=self.values))
+        pipeline = self.pipeline(found, "Deployment", "telemetry-collector")
+        jobs = pipeline["receivers"]["prometheus"]["config"]["scrape_configs"]
+        sources = set()
+        for job in jobs:
+            if not any(sd["type"] == "SRV" for sd in job.get("dns_sd_configs", [])):
+                continue
+            sources.add("gpu" if job["job_name"].startswith("inference-gpu") else "worker")
+            labels = job["metric_relabel_configs"][0]["regex"]
+            self.assertRegex("model_name", f"^{labels}$")
+            self.assertIsNone(re.fullmatch(labels, "prompt"))
+        self.assertEqual(sources, {"worker", "gpu"})
+        keep, = pipeline["processors"]["transform/metrics"]["metric_statements"]
+        self.assertIn('"model_name"', keep)
+
+    def test_scaling_does_not_change_either_signed_pipeline(self):
+        baseline = self.render_pools(self.canary)
+        for replicas in (0, 1, 3):
+            scaled = self.render_pools(dict(self.canary, replicas=replicas))
+            for kind, name in (("Deployment", "telemetry-collector"), ("DaemonSet", "node-log-agent")):
+                self.assertEqual(self.pipeline(scaled, kind, name), self.pipeline(baseline, kind, name))
+        self.assertNotIn("inference-pairs-canary", json.dumps(self.pipeline(
+            self.render_pools(), "Deployment", "telemetry-collector")))
+
+    def test_the_log_agent_reads_only_the_configured_pools(self):
+        def sources(*pools: dict) -> dict[str, re.Pattern]:
+            statements = self.pipeline(self.render_pools(*pools), "DaemonSet", "node-log-agent")[
+                "processors"]["transform/classify"]["log_statements"]
+            found = [re.search(r'== "(pd-router|sglang-pair)" and IsMatch\(.*, "(.*)"\)$', line) for line in statements]
+            return {match[1]: re.compile(match[2]) for match in found if match}
+
+        self.assertEqual({name: pattern.pattern for name, pattern in sources().items()},
+                         {"pd-router": "^pd-router-[0-9]+-[a-z0-9]{1,10}-[a-z0-9]{5}$", "sglang-pair": "^inference-pair-[0-9]+$"})
+        patterns = sources(self.canary, self.single, self.idle, self.prefixed)
+        for item in self.render_pools(self.canary, self.single, self.idle, self.prefixed):
+            name = item["metadata"]["name"]
+            component = item["metadata"].get("labels", {}).get("app.kubernetes.io/component")
+            if item["kind"] == "StatefulSet":
+                self.assertRegex(f"{name}-0", patterns["sglang-pair"])
+            elif item["kind"] == "Deployment" and component == "pd-router":
+                self.assertRegex(f"{name}-5d4c-k9j8h", patterns["pd-router"])
+        self.assertRegex("router-own-0-5d4c-k9j8h", patterns["pd-router"])
+        self.assertNotRegex("pd-router-prefixed-0-5d4c-k9j8h", patterns["pd-router"])
+        for infix in ("", "canary-", "single-prefill-", "idle-"):
+            self.assertRegex(f"inference-pair-{infix}10", patterns["sglang-pair"])
+            self.assertRegex(f"pd-router-{infix}10-5d4c-k9j8h", patterns["pd-router"])
+        for infix in ("other-", "canary2-", "canary-idle-", "xcanary-", "canary", "single-", "-", "()-"):
+            self.assertNotRegex(f"inference-pair-{infix}0", patterns["sglang-pair"])
+            self.assertNotRegex(f"pd-router-{infix}0-5d4c-k9j8h", patterns["pd-router"])
+        for pod in ("pd-router-canary-0-", "pd-router-canary-0-extra-5d4c-k9j8h", "pd-router-canary-0-5d4c-k9j8h-copy"):
+            self.assertNotRegex(pod, patterns["pd-router"])
+        for pod in ("inference-pair-canary-", "inference-pair-canary-2-0", "inference-pair-canary-0-x", "x-inference-pair-canary-0", "inference-pair-canary-x"):
+            self.assertNotRegex(pod, patterns["sglang-pair"])
 
 
 if __name__ == "__main__":
