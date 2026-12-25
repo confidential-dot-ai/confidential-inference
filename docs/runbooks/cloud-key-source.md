@@ -23,7 +23,28 @@ A deployment with `gateway.keySource: cloud` checks API keys at Confidential Clo
 
 ## Usage reports (`gateway.usage.enabled`)
 
-To turn usage on for a cloud deployment: (1) write the reporter secret, 32 or more random bytes, to `/confidential-inference/gateway/usage-reporter` in the Trust Authority input; (2) set `gateway.usage.enabled`, `gateway.cloud.usageUrl`, `gateway.cloud.location` and `gateway.usage.models`; (3) re-render the allowlist in the deployment repository (the secret annotation and the settings are allowlist inputs); (4) roll; (5) get the public key and bind it in Cloud's seed, under a reporter name of its own (not shared with another deployment). Cloud's ingest must take at least the gateway's batches: up to 500 requests (about 125 KiB) a report; a lower body or batch cap makes the gateway halve repeatedly and drop single events on `413`. Take it from a trusted source: derive it once from the secret on a trusted host, or read `/usage-reporter-key` only through an attested connection (TEErminator verifying the deployment), never over plain TLS to the public name: whoever could answer for that name could substitute their key, and a bound key may report for any org. The gateway refuses to start without the reporter secret (it waits, then fails), with a short one ("the usage reporter secret needs at least 32 bytes"), or without `usageUrl` and `location`, and the chart refuses empty `gateway.usage.models` (a gateway started with no models refuses every request `usage_capacity`), so usage cannot be silently off. Cloud accepts a request only until shortly after its hour ends (the hour plus its grace, 15 minutes today) and refuses it for good after that, so bind the key before the roll, or within that window: usage queued longer is lost. Once running it serves `/usage-reporter-key` (a bare PEM, no credential) even while Cloud answers `401` or is down. That route shares the public request limits; sustained traffic to it after the key is bound is not expected and can be rate-limited at the router.
+To turn usage on for a cloud deployment, bind the reporter key before the roll: Cloud accepts a request only until shortly after its hour ends (the hour plus its grace, 15 minutes today) and refuses it for good after that, so usage queued while the key is unbound for longer is lost.
+
+1. Write the reporter secret, 32 or more random bytes, to `/confidential-inference/gateway/usage-reporter` in the Trust Authority input.
+2. On a trusted host that holds the secret (in a file `secret`, exactly the bytes written in step 1), derive its public key:
+
+   ```sh
+   python3 -I -c 'import hmac, sys
+   label = b"confidential.ai/gateway-usage-reporter-key/v1"
+   seed = hmac.new(open("secret", "rb").read(), label, "sha256").digest()
+   sys.stdout.buffer.write(bytes.fromhex("302e020100300506032b657004220420") + seed)' \
+     | openssl pkey -inform DER -pubout
+   ```
+
+   This is the gateway's derivation: HMAC-SHA256 of the label keyed by the secret's bytes as they are (a trailing newline changes the key), taken as an Ed25519 seed. It reads the secret from the file, so the secret never appears on a command line where other users' `ps` could read it. A gateway test pins its answer for a known secret.
+3. Bind that public key in Cloud's seed, under a reporter name of its own (not shared with another deployment), and wait until Cloud serves the binding.
+4. Set `gateway.usage.enabled`, `gateway.cloud.usageUrl`, `gateway.cloud.location` and `gateway.usage.models`.
+5. Re-render the allowlist in the deployment repository (the secret annotation and the settings are allowlist inputs).
+6. Roll. Confirm that the key the gateway serves at `/usage-reporter-key`, read only through an attested connection (TEErminator verifying the deployment), is the one bound, and that `gateway_usage_send_failed_total{reason="unauthorized"}` does not rise.
+
+Never take the key from `/usage-reporter-key` over plain TLS to the public name: whoever could answer for that name could substitute their key, and a bound key may report for any org.
+
+Cloud's ingest must take at least the gateway's batches: up to 500 requests (about 125 KiB) a report; a lower body or batch cap makes the gateway halve repeatedly and drop single events on `413`. The gateway refuses to start without the reporter secret (it waits, then fails), with a short one ("the usage reporter secret needs at least 32 bytes"), or without `usageUrl` and `location`, and the chart refuses empty `gateway.usage.models` (a gateway started with no models refuses every request `usage_capacity`), so usage cannot be silently off. Once running it serves `/usage-reporter-key` (a bare PEM, no credential) even while Cloud answers `401` or is down. That route shares the public request limits; sustained traffic to it after the key is bound is not expected and can be rate-limited at the router.
 
 - `gateway_usage_send_failed_total{reason="unauthorized"}` rising: Cloud has not bound the reporter key; read it with `GET /usage-reporter-key` on the gateway's public endpoint (the deployment's API hostname, through the C8s router, like inference; not the metrics port) and bind it ([api/product-usage.md](../../api/product-usage.md#the-reporter-key)).
 - "the admin refused a usage event; dropped it" in cloud mode means Cloud refused a single event (the wording is kept for the log policy); "the usage reports had refused requests" means Cloud refused some requests in a `2xx` answer.

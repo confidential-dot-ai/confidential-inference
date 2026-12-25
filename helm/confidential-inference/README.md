@@ -165,6 +165,31 @@ reference for that contract.
   `gateway_usage_send_failed_total{reason}` rising (`unauthorized` for an
   unbound key).
 
+### Live catalog (`gateway.providerFeed.pricingUrl`)
+
+- Optional. Set it to Cloud's endpoint catalog,
+  `GET /v1/inference-endpoints/{id}/catalog` on the `gateway.cloud.url` host,
+  with `gateway.c8sSecrets.catalogToken`, a Cloud API key that may read that
+  endpoint's deployments (the chart requires both). Each item names its
+  deployment, public and backend model, state, traffic and price, and the
+  gateway routes and prices by it.
+- Cloud's `GET /v1/models` is a price list without deployments: the catalog
+  refuses it (`missing_deployment_id`), so a gateway pointed at it never gets
+  a catalog and serves no model.
+- With usage events, each catalog `backendModel` must be its model's
+  `served_model` in `gateway.usage.models`; the catalog refuses another.
+- A refused catalog, like a failed poll, leaves the last good one serving,
+  with no age limit, and counts in
+  `gateway_pricing_fetch_failed_total{reason}`; a gateway that never had a
+  good one stays not ready (`/ready` `503` `catalog_not_ready`), so a new
+  rollout does not replace ready pods. Alert on that counter rising.
+- Cloud leaves out a deployment without a usable price, with no error, so its
+  catalog can be empty. An empty catalog is refused (`empty_catalog`): it
+  would serve no model. To stop serving on purpose, scale the gateway down or
+  remove it; an empty catalog never does. Before pointing a gateway at an
+  endpoint, check that its catalog lists every model in
+  `gateway.usage.models`.
+
 ### Revocation
 
 A key revoked at Confidential Cloud is served for at most a minute, extended
@@ -175,7 +200,7 @@ expiry bound at the gateway: only those windows apply.
 
 ### Operations
 
-`/ready` stays 200 in this mode. A Cloud outage or `429`, a wrong
+`/ready` does not follow the key checks in this mode (only a live catalog never loaded makes it `503`). A Cloud outage or `429`, a wrong
 `gateway.cloud.address` or `url` host, or a TLS failure shows only as requests
 refused `503 key_registry_not_ready`; alert on
 `gateway_rejections{reason="key_registry_not_ready"}`, which is normally zero

@@ -281,11 +281,14 @@ gateway:
   canaryKeyIds: []
   providerFeed:
     models: []
-    # Optional pinned https:// URL polled every 30s for live model pricing
-    # (Cloud GET /v1/inference-models / admin GET /api/gateway/pricing shape).
-    # Empty disables live pricing updates and serves only the pinned defaults.
-    # Admin key source only: the poll uses the admin client and its token,
-    # so the chart refuses it with gateway.keySource cloud.
+    # Optional pinned https:// URL polled every 30s for the live catalog:
+    # each item's deployment, backend model, state, traffic and price. With
+    # gateway.c8sSecrets.catalogToken (required with keySource cloud) it must
+    # be on the gateway.cloud.url host, and is Cloud's endpoint catalog,
+    # GET /v1/inference-endpoints/{id}/catalog; Cloud's /v1/models is a price
+    # list without deployments, which the catalog refuses. Without a catalog
+    # token it is the admin's GET /api/gateway/pricing. Empty disables live
+    # updates and serves only the pinned defaults.
     pricingUrl: ""
     # frontDoorMaxRequestBodyBytes: 1048576
     supportedParameters:
@@ -317,13 +320,14 @@ gateway:
     enabled: false
     # The requested models usage is recorded for, each with its backend
     # model: {"<requested>": {"served_model": ..., "model_revision": ...}}.
-    # Required in both modes: list every requested model (another is refused
-    # usage_capacity). In both modes served_model must be the model the
+    # List every requested model (another is refused usage_capacity); with
+    # keySource cloud the chart refuses an empty map. Both fields are required
+    # in both modes. In both modes served_model must be the model the
     # backend serves, as upstream names it in its answers (and the catalog's
     # backendModel with an endpoint catalog): an answer of another model
     # counts no usage, and a catalog entry of another backend model is
     # refused. Cloud reports carry only the requested model; model_revision
-    # is read only with the admin.
+    # is sent only to the admin.
     models: {}
   protection:
     maximumHeaders: 64

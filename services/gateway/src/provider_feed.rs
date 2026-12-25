@@ -389,8 +389,9 @@ const MAX_PRICING_ITEMS: usize = 256;
 /// Sanity ceiling: $1,000,000 per million tokens ($1/token).
 const MAX_PRICE_USD_PER_MILLION: u64 = 1_000_000;
 
-/// Cloud-compatible response shape for `GATEWAY_PRICING_URL`
-/// (`GET /v1/inference-models` / `GET /api/gateway/pricing`).
+/// Response shape of `GATEWAY_PRICING_URL`: Cloud's
+/// `GET /v1/inference-endpoints/{id}/catalog` or the admin's
+/// `GET /api/gateway/pricing`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PricingFeedResponse {

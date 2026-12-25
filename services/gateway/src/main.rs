@@ -72,8 +72,9 @@ struct Args {
     // control plane cannot point the gateway's exit at anything else.
     #[arg(long, env = "GATEWAY_ADMIN_ENDPOINT", default_value = "")]
     admin_endpoint: String,
-    /// Optional pinned `https://` URL polled every 30 s for live model pricing
-    /// (`GET /v1/inference-models` / `GET /api/gateway/pricing` JSON shape).
+    /// Optional pinned `https://` URL polled every 30 s for the live catalog:
+    /// Cloud's `GET /v1/inference-endpoints/{id}/catalog`, or the admin's
+    /// `GET /api/gateway/pricing`.
     #[arg(long, env = "GATEWAY_PRICING_URL", default_value = "")]
     pricing_url: String,
     /// Optional PEM-encoded CA certificate (or bundle) pinning the admin HTTPS
@@ -542,8 +543,6 @@ fn admin_source(
     })
 }
 
-/// Usage reports to Confidential Cloud, and the route that serves the
-/// reporter's public key for its binding (`confidential_gateway::cloud_usage`).
 /// The usage reports of a Cloud key source, if `GATEWAY_USAGE_ENABLED`.
 /// `allOrgs` refuses to start without them: every org's keys are served only
 /// where each org is billed for its own.
@@ -564,6 +563,8 @@ fn cloud_usage_source(
     cloud_usage(args, config, metrics, secret_wait).map(Some)
 }
 
+/// Usage reports to Confidential Cloud, and the route that serves the
+/// reporter's public key for its binding (`confidential_gateway::cloud_usage`).
 fn cloud_usage(
     args: &Args,
     config: &CloudConfig,
