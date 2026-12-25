@@ -5,7 +5,7 @@
 //!    in-cluster `SGLang` router over the mesh (every 15 s) to know which models
 //!    currently have healthy workers.
 //! 2. **Operator rollout policy:** periodic `GET` against a standalone catalog
-//!    URL (Cloud `GET /v1/inference-deployments/{id}/catalog` or Admin
+//!    URL (Cloud `GET /v1/inference-endpoints/{id}/catalog` or Admin
 //!    `/api/gateway/pricing`, every 30 s) carrying per-model rollout state
 //!    (`canary`, `active`, `draining`), optional aliases, and live pricing.
 //!
@@ -1606,7 +1606,7 @@ mod tests {
         }
         assert!(
             CatalogClient::new(&CatalogClientConfig {
-                url: "https://api.example.com/v1/inference-deployments/dep-1/catalog".to_owned(),
+                url: "https://api.example.com/v1/inference-endpoints/ep-1/catalog".to_owned(),
                 token: Some("tok".to_owned()),
                 api_version: Some("2026-10-15".to_owned()),
                 connect_address: None,
@@ -1788,6 +1788,51 @@ mod tests {
             Err("empty_catalog")
         );
         assert!(!catalog.is_ready());
+        assert!(catalog.advertised_model_ids().is_empty());
+    }
+
+    #[test]
+    fn the_last_model_is_withdrawn_on_purpose_by_draining_it_at_no_traffic() {
+        // An empty catalog is refused, so an operator takes the last model out
+        // of service in Cloud's record: its deployment `draining` with
+        // `trafficPercent` 0, which Cloud accepts and still lists with its
+        // price. Or the router stops serving its backend model.
+        let catalog_of = |state: &str, traffic: u8| -> PricingFeedResponse {
+            serde_json::from_str(&format!(
+                r#"{{"items": [{{"deploymentId": "dep-7hd2m4x9qk3a", "id": "deepseek-v4-flash", "backendModel": "deepseek-v4-flash", "state": "{state}", "trafficPercent": {traffic}, "aliases": ["deepseek-flash"], "price": {{"currency": "USD", "startsOn": "2026-01-01", "inputPerMillionTokens": "0.30", "cachedInputPerMillionTokens": "0.03", "outputPerMillionTokens": "1.20"}}}}]}}"#
+            ))
+            .expect("the endpoint catalog parses")
+        };
+        let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+            vec!["deepseek-v4-flash".to_owned()],
+            vec!["deepseek-v4-flash".to_owned()],
+            BTreeMap::new(),
+            BTreeSet::new(),
+            true,
+            false,
+            None,
+        );
+        catalog.apply_upstream_models(BTreeSet::from(["deepseek-v4-flash".to_owned()]));
+        assert_eq!(catalog.apply_catalog(&catalog_of("active", 100)), Ok(1));
+        let callable = |requested: &str| {
+            catalog.accepts_model(requested, "key-customer")
+                && catalog
+                    .resolve_inference_model(requested, "key-customer", None)
+                    .is_some()
+        };
+        assert!(callable("deepseek-v4-flash") && callable("deepseek-flash"));
+        // Draining at no traffic: accepted, so nothing stale is kept, and
+        // the model and its alias are neither advertised nor callable.
+        assert_eq!(catalog.apply_catalog(&catalog_of("draining", 0)), Ok(1));
+        assert!(catalog.is_ready());
+        assert!(catalog.advertised_model_ids().is_empty());
+        assert!(!callable("deepseek-v4-flash") && !callable("deepseek-flash"));
+        // Back in service.
+        assert_eq!(catalog.apply_catalog(&catalog_of("active", 100)), Ok(1));
+        assert!(callable("deepseek-v4-flash"));
+        // The router no longer serving the backend model withdraws it too.
+        catalog.apply_upstream_models(BTreeSet::new());
+        assert!(!callable("deepseek-v4-flash") && !callable("deepseek-flash"));
         assert!(catalog.advertised_model_ids().is_empty());
     }
 

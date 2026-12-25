@@ -24,7 +24,9 @@ the exact active bytes.
 - `gateway-admin.openapi.json`: the key registry snapshot. The gateway pulls
   it from the admin (`GET /api/gateway/key-snapshot`); the admin may also
   push it to the gateway's signed admin API.
-- `product-usage.md`: per-request usage events the gateway sends to the admin.
+- `product-usage.md`: per-request usage events the gateway sends to the admin,
+  or, with `gateway.keySource: cloud` and `gateway.usage.enabled`, to
+  Confidential Cloud as usage reports.
 - `maintenance-gateway.openapi.json`: public responses during an outage.
 
 The gateway keeps no state on disk. With `gateway.keySource: admin` (the

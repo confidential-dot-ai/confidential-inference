@@ -224,14 +224,23 @@ impl UsageSink for CloudUsage {
     }
 }
 
+/// RFC 3339 in UTC with exactly three fraction digits, also on an exact
+/// second (the well-known format leaves a zero fraction out).
 fn rfc3339(unix_ms: u64) -> String {
-    let nanos = i128::from(unix_ms) * 1_000_000;
-    time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+    let Ok(seconds) = i64::try_from(unix_ms / 1000) else {
+        return String::new();
+    };
+    time::OffsetDateTime::from_unix_timestamp(seconds)
         .ok()
         .and_then(|moment| {
             moment
                 .format(&time::format_description::well_known::Rfc3339)
                 .ok()
+        })
+        .and_then(|whole| {
+            whole
+                .strip_suffix('Z')
+                .map(|whole| format!("{whole}.{:03}Z", unix_ms % 1000))
         })
         .unwrap_or_default()
 }
@@ -264,5 +273,7 @@ mod tests {
     #[test]
     fn times_are_rfc3339() {
         assert_eq!(rfc3339(1_794_571_200_123), "2026-11-13T12:00:00.123Z");
+        assert_eq!(rfc3339(1_794_571_200_000), "2026-11-13T12:00:00.000Z");
+        assert_eq!(rfc3339(1_794_571_200_007), "2026-11-13T12:00:00.007Z");
     }
 }

@@ -201,7 +201,8 @@ gateway:
   # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
   # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs,
   # or of every org with cloud.allOrgs true (the shared endpoint, where each
-  # org is billed for its own keys; never with allowedOrgs, and only with
+  # org is billed for its own keys; never with a non-empty allowedOrgs, the
+  # settings then carry allowedOrgs: [], and only with
   # usage.enabled, which the chart and the gateway refuse otherwise), and the
   # monitoringKeyIds are served, each with the limits of cloud.keyDefaults (rateLimit
   # {requestsPerMinute, burst}, concurrency). Like the admin's key limits,

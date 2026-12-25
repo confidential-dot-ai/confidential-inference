@@ -429,8 +429,9 @@ names and these labels.
   roots. Reason: key validation; Confidential Cloud owns the key set. At most
   one check per new key per answer time (60 s), plus retries while Cloud gives
   no answer. No prompt or client address leaves.
-- **Key checks, data in**: `keyId` (Cloud's opaque key record ID, which
-  becomes the key ID in logs, metrics and usage like an admin record ID),
+- **Key checks, data in**: `keyId` (Cloud's opaque key record ID, used like
+  an admin record ID: logs and metrics carry only its pseudonym `kp_...`,
+  and the raw ID leaves only in usage reports),
   `orgId`, `expiresAt`; any other field is ignored, not stored, logged or
   sent on.
 - **Usage reports**: `POST /inference/usage` over TLS with the same server
@@ -456,7 +457,7 @@ names and these labels.
 | `key` | Usage for each API key (Cloud's key record ID). |
 | `model` | Usage for each model. |
 | `location` | Where it ran (`gateway.cloud.location`). |
-| `startedAt`, `finishedAt` | The request's start and finish, RFC 3339 with milliseconds; Cloud sums them into hours. For a request cut off by a disconnect or shutdown, `finishedAt` is when the gateway stopped observing it. |
+| `startedAt`, `finishedAt` | The request's start and finish, RFC 3339 in UTC with exactly three fraction digits (`2026-11-13T12:00:00.000Z`); Cloud sums them into hours. For a request cut off by a disconnect or shutdown, `finishedAt` is when the gateway stopped observing it. |
 | `inputTokens`, `cachedInputTokens`, `outputTokens` | Usage. `inputTokens` excludes the cached tokens, so the three sum to the observed total. |
 
 Events with no tokens are not sent. The gateway builds each report from these fields only; Cloud should ignore fields it does not know and deduplicate by `id` alone.
