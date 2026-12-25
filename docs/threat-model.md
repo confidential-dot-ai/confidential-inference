@@ -245,14 +245,17 @@ serving inference once the held snapshot exceeds
 `GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS`; as a trade-off, an admin outage longer
 than that bound stops inference for every key.
 With `gateway.keySource: cloud` there is no admin channel and no key
-snapshot: Confidential Cloud is trusted for the key set. The gateway sends only
+snapshot: Confidential Cloud is trusted for the key set. The gateway sends
 a string of an inference key's form (`ci_` and 43 characters), as the bearer
 token of `GET /inference/whoami` (any other bearer is refused `401` at the
 gateway and never sent), to the pinned Cloud address over TLS
 checked against the image's public roots (the address is pinned in the
 allowlist, the certificate is not). Every presented bearer of that form is
 sent, also one Cloud will refuse, name another org for, or answer with
-something malformed; the gateway learns that only from the answer. Nothing
+something malformed; the gateway learns that only from the answer. A gateway
+that serves only `gateway.cloud.allowedOrgs` and has no usage URL also sends
+`checkCredits=false`, so Cloud does not look at credits; its signed settings
+decide that, never the request. Nothing
 else about the request leaves for the key check (with `gateway.usage.enabled`,
 the usage reports below carry each request's key record ID, model, location,
 times and token counts). An unknown key, a refused key and a live

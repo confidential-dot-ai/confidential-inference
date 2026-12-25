@@ -14,6 +14,10 @@
 //! - When Confidential Cloud gives no answer (not a `429`), a key it answered
 //!   live within [`STALE_TTL`] stays live. Any other key gets no answer: `503`, not
 //!   `401`, since the key may be fine.
+//! - Credits pay for tokens. A gateway that serves only some orgs and reports
+//!   no usage asks with `checkCredits=false` for every key, a monitoring key
+//!   too, so none needs credits, and no billing system has to answer. Any
+//!   other asks for them.
 //! - `401` and `402` (a prepaid org out of credits) are refusals, as is a
 //!   live key of an org that is not allowed, unless its record ID is one of
 //!   `monitoring_key_ids` (the operator's monitoring keys). A `429` is no answer, and the
@@ -184,6 +188,9 @@ impl CloudKeys {
             );
         }
         whoami_url.set_path(WHOAMI_PATH);
+        if !config.all_orgs && config.usage_url.is_none() {
+            whoami_url.set_query(Some("checkCredits=false"));
+        }
         Ok(Self {
             inner: Arc::new(CloudKeysInner {
                 http: crate::admin_client::https_client(
@@ -652,6 +659,36 @@ mod tests {
         ] {
             assert!(CloudKeys::new(&bad, None, None).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_gateway_of_some_orgs_without_usage_reports_asks_for_no_credits() {
+        let asks = |all_orgs: bool, usage: bool| {
+            let config = Config {
+                origin: "https://cloud.test".into(),
+                allowed_orgs: if all_orgs {
+                    Vec::new()
+                } else {
+                    vec!["org-tenant".into()]
+                },
+                all_orgs,
+                monitoring_key_ids: Vec::new(),
+                rate_limit: Some(RateLimit {
+                    requests_per_minute: 60,
+                    burst: None,
+                }),
+                concurrency: None,
+                usage_url: usage.then(|| "https://usage.test/inference/usage".into()),
+                location: usage.then(|| "here".into()),
+            };
+            let keys = CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!());
+            keys.inner.whoami_url.to_string()
+        };
+        let whoami = "https://cloud.test/inference/whoami";
+        assert_eq!(asks(false, false), format!("{whoami}?checkCredits=false"));
+        assert_eq!(asks(false, true), whoami);
+        assert_eq!(asks(true, false), whoami);
+        assert_eq!(asks(true, true), whoami);
     }
 
     #[test]

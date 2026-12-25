@@ -436,7 +436,8 @@ names and these labels.
   token, over TLS checked against the image's public
   roots. Reason: key validation; Confidential Cloud owns the key set. At most
   one check per new key per answer time (60 s), plus retries while Cloud gives
-  no answer. No prompt or client address leaves.
+  no answer. A gateway of listed orgs with no usage URL adds
+  `checkCredits=false`, from its settings. No prompt or client address leaves.
 - **Key checks, data in**: `keyId` (Cloud's opaque key record ID, used like
   an admin record ID: logs and metrics carry only its pseudonym `kp_...`,
   and the raw ID leaves only in usage reports),
