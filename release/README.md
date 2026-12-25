@@ -65,8 +65,11 @@ branch, and the signed manifest of its base release.
    `release-image-publication-<commit>` of the nearest trusted commit at or
    before the tag commit that a successful `release-images` run published
    (`find-image-publication-run.py`). No image build input may change between
-   that commit and the tag commit. Each image has one digest: the publish job
-   pushes only the digest that the deterministic rebuild audit proved.
+   that commit and the tag commit. A `main` run must come from a commit
+   reachable from `origin/main`. A release line run must use the same
+   image publication controls as the proposed release (`IMAGE_POLICY` in
+   `scripts/release_line.py`). The publish job pushes only the digest that
+   the deterministic rebuild audit proved.
 2. The signed manifest of the base release of that image run, when its
    `base_ref` is a release tag. The image run publishes only the images that
    changed after its base, so every other image keeps the digest of the base
@@ -95,7 +98,10 @@ so the build does not use it.
 2. Check for audited image evidence. Reuse an eligible run when no image
    input changed. Otherwise run `Release images` on the protected line
    with `publish` and `rebuild_audit` enabled. For a patch, start with the
-   previous tag on the same line. For a new minor, choose a reviewed tag
+   previous tag on the same line. If the evidence expired or the image
+   controls changed and that base selects no images, choose an earlier
+   reviewed base covering the required builds. Check the selection before
+   dispatch. For a new minor, choose a reviewed tag
    on the first-parent history of the dispatch commit. If no tag applies,
    choose a reviewed ancestor commit. A commit base requires fresh evidence
    for **every** repository image. Use its full SHA for both inputs.

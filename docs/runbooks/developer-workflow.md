@@ -133,10 +133,18 @@ The shared signing tools must read every supported line's existing inputs.
 The current worker and pair recipes use `confidential.ai/recipe/v2`.
 The signer also reads older signed v1 manifests as base releases.
 When changing a format, keep its existing reader and add a separate reader
-for the new format. Select by the declared schema. Reject unknown versions.
-Keep a frozen example of each supported format in the release tests. The
-v2 example under `tests/release-v1/fixtures/supported-recipes/` comes from
-v0.26.5. Its test checks that the build preserves the original bytes.
+for the new format. Check both the declared schema and the allowed fields.
+Reject unknown versions and fields. Keep a frozen example of each supported
+format in the release tests. The worker and pair examples under
+`tests/release-v1/fixtures/supported-recipes/` come from v0.26.5. The tests
+check the original bytes and the pair's engine layout.
+
+The oldest inputs verified with this reader are from v0.23.8. The same
+`recipe/v2` label also appears in v0.20.3, v0.21.0 and v0.22.2, where
+`behavior.unsupportedParameters` is part of the format. The current reader
+rejects that field. Before reopening such a line, add a reviewed reader
+and a frozen example for that variant. A passing format check alone does
+not make a line supported.
 
 Test the shared change on `main` and with the inputs of each supported
 line. Run the release tests, build twice and compare the recipes and
@@ -149,7 +157,8 @@ after its last supported line and base release no longer need it.
 The release check compares the entire `scripts/` directory, including
 new modules and packages. Only the exact standalone product commands in
 `PRODUCT_COMMANDS` can differ. Keep unrelated new tools outside that
-directory. Both release workflows and the preflight use isolated Python.
+directory. A workflow introduced only on a release branch also stops the
+release. Both release workflows and the preflight use isolated Python.
 Install dependencies into the interpreter or a virtual environment.
 
 ### Tag permissions
@@ -189,6 +198,11 @@ operators, not by the dependency's own version number.
 
 `Release images` can publish audited builds from `main` or the protected
 release line. The signer accepts evidence only from `main` or its own line.
+An earlier build must be on the release history with no intervening image
+input change. A `main` run must also be on the fetched `origin/main` history.
+For a line run, the image workflow and the files listed in `IMAGE_POLICY`
+must still match. Changes confined to signing tools require the usual
+policy backport but do not invalidate an audited image build.
 Staging and production release tools can request these builds. A request does
 not deploy a cluster, and it does not require a staging deployment first.
 

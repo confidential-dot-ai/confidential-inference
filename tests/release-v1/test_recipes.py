@@ -320,15 +320,22 @@ class RecipeTests(unittest.TestCase):
         # Retain this input from the signed v0.26.5 tree while v2 is supported.
         # Add a new case when the format changes. Do not migrate old fixtures.
         root = ROOT / "tests/release-v1/fixtures/supported-recipes/v2"
-        name = "qwen35-0.8b-1xb200"
-        data, binding = MAN.recipes_file(release_images(), fixture_pin(), root)
+        pin = CSR.release_pin({"record": "images-945d1e37d3ae"})
+        self.assertEqual(pin["layouts"][LAYOUT],
+                         "sha256:f77011408cb89d7813b7aac40d45c5c7882558453474e28a8624aa8ab15e3428")
+        data, binding = MAN.recipes_file({**release_images(), **CSR.chart_images(pin)}, pin, root)
+        worker, pair = "qwen35-0.8b-1xb200", "deepseek-v41-flash-262k-4xb200"
         self.assertEqual(binding["recipes"], {
-            name: "sha256:644bd243b1bad99739cd8471e3fcd94ae385e30cab6b2ff1ee2b3a2d7e7026fa",
+            worker: "sha256:644bd243b1bad99739cd8471e3fcd94ae385e30cab6b2ff1ee2b3a2d7e7026fa",
+            pair: "sha256:a8cfe5b196de699068bc580e5a42d58382db1a2643cba6a6647c08fda6ec0d21",
         })
-        files = json.loads(data)["recipes"][name]
-        self.assertEqual(yaml.safe_load(files["recipe.yaml"])["schema"], "confidential.ai/recipe/v2")
-        for path in (root / name).iterdir():
-            self.assertEqual(files[path.name].encode(), path.read_bytes())
+        for name, layout in ((worker, "worker"), (pair, "pair")):
+            files = json.loads(data)["recipes"][name]
+            recipe = yaml.safe_load(files["recipe.yaml"])
+            self.assertEqual(recipe["schema"], "confidential.ai/recipe/v2")
+            self.assertEqual(recipe["replica"]["layout"], layout)
+            for path in (root / name).iterdir():
+                self.assertEqual(files[path.name].encode(), path.read_bytes())
 
     def test_the_release_ships_every_recipe(self):
         with mock.patch.object(CSR, "INPUTS", FIXTURES):
