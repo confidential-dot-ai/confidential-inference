@@ -772,6 +772,22 @@ class PairLayoutTests(unittest.TestCase):
             with self.assertRaisesRegex(KCM["ManifestError"], "digest-pinned"):
                 KCM["manifest"](cache, "confidential-ai/kernel-cache", "engine:latest", "dsv41-262k")
 
+    def test_the_kernel_cache_manifest_leaves_out_run_time_state(self):
+        """Locks, logs and pid files of a warm cache are not seeded; commit markers and ninja's state are."""
+        kept = ["deep_gemm/cache/sm100_fp8_gemm_1d1d.1b87/.committed", "triton/RVEY/_kernel.cubin",
+                "torch_extensions/flashinfer_globaltimer/.ninja_log",
+                "torch_extensions/flashinfer_globaltimer/.ninja_deps"]
+        left_out = ["torch_extensions/flashinfer_globaltimer/lock", "flashinfer/.cache/flashinfer/0.7.3/103a/flashinfer_jit.log",
+                    "inductor/locks/a.lock", "triton/RVEY/kernel.json.tmp", "worker.pid",
+                    "triton/tmp.pid_12_ab/_kernel.cubin"]
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            for name in kept + left_out:
+                (cache / name).parent.mkdir(parents=True, exist_ok=True)
+                (cache / name).write_bytes(b"")
+            manifest = json.loads(KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k"))
+            self.assertEqual(sorted(kept), [item["path"] for item in manifest["files"]])
+
     def test_the_worker_layout_renders_as_before(self):
         """Without inference.layout, no pair object renders and the router finds the workers."""
         found = worker_layout()
