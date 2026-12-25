@@ -77,7 +77,7 @@
         "description": "With `gateway.keySource: admin` (the default) the gateway reports 503 until it has applied its first key snapshot from the admin, then 200. With Confidential Cloud keys (chart `gateway.keySource: cloud`) there is no snapshot, and a Cloud outage or a wrong `cloud.url` or `cloud.address` shows only on requests, as 503 `key_registry_not_ready`. With a live catalog of an inference endpoint (chart `gateway.providerFeed.pricingUrl` set to it), in either key source, it also reports 503 `catalog_not_ready` until it has accepted a first catalog; a wrong catalog URL or token, or an empty catalog, keeps a new gateway at 503. A gateway that has accepted one stays ready and keeps it when later polls fail. It does not call the inference upstream. Inference availability does not control gateway readiness (services/gateway/src/lib.rs, `ready`).",
         "responses": {
           "200": {
-            "description": "Ready: the gateway holds a key snapshot, or (cloud mode) needs none.",
+            "description": "Ready: the gateway holds a key snapshot, or (cloud mode) needs none, and, with a live catalog, has accepted a catalog.",
             "content": {
               "application/json": {
                 "schema": {

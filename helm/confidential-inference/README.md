@@ -28,8 +28,9 @@ requests and signed admin requests use that same entry path. The gateway reads
 its API-key pepper (and, with `gateway.keySource: admin`, its admin client
 configuration) from C8s application-secret memory. It keeps no state on disk. With
 `gateway.keySource: admin` (the default), it pulls the API keys from the admin
-(`gateway.admin` is its egress), is Ready only once it holds them, and sends
-usage events back to the admin (`gateway.usage.enabled`).
+(`gateway.admin` is its egress), is Ready only once it holds them (and, with a
+live catalog, once it accepted a catalog), and sends usage events back to the
+admin (`gateway.usage.enabled`).
 
 The gateway no longer serves `/attestation` (clients verify the front door with
 TEErminator; see [client verification](../../docs/verification.md)). The chart
@@ -88,7 +89,8 @@ reference for that contract.
   address and `0.0.0.0`. It must be a stable address that Cloud publishes for
   the API origin (one that does not change without an operator action): a
   moved address makes every new key `503` until the value is updated and the
-  gateway rolled (`docs/runbooks/cloud-key-source.md`).
+  gateway moved to a new gateway slot (`docs/runbooks/cloud-key-source.md`,
+  "Cloud's address changes").
 - `hostAliases` pins the origin's host to `gateway.cloud.address`; the
   `gateway-to-router` NetworkPolicy and the allowlist allow that one /32 on
   TCP 443. There are no `GATEWAY_ADMIN_*` environment variables or admin
@@ -196,8 +198,11 @@ reference for that contract.
   pod or gateway slot takes no traffic. Alert on that counter rising.
 - Cloud leaves out a deployment without a usable price, with no error, so its
   catalog can be empty. An empty catalog is refused (`empty_catalog`): it
-  would serve no model. So a model whose deployment is removed or loses its
-  price stays callable at the last good catalog. To take a model out of
+  would serve no model. So removing the endpoint's last deployment, or its
+  price, leaves its model callable at the last good catalog. Removing a
+  deployment while another priced one is left gives a catalog that is
+  accepted, and the removed model answers `404` from the next poll, with
+  requests still running on it. To take a model out of
   service on purpose, the last one included, set its deployment to
   `draining` with `trafficPercent: 0` in the endpoint's record while it still
   has its price: the catalog is accepted and the model, with its aliases, is

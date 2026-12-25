@@ -70,7 +70,9 @@ The admin computes totals from the stored events by minute of `ended_at_ms`, pro
 
 ## Configuration
 
-The gateway reads one field of the Trust Authority secret `/confidential-inference/gateway/product-usage`: `token`, the bearer token for the admin. It ignores every other field of the secret. The rest comes from pinned environment values, which the allowlist pins with the rest of the gateway's environment:
+This section is the admin key source; with Confidential Cloud the gateway reads the reporter secret instead and `gateway.cloud.usageUrl` and `gateway.cloud.location` from its pinned settings (see [Confidential Cloud usage reports](#confidential-cloud-usage-reports)). `GATEWAY_USAGE_ENABLED` and `GATEWAY_USAGE_MODELS` below hold for both.
+
+With the admin, the gateway reads one field of the Trust Authority secret `/confidential-inference/gateway/product-usage`: `token`, the bearer token for the admin. It ignores every other field of the secret. The rest comes from pinned environment values, which the allowlist pins with the rest of the gateway's environment:
 
 | Value | Chart value | Meaning |
 | --- | --- | --- |
