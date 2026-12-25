@@ -157,6 +157,54 @@ class ConfidentialSglangPinTests(unittest.TestCase):
                 CSR.pin(RECORD, spec, inputs, fetch=lambda name, _directory: data,
                         extract=lambda _reference: {LAYOUT: other})
 
+    def test_secondary_pin_and_render_preserve_the_primary_and_use_the_correct_plan(self):
+        source = fixture_record()["sourceCommit"]
+        second = "images-" + "a" * 12
+        record = json.dumps(fixture_record()).replace(source, "a" * 40).replace("e" * 64, "b" * 64).encode()
+        primary = CSR.read_layouts(RECORD, source, FIXTURES)
+        plan = primary[LAYOUT].replace(source.encode(), b"a" * 40)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(CSR, "INPUTS", Path(tmp) / "inputs"):
+            inputs = CSR.INPUTS
+            shutil.copytree(FIXTURES, inputs)
+            spec = Path(tmp) / "spec.yaml"
+            original = f"confidentialSglang:\n  record: {RECORD} # keep the primary\n"
+            for existing in ("", "  secondaryRecord: images-222222222222\n"):
+                spec.write_text(original + existing)
+                CSR.pin(second, spec, inputs, fetch=lambda *_: record, extract=lambda _: {LAYOUT: plan},
+                        secondary=True)
+                self.assertEqual(spec.read_text(), original + f"  secondaryRecord: {second}\n")
+                self.assertEqual(CSR.read_layouts(RECORD, source, inputs), primary)
+                self.assertEqual((inputs / f"{RECORD}.json").read_bytes(), (FIXTURES / f"{RECORD}.json").read_bytes())
+            with self.assertRaisesRegex(CSR.RecordError, "must differ"):
+                CSR.pin(RECORD, spec, inputs, secondary=True)
+            pin = CSR.release_pin(yaml.safe_load(spec.read_text())["confidentialSglang"], inputs)
+            key = CSR.SECONDARY_ENGINE_KEY
+            release = {"images": CSR.chart_images(pin), "confidentialSglang": pin,
+                       "recipes": {"recipes": {DSV41.parent.name: CSR.sha256(DSV41.read_bytes())}}}
+            pair = RV.secondary_values(DSV41, release)["inference"]
+            self.assertEqual(pair["engineImage"], key)
+            self.assertEqual(pair["pair"]["layoutSha256"], CSR.sha256(plan))
+            self.assertNotEqual(pair["pair"]["layoutSha256"], pin["layouts"][LAYOUT])
+            with self.assertRaisesRegex(RV.RecipeError, "requires --release"):
+                RV.secondary_values(DSV41, None)
+            with self.assertRaisesRegex(RV.RecipeError, "pair recipe"):
+                RV.secondary_values(QWEN, release)
+            for fields, value in (
+                (("images", key), release["images"]["confidentialSglangEngine"]),
+                (("recipes", "recipes", DSV41.parent.name), "other"),
+                (("confidentialSglang", "secondaryRecord"), RECORD),
+                (("confidentialSglang", "secondaryRecordSha256"), pin["recordSha256"]),
+                (("confidentialSglang", "secondaryEngine"), pin["images"]["engine"]),
+                (("confidentialSglang", "secondaryLayouts", LAYOUT), pin["layouts"][LAYOUT]),
+            ):
+                bad = copy.deepcopy(release)
+                target = bad
+                for field in fields[:-1]:
+                    target = target[field]
+                target[fields[-1]] = value
+                with self.subTest(field=fields), self.assertRaises(RV.RecipeError):
+                    RV.secondary_values(DSV41, bad)
+
     def test_render_reads_a_confidential_sglang_image_config_from_the_registry(self):
         render = load("render_allowlist_recipes", "scripts/render-allowlist.py")
         image = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "e" * 64

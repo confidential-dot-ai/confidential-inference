@@ -28,7 +28,9 @@ only.
 
 Without --release, the image keys and the layouts are those of release/spec.yaml.
 With --release, a pair recipe's layout must have the SHA-256 that the
-release manifest binds (confidentialSglang.layouts).
+release manifest binds (confidentialSglang.layouts). For a pool on the
+second engine, --secondary requires --release and uses secondaryLayouts.
+Verify the release signature before running this command.
 """
 
 from __future__ import annotations
@@ -525,6 +527,34 @@ def recipe_values(recipe: dict[str, Any], images: dict[str, Any], release: dict[
     return values(recipe, images, layout)
 
 
+def secondary_values(path: Path, release: dict[str, Any] | None) -> dict[str, Any]:
+    """Render a pair on the second GPU engine without changing the signed recipe."""
+    require(release is not None, "--secondary requires --release")
+    recipe = load(path)
+    replica = recipe["replica"]
+    require(replica["layout"] == "pair", "--secondary requires a pair recipe")
+    csr = confidential_sglang_release
+    require(release["recipes"]["recipes"].get(recipe["name"]) == csr.sha256(path.read_bytes()),
+            "the pair recipe differs from the release")
+    pin = release["confidentialSglang"]
+    name = pin.get("secondaryRecord")
+    require(name and name != pin["record"], "the release needs a distinct secondaryRecord")
+    key = csr.SECONDARY_ENGINE_KEY
+    try:
+        engine = csr.release_pin({"record": name}, csr.INPUTS)
+        layout = csr.read_layout(name, replica["plan"])
+    except csr.RecordError as error:
+        raise RecipeError(str(error)) from error
+    require(engine["recordSha256"] == pin.get("secondaryRecordSha256")
+            and engine["images"]["engine"] == pin.get("secondaryEngine")
+            and engine["images"]["engine"]["reference"] == release["images"].get(key),
+            "the secondary engine or record differs from the release")
+    require(pin.get("secondaryLayouts", {}).get(replica["plan"]) == layout["_sha256"],
+            "the secondary layout differs from the release")
+    selected = {**recipe, "engine": {**recipe["engine"], "image": key}}
+    return values(selected, release["images"], layout)
+
+
 def release_image_keys(release: dict[str, Any] | None) -> dict[str, Any]:
     """The chart image keys of a framework release manifest, or of release/spec.yaml."""
     if release is not None:
@@ -557,11 +587,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("recipe", type=Path)
     parser.add_argument("--release", type=Path, help="a framework release manifest (release-bundle.json)")
+    parser.add_argument("--secondary", action="store_true", help="use the release's second engine and pair layout")
     parser.add_argument("--output", type=Path, help="the values file to write (default: stdout)")
     args = parser.parse_args()
     try:
         release = json.loads(args.release.read_text(encoding="utf-8")) if args.release else None
-        output = dump(recipe_values(load(args.recipe), release_image_keys(release), release))
+        rendered = (secondary_values(args.recipe, release) if args.secondary
+                    else recipe_values(load(args.recipe), release_image_keys(release), release))
+        output = dump(rendered)
     except (RecipeError, OSError, KeyError, json.JSONDecodeError) as error:
         print(f"recipe-values: {error}", file=sys.stderr)
         return 1

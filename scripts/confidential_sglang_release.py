@@ -36,6 +36,7 @@ The spec ships with a placeholder record, `images-000000000000`. The release
 build refuses to build a release while the placeholder is the pin.
 
     python3 scripts/confidential_sglang_release.py pin images-0123456789ab
+    python3 scripts/confidential_sglang_release.py pin --secondary images-abcdef012345
     python3 scripts/confidential_sglang_release.py check
     python3 scripts/confidential_sglang_release.py check-image
 """
@@ -375,36 +376,51 @@ def check_image(name: str, inputs: Path = INPUTS,
 
 
 SPEC_LINE = re.compile(r"^(  record: )(images-[0-9a-f]{12})([ \t]*(?:#.*)?)$", re.MULTILINE)
+SECONDARY_LINE = re.compile(r"^(  secondaryRecord: )(images-[0-9a-f]{12})([ \t]*(?:#.*)?)$", re.MULTILINE)
 
 
 def pin(name: str, spec: Path = SPEC, inputs: Path = INPUTS,
         fetch: Callable[[str, Path], bytes] = download,
-        extract: Callable[[str], dict[str, bytes]] = image_layouts) -> None:
-    """Download and check record `name`, write it and its engine image's layouts to inputs/, and set
-    the one spec line."""
+        extract: Callable[[str], dict[str, bytes]] = image_layouts, *, secondary: bool = False) -> None:
+    """Download a checked record and layouts. Change only the selected spec key."""
+    import yaml
+
     validate_name(name)
     require(name != PLACEHOLDER, "the placeholder is not a published record")
+    text = spec.read_text(encoding="utf-8")
+    expected = yaml.safe_load(text)
+    section = expected["confidentialSglang"]
+    require(len(SPEC_LINE.findall(text)) == 1, f"{spec} must set confidentialSglang.record on one line")
+    key = "secondaryRecord" if secondary else "record"
+    if secondary:
+        require(name != section["record"], "the secondary record must differ from the primary record")
+    if secondary and key not in section:
+        updated = SPEC_LINE.sub(lambda m: f"{m[0]}\n  secondaryRecord: {name}", text)
+    else:
+        line = SECONDARY_LINE if secondary else SPEC_LINE
+        require(len(line.findall(text)) == 1, f"{spec} must set confidentialSglang.{key} on one line")
+        updated = line.sub(lambda m: f"{m[1]}{name}{m[3]}", text)
+    expected["confidentialSglang"][key] = name
+    require(yaml.safe_load(updated) == expected, f"cannot update only confidentialSglang.{key}")
     with tempfile.TemporaryDirectory(prefix="confidential-sglang-record-") as directory:
         data = fetch(name, Path(directory))
     try:
         record = validate_record(json.loads(data), name)
     except json.JSONDecodeError as error:
         raise RecordError(f"the record is not JSON: {error}") from error
-    text = spec.read_text(encoding="utf-8")
-    matches = SPEC_LINE.findall(text)
-    require(len(matches) == 1, f"{spec} must set confidentialSglang.record on one line")
     engine = record["images"]["engine"]
     layouts = extract(f"{engine['image']}@{engine['digest']}")
     inputs.mkdir(parents=True, exist_ok=True)
-    (inputs / f"{name}.json").write_bytes(data)
     write_layouts(name, layouts, record["sourceCommit"], inputs)
-    spec.write_text(SPEC_LINE.sub(lambda m: f"{m.group(1)}{name}", text), encoding="utf-8")
+    (inputs / f"{name}.json").write_bytes(data)
+    spec.write_text(updated, encoding="utf-8")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     pin_command = commands.add_parser("pin", help="download a record and pin it in release/spec.yaml")
+    pin_command.add_argument("--secondary", action="store_true", help="set only the additional GPU engine record")
     pin_command.add_argument("record", help="the record release name, images-<12hex>")
     commands.add_parser("check", help="check the pinned record")
     commands.add_parser("check-image", help="check the committed layouts against the pinned engine image")
@@ -413,14 +429,14 @@ def main() -> int:
         import yaml
 
         if args.command == "pin":
-            pin(args.record)
+            pin(args.record, secondary=args.secondary)
         section = yaml.safe_load(SPEC.read_text(encoding="utf-8")).get("confidentialSglang")
         if args.command == "check-image":
             check_image(validate_name(section["record"]))
             if "secondaryRecord" in section:
                 check_image(validate_name(section["secondaryRecord"]))
         print(json.dumps(release_pin(section), indent=2, sort_keys=True))
-    except (RecordError, OSError) as error:
+    except (RecordError, OSError, KeyError, TypeError, yaml.YAMLError) as error:
         print(f"confidential_sglang_release: {error}", file=sys.stderr)
         return 1
     return 0

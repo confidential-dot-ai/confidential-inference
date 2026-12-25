@@ -154,6 +154,12 @@ chart or recipe just to obtain a patch. When resuming an unsupported
 line, restore its input support and tests first. Remove a reader only
 after its last supported line and base release no longer need it.
 
+For two GPU engine versions, use `confidential_sglang_release.py pin
+--secondary` to add or replace the second record. Run `check-image` on
+both pins. After verifying the release, use `recipe-values.py --release
+<bundle> --secondary` for the second engine's pair pools. Never copy a
+primary launch plan to a second engine based on the plan name alone.
+
 The release check compares the entire `scripts/` directory, including
 new modules and packages. Only the exact standalone product commands in
 `PRODUCT_COMMANDS` can differ. Keep unrelated new tools outside that
