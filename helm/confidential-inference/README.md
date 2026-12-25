@@ -733,8 +733,12 @@ scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
 
 Only `drained` with zero active requests and a healthy peer permits planned
 maintenance. The command never deletes a worker. Keep the PD router pod and the
-discovery router stable. Keep both engine policies through the rollback
-window. After the worker is Ready, or to cancel a completed drain, run
+discovery router stable. Keep the signed C8s allowlist entries for both
+the old and the replacement worker templates through the rollback window.
+Each must authorize its own image digest and process arguments. Keep the
+pool's `pair-ingress` and `pd-router-paths` NetworkPolicies in place
+(append `-<pool>` for an additional pool). After the worker is Ready,
+or to cancel a completed drain, run
 
 ```sh
 scripts/ci replica resume blue-0 --context "$CTX" -n "$NS"
@@ -767,7 +771,8 @@ test -z "$hold"
 If a replacement fails while drained, keep the hold and the healthy peer.
 For this recovery only, use a reviewed forward Helm upgrade that restores
 just the previous approved worker template. Verify the diff first. Keep
-the `OnDelete` strategy, both worker policies, the control and its policy,
+the `OnDelete` strategy, both worker allowlist entries, the replica control
+template and its allowlist entry, all NetworkPolicies, the gateway,
 the PD routers and the discovery router unchanged. Never roll back to a
 revision that removes the control. Replace only the failed pod after
 checking its UID. Once it is Ready, use `resume` to test it and restore

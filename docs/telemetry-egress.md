@@ -45,12 +45,21 @@ for both workers and GPUs. The GPU hardware label stays `modelName`.
 A pool with zero replicas has no active targets. Removing a pool removes
 its discovery rules. A new model or port needs a new signed render.
 
-The collector uses `telemetry.identity.environment` and
-`telemetry.identity.deploymentName` for log and metric identity. Empty
-values inherit `environment` and `deployment`. The cluster label remains
-`telemetry.deployment`. These settings leave other workloads unchanged.
-The ingest certificate still binds the deployment name. Keep the generated
-collector and agent arguments intact when setting these labels.
+The collector adds these labels and log fields. Empty identity overrides
+inherit the chart's `environment` and `deployment`, respectively.
+
+| Value | Metric label | Log resource attribute | Log body field |
+| --- | --- | --- | --- |
+| `telemetry.identity.environment` | `environment` | `deployment.environment` | `environment` |
+| `telemetry.identity.deploymentName` | `deployment_name` | `k8s.cluster.name` | `deployment` |
+| `telemetry.deployment` | `cluster` | `service.namespace` | None |
+
+Select one deployment with `deployment_name`. The ingest certificate
+still binds that name. Workload settings stay unchanged. For example,
+the gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label still use
+the chart environment. Changing the collector identity changes its
+arguments. Render and sign the new C8s allowlist before rollout. Keep
+the generated arguments intact.
 
 ## 1. Rules
 
@@ -208,7 +217,8 @@ exit; like every pod it reaches DNS and the Trust Authority.
 |---|---|---|
 | Metric name | `gateway_requests` | The metric contract (`docs/observability-metrics.yaml`). |
 | Value and sample time | `3`, scrape time | Counts and latencies for operations and alerts. |
-| `environment`, `cluster`, `env` | `production` | Select the deployment (with `telemetry.metrics.ingest`, informational: select by `deployment_name`). |
+| `environment`, `cluster` | `production` | Collector environment and cluster. In ingest mode use `deployment_name` for selection. |
+| `env` | `candidate` | Workload environment. This can differ from the collector environment. |
 | `deployment_name` | `staging-0123456789ab` | The telemetry deployment name selects one deployment when two share `telemetry.deployment`. |
 | `job`, `component`, `replica` | `gateway` | Select the workload. |
 | `instance` | `10.52.1.7:9090` | The address of the scraped pod in the cluster. It is a server address, not a client address. It tells two replicas apart. |
