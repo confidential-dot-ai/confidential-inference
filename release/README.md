@@ -16,8 +16,10 @@ environment with `scripts/render-allowlist.py`. See the terms in
 The repository holds no digest of an image that it builds. The release build
 takes each one from the publication evidence and base release manifest, so a
 release needs no commit that pins image digests. The image source commit is
-the release commit, or the nearest earlier `main` commit with the same build
-inputs.
+the release commit or the nearest eligible first-parent ancestor. The
+build inputs must match. A build on `main` must be in the history of
+`origin/main`. A build on the release line also needs unchanged image
+publication controls. See the evidence checks below.
 
 ## Files
 
@@ -27,7 +29,7 @@ inputs.
 | `node-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the node image. It holds MRTD, RTMR1, and RTMR2 |
 | `ta-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `taImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
 | `inputs/image-config.json` | `generate-release-allowlist.py --refresh-image-config` | The `ENV`, `ENTRYPOINT`, and `CMD` of every image in `spec.yaml` that this repository does not build, and of the C8s core images. Review the diff by hand |
-| `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` | The confidential-sglang release record that `spec.yaml` `confidentialSglang.record` names: the engine and router images (and engine-cpu when present) by digest, their source commit, run ID and two build digests (`docs/confidential-sglang-images.md`) |
+| `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` or `pin --secondary` | The primary `record` supplies the engine, optional CPU engine and router. Optional `secondaryRecord` supplies a second GPU engine. The signed manifest binds both record digests, the engine references and their respective layouts (`layouts` and `secondaryLayouts`). See [SGLang images](../docs/confidential-sglang-images.md). |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit |
@@ -36,7 +38,9 @@ inputs.
 
 ## The release build
 
-A person pushes the tag `vX.Y.Z` on a main commit. The release workflow
+After [preflight](../docs/runbooks/developer-workflow.md#5-check-and-tag-a-release),
+an authorized maintainer tags the reviewed current tip of the matching
+protected `release/X.Y` branch as `vX.Y.Z`. The release workflow
 (`.github/workflows/release-bundle.yml`) runs `build-release-manifest.py` at
 the tag commit, signs the manifest, and attaches these files to the GitHub
 release with the signature, the tag commit, and the image publication
@@ -56,15 +60,27 @@ check on a downloaded release: `python3 scripts/check-public-images.py
 release-bundle.json`.
 
 The build takes the image digests from two sources — the publication artifact
-of a `release-images` run on `main`, and the signed manifest of its base
-release:
+of a `release-images` run on `main` or the matching protected `release/X.Y`
+branch, and the signed manifest of its base release.
 
 1. The image publication evidence. The workflow takes the artifact
-   `release-image-publication-<commit>` of the nearest main commit at or
+   `release-image-publication-<commit>` of the nearest trusted commit at or
    before the tag commit that a successful `release-images` run published
    (`find-image-publication-run.py`). No image build input may change between
-   that commit and the tag commit. Each image has one digest: the publish job
-   pushes only the digest that the deterministic rebuild audit proved.
+   that commit and the tag commit. A `main` run must come from a commit
+   reachable from `origin/main`. A release line run must use the same
+   image publication controls as the proposed release (`IMAGE_POLICY` in
+   `scripts/release_line.py`). The publish job pushes only the digest that
+   the deterministic rebuild audit proved.
+
+   The project trusts historical, audited `main` builds as the source
+   of the images already shipped in a verified release. A later change
+   to the publication tools alone should not replace those digests.
+   A maintenance build has a separate history, so it must also match
+   the current image policy. Both paths check the run, source commit,
+   artifact and intervening image inputs. Review the build evidence
+   before reuse. If a change corrects an invalid audit or invalidates
+   the old evidence, stop and get a new audited build.
 2. The signed manifest of the base release of that image run, when its
    `base_ref` is a release tag. The image run publishes only the images that
    changed after its base, so every other image keeps the digest of the base
@@ -84,24 +100,45 @@ so the build does not use it.
 
 ## Order
 
-1. Merge the change to main. A release needs no other commit.
-2. Run `release-images` on main with `publish` and `rebuild_audit` enabled and
-   the newest release tag as `base_ref`. The workflow selects every changed
-   repository image. It builds each selected image twice and requires equal
-   platform digests. It then pushes the first audited OCI archive, so the
-   pushed digest is the audited digest. The run writes one publication
-   artifact, `release-image-publication-<commit>`. When no image changed
-   since the newest image run, skip this step. A package that the run
-   creates is private: make it public before you tag, or the release
-   workflow refuses to sign.
-3. Tag the commit `vX.Y.Z` and push the tag. The release workflow builds,
-   signs, and publishes the release. A fix is a new patch version. Tags never
-   move, so a failed release uses the next patch number.
+1. Follow [the developer workflow](../docs/runbooks/developer-workflow.md#2-branch-model).
+   Cut `release/X.Y` at stabilization or resume it at the last verified tag.
+   First merge the release policy on `main`, then backport it to the line
+   and verify parity. The shared tools must still accept the line's
+   [existing inputs](../docs/runbooks/developer-workflow.md#supported-formats).
+   Review the product patch separately.
+2. Check for audited image evidence. Reuse an eligible run when no image
+   input changed. Otherwise run `Release images` on the protected line
+   with `publish` and `rebuild_audit` enabled. For a patch, start with the
+   previous tag on the same line. If the evidence expired or the image
+   controls changed and that base selects no images, choose an earlier
+   reviewed base covering the required builds. Check the selection before
+   dispatch. For a new minor, choose a reviewed tag
+   on the first-parent history of the dispatch commit. If no tag applies,
+   choose a reviewed ancestor commit. A commit base requires fresh evidence
+   for **every** repository image. Use its full SHA for both inputs.
+   Check ancestry before dispatch. For example, for a new minor,
+
+   ```sh
+   git fetch --tags origin
+   head=$(git rev-parse 'origin/release/1.1^{commit}')
+   git log --first-parent --decorate --oneline "$head"
+   # Set base_ref to a reviewed tag or full commit from this history.
+   base_ref_commit=$(git rev-parse --verify "${base_ref:?}^{commit}") &&
+     git merge-base --is-ancestor "$base_ref_commit" "$head"
+   ```
+
+   Stop if either check fails or the dispatch tip changed. Check both
+   clean builds agree and each published digest is public. A build on a
+   maintenance line must pass the same policy checks as the release.
+3. [Check and tag the exact tip](../docs/runbooks/developer-workflow.md#5-check-and-tag-a-release).
+   A read-only job checks the line and policy before signing. The tag
+   workflow signs and publishes the release. Use the next patch number
+   for a fix. Keep all existing tags and published assets intact.
 
 To build the release again from the tagged tree and compare it:
 
 ```sh
-python3 scripts/build-release-manifest.py \
+python3 -I -B scripts/build-release-manifest.py \
   --tag vX.Y.Z \
   --source-commit "$(git rev-parse vX.Y.Z^{commit})" \
   --image-publication image-publication-manifest.json \

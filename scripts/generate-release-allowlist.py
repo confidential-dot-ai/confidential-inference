@@ -21,10 +21,11 @@ internal release runbook describes:
    version in release/inputs/cdi/.
 
 The script never learns a value from a running container. A value that no
-pinned source can give (for example a node IP) is an error. Two exceptions:
+pinned source can give (for example a node IP) is an error. Exceptions:
 a DaemonSet container may read its node name (`spec.nodeName`), and the pods
 of a StatefulSet differ in HOSTNAME (and a `metadata.name` variable), whatever
-its replica count, so that a scale needs no new allowlist. An entry with such
+its replica count, so that a scale needs no new allowlist. Only the replica-control
+client accepts a per-Job request from its designated Pod annotation. An entry with such
 a variable is `env: match`, with that variable `present` and every other
 variable `exact`. A container that sets its own HOSTNAME has that value.
 
@@ -169,11 +170,16 @@ def render_chart(
 
 
 def controllers(documents: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    return {
+    result = {
         f"{item['kind']}/{item['metadata']['name']}": item
         for item in documents
         if item.get("kind") in {"Deployment", "StatefulSet", "DaemonSet"}
     }
+    for item in documents:
+        if item.get("kind") == "PodTemplate" and item["metadata"]["name"] == "replica-control":
+            # Use the same template path for policy calculations as other controllers.
+            result["PodTemplate/replica-control"] = {**item, "spec": {"template": item["template"]}}
+    return result
 
 
 def slot_workloads(workloads: list[dict[str, Any]], rendered: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -326,6 +332,10 @@ def container_env(
                 value = pod_name(controller)
             elif field == "metadata.namespace":
                 value = policy["chart"]["namespace"]
+            elif (controller["kind"] == "PodTemplate" and controller["metadata"]["name"] == "replica-control"
+                  and container["name"] == "client" and name == "REPLICA_REQUEST"
+                  and field == "metadata.annotations['confidential.ai/replica-request']"):
+                value = OPEN_VALUE
             elif field == "spec.nodeName" and controller["kind"] == "DaemonSet":
                 # A DaemonSet pod runs once on each node, so the node name
                 # differs per pod: the entry requires the variable and admits
@@ -648,6 +658,9 @@ def derive(
     mount_policies: dict[str, Any],
     secret_reads: list[str],
 ) -> dict[str, Any]:
+    if controller["kind"] == "PodTemplate":
+        # c8s derives from a Pod. Job metadata is never part of the command.
+        controller = {"apiVersion": "v1", "kind": "Pod", **controller["spec"]["template"]}
     with tempfile.TemporaryDirectory(prefix="release-allowlist-") as directory:
         base = Path(directory)
         (base / "object.json").write_text(json.dumps(controller))
@@ -684,13 +697,10 @@ def signed_c8s_release(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, A
     """
     key = (c8s["release"], c8s["sourceCommit"])
     if key not in SIGNED_RELEASES:
-        with tempfile.TemporaryDirectory(prefix="c8s-release-") as directory:
-            try:
-                signed, path = c8s_releases.signed_allowlist_seed(
-                    c8s["release"], c8s["sourceCommit"], Path(directory), allow_beta="-beta." in c8s["release"])
-            except (c8s_releases.ReleaseError, ValueError) as error:
-                raise GenerationError(f"no signed C8s allowlist seed for {c8s['release']}: {error}") from error
-            SIGNED_RELEASES[key] = (signed, read_json(path))
+        try:
+            SIGNED_RELEASES[key] = c8s_releases.verified_seed(c8s)
+        except c8s_releases.ReleaseError as error:
+            raise GenerationError(str(error)) from error
     signed, seed = SIGNED_RELEASES[key]
     return copy.deepcopy(signed), copy.deepcopy(seed)
 
@@ -698,18 +708,14 @@ def signed_c8s_release(c8s: dict[str, Any]) -> tuple[dict[str, Any], dict[str, A
 def core_seed(c8s: dict[str, Any]) -> dict[str, Any]:
     """The seed entries the release allowlist must mirror: the signed seed asset of the pinned C8s release."""
     _signed, seed = signed_c8s_release(c8s)
-    if seed.get("schema") != "c8s.allowlist/v1" or not isinstance(seed.get("workloads"), dict):
-        raise GenerationError("the C8s node seed has no valid allowlist")
     return seed["workloads"]
 
 
 def component_set_file(c8s: dict[str, Any]) -> bytes:
-    """The component set file of the pinned commit in release/inputs/c8s-component-sets/:
-    the bytes of the C8s release asset, which scripts/bump-c8s.py records."""
-    path = ROOT / "release/inputs/c8s-component-sets" / (c8s["sourceCommit"] + ".json")
-    if not path.exists():
-        raise GenerationError(f"no C8s component set file for {c8s['sourceCommit']}; run scripts/bump-c8s.py")
-    return path.read_bytes()
+    try:
+        return c8s_releases.component_set_file(c8s, ROOT)
+    except c8s_releases.ReleaseError as error:
+        raise GenerationError(str(error)) from error
 
 
 def component_set_version(c8s: dict[str, Any]) -> str:
@@ -728,9 +734,10 @@ def components_section(c8s: dict[str, Any]) -> dict[str, Any]:
 
 
 def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
-    """The pinned release's component set: its version, and the name and SHA-256 of the C8s release asset."""
-    return {"version": component_set_version(c8s), "asset": f"component-set-{c8s_releases.PLATFORM}.json",
-            "sha256": "sha256:" + hashlib.sha256(component_set_file(c8s)).hexdigest()}
+    try:
+        return c8s_releases.component_set_pin(c8s, ROOT)
+    except c8s_releases.ReleaseError as error:
+        raise GenerationError(str(error)) from error
 
 
 def render_component_set(executable: Path, inputs: dict[str, Any]) -> bytes:

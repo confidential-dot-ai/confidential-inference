@@ -1,6 +1,6 @@
 name: Signed release bundle
 
-# A person pushes a protected tag vX.Y.Z on a main commit. This workflow
+# A person pushes a protected tag vX.Y.Z at the tip of release/X.Y. This workflow
 # builds the framework release of that commit, signs its manifest, and
 # publishes the manifest and the chart package. It renders no allowlist and
 # reads no deployment value.
@@ -20,7 +20,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # No OIDC token, release environment or execution of the tagged tree here.
+  authorize-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: check out the current signing policy
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: verify protected release branch and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/release_line.py --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --pushed
+
   sign-release-bundle:
+    needs: authorize-release
     name: sign
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -37,6 +57,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: validate tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A fix uses a new patch version. Tags are never moved or reused.
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "The release version is already published." >&2
+            exit 1
+          fi
+
       - name: install python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -46,37 +78,15 @@ jobs:
 
       - name: install schema validator
         run: |
-          python3 -m pip install --require-hashes \
+          python3 -I -B -m pip install --require-hashes \
             --requirement scripts/requirements-release-signing.txt
-
-      - name: validate tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A fix uses a new patch version. Tags are never moved or reused.
-          git fetch --no-tags origin \
-            '+refs/heads/main:refs/remotes/origin/main'
-          if gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "The release version is already published." >&2
-            exit 1
-          fi
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
-            || { echo "A release tag is vX.Y.Z." >&2; exit 1; }
-          # An earlier staging release pushed chart version X.Y.Z for vX.Y.Z-staging.
-          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}-staging" >/dev/null; then
-            echo "${RELEASE_TAG}-staging exists, and its chart has version ${RELEASE_TAG#v}. Use a higher version." >&2
-            exit 1
-          fi
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main \
-            || { echo "The release tag does not point to a commit on main." >&2; exit 1; }
 
       - name: install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: v3.1.2
 
-      # The release names the image publication of the nearest main commit at
+      # The release names the image publication of the nearest trusted commit at
       # or before the tag commit. No image build input may change in between.
       - name: find image evidence
         id: publication
@@ -84,7 +94,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           select=(--tag "$RELEASE_TAG")
-          python3 scripts/find-image-publication-run.py \
+          python3 -I -B scripts/find-image-publication-run.py \
             --repository "$GITHUB_REPOSITORY" \
             --release-commit "$(git rev-parse HEAD)" \
             "${select[@]}" >> "$GITHUB_OUTPUT"
@@ -100,20 +110,18 @@ jobs:
 
       - name: check image evidence
         run: |
-          python3 scripts/image-publication-manifest.py check \
+          python3 -I -B scripts/image-publication-manifest.py check \
             dist/image-publication-manifest.json
 
       - name: verify c8s source lock
         run: |
-          c8s_commit="$(python3 -c 'import yaml; print(yaml.safe_load(open("release/spec.yaml"))["c8s"]["sourceCommit"])')"
+          c8s_commit="$(python3 -I -B -c 'import yaml; print(yaml.safe_load(open("release/spec.yaml"))["c8s"]["sourceCommit"])')"
           [[ "$c8s_commit" =~ ^[0-9a-f]{40}$ ]] \
             || { echo "release/spec.yaml c8s.sourceCommit is invalid." >&2; exit 1; }
           c8s_dir="$RUNNER_TEMP/c8s-source"
           rm -rf "$c8s_dir"
           git init -q "$c8s_dir"
-          git -C "$c8s_dir" fetch --depth 1 --no-tags \
-            https://github.com/confidential-dot-ai/confidential-kubernetes.git "$c8s_commit"
-          python3 scripts/verify-c8s-admission-source.py \
+          python3 -I -B scripts/verify-c8s-admission-source.py --fetch \
             --repository "$c8s_dir" \
             --lock release/inputs/c8s-source-lock.json \
             --commit "$c8s_commit"
@@ -123,14 +131,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git rev-parse HEAD > dist/release-tag-commit.txt
-          python3 scripts/build-release-manifest.py \
+          python3 -I -B scripts/build-release-manifest.py \
             --tag "$RELEASE_TAG" \
             --source-commit "$(git rev-parse HEAD)" \
             --image-publication dist/image-publication-manifest.json \
             --output-dir dist
 
       - name: check that every image is public
-        run: python3 scripts/check-public-images.py dist/release-bundle.json
+        run: python3 -I -B scripts/check-public-images.py dist/release-bundle.json
 
       - name: sign bundle
         run: |
@@ -140,7 +148,7 @@ jobs:
 
       - name: verify signature offline
         run: |
-          python3 scripts/verify-release-bundle-signature.py \
+          python3 -I -B scripts/verify-release-bundle-signature.py \
             --bundle dist/release-bundle.json \
             --signature-bundle dist/release-bundle.sigstore.json \
             --cosign "$(command -v cosign)"
@@ -163,6 +171,11 @@ jobs:
   publish-release:
     name: publish
     needs: sign-release-bundle
+    # Serialize the Latest read and creation across tags. Builds and signing
+    # stay independent. Keep waiting publications when a third tag arrives.
+    concurrency:
+      group: publish-framework-release
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -246,13 +259,26 @@ jobs:
             echo "The GitHub Release already exists. Refusing to replace signed assets." >&2
             exit 1
           fi
+          # A maintenance patch must not displace a newer minor at /releases/latest.
+          if ! current="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>"$RUNNER_TEMP/latest.err")"; then
+            # A repository with no published releases has no Latest endpoint yet.
+            if ! grep -Fq '(HTTP 404)' "$RUNNER_TEMP/latest.err"; then
+              cat "$RUNNER_TEMP/latest.err" >&2
+              exit 1
+            fi
+            current=''
+          fi
+          latest=()
+          if [[ -n "$current" && "$(printf '%s\n' "$current" "$RELEASE_TAG" | sort -V | tail -n 1)" == "$current" ]]; then
+            latest=(--latest=false)
+          fi
           if ! check_tag; then
             echo "The release tag changed during publication. Refusing publication." >&2
             exit 1
           fi
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
+            --verify-tag "${latest[@]}" \
             --target "$expected_commit" \
             --title "$RELEASE_TAG" \
             --notes "Signed Confidential Inference framework release. The signed file is the release manifest built from release/spec.yaml at the tag commit. It names every image digest, the chart package, C8s, the node image and the Trust Authority guest image. It holds no deployment settings: each deployment renders its own allowlist with scripts/render-allowlist.py." \

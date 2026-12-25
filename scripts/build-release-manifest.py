@@ -90,7 +90,8 @@ from typing import Any
 import jsonschema
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
+import c8s_release
 import confidential_sglang_release
 import release_signature
 import release_spec
@@ -108,7 +109,6 @@ TRUST_POLICY = release_signature.POLICY_PATH
 REPOSITORY = "https://github.com/confidential-dot-ai/confidential-inference"
 IMAGE_SELECTOR = runpy.run_path(str(ROOT / "scripts/affected-release-images.py"))
 PUBLICATION = runpy.run_path(str(ROOT / "scripts/image-publication-manifest.py"))
-ALLOWLIST_GENERATOR = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
 RECIPES = runpy.run_path(str(ROOT / "scripts/recipe-values.py"))
 RECIPES_FILE = "recipes.json"
 RECIPES_SCHEMA = "confidential.ai/recipes/v1"
@@ -171,6 +171,8 @@ def validate_spec(spec: Any) -> dict[str, Any]:
         confidential_sglang_release.validate_name(section["record"])
         if "secondaryRecord" in section:
             confidential_sglang_release.validate_name(section["secondaryRecord"])
+            require(section["secondaryRecord"] != section["record"],
+                    "the secondary record must differ from the primary record")
     except confidential_sglang_release.RecordError as error:
         raise ManifestError(str(error)) from error
     c8s = spec["c8s"]
@@ -433,6 +435,10 @@ def validate_schema(manifest: dict[str, Any]) -> None:
     if errors:
         location = ".".join(str(part) for part in errors[0].path) or "manifest"
         raise ManifestError(f"the manifest does not match {path.name}: {location}: {errors[0].message}")
+    if manifest["schema"] == SCHEMA:
+        pin = manifest["confidentialSglang"]
+        require(pin.get("secondaryRecord") != pin["record"],
+                "the secondary record must differ from the primary record")
 
 
 def signed_release(tag: str, directory: Path, what: str) -> dict[str, Any]:
@@ -554,8 +560,8 @@ def publication_binding(
 def component_set_pin(c8s: dict[str, Any]) -> dict[str, str]:
     """The component set every deployment allowlist carries, as the manifest names it."""
     try:
-        return ALLOWLIST_GENERATOR["component_set_pin"](c8s)
-    except ALLOWLIST_GENERATOR["GenerationError"] as error:
+        return c8s_release.component_set_pin(c8s, ROOT)
+    except c8s_release.ReleaseError as error:
         raise ManifestError(f"C8s component set: {error}") from error
 
 
@@ -568,12 +574,12 @@ def seed_images(c8s: dict[str, Any]) -> list[str]:
     C8s core images, for example kube-state-metrics.
     """
     try:
-        seed = ALLOWLIST_GENERATOR["core_seed"](c8s)
-    except ALLOWLIST_GENERATOR["GenerationError"] as error:
+        _statement, seed = c8s_release.verified_seed(c8s)
+    except c8s_release.ReleaseError as error:
         raise ManifestError(f"C8s seed: {error}") from error
     images = set()
-    for name, entry in seed.items():
-        for container in ALLOWLIST_GENERATOR["entry_containers"](entry):
+    for name, entry in seed["workloads"].items():
+        for container in (entry.get("initContainers") or []) + (entry.get("containers") or []):
             image = container.get("image")
             match = OCI.fullmatch(image) if isinstance(image, str) else None
             require(match is not None and match.group(2) == container.get("digest"),
