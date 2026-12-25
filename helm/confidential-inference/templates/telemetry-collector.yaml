@@ -22,13 +22,14 @@ relabel_configs:
   - {target_label: component, replacement: {{ .component | quote }}}
   - {target_label: model_name, replacement: {{ .model | quote }}}
   {{- /* Keep the pre-discovery job label so live series and alerts keep their identity.
-  The collector unescapes $$ before Prometheus expands capture group 1. */}}
+  Use a single $ for Prometheus capture groups. Kubelet rewrites doubled
+  dollars and C8s requires the exact rendered argument. */}}
   {{- if eq .component "inference-gpu" }}
-  - {source_labels: [replica], regex: "inference-(?:pair|worker)-(.+)", target_label: job, replacement: "inference-gpu-$$1"}
+  - {source_labels: [replica], regex: "inference-(?:pair|worker)-(.+)", target_label: job, replacement: "inference-gpu-$1"}
   {{- else if eq .component "inference-worker" }}
   - {source_labels: [replica], target_label: job}
   {{- else }}
-  - {source_labels: [replica], target_label: job, replacement: {{ printf "$$1-%s" .port | quote }}}
+  - {source_labels: [replica], target_label: job, replacement: {{ printf "$1-%s" .port | quote }}}
   {{- end }}
 {{- end -}}
 

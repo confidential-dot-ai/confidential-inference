@@ -745,7 +745,7 @@ the retained Job. It preserves the worker ID and excludes another drain.
 If the router or PD router identity has changed, stop and reconcile the live
 registration and eligibility label. Never clear a stale Job just to retry.
 
-Before any Helm upgrade or rollback, finish or resume every drain. A
+Before a planned Helm upgrade or rollback, finish or resume every drain. A
 rollback can remove the PodTemplate while a live PD router pod still has
 `confidential.ai/traffic-eligible=false`. In that case the CLI cannot
 launch its resume Job. Check that the retained Job is absent and every
@@ -760,6 +760,15 @@ test -z "$hold"
   jq -e '(.items | length) > 0 and all(.items[];
     .metadata.labels["confidential.ai/traffic-eligible"] == "true")'
 ```
+
+If a replacement fails while drained, keep the hold and the healthy peer.
+For this recovery only, use a reviewed forward Helm upgrade that restores
+just the previous approved worker template. Verify the diff first. Keep
+the `OnDelete` strategy, both worker policies, the control and its policy,
+the PD routers and the discovery router unchanged. Never roll back to a
+revision that removes the control. Replace only the failed pod after
+checking its UID. Once it is Ready, use `resume` to test it and restore
+traffic. Confirm `serving` and repeat the check above.
 
 If the check fails, keep the current control and its signed policy.
 Read the saved target, pod UIDs and router process ID. Compare them with
