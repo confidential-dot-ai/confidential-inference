@@ -661,6 +661,7 @@
           "required": ["attestedWorkload", "healthPort", "metricsPort", "resources"],
           "properties": {
             "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+            "kernelLog": {"type": "boolean"},
             "healthPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
             "metricsPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
             "resources": {"$ref": "#/definitions/resources"}

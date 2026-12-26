@@ -46,6 +46,7 @@ The log policy (templates/_log-policy.tpl). The node log agents apply it
 first; the collector applies it again to every record they send.
 */ -}}
 {{- $p := include "confidential-inference.logPolicy" . | fromYaml -}}
+{{- if not .Values.telemetry.nodeAgent.kernelLog }}{{ $_ := set $p "textSources" (without $p.textSources "node-kernel") }}{{ end -}}
 {{- $b := `log.cache["b"]` -}}
 {{- $svc := `resource.attributes["service.name"]` -}}
 {{- $sources := concat (list "gateway") (keys $p.structured | sortAlpha) $p.textSources -}}
@@ -287,7 +288,7 @@ processors:
     error_mode: silent
     metrics:
       metric:
-        - 'not IsMatch(metric.name, "^(node_log_agent[.]records|otelcol_process_.*|otelcol_receiver_(accepted|refused)_log_records.*|otelcol_exporter_(sent|send_failed)_log_records.*|otelcol_exporter_queue_(size|capacity).*)$")'
+        - 'not IsMatch(metric.name, "^(node_log_agent[.]records|{{ if $t.nodeAgent.kernelLog }}node_log_agent[.]kernel_gpu_faults|{{ end }}otelcol_process_.*|otelcol_receiver_(accepted|refused)_log_records.*|otelcol_exporter_(sent|send_failed)_log_records.*|otelcol_exporter_queue_(size|capacity).*)$")'
   transform/agent-metrics:
     error_mode: silent
     metric_statements:
