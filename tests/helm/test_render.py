@@ -712,6 +712,19 @@ def check_node_log_agent() -> None:
     gateway = next(item for item in documents if item["kind"] == "Deployment" and item["metadata"]["name"] == "gateway")
     assert not any(env["name"].startswith("OTEL_")
                    for env in gateway["spec"]["template"]["spec"]["containers"][0].get("env", []))
+    # telemetry.nodeAgent.kernelLog adds one read-only host path, the C8s
+    # worker's kernel-log directory, and one receiver of its one file.
+    kernel_agent, kernel_config = node_log_agent(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab",
+                                                        "--set", "telemetry.nodeAgent.kernelLog=true"))
+    kernel_pod = kernel_agent["spec"]["template"]["spec"]
+    kernel_volumes = {volume["name"]: volume for volume in kernel_pod["volumes"]}
+    assert set(kernel_volumes) == {"pod-logs", "state", "kernel-log"}
+    assert kernel_volumes["kernel-log"]["hostPath"] == {"path": "/var/log/c8s-kernel", "type": "DirectoryOrCreate"}
+    assert {"name": "kernel-log", "mountPath": "/var/log/c8s-kernel", "readOnly": True} in (
+        kernel_pod["containers"][0]["volumeMounts"])
+    assert kernel_config["receivers"]["filelog/kernel"]["include"] == ["/var/log/c8s-kernel/kernel.log"]
+    assert kernel_config["service"]["pipelines"]["logs/read"]["receivers"] == ["filelog", "filelog/kernel"]
+    assert set(kernel_config["exporters"]) == {"otlphttp/collector"}
     # Staging and production log alike: the pipelines differ only in the identity labels.
     other = render(*TELEMETRY, "--set", "deployment=production-fedcba987654", "--set", "environment=production")
     assert node_log_agent(other)[1] == config

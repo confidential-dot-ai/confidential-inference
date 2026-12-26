@@ -12,6 +12,13 @@ The kubelet writes the log files as root, mode 0640; the agent runs as a
 non-root user in group 0 (supplementalGroups) to read them. The read position
 of each file is kept in an in-memory emptyDir, so a restarted container goes
 on where it stopped; a new pod reads each current file again from its start.
+
+With telemetry.nodeAgent.kernelLog, the agent also reads the guest kernel's
+warnings and GPU driver lines (NVRM, Xid, NVLink) that the C8s worker image
+writes to /var/log/c8s-kernel/kernel.log (kernel-log-export.service), as the
+node-kernel text source: the message, with addresses replaced, cut to 256
+characters. A kernel PCI address (0000:1b:00) is written 0000-1b-00 first, so
+the address replacement keeps the GPU it names.
 */ -}}
 {{- define "confidential-inference.nodeLogAgent.config" -}}
 {{- $t := .Values.telemetry -}}
@@ -30,6 +37,7 @@ on where it stopped; a new pod reads each current file again from its start.
 only the configured pools match. A pool scaled to 0 stays, so its last records leave. */ -}}
 {{- $pairNames := "inference-pair" -}}
 {{- $routerNames := "pd-router" -}}
+{{- $kernelLog := "/var/log/c8s-kernel/kernel.log" -}}
 {{- with .Values.inference.additionalPairPools -}}
 {{- range . -}}
 {{- $inference := dict "pair" $.Values.inference.pair -}}
@@ -102,6 +110,30 @@ receivers:
         regex: '^time=\S+ level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|[^\s"]+)(?: host=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: path=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: route=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: status=(?P<status>[1-5][0-9][0-9]))?(?: code=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: backend=(?P<backend>[^\s"]+))?(?: stage=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: error_class=(?P<error_class>[a-z_]+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|[^\s"]+))?'
         parse_to: attributes.record
         on_error: send_quiet
+  {{- if $a.kernelLog }}
+  # The guest kernel's lines (C8s kernel-log-export.service): one JSON object
+  # per line, {"time": <unix seconds>, "priority": <0-7>, "msg": "..."}. The
+  # file is written again from the boot's start when the exporter restarts;
+  # the stored offset skips what was read.
+  filelog/kernel:
+    include: [{{ $kernelLog }}]
+    start_at: beginning
+    include_file_path: true
+    include_file_name: false
+    storage: file_storage
+    poll_interval: 1s
+    max_log_size: 4KiB
+    retry_on_failure:
+      enabled: true
+    operators:
+      - type: json_parser
+        parse_to: attributes.record
+        on_error: send_quiet
+        timestamp:
+          parse_from: attributes.record.time
+          layout_type: epoch
+          layout: s
+  {{- end }}
   # The agent's own otelcol_* metrics, from its loopback listener.
   prometheus/self:
     config:
@@ -133,6 +165,9 @@ processors:
       - {{ printf "set(%s, \"inference-pair\") where %s and %s == \"sglang-pair\" and IsMatch(%s, %s)" $src $inNs $container $pod (printf "^%s-[0-9]+$" $pairNames | toJson) | toJson }}
       - {{ printf "set(%s, \"telemetry-collector\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^telemetry-collector-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"node-log-agent\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^node-log-agent-\")" $src $inNs $container $pod | toJson }}
+      {{- if $a.kernelLog }}
+      - {{ printf "set(%s, \"node-kernel\") where log.attributes[\"log.file.path\"] == %s" $src (toJson $kernelLog) | toJson }}
+      {{- end }}
       - {{ printf "set(%s, \"c8s\") where %s or (%s and (%s))" $src (join " or " $c8sNs) $inNs (join " or " $c8sCtr) | toJson }}
       - {{ printf "set(%s, log.attributes[\"record\"]) where %s != nil and IsMap(log.attributes[\"record\"])" $r $src | toJson }}
       # The gateway: the audit record as its own fields, or a fixed message.
@@ -154,6 +189,10 @@ processors:
       # (::ffff:198.51.100.77) collapse to one [ip].
       - {{ printf "set(%s, %s[\"msg\"]) where %s and IsString(%s[\"msg\"])" $msg $r $isText $r | toJson }}
       - {{ printf "replace_pattern(%s, \"^\\\"(.*)\\\"$\", \"$1\")" $msg | toJson }}
+      {{- if $a.kernelLog }}
+      # A kernel PCI address names the GPU: keep it out of the IPv6 replacement.
+      - {{ printf "replace_pattern(%s, \"\\\\b0000:([0-9a-f]{2}):([0-9a-f]{2})\\\\b\", \"0000-$1-$2\") where %s == \"node-kernel\"" $msg $src | toJson }}
+      {{- end }}
       - {{ printf "replace_pattern(%s, \"(?i)bearer\\\\s+[A-Za-z0-9._~+/=-]+\", \"Bearer [REDACTED]\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, \"(?i)(authorization|user-agent|x-api-key)[\\\"']?\\\\s*[:=]\\\\s*.*\", \"$1=[REDACTED]\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, %s, \"[ip]\")" $msg (toJson `(?i)(\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){1,5}:([0-9]{1,3}\.){3}[0-9]{1,3}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){1,6}:[0-9a-f]{1,4}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,6}::|::(([0-9a-f]{1,4}:){0,5}([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,6})\b)`) | toJson }}
@@ -167,6 +206,13 @@ processors:
       {{- include "confidential-inference.logPolicy.c8sTextFields.classify" (dict "out" $out "record" $r "when" $c8sWhen "policy" $p) | nindent 6 }}
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $out "when" $c8sWhen "fields" $p.c8sTextFields) | nindent 6 }}
       - {{ printf "set(%s[\"level\"], ToLowerCase(%s[\"level\"])) where (%s or %s == \"gateway\") and %s != nil and IsString(%s[\"level\"]) and IsMatch(%s[\"level\"], \"^(?i)(trace|debug|info|warn|warning|error|dpanic|panic|fatal)$\")" $out $r $isText $src $out $r $r | toJson }}
+      {{- if $a.kernelLog }}
+      # A kernel line's level from its syslog priority: 0-3 error, 4 warn, 5-7 info.
+      {{- $kernelOut := printf "%s == \"node-kernel\" and %s != nil and (IsInt(%s[\"priority\"]) or IsDouble(%s[\"priority\"]))" $src $out $r $r }}
+      - {{ printf "set(%s[\"level\"], \"error\") where %s and Int(%s[\"priority\"]) <= 3" $out $kernelOut $r | toJson }}
+      - {{ printf "set(%s[\"level\"], \"warn\") where %s and Int(%s[\"priority\"]) == 4" $out $kernelOut $r | toJson }}
+      - {{ printf "set(%s[\"level\"], \"info\") where %s and Int(%s[\"priority\"]) >= 5" $out $kernelOut $r | toJson }}
+      {{- end }}
       # Identity. The node name comes from spec.nodeName (NODE_NAME).
       - 'set(log.cache["node"], "${env:NODE_NAME}")'
       - 'set(log.cache["node"], "invalid") where not IsMatch(log.cache["node"], "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")'
@@ -213,6 +259,14 @@ connectors:
         attributes:
           - {key: source, default_value: unlisted}
           - {key: kept, default_value: false}
+      {{- if $a.kernelLog }}
+      # node_log_agent.kernel_gpu_faults: the node's kernel lines of a GPU fault
+      # (an NVIDIA Xid or SXid, or a GPU that fell off the bus), for alerts.
+      node_log_agent.kernel_gpu_faults:
+        description: Guest kernel lines of an NVIDIA Xid or SXid, or of a GPU that fell off the bus.
+        conditions:
+          - 'log.attributes["source"] == "node-kernel" and log.attributes["kept"] == true and IsMatch(log.body, "Xid|GPU has fallen off")'
+      {{- end }}
   forward/kept: {}
 exporters:
   otlphttp/collector:
@@ -233,7 +287,7 @@ service:
         - pull: {exporter: {prometheus: {host: 127.0.0.1, port: {{ $a.metricsPort }}}}}
   pipelines:
     logs/read:
-      receivers: [filelog]
+      receivers: [filelog{{ if $a.kernelLog }}, filelog/kernel{{ end }}]
       processors: [memory_limiter, transform/classify]
       exporters: [count, forward/kept]
     logs:
@@ -324,11 +378,24 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/node-log-agent
+            {{- if $a.kernelLog }}
+            - name: kernel-log
+              mountPath: /var/log/c8s-kernel
+              readOnly: true
+            {{- end }}
       volumes:
         - name: pod-logs
           hostPath:
             path: /var/log/pods
             type: Directory
+        {{- if $a.kernelLog }}
+        # The C8s worker image's kernel-log-export.service writes it. On an
+        # older image the kubelet creates it empty, and nothing is read.
+        - name: kernel-log
+          hostPath:
+            path: /var/log/c8s-kernel
+            type: DirectoryOrCreate
+        {{- end }}
         - name: state
           emptyDir:
             medium: Memory

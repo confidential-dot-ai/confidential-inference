@@ -780,6 +780,12 @@ telemetry:
   # same pinned collector image.
   nodeAgent:
     attestedWorkload: node-log-agent
+    # Also ship the guest kernel's warnings and GPU driver lines (NVRM, Xid,
+    # NVLink) as the node-kernel source. Needs a C8s worker image with
+    # kernel-log-export.service. It adds a read-only /var/log/c8s-kernel host
+    # mount to the agent and changes the agent's and the collector's pipeline
+    # arguments, so both allowlist entries change. Off renders as before.
+    kernelLog: false
     healthPort: 13134
     # The agent's own otelcol_* metrics, on loopback, scraped by itself.
     metricsPort: 8889

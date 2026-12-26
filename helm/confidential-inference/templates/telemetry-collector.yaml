@@ -278,7 +278,7 @@ processors:
     error_mode: silent
     metrics:
       metric:
-        - 'not IsMatch(metric.name, "^(node_log_agent[.]records|otelcol_process_.*|otelcol_receiver_(accepted|refused)_log_records.*|otelcol_exporter_(sent|send_failed)_log_records.*|otelcol_exporter_queue_(size|capacity).*)$")'
+        - 'not IsMatch(metric.name, "^(node_log_agent[.]records|{{ if $t.nodeAgent.kernelLog }}node_log_agent[.]kernel_gpu_faults|{{ end }}otelcol_process_.*|otelcol_receiver_(accepted|refused)_log_records.*|otelcol_exporter_(sent|send_failed)_log_records.*|otelcol_exporter_queue_(size|capacity).*)$")'
   transform/agent-metrics:
     error_mode: silent
     metric_statements:
