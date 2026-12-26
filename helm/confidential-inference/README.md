@@ -494,6 +494,20 @@ router is Ready while its pair's prefill and decode are. Only that router
 talks to the Kubernetes API, at the deploy-time address of
 `router.discovery.apiServer`.
 
+The PD routers of every pool run where `scheduling.inferenceNodeSelector`
+places them, which is any node when it is empty. `scheduling.pdRouterNodeSelector`
+places them by other node labels instead, for example the CPU pool of the
+gateway (`cloud.confidential.ai/node-pool: gateway`), so a PD router does not
+share a GPU node with a pair or add a hop through a remote GPU site.
+`scheduling.pdRouterSpread: true` adds a topology spread constraint: a node
+takes at most one more of a pool's PD routers than any other node it may use
+(cordoned and unreachable nodes do not count). It is checked only when a pod
+is scheduled, so after a roll of several PD routers at once check
+`kubectl get pods -l app.kubernetes.io/component=pd-router -o wide`. Both
+settings change only the PD router Deployments, which roll one pod each with
+`maxUnavailable: 0`. The allowlist entries do not change: an entry pins the
+containers, their environment and mounts, not the node.
+
 The environment sets `inference.replicas`, `inference.pair.resources` (the
 defaults are conservative, not measured), the model source, and the router's
 API server.
