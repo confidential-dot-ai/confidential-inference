@@ -41,6 +41,13 @@ scheduling:
   # The node labels that place the cache-aware router. When set, it replaces
   # routerNodeName.
   routerNodeSelector: {}
+  # The node labels that place the PD routers of every pair pool, for example
+  # {cloud.confidential.ai/node-pool: gateway}. When set, it replaces
+  # inferenceNodeSelector for them. Empty: inferenceNodeSelector.
+  pdRouterNodeSelector: {}
+  # Spread each pair pool's PD routers over the nodes they may run on: a node
+  # takes at most one more of them than any other node.
+  pdRouterSpread: false
   # How long the cache-aware router, the PD routers, the prefill/decode pairs
   # and the aggregated workers stay bound to a node that the control plane marks unreachable or
   # not ready (the node.kubernetes.io/unreachable and not-ready NoExecute

@@ -32,6 +32,8 @@
         "gatewayNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
         "inferencePoolSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
         "routerNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
+        "pdRouterNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
+        "pdRouterSpread": {"type": "boolean"},
         "routerNodeName": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/kubernetesName"}]},
         "nodeLossTolerationSeconds": {"type": "integer", "minimum": 0, "maximum": 86400}
       }

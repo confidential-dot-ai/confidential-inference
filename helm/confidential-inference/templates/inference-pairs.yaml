@@ -541,9 +541,28 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $router.metricsPort | quote }}
     spec:
-      {{- with $root.Values.scheduling.inferenceNodeSelector }}
+      {{- with ($root.Values.scheduling.pdRouterNodeSelector | default $root.Values.scheduling.inferenceNodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $root.Values.scheduling.pdRouterSpread }}
+      # This pool's PD routers: at most one more on any node than on another.
+      # Honor leaves out a node with a taint the pod does not tolerate, such as
+      # a cordoned or unreachable node. No part-of, which a slot roll rewrites.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- include "confidential-inference.scrapeSelector" (dict "component" "pd-router") | nindent 14 }}
+              {{- if $poolName }}
+              confidential.ai/pair-pool: {{ $poolName | quote }}
+              {{- else }}
+            matchExpressions:
+              - {key: confidential.ai/pair-pool, operator: DoesNotExist}
+              {{- end }}
       {{- end }}
       {{- include "confidential-inference.nodeLossTolerations" $root | nindent 6 }}
       enableServiceLinks: false
