@@ -31,7 +31,8 @@ container name from the log file path (no Kubernetes API access):
   guest kernel's warnings and errors and the NVIDIA driver's lines (NVRM, Xid,
   NVLink), which the worker image selects. The kernel never sees request
   content; its lines name devices, drivers and process names. The level comes
-  from the line's syslog priority.
+  from the line's syslog priority. With the option off, the agent and the
+  collector drop it from textSources, and they render as without it.
 
 Every other record, and every other field, is dropped and counted
 (node_log_agent.records{kept="false"}).
@@ -369,7 +370,7 @@ c8sMessages:
   - "applied route manifest not read; keeping the current certificate names"
   - "more names reach this router than one certificate holds"
   - "shutting down"
-textSources: [c8s, telemetry-collector, node-log-agent{{ if .Values.telemetry.nodeAgent.kernelLog }}, node-kernel{{ end }}]
+textSources: [c8s, telemetry-collector, node-log-agent, node-kernel]
 # The containers C8s injects into a member pod (C8s pkg/workloadclaims at the
 # pinned release). The front door's namespace (c8s.frontDoorNamespace) and
 # c8s-system are C8s sources too.
