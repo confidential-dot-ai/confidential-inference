@@ -1,0 +1,99 @@
+{
+  "driverVersion": "595.112.13",
+  "toolkitVersion": "1.19.1",
+  "nodeImages": [],
+  "driverInputs": {
+    "confosFetchGpuSha256": "sha256:529cbb5565b8c54b9ee6abb6f08435953b053d79eb7a4374d0038fdda6adc2ec"
+  },
+  "source": "nvidia-595.71.05.json with the driver version changed to 595.112.13. confidential-os-builder bin/confos-fetch-gpu stages the same 10 libraries, 3 binaries and two GSP firmware files from the 595.112.13 .run as from 595.71.05, and the container toolkit (1.19.1) and the device-plugin CDI flags are unchanged, so the 14 mounts differ only in the version. Confirm against the spec the device plugin writes on a GPU worker of the first node image built with this driver before adding that image to nodeImages.",
+  "env": {
+    "NVIDIA_CTK_LIBCUDA_DIR": "/usr/lib/x86_64-linux-gnu",
+    "NVIDIA_VISIBLE_DEVICES": "void"
+  },
+  "mounts": [
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libcuda.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libcuda.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libcudadebugger.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libcudadebugger.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-allocator.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-allocator.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/firmware/nvidia/595.112.13/gsp_ga10x.bin",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/firmware/nvidia/595.112.13/gsp_ga10x.bin",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/firmware/nvidia/595.112.13/gsp_tu10x.bin",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/firmware/nvidia/595.112.13/gsp_tu10x.bin",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/bin/nvidia-smi",
+      "kind": "nodeRootFile",
+      "source": "/usr/bin/nvidia-smi",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/bin/nvidia-persistenced",
+      "kind": "nodeRootFile",
+      "source": "/usr/bin/nvidia-persistenced",
+      "readOnly": true
+    }
+  ]
+}
