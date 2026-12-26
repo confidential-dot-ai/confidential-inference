@@ -9,6 +9,10 @@ pattern-failing values, plus a client address, a user agent and a Bearer
 token. The agent reads them and sends to a local collector, whose relay
 exporters are replaced by file exporters (tests/telemetry/test_collector.py).
 
+It also writes the C8s worker's kernel log (/var/log/c8s-kernel/kernel.log,
+telemetry.nodeAgent.kernelLog) and checks that its lines leave as the
+node-kernel source, with addresses replaced and PCI addresses kept.
+
 It checks that the reviewed events of every source leave with their identity,
 that the marker, the address, the user agent and the token leave nowhere
 (logs or metric labels), and that dropped records are counted.
@@ -41,8 +45,12 @@ TOKEN = "sk-canary-token-77"
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
+# The chart values of both pipelines: the test's, with the kernel log on.
+VALUES = {**collector.VALUES, "telemetry.nodeAgent.kernelLog": "true"}
+
+
 def agent_config() -> tuple[str, dict]:
-    documents = collector.rendered_documents()
+    documents = collector.rendered_documents(VALUES)
     agent = next(item for item in documents if item["kind"] == "DaemonSet"
                  and item["metadata"]["name"] == "node-log-agent")
     container = agent["spec"]["template"]["spec"]["containers"][0]
@@ -269,6 +277,14 @@ FILES = {
         f"[INFO] {CLIENT}:53 - 1 \"A IN {MARK}.example. udp\" NOERROR",
     ],
 }
+# The C8s worker's kernel log: kernel-log-export.service's {time, priority, msg} lines.
+KERNEL = [
+    j(time=1798326658, priority=3,
+      msg="NVRM: Xid (PCI:0000:1b:00): 79, pid=1234, name=python3, GPU has fallen off the bus."),
+    j(time=1798326659, priority=4, msg=f"e1000: link to {CLIENT} lost", comm=MARK),
+    j(time=1798326660, priority=6, msg="NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  595.71.05"),
+    f"not a record {MARK}",
+]
 # The events that must leave, by source.
 EXPECTED = {
     "gateway": [{"event": "the gateway is ready", "level": "info"},
@@ -363,6 +379,12 @@ EXPECTED = {
             {"msg": "front door response", "level": "info", "status": 502},
             {"msg": "front door response", "level": "info", "status": 429},
             {"msg": "front door response", "level": "info"}],
+    "node-kernel": [
+        {"msg": "NVRM: Xid (PCI:0000-1b-00): 79, pid=1234, name=python3, GPU has fallen off the bus.",
+         "level": "error"},
+        {"msg": "e1000: link to [ip] lost", "level": "warn"},
+        {"msg": "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  595.71.05", "level": "info"},
+    ],
     "telemetry-collector": [
         {"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"},
         {"msg": "peer [ip] and [ip] and [ip] and [ip] failed; Authorization=[REDACTED]", "level": "warn"},
@@ -375,14 +397,16 @@ IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "fra
 
 class NodeLogAgentTests(unittest.TestCase):
     def test_only_reviewed_events_leave_and_the_rest_is_counted(self) -> None:
-        collector_image, collector_config = collector.render()
+        collector_image, collector_config = collector.render(VALUES)
         image, config = agent_config()
         self.assertEqual(image, collector_image)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             pods, state, secrets, out = base / "pods", base / "state", base / "secrets", base / "out"
-            for path in (pods, state, secrets, out):
+            kernel = base / "kernel"
+            for path in (pods, state, secrets, out, kernel):
                 path.mkdir()
+            (kernel / "kernel.log").write_text("".join(line + "\n" for line in KERNEL))
             state.chmod(0o777)
             out.chmod(0o777)
             for name in ("entra-client-secret", "loki-password"):
@@ -405,7 +429,7 @@ class NodeLogAgentTests(unittest.TestCase):
                     except OSError:
                         time.sleep(0.5)
                 subprocess.run([RUNTIME, "run", "-d", "--name", names[0], "--network", "host",
-                                "-e", "NODE_NAME=n-10-0-0-5", "-v", f"{pods}:/var/log/pods:ro",
+                                "-e", "NODE_NAME=n-10-0-0-5", "-v", f"{pods}:/var/log/pods:ro", "-v", f"{kernel}:/var/log/c8s-kernel:ro",
                                 "-v", f"{state}:/var/lib/node-log-agent", image,
                                 "--config=yaml:" + json.dumps(local_agent(config))],
                                check=True, capture_output=True)
@@ -442,8 +466,12 @@ class NodeLogAgentTests(unittest.TestCase):
             for body in got:
                 self.assertLessEqual(IDENTITY.items(), body.items(), body)
                 self.assertEqual(body["service"], source)
+                # A kernel line is read from no container.
                 for key in ("namespace", "pod", "container"):
-                    self.assertIn(key, body)
+                    if source == "node-kernel":
+                        self.assertNotIn(key, body)
+                    else:
+                        self.assertIn(key, body)
             identity_keys = set(IDENTITY) | {"service", "namespace", "pod", "container"}
             stripped = [{key: value for key, value in body.items() if key not in identity_keys} for body in got]
             # Records of one file keep their order; files are read in any order.
@@ -452,6 +480,7 @@ class NodeLogAgentTests(unittest.TestCase):
 
     def check_counts(self, text: str) -> None:
         counts: dict[tuple[str, bool], int] = {}
+        faults = 0
         for line in text.splitlines():
             try:
                 document = json.loads(line)
@@ -460,6 +489,9 @@ class NodeLogAgentTests(unittest.TestCase):
             for resource in document.get("resourceMetrics", []):
                 for scope in resource["scopeMetrics"]:
                     for metric in scope["metrics"]:
+                        if metric["name"] == "node_log_agent.kernel_gpu_faults":
+                            for point in metric["sum"]["dataPoints"]:
+                                faults = max(faults, int(point["asInt"]))
                         if metric["name"] != "node_log_agent.records":
                             continue
                         for point in metric["sum"]["dataPoints"]:
@@ -471,6 +503,9 @@ class NodeLogAgentTests(unittest.TestCase):
         self.assertGreaterEqual(counts.get(("unlisted", False), 0), 1, counts)
         self.assertGreaterEqual(counts.get(("gateway", False), 0), 3, counts)
         self.assertGreaterEqual(counts.get(("gateway", True), 0), 3, counts)
+        self.assertGreaterEqual(counts.get(("node-kernel", True), 0), 3, counts)
+        # The Xid line, and only it, is a GPU fault.
+        self.assertEqual(faults, 1)
 
 
 if __name__ == "__main__":
