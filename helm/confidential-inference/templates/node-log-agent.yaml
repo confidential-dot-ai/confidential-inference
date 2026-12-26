@@ -25,6 +25,7 @@ the address replacement keeps the GPU it names.
 {{- $a := $t.nodeAgent -}}
 {{- $ns := .Release.Namespace -}}
 {{- $p := include "confidential-inference.logPolicy" . | fromYaml -}}
+{{- if not .Values.telemetry.nodeAgent.kernelLog }}{{ $_ := set $p "textSources" (without $p.textSources "node-kernel") }}{{ end -}}
 {{- $res := `resource.attributes` -}}
 {{- $src := `log.cache["src"]` -}}
 {{- $r := `log.cache["r"]` -}}
