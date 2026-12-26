@@ -46,6 +46,7 @@ The log policy (templates/_log-policy.tpl). The node log agents apply it
 first; the collector applies it again to every record they send.
 */ -}}
 {{- $p := include "confidential-inference.logPolicy" . | fromYaml -}}
+{{- if not .Values.telemetry.nodeAgent.kernelLog }}{{ $_ := set $p "textSources" (without $p.textSources "node-kernel") }}{{ end -}}
 {{- $b := `log.cache["b"]` -}}
 {{- $svc := `resource.attributes["service.name"]` -}}
 {{- $sources := concat (list "gateway") (keys $p.structured | sortAlpha) $p.textSources -}}
