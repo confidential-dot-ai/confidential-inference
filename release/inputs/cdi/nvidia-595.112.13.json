@@ -1,0 +1,99 @@
+{
+  "driverVersion": "595.112.13",
+  "toolkitVersion": "1.19.1",
+  "nodeImages": [],
+  "driverInputs": {
+    "confosFetchGpuSha256": "sha256:529cbb5565b8c54b9ee6abb6f08435953b053d79eb7a4374d0038fdda6adc2ec"
+  },
+  "source": "Derived from nvidia-595.71.05.json by changing the driver version to 595.112.13; not yet observed on a node. The 595.112.13 .run that confidential-os-builder bin/confos-fetch-gpu stages from has the same 10 driver libraries and the same 2 GSP firmware files, whose 12 mounts change only in their versioned paths. The other 2 mounts, /usr/bin/nvidia-smi and /usr/bin/nvidia-persistenced, are unversioned and unchanged; nvidia-modprobe is staged too but the device-plugin CDI spec does not mount it. The container toolkit (1.19.1) and the device-plugin CDI flags are unchanged. Before adding the first node image, compare with the spec the device plugin writes on a GPU worker of that image and replace this text with that observation.",
+  "env": {
+    "NVIDIA_CTK_LIBCUDA_DIR": "/usr/lib/x86_64-linux-gnu",
+    "NVIDIA_VISIBLE_DEVICES": "void"
+  },
+  "mounts": [
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libcuda.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libcuda.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libcudadebugger.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libcudadebugger.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-allocator.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-allocator.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-cfg.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-gpucomp.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-nvvm.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11-openssl3.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-pkcs11.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.595.112.13",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/x86_64-linux-gnu/libnvidia-ptxjitcompiler.so.595.112.13",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/firmware/nvidia/595.112.13/gsp_ga10x.bin",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/firmware/nvidia/595.112.13/gsp_ga10x.bin",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/lib/firmware/nvidia/595.112.13/gsp_tu10x.bin",
+      "kind": "nodeRootFile",
+      "source": "/usr/lib/firmware/nvidia/595.112.13/gsp_tu10x.bin",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/bin/nvidia-smi",
+      "kind": "nodeRootFile",
+      "source": "/usr/bin/nvidia-smi",
+      "readOnly": true
+    },
+    {
+      "destination": "/usr/bin/nvidia-persistenced",
+      "kind": "nodeRootFile",
+      "source": "/usr/bin/nvidia-persistenced",
+      "readOnly": true
+    }
+  ]
+}
