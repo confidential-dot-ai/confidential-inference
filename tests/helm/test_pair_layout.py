@@ -291,6 +291,41 @@ class PairLayoutTests(unittest.TestCase):
             self.assertEqual(pair["nodeSelector"], gpu)
             self.assertNotIn("affinity", pair)
 
+    def test_pd_router_selector_and_spread_place_only_the_pd_routers(self):
+        gateway, gpu = {"cloud.confidential.ai/node-pool": "gateway"}, {"inference.confidential.ai/role": "gpu"}
+        pool = [{"name": "b", "replicas": 2, "servedModelName": "example-b"}]
+        base = ("--set", "inference.replicas=2", "--set-json", f"inference.additionalPairPools={json.dumps(pool)}",
+                "--set-json", f"scheduling.inferenceNodeSelector={json.dumps(gpu)}")
+        before = documents(render(*base))
+        after = documents(render(*base, "--set-json", f"scheduling.pdRouterNodeSelector={json.dumps(gateway)}",
+                                 "--set", "scheduling.pdRouterSpread=true"))
+        key = lambda item: (item["kind"], item["metadata"]["name"])
+        changed = sorted(key(item) for item, other in zip(before, after) if item != other)
+        self.assertEqual([key(item) for item in before], [key(item) for item in after])
+        routers = ["pd-router-0", "pd-router-1", "pd-router-b-0", "pd-router-b-1"]
+        self.assertEqual(changed, [("Deployment", name) for name in routers])
+        for name in routers:
+            old = named(before, "Deployment", name)["spec"]["template"]["spec"]
+            new = named(after, "Deployment", name)["spec"]["template"]["spec"]
+            self.assertEqual(old["nodeSelector"], gpu)
+            self.assertNotIn("topologySpreadConstraints", old)
+            self.assertEqual(new["nodeSelector"], gateway)
+            (spread,) = new.pop("topologySpreadConstraints")
+            self.assertEqual({**old, "nodeSelector": gateway}, new)
+            self.assertEqual((spread["maxSkew"], spread["topologyKey"], spread["whenUnsatisfiable"], spread["nodeTaintsPolicy"]),
+                             (1, "kubernetes.io/hostname", "DoNotSchedule", "Honor"))
+            selector = spread["labelSelector"]
+            self.assertEqual(selector["matchLabels"]["app.kubernetes.io/component"], "pd-router")
+            if name.startswith("pd-router-b-"):
+                self.assertEqual(selector["matchLabels"]["confidential.ai/pair-pool"], "b")
+                self.assertNotIn("matchExpressions", selector)
+            else:
+                self.assertNotIn("confidential.ai/pair-pool", selector["matchLabels"])
+                self.assertEqual(selector["matchExpressions"],
+                                 [{"key": "confidential.ai/pair-pool", "operator": "DoesNotExist"}])
+            labels = named(after, "Deployment", name)["spec"]["template"]["metadata"]["labels"]
+            self.assertTrue(all(labels.get(k) == v for k, v in selector["matchLabels"].items()))
+
     def test_the_cache_aware_router_routes_between_the_pd_routers(self):
         container = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(container["image"], ROUTER)
