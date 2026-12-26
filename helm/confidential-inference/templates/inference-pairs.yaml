@@ -548,7 +548,7 @@ spec:
       {{- if $root.Values.scheduling.pdRouterSpread }}
       # This pool's PD routers: at most one more on any node than on another.
       # Honor leaves out a node with a taint the pod does not tolerate, such as
-      # a cordoned or unreachable node.
+      # a cordoned or unreachable node. No part-of, which a slot roll rewrites.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -556,7 +556,7 @@ spec:
           nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
-              {{- include "confidential-inference.selector" (dict "root" $root "component" "pd-router") | nindent 14 }}
+              {{- include "confidential-inference.scrapeSelector" (dict "component" "pd-router") | nindent 14 }}
               {{- if $poolName }}
               confidential.ai/pair-pool: {{ $poolName | quote }}
               {{- else }}
