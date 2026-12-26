@@ -1,0 +1,54 @@
+{
+  "schema": "confidential-inference.upstream-image-lock/v1",
+  "image": "docker.io/otel/opentelemetry-collector-contrib",
+  "version": "0.166.0",
+  "index": "sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f",
+  "manifest": "sha256:3a457b435f530121ad979771bc23d11f7ddd2cc7be219d27db0e6c3751750118",
+  "toolchain": "docker.io/library/golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5",
+  "source": {
+    "repository": "https://github.com/open-telemetry/opentelemetry-collector-releases",
+    "commit": "d104c3ca0d4086782b1fc6a23c34df1fe6cc2497",
+    "directory": "/src"
+  },
+  "env": {
+    "GOENV": "off",
+    "GOTOOLCHAIN": "go1.27.4",
+    "GOPROXY": "https://proxy.golang.org,direct",
+    "GOSUMDB": "sum.golang.org",
+    "GOFLAGS": "",
+    "CGO_ENABLED": "0",
+    "GOOS": "linux",
+    "GOARCH": "amd64",
+    "GOAMD64": "v1",
+    "GO_LDFLAGS": "-s -w",
+    "OTELCOL_BUILDER_VERSION": "0.166.0",
+    "OBI_TARBALL": "obi-v0.15.2-source-generated.tar.gz",
+    "OBI_TARBALL_SHA256": "d3cbec602e3ab7b357d2f4a57b29e502365f9098808418e8b4d96dec8fa9281f",
+    "BUILD_GO_MOD_SHA256": "30ed95e3909f1b2ed8b68d74526913f5f575d93b4480b991d7d9f702a59f742a",
+    "BUILD_GO_SUM_SHA256": "d6576dc6bf78519511dea5cb06684654acd5c6ba47245a2a49421e0e0acdd2f5",
+    "BUILD_MAIN_GO_SHA256": "60eafcb45685f736c77825ea2edbc334b58cc45e50ff701b5f21e02afe8786a1",
+    "BUILD_COMPONENTS_GO_SHA256": "a6a97625463bba746c32d6335fa4e21634eb7a60b68099b068c618c290ef35c6"
+  },
+  "binary": {
+    "path": "/otelcol-contrib",
+    "sha256": "sha256:036082c2c2f777abcaa7a29d73440bf4818bf4277436303b147d63e7938a4e27"
+  },
+  "config": {
+    "Entrypoint": ["/otelcol-contrib"],
+    "Cmd": ["--config", "/etc/otelcol-contrib/config.yaml"],
+    "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+    "User": "10001:10001",
+    "WorkingDir": "/"
+  },
+  "labels": {
+    "org.opencontainers.image.revision": "d104c3ca0d4086782b1fc6a23c34df1fe6cc2497",
+    "org.opencontainers.image.version": "0.166.0"
+  },
+  "dataLayers": [
+    {
+      "diffID": "sha256:22f131704a5b99d50633e6cef683479e83511c677307138e1023d23d3d9ee891",
+      "holds": "The CA certificate bundle that the upstream Dockerfile copies from the Alpine ca-certificates package. Pinned, not rebuilt.",
+      "paths": ["etc/ssl/certs/ca-certificates.crt"]
+    }
+  ]
+}
