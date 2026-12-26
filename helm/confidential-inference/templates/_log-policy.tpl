@@ -23,6 +23,12 @@ container name from the log file path (no Kubernetes API access):
   error_class (a fixed code derived from the raw error via errorClasses; the
   raw error text never leaves), and the status of the front door's
   `front door response` line — see errorClasses and c8sTextFields below.
+- node-kernel (telemetry.nodeAgent.kernelLog): a text source read from the
+  C8s worker's /var/log/c8s-kernel/kernel.log, not from a container: the
+  guest kernel's warnings and errors and the NVIDIA driver's lines (NVRM, Xid,
+  NVLink), which the worker image selects. The kernel never sees request
+  content; its lines name devices, drivers and process names. The level comes
+  from the line's syslog priority.
 
 Every other record, and every other field, is dropped and counted
 (node_log_agent.records{kept="false"}).
@@ -238,7 +244,7 @@ c8sTextFields:
   backend: {string: '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(:[0-9]{1,5})?$'}
   status: {int: true}
   error_class: {string: '^(connection_refused|connection_reset|timeout|dns|tls|eof|protocol|response_too_large|unknown)$'}
-textSources: [c8s, telemetry-collector, node-log-agent]
+textSources: [c8s, telemetry-collector, node-log-agent{{ if .Values.telemetry.nodeAgent.kernelLog }}, node-kernel{{ end }}]
 # The containers C8s injects into a member pod (C8s pkg/workloadclaims at the
 # pinned release). The front door's namespace (c8s.frontDoorNamespace) and
 # c8s-system are C8s sources too.
