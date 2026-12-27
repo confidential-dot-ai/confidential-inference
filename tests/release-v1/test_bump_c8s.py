@@ -341,11 +341,17 @@ class BumpTests(unittest.TestCase):
                 BUMP.extend_cdi_record(repo, None, old, new)
             self.assertEqual(json.loads((cdi / "old.json").read_text()), before)
             self.assertEqual(json.loads((cdi / "new.json").read_text()), seed)
-            (cdi / "new.json").unlink()
-            with mock.patch.object(BUMP, "CDI_DIR", cdi), \
-                    mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
-                with self.assertRaisesRegex(BUMP.BumpError, "no CDI record carries sha256:new"):
-                    BUMP.extend_cdi_record(repo, None, old, new)
+            stale = {**seed, "driverInputs": {"confosFetchGpuSha256": "sha256:stale"}}
+            for present in (stale, None):
+                if present is None:
+                    (cdi / "new.json").unlink()
+                else:
+                    (cdi / "new.json").write_text(json.dumps(present, indent=2) + "\n")
+                with mock.patch.object(BUMP, "CDI_DIR", cdi), \
+                        mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
+                    with self.assertRaisesRegex(BUMP.BumpError, "no CDI record carries sha256:new"):
+                        BUMP.extend_cdi_record(repo, None, old, new)
+                self.assertEqual(json.loads((cdi / "old.json").read_text()), before)
 
     def test_changed_protocol_files_stop_the_bump(self):
         with tempfile.TemporaryDirectory() as directory:

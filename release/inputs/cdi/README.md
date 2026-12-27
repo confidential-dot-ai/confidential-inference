@@ -29,9 +29,10 @@ for the old node images, for rollback), and a new record covers the new driver:
 1. Before the C8s bump, add a record for the new driver with an empty
    `nodeImages` and `confosFetchGpuSha256` computed at the
    confidential-os-builder ref that the new C8s release pins.
-   `scripts/bump-c8s.py` then leaves the old record alone; without such a
-   record, or with a different hash in it, it stops and rolls the bump back.
-2. Run the C8s bump.
+   Commit it (normally in its own pull request): the bump needs a clean
+   tree. `scripts/bump-c8s.py` then leaves the old record alone; without such
+   a record, or with a different hash in it, it stops and rolls the bump back.
+2. Run the C8s bump from a clean tree.
 3. On a GPU worker of the new node image, compare `env` and `mounts` with the
    spec the device plugin writes. Change them to the observed values if they
    differ.

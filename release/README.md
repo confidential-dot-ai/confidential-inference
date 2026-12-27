@@ -217,8 +217,11 @@ host stops the bump. It changes the C8s pins in `spec.yaml`, the source lock,
 the component set file, the node and Trust Authority manifests, the image
 config, and the allowlist test fixture, and then runs the release checks.
 The script stops when the attestation
-protocol files move or change, or the NVIDIA inputs of the node image change.
-Do those steps by hand. Review the full diff before you commit.
+protocol files move or change; do those steps by hand. When the NVIDIA inputs
+of the node image change, it leaves the old CDI record alone if a committed
+record carries the new inputs, and stops otherwise: add that record before the
+bump and the first node image after it, as `inputs/cdi/README.md` describes.
+Review the full diff before you commit.
 
 ## Move a deployment from a release before C8s v0.99.29
 
