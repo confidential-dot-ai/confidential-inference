@@ -322,6 +322,31 @@ class BumpTests(unittest.TestCase):
                 with self.assertRaisesRegex(BUMP.BumpError, "--confos-repo"):
                     BUMP.extend_cdi_record(repo, None, new, newer)
 
+    def test_a_driver_change_leaves_the_old_record_when_a_record_for_the_new_inputs_exists(self):
+        old = {"sourceCommit": "", "nodeImage": {"reference": "example/node", "digest": "sha256:" + "1" * 64}}
+        new = {"sourceCommit": "", "nodeImage": {"reference": "example/node", "digest": "sha256:" + "2" * 64}}
+        pins = '{"builds": {"node-image": {"confos_ref": "%s"}}}'
+        with tempfile.TemporaryDirectory() as directory:
+            repo = git_repo(Path(directory))
+            old["sourceCommit"] = commit(repo, {BUMP.BUILD_PINS: pins % "c1"})
+            new["sourceCommit"] = commit(repo, {BUMP.BUILD_PINS: pins % "c2"})
+            cdi = Path(directory) / "cdi"
+            cdi.mkdir()
+            before = {"nodeImages": ["example/node@sha256:" + "1" * 64], "driverInputs": {"confosFetchGpuSha256": "sha256:old"}}
+            (cdi / "old.json").write_text(json.dumps(before, indent=2) + "\n")
+            seed = {"nodeImages": [], "driverInputs": {"confosFetchGpuSha256": "sha256:new"}}
+            (cdi / "new.json").write_text(json.dumps(seed, indent=2) + "\n")
+            with mock.patch.object(BUMP, "CDI_DIR", cdi), \
+                    mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
+                BUMP.extend_cdi_record(repo, None, old, new)
+            self.assertEqual(json.loads((cdi / "old.json").read_text()), before)
+            self.assertEqual(json.loads((cdi / "new.json").read_text()), seed)
+            (cdi / "new.json").unlink()
+            with mock.patch.object(BUMP, "CDI_DIR", cdi), \
+                    mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
+                with self.assertRaisesRegex(BUMP.BumpError, "Derive old.json again"):
+                    BUMP.extend_cdi_record(repo, None, old, new)
+
     def test_changed_protocol_files_stop_the_bump(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "c8s"

@@ -24,12 +24,21 @@ release keeps the same ref, or a ref whose script has the same SHA-256,
 `scripts/bump-c8s.py` adds the new node image to `nodeImages`. Otherwise it
 stops, and a person derives the record again.
 
-A record for a new driver version starts with an empty `nodeImages`.
-`scripts/bump-c8s.py` only extends a record that already lists the previous
-node image, so a person adds the first node image by hand, after comparing the
-record with the spec the device plugin writes on a GPU worker of that image.
-The deployment policy then names the new record in `cdi.input` and
-`cdi.driverVersion`.
+A record for a new driver version starts with an empty `nodeImages`. On the
+C8s bump that changes the driver, `scripts/bump-c8s.py` leaves the old record
+as it is when a record for the new driver inputs exists, and stops when none
+does. A person then adds the first node image by hand:
 
-`source` describes how the record was derived. It does not change when the
-record is reused for a later node image.
+1. Recompute `confosFetchGpuSha256` at the confidential-os-builder ref that
+   the C8s release pins, and update `driverInputs` if it differs.
+2. Compare `env` and `mounts` with the spec the device plugin writes on a GPU
+   worker of that node image. Change them to the observed values if they
+   differ.
+3. Add the node image to `nodeImages` and add the observation (node image and
+   how it was compared) to `source`.
+4. Cut a framework release that contains the record. The deployment policy can
+   name it in `cdi.input` and `cdi.driverVersion` only from that release on.
+
+`source` describes how the record was derived and, for a new driver, how its
+first node image was checked. It does not change when the record is reused for
+a later node image.

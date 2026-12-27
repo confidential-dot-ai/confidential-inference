@@ -577,17 +577,23 @@ def driver_inputs(c8s_repo: Path, commit: str, confos_repo: Path | None) -> str:
 
 
 def extend_cdi_record(c8s_repo: Path, confos_repo: Path | None, old: dict[str, Any], new: dict[str, Any]) -> None:
-    """Let each CDI record hold for the new node image when its driver inputs did not change."""
+    """Let each CDI record hold for the new node image when its driver inputs did not change.
+
+    When they changed, a record for the new driver inputs may already exist. A person adds
+    the new node image to it after checking a node, so the old record is left as it is.
+    """
     old_image = f"{old['nodeImage']['reference']}@{old['nodeImage']['digest']}"
     new_image = f"{new['nodeImage']['reference']}@{new['nodeImage']['digest']}"
     same_ref = confos_ref(c8s_repo, old["sourceCommit"]) == confos_ref(c8s_repo, new["sourceCommit"])
-    for path in sorted(CDI_DIR.glob("*.json")):
-        record = json.loads(path.read_text(encoding="utf-8"))
+    records = [(path, json.loads(path.read_text(encoding="utf-8"))) for path in sorted(CDI_DIR.glob("*.json"))]
+    for path, record in records:
         if old_image not in record.get("nodeImages", []) or new_image in record["nodeImages"]:
             continue
         if not same_ref:
-            pinned = record.get("driverInputs", {}).get("confosFetchGpuSha256")
-            if driver_inputs(c8s_repo, new["sourceCommit"], confos_repo) != pinned:
+            inputs = driver_inputs(c8s_repo, new["sourceCommit"], confos_repo)
+            if inputs != record.get("driverInputs", {}).get("confosFetchGpuSha256"):
+                if any(other.get("driverInputs", {}).get("confosFetchGpuSha256") == inputs for _, other in records):
+                    continue
                 raise BumpError(f"the pinned NVIDIA driver inputs changed. Derive {path.name} again.")
         record["nodeImages"].append(new_image)
         write_json(path, record)
