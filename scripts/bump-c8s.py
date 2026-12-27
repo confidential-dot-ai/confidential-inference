@@ -26,7 +26,9 @@ Usage:
 4. adds the new node image to the NVIDIA CDI record when the pinned driver
    inputs did not change. The inputs are bin/confos-fetch-gpu at the
    confidential-os-builder ref that c8s pins in .github/build-pins.json. When
-   the ref changed, --confos-repo must be a confidential-os-builder checkout;
+   they changed, it leaves the old record alone if another record already
+   carries the new inputs (release/inputs/cdi/README.md). When the ref
+   changed, --confos-repo must be a confidential-os-builder checkout;
 5. renders the component set with the c8s CLI (`c8s node-image render`,
    with the kubelet and Helm versions of the worker image build), requires
    the component set file to have the SHA-256 the signed release statement
@@ -48,7 +50,7 @@ image digests, so it moves with the pins.
 
 It checks the CLI and renders the component set before it writes a file. It stops when
 a step needs a person: protocol source files that moved, or changed in more
-than comments (without --protocol-review), changed NVIDIA driver inputs, a pin it cannot
+than comments (without --protocol-review), changed NVIDIA driver inputs that no CDI record carries, a pin it cannot
 edit in place, a deleted pinned source file, or a failed check. A step that
 stops before the checks restores every file the bump changed. Review the full
 diff before you commit. The image config diff is a release input.
@@ -594,7 +596,8 @@ def extend_cdi_record(c8s_repo: Path, confos_repo: Path | None, old: dict[str, A
             if inputs != record.get("driverInputs", {}).get("confosFetchGpuSha256"):
                 if any(other.get("driverInputs", {}).get("confosFetchGpuSha256") == inputs for _, other in records):
                     continue
-                raise BumpError(f"the pinned NVIDIA driver inputs changed. Derive {path.name} again.")
+                raise BumpError(f"the pinned NVIDIA driver inputs changed and no CDI record carries {inputs}. "
+                               "Add a record for the new driver (release/inputs/cdi/README.md).")
         record["nodeImages"].append(new_image)
         write_json(path, record)
 

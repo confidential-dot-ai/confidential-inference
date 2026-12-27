@@ -344,7 +344,7 @@ class BumpTests(unittest.TestCase):
             (cdi / "new.json").unlink()
             with mock.patch.object(BUMP, "CDI_DIR", cdi), \
                     mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
-                with self.assertRaisesRegex(BUMP.BumpError, "Derive old.json again"):
+                with self.assertRaisesRegex(BUMP.BumpError, "no CDI record carries sha256:new"):
                     BUMP.extend_cdi_record(repo, None, old, new)
 
     def test_changed_protocol_files_stop_the_bump(self):

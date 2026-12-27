@@ -21,22 +21,23 @@ generator refuses a record that does not list the pinned node image.
 confidential-os-builder at the ref that C8s pins in `.github/build-pins.json`.
 That script pins the NVIDIA driver and the container toolkit. When a C8s
 release keeps the same ref, or a ref whose script has the same SHA-256,
-`scripts/bump-c8s.py` adds the new node image to `nodeImages`. Otherwise it
-stops, and a person derives the record again.
+`scripts/bump-c8s.py` adds the new node image to `nodeImages`.
 
-A record for a new driver version starts with an empty `nodeImages`. On the
-C8s bump that changes the driver, `scripts/bump-c8s.py` leaves the old record
-as it is when a record for the new driver inputs exists, and stops when none
-does. A person then adds the first node image by hand:
+When the driver inputs change, the old record stays as it is (it still holds
+for the old node images, for rollback), and a new record covers the new driver:
 
-1. Recompute `confosFetchGpuSha256` at the confidential-os-builder ref that
-   the C8s release pins, and update `driverInputs` if it differs.
-2. Compare `env` and `mounts` with the spec the device plugin writes on a GPU
-   worker of that node image. Change them to the observed values if they
+1. Before the C8s bump, add a record for the new driver with an empty
+   `nodeImages` and `confosFetchGpuSha256` computed at the
+   confidential-os-builder ref that the new C8s release pins.
+   `scripts/bump-c8s.py` then leaves the old record alone; without such a
+   record, or with a different hash in it, it stops and rolls the bump back.
+2. Run the C8s bump.
+3. On a GPU worker of the new node image, compare `env` and `mounts` with the
+   spec the device plugin writes. Change them to the observed values if they
    differ.
-3. Add the node image to `nodeImages` and add the observation (node image and
+4. Add the node image to `nodeImages` and add the observation (node image and
    how it was compared) to `source`.
-4. Cut a framework release that contains the record. The deployment policy can
+5. Cut a framework release that contains the record. The deployment policy can
    name it in `cdi.input` and `cdi.driverVersion` only from that release on.
 
 `source` describes how the record was derived and, for a new driver, how its
