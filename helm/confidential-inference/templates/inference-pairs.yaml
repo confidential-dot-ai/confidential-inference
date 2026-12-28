@@ -36,6 +36,7 @@ differ in the pair they reach, so each claims its own entry
 {{- $seenServedNames := dict }}
 {{- if gt (int .Values.inference.replicas) 0 }}
 {{- $_ := set $seenServedNames .Values.inference.model.name "" }}
+{{- $_ := set $seenWorkloads (printf "pd-router:%s" .Values.inference.pair.pdRouter.attestedWorkloadPrefix) true }}
 {{- end }}
 {{- $primaryRouterPort := int .Values.inference.pair.router.port }}
 {{- range $pool := $extraPools }}
@@ -69,6 +70,11 @@ differ in the pair they reach, so each claims its own entry
 {{- fail (printf "duplicate attestedWorkload %q in inference.additionalPairPools entry %q" $inf.pair.attestedWorkload $pool.name) }}
 {{- end }}
 {{- $_ := set $seenWorkloads $inf.pair.attestedWorkload true }}
+{{- $routerKey := printf "pd-router:%s" $inf.pair.pdRouter.attestedWorkloadPrefix }}
+{{- if hasKey $seenWorkloads $routerKey }}
+{{- fail (printf "duplicate pdRouter.attestedWorkloadPrefix %q in inference.additionalPairPools entry %q" $inf.pair.pdRouter.attestedWorkloadPrefix $pool.name) }}
+{{- end }}
+{{- $_ := set $seenWorkloads $routerKey true }}
 {{- $effectiveServedName := $pool.servedModelName | default $inf.model.name }}
 {{- /* The pair sets of one pool serve the same model; separate pools do not. */}}
 {{- if and (hasKey $seenServedNames $effectiveServedName) (or (not $pool.pairSetOf) (ne (get $seenServedNames $effectiveServedName) $pool.pairSetOf)) }}

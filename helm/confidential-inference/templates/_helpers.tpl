@@ -264,7 +264,12 @@ names the pool, so the sets of one pool may share a served model name. Every
 template reads the pools through this helper, never the value directly. */}}
 {{- define "confidential-inference.additionalPairPools" -}}
 {{- $found := list -}}
+{{- $poolNames := dict -}}
 {{- range $pool := .Values.inference.additionalPairPools | default list -}}
+{{- if hasKey $poolNames $pool.name -}}
+{{- fail (printf "duplicate inference.additionalPairPools entry name %q" $pool.name) -}}
+{{- end -}}
+{{- $_ := set $poolNames $pool.name true -}}
 {{- $sets := list (omit $pool "pairSets") -}}
 {{- if $pool.pairSets -}}
 {{- if hasKey $pool "replicas" -}}
@@ -281,7 +286,15 @@ template reads the pools through this helper, never the value directly. */}}
 {{- if hasKey $set $key }}{{ $_ := set $entry $key (deepCopy (get $set $key)) }}{{ end -}}
 {{- end -}}
 {{- $_ := set $entry "pairSetOf" $pool.name -}}
-{{- $_ := set $entry "pair" (mergeOverwrite (deepCopy ($pool.pair | default dict)) (deepCopy ($set.pair | default dict))) -}}
+{{- $pair := mergeOverwrite (deepCopy ($pool.pair | default dict)) (deepCopy ($set.pair | default dict)) -}}
+{{- /* A PD router prefix that the pool names is the pool's set's; another set
+       without its own gets it with the set's name, so no two sets share PD
+       router names (and allowlist entries). */ -}}
+{{- $poolPrefix := dig "pdRouter" "attestedWorkloadPrefix" "" ($pool.pair | default dict) -}}
+{{- if and $poolPrefix (ne $set.name $pool.name) (not (dig "pdRouter" "attestedWorkloadPrefix" "" ($set.pair | default dict))) -}}
+{{- $_ := set $pair "pdRouter" (merge (dict "attestedWorkloadPrefix" (printf "%s-%s" $poolPrefix $set.name)) $pair.pdRouter) -}}
+{{- end -}}
+{{- $_ := set $entry "pair" $pair -}}
 {{- $sets = append $sets $entry -}}
 {{- end -}}
 {{- end -}}
