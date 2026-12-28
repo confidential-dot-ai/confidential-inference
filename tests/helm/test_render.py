@@ -686,7 +686,7 @@ def check_node_log_agent() -> None:
                   if 'set(log.cache["out"]["error_class"]' in s and "IsMatch" in s]
     codes = [re.search(r'"error_class"\], "([a-z_]+)"', s).group(1) for s in error_sets]
     assert codes == ["connection_refused", "connection_reset", "timeout", "dns",
-                     "tls", "eof", "protocol", "response_too_large"], codes
+                     "tls", "eof", "protocol", "response_too_large", "canceled"], codes
     for statement in error_sets:
         pattern = re.search(r'IsMatch\(log\.cache\["r"\]\["error"\], (".*")\)\s*$', statement)
         re.compile(json.loads(pattern.group(1)))  # raises on an invalid RE2 pattern
@@ -712,6 +712,19 @@ def check_node_log_agent() -> None:
     gateway = next(item for item in documents if item["kind"] == "Deployment" and item["metadata"]["name"] == "gateway")
     assert not any(env["name"].startswith("OTEL_")
                    for env in gateway["spec"]["template"]["spec"]["containers"][0].get("env", []))
+    # telemetry.nodeAgent.kernelLog adds one read-only host path, the C8s
+    # worker's kernel-log directory, and one receiver of its one file.
+    kernel_agent, kernel_config = node_log_agent(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab",
+                                                        "--set", "telemetry.nodeAgent.kernelLog=true"))
+    kernel_pod = kernel_agent["spec"]["template"]["spec"]
+    kernel_volumes = {volume["name"]: volume for volume in kernel_pod["volumes"]}
+    assert set(kernel_volumes) == {"pod-logs", "state", "kernel-log"}
+    assert kernel_volumes["kernel-log"]["hostPath"] == {"path": "/var/log/c8s-kernel", "type": "DirectoryOrCreate"}
+    assert {"name": "kernel-log", "mountPath": "/var/log/c8s-kernel", "readOnly": True} in (
+        kernel_pod["containers"][0]["volumeMounts"])
+    assert kernel_config["receivers"]["filelog/kernel"]["include"] == ["/var/log/c8s-kernel/kernel.log"]
+    assert kernel_config["service"]["pipelines"]["logs/read"]["receivers"] == ["filelog", "filelog/kernel"]
+    assert set(kernel_config["exporters"]) == {"otlphttp/collector"}
     # Staging and production log alike: the pipelines differ only in the identity labels.
     other = render(*TELEMETRY, "--set", "deployment=production-fedcba987654", "--set", "environment=production")
     assert node_log_agent(other)[1] == config
@@ -724,36 +737,6 @@ def check_node_log_agent() -> None:
 
     logs = json.dumps(collector_config(documents)["processors"]["transform/logs"])
     assert neutral(logs) == neutral(json.dumps(collector_config(other)["processors"]["transform/logs"]))
-
-
-def check_replica_scrapes(documents: list[dict], jobs: list[dict]) -> dict[str, str]:
-    """The component of every job that finds replicas by SRV records, by port.
-
-    Each reads a named port of a headless Service, and takes the pods of the
-    StatefulSet that the Service governs.
-    """
-    components = {}
-    sets = {item["spec"]["serviceName"]: item for item in documents if item["kind"] == "StatefulSet"}
-    services = {item["metadata"]["name"]: item["spec"] for item in documents if item["kind"] == "Service"}
-    for job in jobs:
-        for sd in job.get("dns_sd_configs", []):
-            if sd["type"] != "SRV":
-                continue
-            (name,) = sd["names"]
-            port, _, service, rest = name.split(".", 3)
-            assert port.removeprefix("_") in {item["name"] for item in services[service]["ports"]}, name
-            pod = sets[service]["metadata"]["name"]
-            keep, replica, component = job["relabel_configs"]
-            assert keep["action"] == "keep" and keep["regex"] == replica["regex"] and replica["target_label"] == "replica"
-            assert "replacement" not in replica
-            pattern = re.compile(keep["regex"])
-            for host, expected in ((f"{pod}-12.{service}.{rest}.", f"{pod}-12"), (f"{pod}-extra-0.{service}.{rest}.", None),
-                                   (f"203-0-113-1.{service}.{rest}.", None)):
-                found = pattern.fullmatch(host)
-                assert (found and found[1]) == expected, host
-            assert component["target_label"] == "component"
-            components[port.removeprefix("_")] = component["replacement"]
-    return components
 
 
 def check_telemetry_collector() -> None:
@@ -797,12 +780,9 @@ def check_telemetry_collector() -> None:
     assert config["extensions"]["oauth2client"]["token_url"].startswith(relay + "entra/")
     jobs = config["receivers"]["prometheus"]["config"]["scrape_configs"]
     assert [job["job_name"] for job in jobs] == ["gateway", "sglang-router", "inference-worker", "otelcol"]
-    # The StatefulSet's pods have stable names in the headless Service, whose
-    # SRV records name each of them.
+    assert jobs[2]["relabel_configs"][-1] == {"source_labels": ["replica"], "target_label": "job"}
     assert jobs[2]["dns_sd_configs"] == [
         {"names": ["_inference._tcp.inference-workers.default.svc.cluster.local"], "type": "SRV"}]
-    check_replica_scrapes(documents, jobs)
-    # So the argument, and the allowlist entry that pins it, serve any number of them.
     more = render(*TELEMETRY, "--set", "telemetry.traces.enabled=true", "--set", "inference.replicas=5")
     assert collector_config(more) == config
     # The collector scrapes its own otelcol_* metrics on loopback; every
@@ -816,15 +796,43 @@ def check_telemetry_collector() -> None:
     assert "deployment_name" not in labels
     named = collector_config(render(*TELEMETRY, "--set", "deployment=staging-0123456789ab"))
     assert named["exporters"]["prometheusremotewrite"]["external_labels"]["deployment_name"] == "staging-0123456789ab"
+    override = render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a",
+                      "--set", "telemetry.identity.environment=production,telemetry.identity.deploymentName=prod-a")
+    expected = render(*TELEMETRY, "--set", "environment=production,deployment=prod-a")
+    assert collector_config(override) == collector_config(expected)
+    identity = collector_config(override)["exporters"]["prometheusremotewrite"]["external_labels"]
+    assert identity["environment"] == "production" and identity["deployment_name"] == "prod-a"
+    assert identity["cluster"] == "test-deployment"
+    assert Gateway(override).env["DEPLOYMENT_ENVIRONMENT"] == "candidate"
+    assert node_log_agent(override)[1] == node_log_agent(expected)[1]
+    assert Gateway(override).env == Gateway(render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a")).env
+    # gateway.deploymentEnvironment changes the gateway's environment alone: no pod label of another workload.
+    labelled = render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a,gateway.deploymentEnvironment=production")
+    assert Gateway(labelled).env["DEPLOYMENT_ENVIRONMENT"] == "production"
+    plain = render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a")
+    changed = [(a["kind"], a["metadata"]["name"]) for a, b in zip(plain, labelled) if a != b]
+    assert changed == [("Deployment", "gateway")], changed
+    for bad in ("telemetry.identity.environment=bad/name", "telemetry.identity.deploymentName=UPPER",
+                "telemetry.metrics.ingest.serverName=e-test.ingest.example.com,telemetry.metrics.ingest.address=203.0.113.9,"
+                "deployment=real,telemetry.identity.deploymentName=other"):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", bad, success=False)
     for job in jobs:
-        (keep,) = job["metric_relabel_configs"]
-        assert keep["action"] == "labelkeep"
+        relabels = job["metric_relabel_configs"]
+        if job["job_name"] in ("sglang-router", "pd-router"):
+            assert len(relabels) == 5 and relabels[-1]["action"] == "labelkeep"
+            assert relabels[0]["source_labels"] == ["path"] and relabels[2]["source_labels"] == ["endpoint"]
+            keep = relabels[-1]
+        else:
+            (keep,) = relabels
+            assert keep["action"] == "labelkeep"
         assert "__name__" in keep["regex"] and "prompt" not in keep["regex"]
-    targets = [name for job in jobs for sd in job.get("dns_sd_configs", []) for name in sd["names"]]
+    targets = [target for job in jobs[:-1] for static in job.get("static_configs", []) for target in static["targets"]]
+    targets += [name for job in jobs for sd in job.get("dns_sd_configs", []) for name in sd["names"]]
     services = {item["metadata"]["name"]: item for item in documents if item["kind"] == "Service"}
     # The mesh connects pods: every target is a pod address of a headless Service.
     for target in targets:
-        service = services[re.sub(r"^_[^.]+[.]_tcp[.]", "", target).split(".")[0]]
+        host = target.split(":")[0].split(".")
+        service = services[host[2] if host[0].startswith("_") else host[0]]
         assert service["spec"]["clusterIP"] == "None", target
     processors = config["processors"]
     assert "keep_keys(spanevent.attributes, [])" in processors["transform/traces"]["trace_statements"]
@@ -890,6 +898,13 @@ def check_telemetry_collector() -> None:
     assert names[0] - names[1] == {("DaemonSet", "node-log-agent"), ("NetworkPolicy", "node-log-agent-paths")}
     pod = next(item for item in metrics_only if (item["kind"], item["metadata"]["name"]) == ("Deployment", "telemetry-collector"))
     assert pod["spec"]["template"]["spec"]["hostAliases"] == [{"ip": "203.0.113.9", "hostnames": ["e-test.ingest.example.com"]}]
+    paths = next(item for item in metrics_only if item["metadata"]["name"] == "telemetry-collector-paths")
+    assert [peer["ipBlock"]["cidr"] for rule in paths["spec"]["egress"] for peer in rule.get("to", []) if "ipBlock" in peer] == [
+        "203.0.113.9/32"]
+    assert [rule["ports"] for rule in paths["spec"]["egress"] if any("ipBlock" in peer for peer in rule.get("to", []))] == [
+        [{"protocol": "TCP", "port": 443}]]
+    # That port is the relay's too, which can have no other.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.relay.port=8443", success=False)
     # Half a relay is a mistake, not a wish for metrics alone.
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:4], "--set", "deployment=staging-0123456789ab",
          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
@@ -912,8 +927,9 @@ def check_telemetry_collector() -> None:
         "template", "example", str(CHART), "--values", str(ROOT / "tests/api/values-sglang.yaml"),
         *TELEMETRY, "--set", "telemetry.traces.enabled=true")) if item]
     # GPU metrics: dcgm-exporter in the worker image (wait-for-model --gpu-metrics-port).
-    jobs = collector_config(model)["receivers"]["prometheus"]["config"]["scrape_configs"]
-    assert check_replica_scrapes(model, jobs) == {"inference": "inference-worker", "gpu-metrics": "inference-gpu"}
+    gpu_jobs = [job["job_name"] for job in collector_config(model)["receivers"]["prometheus"]["config"]["scrape_configs"]
+                if job["job_name"].startswith("inference-gpu")]
+    assert gpu_jobs == ["inference-gpu"], gpu_jobs
     worker = next(item for item in model if item["kind"] == "StatefulSet")["spec"]["template"]["spec"]["containers"][0]
     assert "--enable-trace" in worker["args"] and "--otlp-traces-endpoint=telemetry-collector.default.svc.cluster.local:4317" in worker["args"]
     assert not any(arg.startswith("--log-requests") for arg in worker["args"])
@@ -1155,6 +1171,18 @@ def main() -> None:
     blocks = [peer["ipBlock"]["cidr"] for rule in egress for peer in rule.get("to", []) if "ipBlock" in peer]
     assert blocks == ["203.0.113.7/32"], blocks
     assert "GATEWAY_USAGE_ENABLED" not in Gateway(render("--namespace", "inference")).env
+    assert "GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS" not in admin.env
+    assert "GATEWAY_ADMIN_CA_PEM" not in admin.env
+    with_admin_opts = Gateway(render(
+        "--namespace", "inference",
+        "--set", "gateway.admin.keySnapshotMaxAgeSeconds=180",
+        "--set-string", "gateway.admin.caPem=-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----",
+    ))
+    assert with_admin_opts.env["GATEWAY_KEY_SNAPSHOT_MAX_AGE_SECONDS"] == "180"
+    assert "BEGIN CERTIFICATE" in with_admin_opts.env["GATEWAY_ADMIN_CA_PEM"]
+    for bad_age in ("59", "86401"):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE,
+             "--set", f"gateway.admin.keySnapshotMaxAgeSeconds={bad_age}", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE,
          "--set", "gateway.admin.url=http://relay.example.com/x", success=False)
     # Confidential Cloud keys: the orgs and default limits are settings (so
@@ -1252,15 +1280,16 @@ def main() -> None:
     )
     assert "publishNotReadyAddresses" not in router_service["spec"]
 
-    # The attested GPU count annotation defaults to the per-pod allocation and
-    # can be overridden when several workers share one node's GPUs.
+    # No rendered pod carries the removed GPU verifier annotations; GPU models
+    # are enforced by the node launch file (nvidiaGPUModels).
     worker = next(
         item for item in inference_documents
         if item["metadata"]["name"] == "inference-worker"
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     worker_annotations = worker["spec"]["template"]["metadata"]["annotations"]
-    assert worker_annotations["confidential.ai/attested-gpu-count"] == "4"
+    assert "confidential.ai/gpu-architectures" not in worker_annotations
+    assert "confidential.ai/attested-gpu-count" not in worker_annotations
     override_documents = [
         item for item in yaml.safe_load_all(
             helm(
@@ -1276,7 +1305,8 @@ def main() -> None:
         and item["kind"] in {"Deployment", "StatefulSet"}
     )
     override_annotations = override_worker["spec"]["template"]["metadata"]["annotations"]
-    assert override_annotations["confidential.ai/attested-gpu-count"] == "8"
+    assert "confidential.ai/gpu-architectures" not in override_annotations
+    assert "confidential.ai/attested-gpu-count" not in override_annotations
     router_network_policy = next(
         item for item in inference_documents
         if item["kind"] == "NetworkPolicy" and item["metadata"]["name"] == "router-paths"
@@ -1325,7 +1355,10 @@ def main() -> None:
             item for item in pod["spec"]["containers"] if item["name"] == "sglang"
         )
         assert container["command"] == ["python3"]
-        assert "sglang_simulator.simulation.sglang.launch_server" in container["args"]
+        assert container["args"][:3] == ["-I", "-B", "-c"]
+        assert 'runpy.run_path("/usr/local/bin/wait-for-model")["run_server"]' in container["args"][3]
+        assert "worker_ready" not in container["args"][3]
+        assert container["args"][4:6] == ["-m", "sglang_simulator.simulation.sglang.launch_server"]
         assert "--chat-template=chatml" in container["args"]
         assert "--random-seed=0" in container["args"]
         assert "nvidia.com/gpu" not in container["resources"].get("requests", {})
@@ -1851,6 +1884,18 @@ def check_served_model_name() -> None:
     served, settings = rendered("--set", "inference.servedModelName=deployment-1")
     assert served == "deployment-1" and settings["inferenceModelIds"] == [model]
     assert settings["modelRoutes"] == {model: [served], served: [served]}
+    # The collector labels the workers' series with the served name.
+    production = str(ROOT / "tests/fixtures/deployments/production-values.yaml")
+    collector = next(item for item in render("-f", production, "--set", "gateway.usage.enabled=false", "--set", "inference.servedModelName=deployment-1")
+                     if item["kind"] == "Deployment" and item["metadata"]["name"] == "telemetry-collector")
+    config = collector["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    assert '"replacement":"deployment-1","target_label":"model_name"' in config.replace(" ", ""), config[:400]
+    # With usage on, the served name must be an approved served model of the public one.
+    usage = ["--set", "gateway.usage.enabled=true", "--set-json",
+             f'gateway.usage.models={{"{model}": {{"served_model": "{model}", "model_revision": "r"}}}}']
+    refused = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *usage,
+                              "--set", "inference.servedModelName=deployment-1"], capture_output=True, text=True)
+    assert refused.returncode != 0 and "approved served models must include inference.servedModelName" in refused.stderr, refused.stderr
 
 
 def check_worker_probes(production: list[dict]) -> None:

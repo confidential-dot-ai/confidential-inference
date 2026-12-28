@@ -15,7 +15,7 @@ from typing import Any
 
 import jsonschema
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent))
 import release_spec
 
 

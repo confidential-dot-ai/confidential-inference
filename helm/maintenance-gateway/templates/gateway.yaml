@@ -91,7 +91,14 @@ spec:
       app.kubernetes.io/name: maintenance-gateway
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    - ports:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.c8s.frontDoorNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ .Values.c8s.frontDoorPodLabelName }}
+      ports:
         - protocol: TCP
           port: 9443
   egress:

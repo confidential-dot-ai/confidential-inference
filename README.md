@@ -18,7 +18,7 @@ receipts in a separate private deployment repository.
 - **Environment**: one configuration, for example `staging` or `production`.
   The deployment repository keeps it: Helm values and an allowlist policy.
 - **Deployment**: an immutable snapshot of one environment at one commit. It
-  has its own cluster.
+  can run on a new cluster or replace a release on existing infrastructure.
 - **Alias**: a name (`staging`, `candidate`, or `production`) that points to
   one deployment.
 
@@ -38,16 +38,12 @@ receipts in a separate private deployment repository.
 
 ## Build and publish
 
-Use the approved `Release images` workflow on public `main`. It selects
+Use `Release images` on `main` or the protected `release/X.Y` branch. It selects
 images changed since a reviewed prior release or commit. Publication requires
 clean rebuild comparisons and recorded evidence. The signed release binds
 each Linux AMD64 platform digest and the selected publication record.
 See [release publication](release/README.md) and
 [the developer workflow](docs/runbooks/developer-workflow.md).
-
-To rebuild a published image on your own machine and compare it, see
-[Verify a published image](docs/verify-images.md). It covers the images that
-this repository builds and the upstream images that the chart runs.
 
 Local builds are for development tests. Do not use them for production or
 for a deployment that the `candidate` or `production` alias will point to.
@@ -85,8 +81,9 @@ but does not enforce those pins on each inference connection.
 Production uses an operator-managed policy. Current production and its client
 configuration stay unchanged. A client of a Confidential Cloud deployment
 verifies it with the signed framework release, the exact reviewed allowlist,
-and an approved route digest. It does not require trust in an operator key.
-Release manifests do not pin a deployment's mesh CA. Clients can add that pin.
+and an approved route digest. It needs no operator public key as input;
+operator keys still admit worker nodes and write policy.
+Release manifests do not pin a deployment's mesh CA. Clients must pin it.
 Do not use historical static-mode instructions for a new release.
 
 See [the threat model](docs/threat-model.md) for enforcement, update authority,
@@ -95,9 +92,11 @@ and verification limits.
 ## Review build evidence
 
 Current publication requires clean rebuild comparisons before an image can
-be published. Deployment consumes the verified artifacts. It does not build
-application images locally. Review the image publication record bound by the
-signed release. See [release publication](release/README.md).
+be published for the images this repository builds. The engine and router
+images are pinned from confidential-sglang's own release record (not signed).
+Deployment consumes the verified artifacts. It does not build application
+images locally. Review the image publication record bound by the signed
+release. See [release publication](release/README.md).
 
 ## Attestation trust inputs
 
@@ -126,29 +125,19 @@ model and application-secret flow.
 
 ## Continuous integration
 
-`.github/workflows/pr.yml` reports one required check, `pr`, on each pull
-request. It passes only when both of these pass:
-
-- the component checks: they test and lint only changed Rust components, check
-  Python syntax only after a Python change, lint only changed Helm charts, and
-  parse only changed configuration;
-- the image reproducibility check: when a change affects an image recipe, it
-  rebuilds that image with `scripts/reproduce-image.sh` on `ubuntu-24.04` and
-  `ubuntu-22.04` and requires equal digests. A change to the rebuild tooling
-  rebuilds `gateway`. When no image is affected, the rebuild is skipped and the
-  check passes.
-
-The test suites in the same workflow report their own check; branch rules do
-not require it. Documentation changes do not start documentation checks.
-
-`.github/workflows/upstream-images.yml` rebuilds the binary of each upstream
-image that has a lock in `upstream/`. It runs weekly and on pull requests that
-change a lock, a recipe or the verifier. Branch rules do not require it.
+`.github/workflows/pr.yml` runs one required check on each pull request. It
+tests and lints only changed Rust components, checks Python syntax only after a
+Python change, tests release rules only after a release-tooling change, lints
+only changed Helm charts, and parses only changed configuration. Documentation
+changes do not start documentation checks.
 
 `.github/workflows/release-images.yml` is manual. It selects affected images for
 an intended release candidate. It does not run on pull requests or pushes to
-`main`. `.github/workflows/release-bundle.yml` runs only for protected release
-tags.
+`main`. `.github/workflows/release-bundle.yml` starts on a pushed tag
+matching `v[0-9]*`. The `authorize-release` job must pass before signing.
+It checks that `vX.Y.Z` points to the exact protected `release/X.Y` tip
+and that the release policy matches `main`. Check tag protection separately.
+See [how to cut a release and backport a fix](docs/runbooks/developer-workflow.md#2-branch-model).
 
 ## Project policy
 

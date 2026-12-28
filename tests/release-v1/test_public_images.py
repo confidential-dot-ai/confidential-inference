@@ -84,6 +84,38 @@ class PublicImagesTests(unittest.TestCase):
 
                 self.assertEqual(CHECK["private"]({"image": PUBLIC}, unreachable), [f"{PUBLIC}: {reason}"])
 
+    def test_anonymous_token_refuses_non_https_realm(self):
+        called = []
+
+        def must_not_call(request):
+            called.append(request.full_url)
+            return Response(json.dumps({"token": "bad"}).encode())
+
+        for realm in (
+            "http://ghcr.io/token",
+            "file:///etc/passwd",
+            "https://",
+            "ftp://ghcr.io/token",
+            "HTTPS://ghcr.io/token",
+        ):
+            with self.subTest(realm=realm):
+                challenge = f'Bearer realm="{realm}",service="ghcr.io",scope="repository:example/public:pull"'
+                self.assertIsNone(CHECK["anonymous_token"](challenge, must_not_call))
+        self.assertEqual(called, [])
+
+        def http_realm_registry(request):
+            if request.full_url.startswith("https://ghcr.io/v2/"):
+                raise refusal(
+                    request,
+                    401,
+                    'Bearer realm="http://ghcr.io/token",service="ghcr.io",scope="repository:example/public:pull"',
+                )
+            called.append(request.full_url)
+            return Response(json.dumps({"token": "bad"}).encode())
+
+        self.assertEqual(CHECK["pull_status"](PUBLIC, http_realm_registry), 401)
+        self.assertEqual(called, [])
+
 
 if __name__ == "__main__":
     unittest.main()

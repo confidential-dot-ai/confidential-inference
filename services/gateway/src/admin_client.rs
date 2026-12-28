@@ -4,12 +4,15 @@
 //! `endpoint` is the admin's usage ingest URL and `models` the models usage is
 //! recorded for; the gateway takes both from its pinned environment
 //! (`GATEWAY_ADMIN_ENDPOINT`, `GATEWAY_USAGE_MODELS`). The key snapshot is
-//! served on the same origin at [`KEY_SNAPSHOT_PATH`]. The URL's host is the
-//! TLS name the gateway checks against the image's public roots. `token`, the
-//! only field of the Trust Authority secret `/confidential-inference/gateway/product-usage`
+//! served on the same origin at [`KEY_SNAPSHOT_PATH`], and any optional
+//! `pricing_url` (`GATEWAY_PRICING_URL`) must share that origin so the admin
+//! bearer token is never sent to another host or port. The URL's host is the
+//! TLS name the gateway checks against the image's public roots, or against
+//! `tls_ca_pem` (`GATEWAY_ADMIN_CA_PEM`) when configured. `token`, the only
+//! field of the Trust Authority secret `/confidential-inference/gateway/product-usage`
 //! the gateway reads, authenticates it to the admin, which maps it to one
-//! environment and key realm. `tls_ca_pem` and `connect_address` are for
-//! tests against a local admin.
+//! environment and key realm. `connect_address` is for tests against a local
+//! admin.
 
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
 
@@ -30,8 +33,9 @@ pub const KEY_SNAPSHOT_PATH: &str = "/api/gateway/key-snapshot";
 pub const KEY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the gateway pulls live model pricing from `GATEWAY_PRICING_URL`.
 pub const PRICING_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-/// How often a gateway with no keys yet retries the first pull.
-const FIRST_KEY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// How often a gateway retries after a failed or refused pull, or before its
+/// first snapshot.
+pub const KEY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// A snapshot of 10 000 keys is well under this.
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 65_536;
@@ -125,12 +129,21 @@ fn parse_plain_https_url(raw: &str, label: &str) -> Result<(url::Url, String), S
 impl AdminClient {
     /// # Errors
     ///
-    /// Returns an error for a URL that is not a plain `https` URL, a token
+    /// Returns an error for a URL that is not a plain `https` URL, a pricing
+    /// URL whose host or port differs from the admin endpoint, a token
     /// outside 32 to 256 URL-safe characters, or an invalid CA.
     pub fn new(config: &Config) -> Result<Self, String> {
         let (events_url, host) = parse_plain_https_url(&config.endpoint, "admin endpoint")?;
-        let pricing = match config.pricing_url.as_deref().filter(|url| !url.is_empty()) {
-            Some(raw) => Some(parse_plain_https_url(raw, "pricing URL")?),
+        let pricing_url = match config.pricing_url.as_deref().filter(|url| !url.is_empty()) {
+            Some(raw) => {
+                let (parsed, _) = parse_plain_https_url(raw, "pricing URL")?;
+                if parsed.host() != events_url.host()
+                    || parsed.port_or_known_default() != events_url.port_or_known_default()
+                {
+                    return Err("the pricing URL must match the admin endpoint origin".into());
+                }
+                Some(parsed)
+            }
             None => None,
         };
         if !(32..=256).contains(&config.token.len())
@@ -150,18 +163,14 @@ impl AdminClient {
         if let Some(address) = config.connect_address {
             let port = events_url.port_or_known_default().unwrap_or(443);
             builder = builder.resolve(&host, std::net::SocketAddr::new(address, port));
-            if let Some((ref pricing_url, ref pricing_host)) = pricing {
-                let pricing_port = pricing_url.port_or_known_default().unwrap_or(443);
-                builder = builder.resolve(
-                    pricing_host,
-                    std::net::SocketAddr::new(address, pricing_port),
-                );
-            }
         }
         if let Some(pem) = &config.tls_ca_pem {
-            let certificate = reqwest::Certificate::from_pem(pem.as_bytes())
+            let certificates = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
                 .map_err(|_| "the admin CA is invalid")?;
-            builder = builder.tls_certs_only([certificate]);
+            if certificates.is_empty() {
+                return Err("the admin CA is invalid".into());
+            }
+            builder = builder.tls_certs_only(certificates);
         }
         Ok(Self {
             http: builder
@@ -169,7 +178,7 @@ impl AdminClient {
                 .map_err(|_| "the admin client failed to build")?,
             events_url,
             key_snapshot_url,
-            pricing_url: pricing.map(|(url, _)| url),
+            pricing_url,
             token: config.token.clone(),
         })
     }
@@ -280,35 +289,55 @@ pub(crate) async fn bounded_body(
     Ok(body)
 }
 
-/// Pull the key snapshot until the process stops: every 5 s until the first
-/// snapshot is applied, then every 30 s. A failed pull keeps the cache the
-/// gateway already holds.
+/// Execute one pull cycle of [`sync_keys`].
+///
+/// Only a pull whose [`KeyStore::apply`] succeeds refreshes snapshot freshness
+/// via [`KeyStore::confirm_pull`]. Returns [`KEY_REFRESH_INTERVAL`] after a
+/// successful pull, or [`KEY_RETRY_INTERVAL`] after a failed or refused pull.
+pub async fn sync_keys_once(
+    client: &AdminClient,
+    store: &KeyStore,
+    metrics: &GatewayMetrics,
+) -> Duration {
+    let pulled = match client.key_snapshot().await {
+        Ok(snapshot) => match store.apply(&snapshot) {
+            Ok(_) => {
+                store.confirm_pull();
+                true
+            }
+            Err(error) => {
+                tracing::error!(code = error.code(), "refused the pulled key snapshot");
+                false
+            }
+        },
+        Err(reason) => {
+            metrics.record_key_registry_fetch_failure(reason);
+            tracing::warn!(reason, "the key snapshot pull failed");
+            false
+        }
+    };
+    if let Some(seconds) = store.stale_seconds() {
+        #[allow(clippy::cast_precision_loss)]
+        metrics.set_key_registry_stale_seconds(seconds as f64);
+    }
+    if pulled && store.cached_revision().is_some() {
+        KEY_REFRESH_INTERVAL
+    } else {
+        KEY_RETRY_INTERVAL
+    }
+}
+
+/// Pull the key snapshot until the process stops: every 5 s before the first
+/// snapshot or after any failed or refused pull, and every 30 s after a
+/// successful pull. A failed pull keeps the cache the gateway already holds
+/// until its maximum age passes.
 pub async fn sync_keys(
     client: Arc<AdminClient>,
     store: Arc<KeyStore>,
     metrics: Arc<GatewayMetrics>,
 ) {
     loop {
-        match client.key_snapshot().await {
-            Ok(snapshot) => {
-                if let Err(error) = store.apply(&snapshot) {
-                    tracing::error!(code = error.code(), "refused the pulled key snapshot");
-                }
-            }
-            Err(reason) => {
-                metrics.record_key_registry_fetch_failure(reason);
-                tracing::warn!(reason, "the key snapshot pull failed");
-            }
-        }
-        if let Some(seconds) = store.stale_seconds() {
-            #[allow(clippy::cast_precision_loss)]
-            metrics.set_key_registry_stale_seconds(seconds as f64);
-        }
-        let interval = if store.cached_revision().is_some() {
-            KEY_REFRESH_INTERVAL
-        } else {
-            FIRST_KEY_RETRY_INTERVAL
-        };
+        let interval = sync_keys_once(&client, &store, &metrics).await;
         tokio::time::sleep(interval).await;
     }
 }

@@ -11,16 +11,21 @@ use std::{
 
 use axum::{
     Router,
-    http::{HeaderMap, StatusCode, header},
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request, StatusCode, header},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use confidential_gateway::{
-    ApiKeyVerifier, NoAnswer,
+    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, NoAnswer,
     api_keys::KeyStore,
     cloud_keys::{CloudKeys, Config, WHOAMI_PATH},
     key_limits::{KeyPolicy, LimitRejection, RateLimit},
+    metrics::GatewayMetrics,
+    protection::ProtectionConfig,
+    router_with_admin,
 };
+use tower::ServiceExt;
 
 fn key(c: char) -> String {
     format!("ci_{}", c.to_string().repeat(43))
@@ -357,5 +362,126 @@ async fn an_oversized_answer_is_no_answer() -> Result<(), Box<dyn std::error::Er
     let ttl = Duration::from_secs(60);
     let store = store(cloud, ttl, ttl, KeyPolicy::default()).await?;
     assert_eq!(store.lookup(&big).await, Err(NoAnswer));
+    Ok(())
+}
+
+#[tokio::test]
+async fn proactive_refresh_and_expired_singleflight_prevent_whoami_stampedes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (warm, cold) = (key('a'), key('b'));
+    cloud.answer(&warm, StatusCode::OK, LIVE);
+    cloud.answer(&cold, StatusCode::OK, LIVE);
+    let store = Arc::new(
+        store(
+            cloud.clone(),
+            Duration::from_millis(400),
+            Duration::from_secs(60),
+            KeyPolicy::default(),
+        )
+        .await?,
+    );
+
+    // Warm key: lookup at >75% TTL triggers one background refresh so a burst
+    // past the original TTL hits cache with zero extra upstream calls.
+    assert_eq!(store.lookup(&warm).await, Ok(Some("ik-live".into())));
+    assert_eq!(cloud.served(), 1);
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(store.lookup(&warm).await, Ok(Some("ik-live".into())));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let (store, warm) = (store.clone(), warm.clone());
+        tasks.push(tokio::spawn(async move { store.lookup(&warm).await }));
+    }
+    for task in tasks {
+        assert_eq!(task.await?, Ok(Some("ik-live".into())));
+    }
+    assert_eq!(cloud.served(), 2, "initial check + one proactive refresh");
+
+    // Cold expired burst: 16 simultaneous callers coalesce into one whoami call.
+    assert_eq!(store.lookup(&cold).await, Ok(Some("ik-live".into())));
+    let before = cloud.served();
+    cloud.slow.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let (store, cold) = (store.clone(), cold.clone());
+        tasks.push(tokio::spawn(async move { store.lookup(&cold).await }));
+    }
+    for task in tasks {
+        assert_eq!(task.await?, Ok(Some("ik-live".into())));
+    }
+    assert_eq!(
+        cloud.served(),
+        before + 1,
+        "expired burst coalesces into a single upstream whoami"
+    );
+    Ok(())
+}
+
+struct NoAudit;
+impl AuditSink for NoAudit {
+    fn record(&self, _: AuditEvent) {}
+}
+
+#[tokio::test]
+async fn a_stream_of_a_cloud_key_runs_to_its_end() -> Result<(), Box<dyn std::error::Error>> {
+    const CHUNK: &str = "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let cloud = Arc::new(Cloud::default());
+    cloud.answer(&key('a'), StatusCode::OK, LIVE);
+    let ttl = Duration::from_secs(60);
+    let keys = store(cloud, ttl, ttl, KeyPolicy::default()).await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let upstream = listener.local_addr()?;
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let chunks = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(CHUNK);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                yield Ok("data: [DONE]\n\n");
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let app = router_with_admin(
+        GatewayConfig {
+            catalog_model_ids: vec!["m".to_owned()],
+            inference_model_ids: vec!["m".to_owned()],
+            upstream_base_url: format!("http://{upstream}"),
+            maximum_body_bytes: 1_048_576,
+            upstream_timeout: Duration::from_secs(30),
+            protection: ProtectionConfig::default(),
+            supported_parameters: Vec::new(),
+            provider_feed: None,
+        },
+        Arc::new(keys),
+        Arc::new(NoAudit),
+        Arc::new(GatewayMetrics::new("test")),
+        reqwest::Client::new(),
+        None,
+        Router::new(),
+    );
+    let response = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {}", key('a')))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                ))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1 << 20).await?;
+    let body = std::str::from_utf8(&body)?;
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
     Ok(())
 }

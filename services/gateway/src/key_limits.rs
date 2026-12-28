@@ -153,7 +153,8 @@ impl KeyPolicy {
         rate && budget && concurrency
     }
 
-    fn is_unlimited(&self) -> bool {
+    #[must_use]
+    pub(crate) fn is_unlimited(&self) -> bool {
         self.rate_limit.is_none() && self.token_budget.is_none() && self.concurrency.is_none()
     }
 }
@@ -306,10 +307,14 @@ impl KeyLimits {
             }
             let capacity = capacity(rate);
             let per_ms = f64::from(rate.requests_per_minute) / 60_000.0;
-            let bucket = inner.buckets.entry(key_id.to_owned()).or_insert(Bucket {
-                level: capacity,
-                updated_ms: now_ms,
-            });
+            let bucket = if let Some(bucket) = inner.buckets.get_mut(key_id) {
+                bucket
+            } else {
+                inner.buckets.entry(key_id.to_owned()).or_insert(Bucket {
+                    level: capacity,
+                    updated_ms: now_ms,
+                })
+            };
             #[allow(clippy::cast_precision_loss)]
             let elapsed = now_ms.saturating_sub(bucket.updated_ms) as f64;
             bucket.level = elapsed.mul_add(per_ms, bucket.level).min(capacity);

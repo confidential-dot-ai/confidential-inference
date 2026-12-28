@@ -233,6 +233,104 @@ values path for error messages. */}}
 {{- toJson $found -}}
 {{- end }}
 
+{{/* Set .inference.pair to its merge with the pair of .pool, an
+inference.additionalPairPools entry. A pool's prefill or prefills replaces the
+inherited one, whichever of the two that is. A pool without its own
+pdRouter.attestedWorkloadPrefix gets the inherited one with its name. */}}
+{{- define "confidential-inference.mergePoolPair" -}}
+{{- $own := .pool.pair | default dict -}}
+{{- $merged := mergeOverwrite (deepCopy .inference.pair) (deepCopy $own) -}}
+{{- if $own.prefills -}}
+{{- $_ := unset $merged "prefill" -}}
+{{- else if $own.prefill -}}
+{{- $_ := unset $merged "prefills" -}}
+{{- end -}}
+{{- if and .pool.name (not (hasKey ($own.pdRouter | default dict) "attestedWorkloadPrefix")) -}}
+{{- $_ := set $merged.pdRouter "attestedWorkloadPrefix" (printf "%s-%s" $merged.pdRouter.attestedWorkloadPrefix .pool.name) -}}
+{{- end -}}
+{{- $_ := set .inference "pair" $merged -}}
+{{- end }}
+
+{{/* inference.additionalPairPools with each pool's pairSets expanded, as a JSON
+array: every list entry is one pair set, rendered as its own StatefulSet, PD
+routers, Service and NetworkPolicies, named after the set. A pool without
+pairSets is one set of its own name. A set takes the pool's model,
+servedModelName and engineImage, and the pool's pair merged with its own
+`pair`; it sets its own replicas, and may set its own placement (poolSelector
+and nodePools, Cloud node pool names; either replaces both of the pool's) and
+nvidiaDriver (the guest driver of its nodes: the seed key and the CDI record
+of the set). `pairSetOf`
+names the pool, so the sets of one pool may share a served model name. Every
+template reads the pools through this helper, never the value directly. */}}
+{{- define "confidential-inference.additionalPairPools" -}}
+{{- $found := list -}}
+{{- $poolNames := dict -}}
+{{- range $pool := .Values.inference.additionalPairPools | default list -}}
+{{- if hasKey $poolNames $pool.name -}}
+{{- fail (printf "duplicate inference.additionalPairPools entry name %q" $pool.name) -}}
+{{- end -}}
+{{- $_ := set $poolNames $pool.name true -}}
+{{- $sets := list (omit $pool "pairSets") -}}
+{{- if $pool.pairSets -}}
+{{- if hasKey $pool "replicas" -}}
+{{- fail (printf "inference.additionalPairPools entry %q sets both replicas and pairSets: each set has its own replicas" $pool.name) -}}
+{{- end -}}
+{{- $sets = list -}}
+{{- range $set := $pool.pairSets -}}
+{{- $entry := deepCopy (omit $pool "pairSets") -}}
+{{- /* A set with a placement of its own does not inherit the pool's. */ -}}
+{{- if or (hasKey $set "poolSelector") (hasKey $set "nodePools") -}}
+{{- $entry = omit $entry "poolSelector" "nodePools" -}}
+{{- end -}}
+{{- range $key := list "name" "replicas" "poolSelector" "nodePools" "nvidiaDriver" -}}
+{{- if hasKey $set $key }}{{ $_ := set $entry $key (deepCopy (get $set $key)) }}{{ end -}}
+{{- end -}}
+{{- $_ := set $entry "pairSetOf" $pool.name -}}
+{{- $pair := mergeOverwrite (deepCopy ($pool.pair | default dict)) (deepCopy ($set.pair | default dict)) -}}
+{{- /* A set's prefill or prefills replaces the pool's, whichever that is. */ -}}
+{{- if ($set.pair | default dict).prefills }}{{ $_ := unset $pair "prefill" }}{{ else if ($set.pair | default dict).prefill }}{{ $_ := unset $pair "prefills" }}{{ end -}}
+{{- /* A PD router prefix that the pool names is the pool's set's; another set
+       without its own gets it with the set's name, so no two sets share PD
+       router names (and allowlist entries). */ -}}
+{{- $poolPrefix := dig "pdRouter" "attestedWorkloadPrefix" "" ($pool.pair | default dict) -}}
+{{- if and $poolPrefix (ne $set.name $pool.name) (not (dig "pdRouter" "attestedWorkloadPrefix" "" ($set.pair | default dict))) -}}
+{{- $_ := set $pair "pdRouter" (merge (dict "attestedWorkloadPrefix" (printf "%s-%s" $poolPrefix $set.name)) $pair.pdRouter) -}}
+{{- end -}}
+{{- $_ := set $entry "pair" $pair -}}
+{{- $sets = append $sets $entry -}}
+{{- end -}}
+{{- end -}}
+{{- range $entry := $sets -}}
+{{- with $entry.nvidiaDriver -}}
+{{- $_ := set $entry "pair" (merge (dict "nvidiaDriver" .) ($entry.pair | default dict)) -}}
+{{- end -}}
+{{- $found = append $found $entry -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
+
+{{/* The primary pair pool and every configured additional one, as a JSON array:
+the `suffix` of its object names, its `replicas`, and the `name`, `role` and
+`port` of each of its `workers`. */}}
+{{- define "confidential-inference.pairPools" -}}
+{{- $found := list -}}
+{{- range $pool := prepend (include "confidential-inference.additionalPairPools" . | fromJsonArray) (dict "replicas" .Values.inference.replicas "servedModelName" (.Values.inference.servedModelName | default "")) -}}
+{{- $suffix := "" -}}
+{{- with $pool.name }}{{ $suffix = printf "-%s" . }}{{ end -}}
+{{- $inference := dict "pair" $.Values.inference.pair -}}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $inference "pool" $pool) -}}
+{{- $workers := list -}}
+{{- range include "confidential-inference.pairPrefills" (dict "Values" (dict "inference" $inference)) | fromJsonArray -}}
+{{- $workers = append $workers (dict "name" .name "role" "prefill" "port" (int .port)) -}}
+{{- end -}}
+{{- $workers = append $workers (dict "name" "decode" "role" "decode" "port" (int $inference.pair.decode.port)) -}}
+{{- $model := $pool.servedModelName | default (dig "model" "name" $.Values.inference.model.name $pool) -}}
+{{- $found = append $found (dict "suffix" $suffix "replicas" (int $pool.replicas) "workers" $workers "model" $model "router" $inference.pair.pdRouter.attestedWorkloadPrefix) -}}
+{{- end -}}
+{{- toJson $found -}}
+{{- end }}
+
 {{/* Check the download values; return the SHA-256 of the manifest. */}}
 {{- define "confidential-inference.modelDownloadManifestSha256" -}}
 {{- $download := .Values.inference.model.download -}}

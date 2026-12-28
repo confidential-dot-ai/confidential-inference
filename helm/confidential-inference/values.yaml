@@ -10,6 +10,10 @@ deployment: ""
 stagingValidation:
   enabled: false
 
+# Allow an operator to run a one-shot Job against the pair router.
+replicaControl:
+  enabled: false
+
 imagePullSecret:
   name: registry-pull
 
@@ -43,6 +47,13 @@ scheduling:
   # The node labels that place the cache-aware router. When set, it replaces
   # routerNodeName.
   routerNodeSelector: {}
+  # The node labels that place the PD routers of every pair pool, for example
+  # {cloud.confidential.ai/node-pool: gateway}. When set, it replaces
+  # inferenceNodeSelector for them. Empty: inferenceNodeSelector.
+  pdRouterNodeSelector: {}
+  # Spread each pair pool's PD routers over the nodes they may run on: a node
+  # takes at most one more of them than any other node.
+  pdRouterSpread: false
   # How long the cache-aware router, the PD routers, the prefill/decode pairs
   # and the aggregated workers stay bound to a node that the control plane marks unreachable or
   # not ready (the node.kubernetes.io/unreachable and not-ready NoExecute
@@ -143,6 +154,12 @@ runtimeConfig:
 gateway:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: gateway
+  # The gateway's DEPLOYMENT_ENVIRONMENT (its usage events and `env` metric
+  # label). Empty: `environment`. Set it when the gateway must report another
+  # environment than the one that labels every pod, for example a deployment
+  # that serves production but keeps the `environment` it was brought up with:
+  # changing `environment` relabels every pod template and rolls the routers.
+  deploymentEnvironment: ""
   # Upgrade slots (README.md, "Gateway slots"). A slot names the Deployment and
   # its allowlist entry gateway-<slot>, so a new gateway version gets a new
   # entry next to the serving one. previousDeployment keeps the serving
@@ -189,6 +206,12 @@ gateway:
   admin:
     url: https://admin.example.invalid/api/usage/ingest
     address: 192.0.2.10
+    # Maximum age in seconds of a pulled key snapshot before inference
+    # answers 503 key_registry_stale (60 to 86400; the gateway default is 300).
+    # keySnapshotMaxAgeSeconds: 300
+    # Optional PEM-encoded CA certificate pinning the admin HTTPS endpoint.
+    # Empty uses the image's default public roots.
+    caPem: ""
   # admin: the admin's key snapshot (above). cloud: Confidential Cloud checks
   # each key at cloud.url's /inference/whoami; only keys of cloud.allowedOrgs
   # (and the monitoringKeyIds) are served, each with the limits of cloud.keyDefaults (rateLimit
@@ -388,14 +411,14 @@ inference:
   layout: worker
   # The GPUs of one replica: of its worker pod, or of its pair pod.
   gpusPerReplica: 0
-  # Required when GPUs are enabled. This policy is copied into the release
-  # bundle and checked by the c8s NVIDIA verifier.
+  # Required and validated by chart templates, values.schema.json, and
+  # scripts/recipe-values.py when gpusPerReplica > 0 (or layout: pair), but no
+  # longer emitted as a runtime pod annotation. Runtime GPU models a node
+  # accepts are enforced by the worker launch file (nvidiaGPUModels).
   gpuArchitectures: []
-  # Number of attested NVIDIA devices the release bundle expects in one
-  # worker's GPU evidence. Several worker pods can share one node's GPUs:
-  # the device plugin allocates gpusPerReplica to a pod, but driver-level
-  # evidence enumerates every device visible in the CVM. 0 means the
-  # evidence must show exactly gpusPerReplica devices.
+  # Descriptive only (no longer emitted as a runtime pod annotation; runtime
+  # GPU models are enforced by nvidiaGPUModels in the worker launch file).
+  # Kept for schema compatibility with existing recipes and deployment values.
   attestedGpuCount: 0
   # The C8s allowlist entry of every worker pod (the confidential.ai/cw
   # annotation). One StatefulSet runs inference.replicas pods, and all of
@@ -593,6 +616,10 @@ inference:
     # in about 9 minutes instead of 26. The README of this chart ("Kernel
     # cache seed") explains why the chart seeds from a model server and does
     # not keep the cache on the node.
+    # nvidiaDriver: the guest NVIDIA driver of the pairs' nodes ("595.112.13").
+    # Unset by default. When set, the StatefulSet carries it (annotation
+    # confidential.ai/nvidia-driver) for the allowlist generator's CDI record,
+    # and a kernel cache seed may be keyed by it (seed below).
     kernelCache:
       # The plan's cache root (paths.kernel_cache_dir of the plan), in the
       # /tmp emptyDir. The seed is fetched here. scripts/recipe-values.py
@@ -607,10 +634,17 @@ inference:
         # <repository>/resolve/<immutable_revision>/<path> of each file from
         # the seed hosts in order and checks its SHA-256 and size;
         # the manifest's own SHA-256 is in the pair's attested argv. Its
-        # immutable_revision must be sha256-<engine image digest>-<plan>: the
-        # chart refuses a seed of another engine image or plan. A seed that no
+        # immutable_revision must be sha256-<engine image digest>-<plan>, or
+        # with pair.nvidiaDriver set sha256-<digest>-<plan>-nvidia-<driver>:
+        # the chart refuses a seed of another engine image, plan or driver, and
+        # a seed with the CUDA driver cache (nv/) whose revision names no
+        # driver. A seed that no
         # host gives is skipped, and the pair compiles its kernels as before.
         manifest: ""
+        # The most one host's fetch may take. A host that is not done by then
+        # counts as failed, so a dropped connection costs at most this per
+        # host before the pair starts cold.
+        timeoutSeconds: 900
         # The seed's model servers, in order, each as an
         # inference.model.download host ({serverName, address}, optional
         # scheme and port; https on 443 by default). Each address goes into
@@ -634,6 +668,33 @@ inference:
   # (confidentialSglangEngine or confidentialSglangEngineSecondary).
   # servedModelName overrides --served-model-name so two pools can serve the
   # same public model on different engine images behind one sglang-router.
+  # nodePools places a pool's pairs on any node of the listed Cloud node pools
+  # (cloud.confidential.ai/node-pool In [...]) instead of the inherited
+  # scheduling.inferencePoolSelector, inferenceNodeName(s) and
+  # inferenceNodeSelector; only the pool's own poolSelector combines with it.
+  # nvidiaDriver names the guest NVIDIA driver of those nodes: the kernel cache
+  # seed key and the CDI record of the pair's allowlist entry depend on it.
+  #
+  # pairSets splits one pool (one model) into sets that differ in where they
+  # run: each set renders its own StatefulSet inference-pair-<set>, PD routers
+  # pd-router-<set>-<i>, Service, NetworkPolicies and allowlist entry, and the
+  # cache-aware router balances the model over all of them. A set takes the
+  # pool's model, servedModelName and engineImage, the pool's pair merged with
+  # its own pair (attestedWorkload, kernelCache.seed, ...), and its own name,
+  # replicas, poolSelector, nodePools and nvidiaDriver (or the pool's; a set
+  # with poolSelector or nodePools takes neither from the pool). Each
+  # set needs its own pair.attestedWorkload when the pool sets one. Example,
+  # one model on two guest drivers:
+  #   - name: v1214
+  #     servedModelName: example/model-1214
+  #     pair: {attestedWorkload: inference-pair-v1214}
+  #     pairSets:
+  #       - {name: v1214, replicas: 6, nodePools: [gpu-a, gpu-b]}
+  #       - name: v1214d
+  #         replicas: 2
+  #         nodePools: [gpu-c]
+  #         nvidiaDriver: "595.112.13"
+  #         pair: {attestedWorkload: inference-pair-v1214d}
   additionalPairPools: []
 
 router:
@@ -721,7 +782,7 @@ router:
 
 
 # The telemetry collector (templates/telemetry-collector.yaml): the stock
-# OpenTelemetry Collector and the only workload with an exit. It scrapes the
+# OpenTelemetry Collector and the only workload with a telemetry exit. It scrapes the
 # gateway, the router and the workers over the mesh, receives the node log
 # agents' records and SGLang traces over OTLP, and sends logs, and metrics
 # unless metrics.ingest names their own endpoint, to one relay. The relay
@@ -739,6 +800,10 @@ telemetry:
   # The cluster label of every series (external label `cluster`) and the
   # service.namespace of every log stream.
   deployment: ""
+  # Optional signed telemetry labels. Empty values inherit the render identity.
+  identity:
+    environment: ""
+    deploymentName: ""
   relay:
     serverName: ""
     address: ""
@@ -752,18 +817,21 @@ telemetry:
     dataCollectionRule: ""
     # A Prometheus remote-write endpoint that authenticates the collector by
     # client certificate, in place of the workspace above: its host name and
-    # its fixed IPv4 address, the collector's second exit, on 443 like the
-    # relay. The collector shows the certificate in the Secret keys
-    # ingest-tls.crt and ingest-tls.key and asks for TLS 1.3. The endpoint,
-    # not the collector, decides which series it keeps and where they go.
+    # its fixed IPv4 address, always on 443. It is the collector's second exit,
+    # or its only one without a relay. The collector shows the certificate in
+    # the Secret keys ingest-tls.crt and ingest-tls.key and asks for TLS 1.3.
+    # The endpoint, not the collector, decides which series it keeps and where
+    # they go.
     ingest:
       serverName: ""
       address: ""
   logs:
-    # The Loki basic-auth user; the password is the Secret key loki-password.
+    # The Loki basic-auth user of the relay; the password is the Secret key
+    # loki-password.
     username: loki-push
-  # Keys entra-client-secret (or, with metrics.ingest, ingest-tls.crt and
-  # ingest-tls.key; entra-client-secret is then not read) and loki-password.
+  # The Secret with the collector's credentials. It reads only the keys of what is
+  # set: loki-password with a relay, ingest-tls.crt and ingest-tls.key with
+  # metrics.ingest, and entra-client-secret with a relay and no metrics.ingest.
   secretName: telemetry-relay
   traces:
     # SGLang request spans (not the simulator); they leave only as
@@ -782,6 +850,12 @@ telemetry:
   # same pinned collector image.
   nodeAgent:
     attestedWorkload: node-log-agent
+    # Also ship the guest kernel's warnings and GPU driver lines (NVRM, Xid,
+    # NVLink) as the node-kernel source. Needs a C8s worker image with
+    # kernel-log-export.service. It adds a read-only /var/log/c8s-kernel host
+    # mount to the agent and changes the agent's and the collector's pipeline
+    # arguments, so both allowlist entries change. Off renders as before.
+    kernelLog: false
     healthPort: 13134
     # The agent's own otelcol_* metrics, on loopback, scraped by itself.
     metricsPort: 8889
@@ -803,6 +877,9 @@ telemetry:
     # env is the gateway registry's constant label.
     gateway: [env, model, key_id, status, reason, event, router, cache_status, type, api]
     # sgl-model-gateway (router 0.3.2) observability/metrics.rs.
+    # path and endpoint are restricted to fixed inference/health routes by
+    # metric_relabel_configs before labelkeep so arbitrary request targets never
+    # leave while distinct fixed routes do not collide.
     router: [attempt, backend_type, branch, connection_mode, endpoint, error_code, error_type, from, method, model,
              operation, outcome, path, policy, reason, result, router_type, source, stage, status_code, storage_type,
              streaming, to, token_type, worker, worker_type]
@@ -833,6 +910,7 @@ telemetry:
     - gen_ai.latency.time_in_model_decode
     - gen_ai.latency.time_in_model_inference
 
+# Disabled by default; optional host-metrics DaemonSet for cluster debugging only.
 nodeExporter:
   enabled: false
   port: 9100

@@ -26,13 +26,14 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
 use reqwest::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::{
     NoAnswer,
@@ -96,12 +97,16 @@ struct Answer {
     key: Option<(String, Option<SystemTime>)>,
 }
 
-pub struct CloudKeys {
+type RefreshResult = Result<Option<String>, NoAnswer>;
+type InFlightMap = HashMap<[u8; 32], watch::Receiver<Option<RefreshResult>>>;
+
+struct CloudKeysInner {
     http: reqwest::Client,
     whoami_url: url::Url,
     allowed_orgs: Vec<String>,
     monitoring_key_ids: Vec<String>,
     answers: Mutex<HashMap<[u8; 32], Answer>>,
+    in_flight: Mutex<InFlightMap>,
     /// When a full cache was last cleared. Taken only under the `answers`
     /// lock.
     cleared_at: Mutex<Option<Instant>>,
@@ -110,6 +115,27 @@ pub struct CloudKeys {
     limited_at: Mutex<Option<Instant>>,
     answer_ttl: Duration,
     stale_ttl: Duration,
+}
+
+pub struct CloudKeys {
+    inner: Arc<CloudKeysInner>,
+}
+
+/// Removes an in-flight singleflight slot on drop (including cancellation).
+struct InFlightGuard {
+    inner: Arc<CloudKeysInner>,
+    digest: [u8; 32],
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&self.digest);
+    }
 }
 
 impl CloudKeys {
@@ -143,30 +169,35 @@ impl CloudKeys {
         }
         whoami_url.set_path(WHOAMI_PATH);
         Ok(Self {
-            http: crate::admin_client::https_client(
-                &whoami_url,
-                tls_ca_pem,
-                connect_address,
-                // 5 s to connect, 10 s in all (`https_client` doubles it):
-                // the bound on how long a check holds a request's permits.
-                Duration::from_secs(5),
-            )?,
-            whoami_url,
-            allowed_orgs: config.allowed_orgs.clone(),
-            monitoring_key_ids: config.monitoring_key_ids.clone(),
-            answers: Mutex::new(HashMap::new()),
-            cleared_at: Mutex::new(None),
-            limited_at: Mutex::new(None),
-            answer_ttl: ANSWER_TTL,
-            stale_ttl: STALE_TTL,
+            inner: Arc::new(CloudKeysInner {
+                http: crate::admin_client::https_client(
+                    &whoami_url,
+                    tls_ca_pem,
+                    connect_address,
+                    // 5 s to connect, 10 s in all (`https_client` doubles it):
+                    // the bound on how long a check holds a request's permits.
+                    Duration::from_secs(5),
+                )?,
+                whoami_url,
+                allowed_orgs: config.allowed_orgs.clone(),
+                monitoring_key_ids: config.monitoring_key_ids.clone(),
+                answers: Mutex::new(HashMap::new()),
+                in_flight: Mutex::new(HashMap::new()),
+                cleared_at: Mutex::new(None),
+                limited_at: Mutex::new(None),
+                answer_ttl: ANSWER_TTL,
+                stale_ttl: STALE_TTL,
+            }),
         })
     }
 
     /// Shorter answer times, for tests.
     #[must_use]
     pub fn with_ttls(mut self, answer_ttl: Duration, stale_ttl: Duration) -> Self {
-        self.answer_ttl = answer_ttl;
-        self.stale_ttl = stale_ttl;
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.answer_ttl = answer_ttl;
+            inner.stale_ttl = stale_ttl;
+        }
         self
     }
 
@@ -181,9 +212,129 @@ impl CloudKeys {
             return Ok(None);
         }
         let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
-        if let Ok(kept) = self.kept(&digest, self.answer_ttl, false) {
+        if let Ok((kept, elapsed, is_live)) =
+            self.inner.kept_meta(&digest, self.inner.answer_ttl, false)
+        {
+            // Proactively refresh active live keys in the last quarter of their
+            // TTL so callers do not pay a synchronous whoami RTT on TTFT.
+            if is_live && elapsed.saturating_mul(4) >= self.inner.answer_ttl.saturating_mul(3) {
+                self.spawn_refresh(digest, bearer);
+            }
             return Ok(kept);
         }
+        // Coalesce concurrent refreshes for previously cached keys to prevent a
+        // thundering herd at TTL expiry. Cold misses proceed independently so
+        // an in-flight revocation never waits behind an older slow 200.
+        if self.inner.has_entry(&digest) {
+            enum Slot {
+                Leader(watch::Sender<Option<RefreshResult>>, InFlightGuard),
+                Follower(watch::Receiver<Option<RefreshResult>>),
+            }
+            let slot = {
+                let mut map = self
+                    .inner
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(rx) = map.get(&digest) {
+                    Slot::Follower(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(digest, rx);
+                    Slot::Leader(
+                        tx,
+                        InFlightGuard {
+                            inner: Arc::clone(&self.inner),
+                            digest,
+                        },
+                    )
+                }
+            };
+            match slot {
+                Slot::Follower(mut rx) => {
+                    if let Ok(done) = rx.wait_for(Option::is_some).await
+                        && let Some(result) = done.clone()
+                    {
+                        return result;
+                    }
+                    // Leader dropped before finishing; re-check cache or fall through.
+                    if let Ok(kept) = self.kept(&digest, self.inner.answer_ttl, false) {
+                        return Ok(kept);
+                    }
+                }
+                Slot::Leader(tx, _guard) => {
+                    let result = self.inner.fetch_and_store(digest, bearer).await;
+                    let _ = tx.send(Some(result.clone()));
+                    return result;
+                }
+            }
+        }
+        self.inner.fetch_and_store(digest, bearer).await
+    }
+
+    fn spawn_refresh(&self, digest: [u8; 32], bearer: &str) {
+        let tx = {
+            let mut map = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if map.contains_key(&digest) {
+                return;
+            }
+            let (tx, rx) = watch::channel(None);
+            map.insert(digest, rx);
+            tx
+        };
+        let inner = Arc::clone(&self.inner);
+        let bearer = bearer.to_owned();
+        let guard = InFlightGuard {
+            inner: Arc::clone(&inner),
+            digest,
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = inner.fetch_and_store(digest, &bearer).await;
+            let _ = tx.send(Some(result));
+        });
+    }
+
+    #[cfg(test)]
+    fn mark_limited(&self, at: Instant) {
+        self.inner.mark_limited(at);
+    }
+
+    #[cfg(test)]
+    fn stale(&self, digest: &[u8; 32]) -> Result<Option<String>, NoAnswer> {
+        self.inner.stale(digest)
+    }
+
+    #[cfg(test)]
+    fn complete(&self, digest: [u8; 32], answer: Answer) -> Result<Option<String>, NoAnswer> {
+        self.inner.complete(digest, answer)
+    }
+
+    fn kept(
+        &self,
+        digest: &[u8; 32],
+        age: Duration,
+        live_only: bool,
+    ) -> Result<Option<String>, NoAnswer> {
+        self.inner.kept(digest, age, live_only)
+    }
+
+    #[cfg(test)]
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Answer>> {
+        self.inner.lock()
+    }
+}
+
+impl CloudKeysInner {
+    async fn fetch_and_store(
+        &self,
+        digest: [u8; 32],
+        bearer: &str,
+    ) -> Result<Option<String>, NoAnswer> {
         let asked = Instant::now();
         match self.ask(bearer).await {
             Ok(key) => self.complete(digest, Answer { asked, key }),
@@ -198,6 +349,10 @@ impl CloudKeys {
                 Err(NoAnswer)
             }
         }
+    }
+
+    fn has_entry(&self, digest: &[u8; 32]) -> bool {
+        self.lock().contains_key(digest)
     }
 
     /// Note a `429` seen at `at`.
@@ -263,14 +418,30 @@ impl CloudKeys {
         age: Duration,
         live_only: bool,
     ) -> Result<Option<String>, NoAnswer> {
+        self.kept_meta(digest, age, live_only)
+            .map(|(decision, _, _)| decision)
+    }
+
+    fn kept_meta(
+        &self,
+        digest: &[u8; 32],
+        age: Duration,
+        live_only: bool,
+    ) -> Result<(Option<String>, Duration, bool), NoAnswer> {
         let answers = self.lock();
         // A kept live answer whose key has expired since is a refusal, also
         // in the stale window: the key is known to be expired (401, not 503).
         answers
             .get(digest)
-            .filter(|answer| answer.asked.elapsed() < age)
-            .filter(|answer| !live_only || answer.key.is_some())
-            .map(live)
+            .and_then(|answer| {
+                let elapsed = answer.asked.elapsed();
+                if elapsed >= age || (live_only && answer.key.is_none()) {
+                    return None;
+                }
+                let decision = live(answer);
+                let is_live = decision.is_some();
+                Some((decision, elapsed, is_live))
+            })
             .ok_or(NoAnswer)
     }
 

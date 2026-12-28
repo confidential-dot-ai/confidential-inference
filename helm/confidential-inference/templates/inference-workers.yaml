@@ -103,12 +103,6 @@ spec:
         confidential.ai/c8s-volumes: {{ printf "%s=%s" $volumeName $.Values.inference.model.c8sVolumeSource | quote }}
         confidential.ai/c8s-volume-dir: {{ $.Values.inference.model.volumeDirectory | quote }}
         {{- end }}
-        {{- if not $simulatorMode }}
-        {{- if gt (int $.Values.inference.gpusPerReplica) 0 }}
-        confidential.ai/gpu-architectures: {{ join "," $.Values.inference.gpuArchitectures | quote }}
-        confidential.ai/attested-gpu-count: {{ gt (int $.Values.inference.attestedGpuCount) 0 | ternary (int $.Values.inference.attestedGpuCount) (int $.Values.inference.gpusPerReplica) | quote }}
-        {{- end }}
-        {{- end }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $.Values.inference.port | quote }}
     spec:
@@ -192,10 +186,21 @@ spec:
             {{- if $simulatorMode }}
             {{- if $modelMount }}
             - python3
-            - -m
             {{- else }}
-            - -m
+            {{- /* No model volume to verify. Use the same private-output supervisor
+            as mounted workers. The simulator assets ship with the image, so
+            their revision is the image source revision. */}}
+            - -I
+            - -B
+            - -c
+            - |
+              import os, runpy, sys, time
+              run_server = runpy.run_path("/usr/local/bin/wait-for-model")["run_server"]
+              raise SystemExit(run_server([sys.executable, *sys.argv[1:]],
+                                          os.environ["CI_DIAGNOSTIC_SOURCE_REVISION"],
+                                          started=time.monotonic()))
             {{- end }}
+            - -m
             - sglang_simulator.simulation.sglang.launch_server
             - --model-path=/opt/confidential-inference/sglang-simulator/test/assets/qwen3-8b
             - --tokenizer-path=/opt/confidential-inference/sglang-simulator/examples/assets/tokenizer

@@ -9,8 +9,9 @@ Do not include production credentials, user data, prompts, or model output.
 The maintainers will confirm the report, assess the effect, and coordinate a
 fix and disclosure date.
 
-See `docs/threat-model.md` for the trust boundary this deployment assumes,
-and for the known gaps under remediation.
+See `docs/threat-model.md` for the trust boundary this deployment assumes and
+its [verification limits](docs/threat-model.md#verification-limits), and
+`docs/verification.md` for client verification scope and limits.
 
 If GitHub private vulnerability reporting is not available to you, email
 security@confidential.ai instead.

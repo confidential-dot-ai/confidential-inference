@@ -82,11 +82,14 @@ def status(request: urllib.request.Request, open: Open) -> tuple[int, str]:
 def anonymous_token(challenge: str, open: Open) -> str | None:
     """Return the pull token the registry gives a client with no credentials, or None."""
     fields = dict(CHALLENGE.findall(challenge))
-    if not challenge.startswith("Bearer ") or "realm" not in fields:
+    realm = fields.get("realm", "")
+    if not challenge.startswith("Bearer ") or not realm.startswith("https://"):
+        return None
+    if not urllib.parse.urlsplit(realm).netloc:
         return None
     query = urllib.parse.urlencode({key: fields[key] for key in ("service", "scope") if key in fields})
     try:
-        with open(urllib.request.Request(f"{fields['realm']}?{query}")) as response:
+        with open(urllib.request.Request(f"{realm}?{query}")) as response:
             body = json.loads(response.read())
     except (OSError, ValueError):
         return None

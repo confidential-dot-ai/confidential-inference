@@ -322,6 +322,37 @@ class BumpTests(unittest.TestCase):
                 with self.assertRaisesRegex(BUMP.BumpError, "--confos-repo"):
                     BUMP.extend_cdi_record(repo, None, new, newer)
 
+    def test_a_driver_change_leaves_the_old_record_when_a_record_for_the_new_inputs_exists(self):
+        old = {"sourceCommit": "", "nodeImage": {"reference": "example/node", "digest": "sha256:" + "1" * 64}}
+        new = {"sourceCommit": "", "nodeImage": {"reference": "example/node", "digest": "sha256:" + "2" * 64}}
+        pins = '{"builds": {"node-image": {"confos_ref": "%s"}}}'
+        with tempfile.TemporaryDirectory() as directory:
+            repo = git_repo(Path(directory))
+            old["sourceCommit"] = commit(repo, {BUMP.BUILD_PINS: pins % "c1"})
+            new["sourceCommit"] = commit(repo, {BUMP.BUILD_PINS: pins % "c2"})
+            cdi = Path(directory) / "cdi"
+            cdi.mkdir()
+            before = {"nodeImages": ["example/node@sha256:" + "1" * 64], "driverInputs": {"confosFetchGpuSha256": "sha256:old"}}
+            (cdi / "old.json").write_text(json.dumps(before, indent=2) + "\n")
+            seed = {"nodeImages": [], "driverInputs": {"confosFetchGpuSha256": "sha256:new"}}
+            (cdi / "new.json").write_text(json.dumps(seed, indent=2) + "\n")
+            with mock.patch.object(BUMP, "CDI_DIR", cdi), \
+                    mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
+                BUMP.extend_cdi_record(repo, None, old, new)
+            self.assertEqual(json.loads((cdi / "old.json").read_text()), before)
+            self.assertEqual(json.loads((cdi / "new.json").read_text()), seed)
+            stale = {**seed, "driverInputs": {"confosFetchGpuSha256": "sha256:stale"}}
+            for present in (stale, None):
+                if present is None:
+                    (cdi / "new.json").unlink()
+                else:
+                    (cdi / "new.json").write_text(json.dumps(present, indent=2) + "\n")
+                with mock.patch.object(BUMP, "CDI_DIR", cdi), \
+                        mock.patch.object(BUMP, "driver_inputs", return_value="sha256:new"):
+                    with self.assertRaisesRegex(BUMP.BumpError, "no CDI record carries sha256:new"):
+                        BUMP.extend_cdi_record(repo, None, old, new)
+                self.assertEqual(json.loads((cdi / "old.json").read_text()), before)
+
     def test_changed_protocol_files_stop_the_bump(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "c8s"
@@ -575,6 +606,11 @@ class BetaCompatibilityTests(unittest.TestCase):
             import subprocess
             calls.append(argv)
             if argv[0] == 'cosign':
+                self.assertIn('--offline', argv)
+                self.assertEqual(
+                    Path(argv[argv.index('--trusted-root') + 1]),
+                    ROOT / 'release/trust/sigstore-public-good-trusted-root.json',
+                )
                 self.assertEqual(argv[argv.index('--certificate-identity') + 1], release.signer(tag, True))
                 value = ''
             elif argv[1] == 'release':
@@ -631,3 +667,36 @@ class BetaCompatibilityTests(unittest.TestCase):
         statement['commit'] = 'b' * 40
         with self.assertRaisesRegex(release.ReleaseError, 'does not name'):
             release.verify_c8s_tag(tag, run=run, cosign='cosign', allow_beta=True)
+
+    def test_missing_release_or_signature_assets_fail_closed(self):
+        import subprocess
+        release = BUMP.c8s_release
+        tag, commit = 'v0.142.0', 'a' * 40
+
+        def make_run(release_response):
+            def run(argv, **kwargs):
+                path = argv[2]
+                if '/git/ref/' in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'object': {'type': 'commit', 'sha': commit}}), '')
+                if '/commits/' in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'commit': {'verification': {'verified': True}}}), '')
+                if path.endswith('...main'):
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({'status': 'ahead'}), '')
+                if '/releases/tags/' in path:
+                    return release_response(argv)
+                raise AssertionError(argv)
+            return run
+
+        with self.assertRaisesRegex(release.ReleaseError, 'no GitHub release'):
+            release.verify_c8s_tag(
+                tag,
+                run=make_run(lambda argv: subprocess.CompletedProcess(argv, 1, '', 'gh: Not Found (HTTP 404)')),
+                cosign='cosign',
+            )
+
+        with self.assertRaisesRegex(release.ReleaseError, 'no signed statement assets'):
+            release.verify_c8s_tag(
+                tag,
+                run=make_run(lambda argv: subprocess.CompletedProcess(argv, 0, json.dumps({'assets': []}), '')),
+                cosign='cosign',
+            )

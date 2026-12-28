@@ -581,6 +581,8 @@ class LocalGatewayStack:
                     "--model", self.model,
                     "--admin-endpoint", "https://admin.example.invalid/api/usage/ingest",
                     "--admin-config-file", str(admin_config_path),
+                    # The one pushed snapshot is never confirmed by a pull.
+                    "--key-snapshot-max-age-seconds", "86400",
                     "--api-key-pepper-file", str(pepper_path),
                     "--admin-signer-certificate-file", str(signer_cert_path),
                     "--admin-api-key-hashes-file", str(admin_hashes_path),

@@ -144,6 +144,7 @@ async fn answer(upstream: Arc<Upstream>, path: String, payload: Value) -> Respon
 #[derive(Default)]
 pub struct Keys {
     spent: AtomicU64,
+    revoked: tokio::sync::watch::Sender<u64>,
 }
 
 impl ApiKeyVerifier for Keys {
@@ -152,6 +153,12 @@ impl ApiKeyVerifier for Keys {
     }
     fn has_token_budget(&self, _: &str) -> bool {
         true
+    }
+    fn is_key_active(&self, _: &str) -> bool {
+        *self.revoked.borrow() == 0
+    }
+    fn subscribe_key_updates(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.revoked.subscribe())
     }
     fn record_tokens(&self, _: &str, tokens: u64) {
         self.spent.fetch_add(tokens, Ordering::Relaxed);
@@ -164,6 +171,10 @@ impl ApiKeyVerifier for Keys {
 impl Keys {
     pub fn spent(&self) -> u64 {
         self.spent.load(Ordering::Relaxed)
+    }
+
+    pub fn revoke(&self) {
+        self.revoked.send_replace(1);
     }
 }
 

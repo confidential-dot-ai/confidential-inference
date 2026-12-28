@@ -263,7 +263,8 @@ async fn gateway_passes_tools_and_tool_calls_through_unchanged() {
 async fn gateway_streams_tool_calls_deltas_through_unchanged() {
     let (address, captured, stop) = spawn_streaming_tool_calling_upstream().await;
     let metrics = Arc::new(GatewayMetrics::new("test"));
-    let request_body = tools_request_body();
+    let mut request_body = tools_request_body();
+    request_body["stream"] = json!(true);
     let response = app(address, Arc::clone(&metrics))
         .oneshot(
             Request::builder()
@@ -299,6 +300,7 @@ async fn gateway_streams_tool_calls_deltas_through_unchanged() {
     assert_eq!(upstream_saw["tool_choice"], request_body["tool_choice"]);
 
     let rendered = metrics.render_prometheus();
+    assert!(rendered.contains("gen_ai_server_time_to_first_token_count{"));
     assert!(rendered.contains("gen_ai_response_finish_reasons"));
     assert!(rendered.contains("reason=\"tool_calls\""));
 

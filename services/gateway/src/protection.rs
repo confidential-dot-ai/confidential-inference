@@ -1,7 +1,7 @@
 //! Bounded public request controls.
 
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -94,9 +94,14 @@ pub struct ProtectionState {
     public_requests: Arc<Semaphore>,
     /// Refusals that drain their body at once (`drain_body`).
     refusal_drains: Arc<Semaphore>,
-    address_slots: Arc<Mutex<BTreeMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<BTreeMap<String, KeySlots>>>,
-    addresses: Arc<Mutex<BTreeMap<IpAddr, AddressWindow>>>,
+    address_slots: Arc<Mutex<HashMap<IpAddr, Arc<Semaphore>>>>,
+    key_slots: Arc<Mutex<HashMap<String, KeySlots>>>,
+    addresses: Arc<Mutex<AddressWindows>>,
+}
+
+struct AddressWindows {
+    entries: HashMap<IpAddr, AddressWindow>,
+    last_pruned: Instant,
 }
 
 /// A key's slots and the limit they were made with.
@@ -134,9 +139,12 @@ impl ProtectionState {
             )),
             public_requests: Arc::new(Semaphore::new(config.global_request_concurrency)),
             refusal_drains: Arc::new(Semaphore::new(config.global_request_concurrency)),
-            address_slots: Arc::new(Mutex::new(BTreeMap::new())),
-            key_slots: Arc::new(Mutex::new(BTreeMap::new())),
-            addresses: Arc::new(Mutex::new(BTreeMap::new())),
+            address_slots: Arc::new(Mutex::new(HashMap::new())),
+            key_slots: Arc::new(Mutex::new(HashMap::new())),
+            addresses: Arc::new(Mutex::new(AddressWindows {
+                entries: HashMap::new(),
+                last_pruned: Instant::now(),
+            })),
             body_memory: crate::request_body::BodyMemory::new(config.body_memory_bytes),
             config,
         }
@@ -157,16 +165,19 @@ impl ProtectionState {
         let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
         let key_slots = {
             let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            let slot = slots
-                .entry(key_id.to_owned())
-                .or_insert_with(|| (limit, Arc::new(Semaphore::new(limit))));
-            // A changed limit takes new slots. Requests that hold the old
-            // ones finish on them, so the key can briefly exceed the new
-            // limit by those requests.
-            if slot.0 != limit {
-                *slot = (limit, Arc::new(Semaphore::new(limit)));
+            if let Some(slot) = slots.get_mut(key_id) {
+                // A changed limit takes new slots. Requests that hold the old
+                // ones finish on them, so the key can briefly exceed the new
+                // limit by those requests.
+                if slot.0 != limit {
+                    *slot = (limit, Arc::new(Semaphore::new(limit)));
+                }
+                slot.1.clone()
+            } else {
+                let semaphore = Arc::new(Semaphore::new(limit));
+                slots.insert(key_id.to_owned(), (limit, semaphore.clone()));
+                semaphore
             }
-            slot.1.clone()
         };
         key_slots
             .try_acquire_owned()
@@ -206,11 +217,20 @@ impl ProtectionState {
         let Ok(mut addresses) = self.addresses.lock() else {
             return false;
         };
-        addresses.retain(|_, window| now.duration_since(window.started) < Duration::from_secs(2));
-        if !addresses.contains_key(&address) && addresses.len() >= ADDRESS_CAPACITY {
+        let needs_prune = now.duration_since(addresses.last_pruned) >= Duration::from_secs(1)
+            || (addresses.entries.len() >= ADDRESS_CAPACITY
+                && !addresses.entries.contains_key(&address));
+        if needs_prune {
+            addresses
+                .entries
+                .retain(|_, window| now.duration_since(window.started) < Duration::from_secs(2));
+            addresses.last_pruned = now;
+        }
+        if !addresses.entries.contains_key(&address) && addresses.entries.len() >= ADDRESS_CAPACITY
+        {
             return false;
         }
-        let window = addresses.entry(address).or_insert(AddressWindow {
+        let window = addresses.entries.entry(address).or_insert(AddressWindow {
             started: now,
             requests: 0,
         });
@@ -321,7 +341,7 @@ fn admit(
             None,
         )));
     }
-    if request.uri().to_string().len() > config.maximum_uri_bytes {
+    if uri_len(request.uri()) > config.maximum_uri_bytes {
         return Err(Box::new(error(
             StatusCode::URI_TOO_LONG,
             "request_uri_too_long",
@@ -526,6 +546,23 @@ async fn discard(body: Body, cap: usize) -> bool {
         }
     }
     true
+}
+
+fn uri_len(uri: &axum::http::Uri) -> usize {
+    let mut len = 0usize;
+    if let Some(scheme) = uri.scheme_str() {
+        len = len.saturating_add(scheme.len()).saturating_add(1);
+        if uri.authority().is_some() {
+            len = len.saturating_add(2);
+        }
+    }
+    if let Some(authority) = uri.authority() {
+        len = len.saturating_add(authority.as_str().len());
+    }
+    if let Some(path_and_query) = uri.path_and_query() {
+        len = len.saturating_add(path_and_query.as_str().len());
+    }
+    len
 }
 
 fn client_address(
@@ -1127,5 +1164,44 @@ mod tests {
             waited < Duration::from_secs(2),
             "the admin drain waited {waited:?}, not the ~1s cap below the 30s body timeout"
         );
+    }
+
+    #[test]
+    fn uri_len_matches_display_for_all_uri_forms() {
+        for raw in [
+            "/",
+            "/v1/chat/completions",
+            "/v1/responses?foo=bar&baz=1",
+            "https://api.example.com:8443/v1/messages?a=1",
+            "example.com:443",
+            "http://localhost",
+        ] {
+            let uri: axum::http::Uri = raw.parse().unwrap_or_else(|_| unreachable!());
+            assert_eq!(uri_len(&uri), uri.to_string().len(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn address_rate_limit_evicts_expired_entries_at_capacity() {
+        let state = ProtectionState::new(ProtectionConfig::default());
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(3))
+            .unwrap_or_else(Instant::now);
+        {
+            let mut addresses = state.addresses.lock().unwrap_or_else(|_| unreachable!());
+            for index in 0..ADDRESS_CAPACITY {
+                let address = IpAddr::V6(std::net::Ipv6Addr::from(index as u128));
+                addresses.entries.insert(
+                    address,
+                    AddressWindow {
+                        started: expired,
+                        requests: 1,
+                    },
+                );
+            }
+            addresses.last_pruned = Instant::now();
+        }
+        let fresh: IpAddr = "192.0.2.55".parse().unwrap_or_else(|_| unreachable!());
+        assert!(state.accept_address(fresh));
     }
 }

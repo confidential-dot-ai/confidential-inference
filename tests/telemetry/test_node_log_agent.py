@@ -9,6 +9,10 @@ pattern-failing values, plus a client address, a user agent and a Bearer
 token. The agent reads them and sends to a local collector, whose relay
 exporters are replaced by file exporters (tests/telemetry/test_collector.py).
 
+It also writes the C8s worker's kernel log (/var/log/c8s-kernel/kernel.log,
+telemetry.nodeAgent.kernelLog) and checks that its lines leave as the
+node-kernel source, with addresses replaced and PCI addresses kept.
+
 It checks that the reviewed events of every source leave with their identity,
 that the marker, the address, the user agent and the token leave nowhere
 (logs or metric labels), and that dropped records are counted.
@@ -41,8 +45,12 @@ TOKEN = "sk-canary-token-77"
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 
 
+# The chart values of both pipelines: the test's, with the kernel log on.
+VALUES = {**collector.VALUES, "telemetry.nodeAgent.kernelLog": "true"}
+
+
 def agent_config() -> tuple[str, dict]:
-    documents = collector.rendered_documents()
+    documents = collector.rendered_documents(VALUES)
     agent = next(item for item in documents if item["kind"] == "DaemonSet"
                  and item["metadata"]["name"] == "node-log-agent")
     container = agent["spec"]["template"]["spec"]["containers"][0]
@@ -78,10 +86,16 @@ def sq(value: str) -> str:
 UID = "0b5f3c9e-7a1d-4e2b-9c8f-00000000000"
 AUDIT = ('{"event":"gateway_request_completed","key_ref":null,'
          '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0009","route":"/v1/chat/completions","status":200}')
+AUDIT_MESSAGES = ('{"event":"gateway_request_completed","key_ref":"kp_0123456789abcdef01234567",'
+                  '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0010","route":"/v1/messages","status":200}')
+AUDIT_PROVIDER_MODELS = ('{"event":"gateway_request_completed","key_ref":null,'
+                         '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0011","route":"/v1/provider/models","status":200}')
 FILES = {
     (f"{NAMESPACE}_gateway-6d8f-abcde_{UID}1", "gateway"): [
         j(timestamp="t", level="INFO", message="the gateway is ready", listen="0.0.0.0:9443"),
         j(timestamp="t", level="INFO", message=AUDIT),
+        j(timestamp="t", level="INFO", message=AUDIT_MESSAGES),
+        j(timestamp="t", level="INFO", message=AUDIT_PROVIDER_MODELS),
         j(timestamp="t", level="INFO", message=AUDIT.replace("null", f'"{MARK}"')),
         j(timestamp="t", level="ERROR", message=f"upstream said {MARK}"),
         j(level="INFO", message="the gateway is ready", client=CLIENT, user_agent=AGENT),
@@ -146,7 +160,10 @@ FILES = {
         f"[2026-11-16 10:00:00 TP0] Prefill batch. prompt={MARK} Authorization: Bearer {TOKEN}",
     ],
     (f"{NAMESPACE}_inference-worker-0_{UID}3", "c8s-cert"): [
+        # Unlisted c8s message: dropped by c8sMessages allowlist.
         f'time=2026-11-16T10:00:00Z level=INFO msg="certificate issued to {CLIENT}" workload={MARK}',
+        # Reviewed c8s message: kept without extra fields.
+        f'time=2026-11-16T10:00:00Z level=INFO msg="certificate issued" workload={MARK}',
     ],
     (f"c8s-router_c8s-router-5f6-ta_{UID}7", "ta-attest"): [
         # The router backend-failure warn (confidential-kubernetes#2115): backend
@@ -206,33 +223,74 @@ FILES = {
          f'backend=agent.c8s.svc:8443 error='
          + sq(f'Get "https://agent.c8s.svc:8443/v1/chat/completions": '
               f'net/http: transport connection anomaly')),
+        # Staged backend failure message from C8s routing proxy.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed: dial" '
+         f'host=agent.c8s.svc path=/v1/chat/completions '
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'dial tcp {CLIENT}:8443: connect: connection refused')),
+        # Legacy raw context-canceled error classifies to canceled.
+        (f'time=2026-11-16T10:00:00Z level=WARN msg="backend request failed" '
+         f'host=agent.c8s.svc path=/v1/chat/completions '
+         f'backend=agent.c8s.svc:8443 error='
+         + sq(f'Post "https://agent.c8s.svc:8443/v1/chat/completions": context canceled')),
+        # Pre-classified router error/request lines keep integer status, backend, and error_class.
+        ('time=2026-11-16T10:00:00Z level=WARN msg="backend forward failed" '
+         'status=502 backend=agent.c8s.svc:8443 stage=exchange error_class=canceled'),
+        ('time=2026-11-16T10:00:00Z level=WARN msg="tunnel response error" '
+         'status=502 code=routes_stale stage=forward error_class=timeout'),
+        ('time=2026-11-16T10:00:00Z level=INFO msg=request route=unmatched status=404 duration=1.2ms'),
+        ('time=2026-11-16T10:00:00Z level=WARN msg="allowlist proxy request failed" '
+         'status=502 error_class=connection_refused'),
+        # Unanchored slog-like text inside a Go default-logger request line:
+        # anchored ^time=\S+ parser and c8sMessages allowlist both drop it.
+        f'2026/11/16 10:00:00 INFO request method=GET path="/.well-known/c8s/level=INFO msg={TOKEN}" status=404',
+        f'2026/11/16 10:00:00 INFO request method=GET path="/.well-known/c8s/level=INFO%20msg={TOKEN}" status=404',
         'time=2026-11-16T10:00:00Z level=INFO msg="certificate obtained"',
     ],
     (f"c8s-router_router-5f6-q1w2e_{UID}4", "router"): [
+        # Unlisted c8s JSON message: dropped by c8sMessages allowlist.
         j(time="t", level="WARN", msg=f"upstream {CLIENT} slow; Authorization: Bearer {TOKEN}", path=f"/{MARK}"),
         f'{CLIENT} - - [16/Nov/2026:10:00:00 +0000] "POST /v1/chat/completions?q={MARK} HTTP/1.1" 200 5 "-" "{AGENT}"',
     ],
     # The front door nginx: its access log line (a 429 or 5xx, the status
-    # alone) leaves with the status; an added field and its error log do not.
+    # alone) leaves with the status; an added field and its error log do not,
+    # even when client-chosen request or referrer values carry level=/msg=.
     (f"c8s-router_c8s-router-5f6-ta_{UID}7", "nginx"): [
         j(level="info", msg="front door response", status=502),
         j(level="info", msg="front door response", status=429, uri=f"/{MARK}"),
         j(level="info", msg="front door response", status=f"x {MARK}"),
         (f'2026/11/16 10:00:00 [error] 29#29: *7 limiting requests, excess: 40.5 by zone "allowlist_read_per_client", '
          f'client: {CLIENT}, server: _, request: "GET /allowlist?q={MARK} HTTP/1.1", host: "{MARK}.example.com"'),
+        (f'2026/11/16 10:00:00 [warn] 29#29: *8 a client request body is buffered to a temporary file, '
+         f'client: {CLIENT}, server: _, request: "POST /level=INFO msg={TOKEN} HTTP/1.1", '
+         f'host: "example.com", referrer: "level=INFO msg={TOKEN}"'),
     ],
     (f"{NAMESPACE}_telemetry-collector-5b7-abc12_{UID}5", "otelcol"): [
         j(level="warn", ts=1.0, caller="x.go:1", msg="Exporting failed. Will retry the request after interval.",
           error=f"Post {MARK}"),
+        j(level="warn", ts=1.0, caller="x.go:1",
+          msg=f"peer {CLIENT} and ::1 and ::ffff:{CLIENT} and 2001:db8:: failed; Authorization: Bearer {TOKEN}"),
+        j(level="warn", ts=1.0, caller="x.go:1",
+          msg=f"header User-Agent: {AGENT}"),
     ],
     (f"kube-system_coredns-n-1-2-3-4_{UID}6", "coredns"): [
         f"[INFO] {CLIENT}:53 - 1 \"A IN {MARK}.example. udp\" NOERROR",
     ],
 }
+# The C8s worker's kernel log: kernel-log-export.service's {time, priority, msg} lines.
+KERNEL = [
+    j(time=1798326658, priority=3,
+      msg="NVRM: Xid (PCI:0000:1b:00): 79, pid=1234, name=python3, GPU has fallen off the bus."),
+    j(time=1798326659, priority=4, msg=f"e1000: link to {CLIENT} lost", comm=MARK),
+    j(time=1798326660, priority=6, msg="NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  595.71.05"),
+    f"not a record {MARK}",
+]
 # The events that must leave, by source.
 EXPECTED = {
     "gateway": [{"event": "the gateway is ready", "level": "info"},
                 {**json.loads(AUDIT), "level": "info"},
+                {**json.loads(AUDIT_MESSAGES), "level": "info"},
+                {**json.loads(AUDIT_PROVIDER_MODELS), "level": "info"},
                 {"event": "the gateway is ready", "level": "info"}],
     "sglang-router": [{"event": "router_started", "role": "router", "source_revision": "unknown",
                        "timestamp": "2026-11-16T10:00:00+00:00"},
@@ -290,8 +348,7 @@ EXPECTED = {
          "duration_ms": 215000},
         {"event": "model_check_failed", "role": "pair", "error_class": "root_mismatch"},
     ],
-    "c8s": [{"msg": "certificate issued to [ip]", "level": "info"},
-            {"msg": "upstream [ip] slow; Authorization=[REDACTED]", "level": "warn"},
+    "c8s": [{"msg": "certificate issued", "level": "info"},
             {"msg": "backend request failed", "level": "warn",
              "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
             {"msg": "backend request failed", "level": "warn",
@@ -307,11 +364,32 @@ EXPECTED = {
              "backend": "agent.c8s.svc:8443", "error_class": "timeout"},
             # truncated unclosed quoted path: no backend/error_class, marker dropped.
             {"msg": "backend request failed", "level": "warn"},
+            {"msg": "backend request failed: dial", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "connection_refused"},
+            {"msg": "backend request failed", "level": "warn",
+             "backend": "agent.c8s.svc:8443", "error_class": "canceled"},
+            {"msg": "backend forward failed", "level": "warn",
+             "status": 502, "backend": "agent.c8s.svc:8443", "error_class": "canceled"},
+            {"msg": "tunnel response error", "level": "warn",
+             "status": 502, "error_class": "timeout"},
+            {"msg": "request", "level": "info", "status": 404},
+            {"msg": "allowlist proxy request failed", "level": "warn",
+             "status": 502, "error_class": "connection_refused"},
             {"msg": "certificate obtained", "level": "info"},
             {"msg": "front door response", "level": "info", "status": 502},
             {"msg": "front door response", "level": "info", "status": 429},
             {"msg": "front door response", "level": "info"}],
-    "telemetry-collector": [{"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"}],
+    "node-kernel": [
+        {"msg": "NVRM: Xid (PCI:0000-1b-00): 79, pid=1234, name=python3, GPU has fallen off the bus.",
+         "level": "error"},
+        {"msg": "e1000: link to [ip] lost", "level": "warn"},
+        {"msg": "NVRM: loading NVIDIA UNIX Open Kernel Module for x86_64  595.71.05", "level": "info"},
+    ],
+    "telemetry-collector": [
+        {"msg": "Exporting failed. Will retry the request after interval.", "level": "warn"},
+        {"msg": "peer [ip] and [ip] and [ip] and [ip] failed; Authorization=[REDACTED]", "level": "warn"},
+        {"msg": "header User-Agent=[REDACTED]", "level": "warn"},
+    ],
 }
 IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "framework_release": "v0.0.0",
             "node": "n-10-0-0-5"}
@@ -319,14 +397,16 @@ IDENTITY = {"environment": "example", "deployment": "staging-0123456789ab", "fra
 
 class NodeLogAgentTests(unittest.TestCase):
     def test_only_reviewed_events_leave_and_the_rest_is_counted(self) -> None:
-        collector_image, collector_config = collector.render()
+        collector_image, collector_config = collector.render(VALUES)
         image, config = agent_config()
         self.assertEqual(image, collector_image)
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             pods, state, secrets, out = base / "pods", base / "state", base / "secrets", base / "out"
-            for path in (pods, state, secrets, out):
+            kernel = base / "kernel"
+            for path in (pods, state, secrets, out, kernel):
                 path.mkdir()
+            (kernel / "kernel.log").write_text("".join(line + "\n" for line in KERNEL))
             state.chmod(0o777)
             out.chmod(0o777)
             for name in ("entra-client-secret", "loki-password"):
@@ -349,7 +429,7 @@ class NodeLogAgentTests(unittest.TestCase):
                     except OSError:
                         time.sleep(0.5)
                 subprocess.run([RUNTIME, "run", "-d", "--name", names[0], "--network", "host",
-                                "-e", "NODE_NAME=n-10-0-0-5", "-v", f"{pods}:/var/log/pods:ro",
+                                "-e", "NODE_NAME=n-10-0-0-5", "-v", f"{pods}:/var/log/pods:ro", "-v", f"{kernel}:/var/log/c8s-kernel:ro",
                                 "-v", f"{state}:/var/lib/node-log-agent", image,
                                 "--config=yaml:" + json.dumps(local_agent(config))],
                                check=True, capture_output=True)
@@ -362,7 +442,7 @@ class NodeLogAgentTests(unittest.TestCase):
             outputs = {path.name: path.read_text() for path in out.iterdir()}
             self.assertIn("logs.json", outputs, logs)
             for name, text in outputs.items():
-                for value in (MARK, CLIENT, AGENT, TOKEN):
+                for value in (MARK, CLIENT, AGENT, TOKEN, "::1", "::ffff:", "2001:db8::"):
                     self.assertNotIn(value, text, f"{name} carries {value}")
             self.check_logs(outputs["logs.json"])
             self.check_counts(outputs.get("metrics.json", ""))
@@ -386,8 +466,12 @@ class NodeLogAgentTests(unittest.TestCase):
             for body in got:
                 self.assertLessEqual(IDENTITY.items(), body.items(), body)
                 self.assertEqual(body["service"], source)
+                # A kernel line is read from no container.
                 for key in ("namespace", "pod", "container"):
-                    self.assertIn(key, body)
+                    if source == "node-kernel":
+                        self.assertNotIn(key, body)
+                    else:
+                        self.assertIn(key, body)
             identity_keys = set(IDENTITY) | {"service", "namespace", "pod", "container"}
             stripped = [{key: value for key, value in body.items() if key not in identity_keys} for body in got]
             # Records of one file keep their order; files are read in any order.
@@ -396,6 +480,7 @@ class NodeLogAgentTests(unittest.TestCase):
 
     def check_counts(self, text: str) -> None:
         counts: dict[tuple[str, bool], int] = {}
+        faults = 0
         for line in text.splitlines():
             try:
                 document = json.loads(line)
@@ -404,6 +489,9 @@ class NodeLogAgentTests(unittest.TestCase):
             for resource in document.get("resourceMetrics", []):
                 for scope in resource["scopeMetrics"]:
                     for metric in scope["metrics"]:
+                        if metric["name"] == "node_log_agent.kernel_gpu_faults":
+                            for point in metric["sum"]["dataPoints"]:
+                                faults = max(faults, int(point["asInt"]))
                         if metric["name"] != "node_log_agent.records":
                             continue
                         for point in metric["sum"]["dataPoints"]:
@@ -415,6 +503,9 @@ class NodeLogAgentTests(unittest.TestCase):
         self.assertGreaterEqual(counts.get(("unlisted", False), 0), 1, counts)
         self.assertGreaterEqual(counts.get(("gateway", False), 0), 3, counts)
         self.assertGreaterEqual(counts.get(("gateway", True), 0), 3, counts)
+        self.assertGreaterEqual(counts.get(("node-kernel", True), 0), 3, counts)
+        # The Xid line, and only it, is a GPU fault.
+        self.assertEqual(faults, 1)
 
 
 if __name__ == "__main__":

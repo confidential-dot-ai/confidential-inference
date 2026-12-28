@@ -419,6 +419,11 @@ async fn tool_result_round_trip_uses_chat_fields() {
         value["messages"][2],
         json!({"role":"tool","tool_call_id":"call-1","content":"rain"})
     );
+    assert_eq!(
+        value["tools"][0]["function"]["parameters"],
+        body["tools"][0]["input_schema"]
+    );
+    assert_eq!(value["tools"][0]["function"]["description"], "Weather");
     assert_eq!(value["tool_choice"]["function"]["name"], "weather");
     assert_eq!(value["parallel_tool_calls"], false);
 }

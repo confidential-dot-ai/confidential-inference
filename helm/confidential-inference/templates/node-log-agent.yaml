@@ -12,12 +12,24 @@ The kubelet writes the log files as root, mode 0640; the agent runs as a
 non-root user in group 0 (supplementalGroups) to read them. The read position
 of each file is kept in an in-memory emptyDir, so a restarted container goes
 on where it stopped; a new pod reads each current file again from its start.
+
+With telemetry.nodeAgent.kernelLog, the agent also reads the guest kernel's
+warnings and GPU driver lines (NVRM, Xid, NVLink) that the C8s worker image
+writes to /var/log/c8s-kernel/kernel.log (kernel-log-export.service), as the
+node-kernel text source: the message, with addresses replaced, cut to 256
+characters. A kernel PCI address (PCI:0000:1b:00, or 0001:1b:00.0 in any
+domain) is written with dashes first, so the address replacement keeps the GPU
+it names. The agent keeps its read position in its own storage: a new agent
+pod (a roll, an eviction) reads the boot's kernel log again from its start, so
+node_log_agent.kernel_gpu_faults counts those lines again. Alert on new faults
+by the records' kernel time, not on the counter's increase alone.
 */ -}}
 {{- define "confidential-inference.nodeLogAgent.config" -}}
 {{- $t := .Values.telemetry -}}
 {{- $a := $t.nodeAgent -}}
 {{- $ns := .Release.Namespace -}}
 {{- $p := include "confidential-inference.logPolicy" . | fromYaml -}}
+{{- if not .Values.telemetry.nodeAgent.kernelLog }}{{ $_ := set $p "textSources" (without $p.textSources "node-kernel") }}{{ end -}}
 {{- $res := `resource.attributes` -}}
 {{- $src := `log.cache["src"]` -}}
 {{- $r := `log.cache["r"]` -}}
@@ -26,6 +38,24 @@ on where it stopped; a new pod reads each current file again from its start.
 {{- $inNs := printf "%s[\"k8s.namespace.name\"] == %s" $res (toJson $ns) -}}
 {{- $container := printf "%s[\"k8s.container.name\"]" $res -}}
 {{- $pod := printf "%s[\"k8s.pod.name\"]" $res -}}
+{{- /* The names of the pair and PD router workloads, without the replica index:
+only the configured pools match. A pool scaled to 0 stays, so its last records leave. */ -}}
+{{- $pairNames := "inference-pair" -}}
+{{- $routerNames := regexQuoteMeta .Values.inference.pair.pdRouter.attestedWorkloadPrefix -}}
+{{- $outer := include "confidential-inference.routerDeployment" . -}}
+{{- with .Values.router.previousDeployment }}{{ $outer = printf "(%s|%s)" $outer . }}{{ end -}}
+{{- $podSuffix := "-[a-z0-9]{1,10}-[a-z0-9]{5}$" -}}
+{{- $kernelLog := "/var/log/c8s-kernel/kernel.log" -}}
+{{- with include "confidential-inference.additionalPairPools" . | fromJsonArray -}}
+{{- range . -}}
+{{- $inference := dict "pair" $.Values.inference.pair -}}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $inference "pool" .) -}}
+{{- $pairNames = printf "%s|inference-pair-%s" $pairNames .name -}}
+{{- $routerNames = printf "%s|%s" $routerNames (regexQuoteMeta $inference.pair.pdRouter.attestedWorkloadPrefix) -}}
+{{- end -}}
+{{- $pairNames = printf "(%s)" $pairNames -}}
+{{- $routerNames = printf "(%s)" $routerNames -}}
+{{- end -}}
 {{- $c8sNamespaces := list .Values.c8s.frontDoorNamespace "c8s-system" "c8s-router" | uniq -}}
 {{- $c8sNs := list -}}
 {{- range $c8sNamespaces }}{{ $c8sNs = append $c8sNs (printf "%s[\"k8s.namespace.name\"] == %s" $res (toJson .)) }}{{ end -}}
@@ -33,6 +63,8 @@ on where it stopped; a new pod reads each current file again from its start.
 {{- range $p.c8sContainers }}{{ $c8sCtr = append $c8sCtr (printf "%s == %s" $container (toJson .)) }}{{ end -}}
 {{- $gatewayKeep := list -}}
 {{- range $p.gatewayMessages }}{{ $gatewayKeep = append $gatewayKeep (printf "%s[\"message\"] == %s" $r (toJson .)) }}{{ end -}}
+{{- $c8sKeep := list -}}
+{{- range $p.c8sMessages }}{{ $c8sKeep = append $c8sKeep (printf "%s == %s" $msg (toJson .)) }}{{ end -}}
 {{- $text := list -}}
 {{- range $p.textSources }}{{ $text = append $text (printf "%s == %s" $src (toJson .)) }}{{ end -}}
 {{- $isText := printf "(%s)" (join " or " $text) -}}
@@ -65,9 +97,11 @@ receivers:
         if: 'body matches "^\\s*\\{"'
         parse_to: attributes.record
         on_error: send_quiet
-      # slog text (the C8s credential clients): level and message only.
+      # slog text (the C8s credential clients): anchored to the slog prefix so
+      # client text embedded inside non-slog lines (such as nginx error logs or
+      # Go default logger lines) is never parsed as level/msg.
       - type: regex_parser
-        if: 'attributes["record"] == nil and body matches "level=[A-Z]+ msg="'
+        if: 'attributes["record"] == nil and body matches "^time=\\S+ level=[A-Z]+ msg="'
         # The router's backend-failure warn adds host, path, backend and
         # error (confidential-kubernetes#2115). Capture backend and error;
         # skip host and path (a client controls both). host and path are
@@ -81,9 +115,33 @@ receivers:
         # containerd line split) cannot fall back to the unquoted branch and
         # leak client bytes. The trailing groups are optional, so every other
         # c8s slog line still parses as level+msg.
-        regex: 'level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|[^\s"]+)(?: host=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: path=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: backend=(?P<backend>[^\s"]+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|[^\s"]+))?'
+        regex: '^time=\S+ level=(?P<level>[A-Z]+) msg=(?P<msg>"(?:[^"\\]|\\.)*"|[^\s"]+)(?: host=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: path=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: route=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: status=(?P<status>[1-5][0-9][0-9]))?(?: code=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: backend=(?P<backend>[^\s"]+))?(?: stage=(?:"(?:[^"\\]|\\.)*"|[^\s"]+))?(?: error_class=(?P<error_class>[a-z_]+))?(?: error=(?P<error>"(?:[^"\\]|\\.)*"|[^\s"]+))?'
         parse_to: attributes.record
         on_error: send_quiet
+  {{- if $a.kernelLog }}
+  # The guest kernel's lines (C8s kernel-log-export.service): one JSON object
+  # per line, {"time": <unix seconds>, "priority": <0-7>, "msg": "..."}. The
+  # file is written again from the boot's start when the exporter restarts;
+  # the stored offset skips what was read.
+  filelog/kernel:
+    include: [{{ $kernelLog }}]
+    start_at: beginning
+    include_file_path: true
+    include_file_name: false
+    storage: file_storage
+    poll_interval: 1s
+    max_log_size: 4KiB
+    retry_on_failure:
+      enabled: true
+    operators:
+      - type: json_parser
+        parse_to: attributes.record
+        on_error: send_quiet
+        timestamp:
+          parse_from: attributes.record.time
+          layout_type: epoch
+          layout: s
+  {{- end }}
   # The agent's own otelcol_* metrics, from its loopback listener.
   prometheus/self:
     config:
@@ -108,13 +166,16 @@ processors:
     error_mode: silent
     log_statements:
       - {{ printf "set(%s, \"gateway\") where %s and %s == \"gateway\"" $src $inNs $container | toJson }}
-      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"sglang-router\"" $src $inNs $container | toJson }}
+      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"sglang-router\" and IsMatch(%s, %s)" $src $inNs $container $pod (printf "^%s%s" $outer $podSuffix | toJson) | toJson }}
       # A replica's PD router (inference.layout pair) runs the same router launcher: its reviewed events.
-      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"pd-router\" and IsMatch(%s, \"^pd-router-[0-9]+-\")" $src $inNs $container $pod | toJson }}
+      - {{ printf "set(%s, \"sglang-router\") where %s and %s == \"pd-router\" and IsMatch(%s, %s)" $src $inNs $container $pod (printf "^%s-[0-9]+%s" $routerNames $podSuffix | toJson) | toJson }}
       - {{ printf "set(%s, \"inference-worker\") where %s and %s == \"sglang\" and IsMatch(%s, \"^inference-worker-[0-9]+$\")" $src $inNs $container $pod | toJson }}
-      - {{ printf "set(%s, \"inference-pair\") where %s and %s == \"sglang-pair\" and IsMatch(%s, \"^inference-pair-[0-9]+$\")" $src $inNs $container $pod | toJson }}
+      - {{ printf "set(%s, \"inference-pair\") where %s and %s == \"sglang-pair\" and IsMatch(%s, %s)" $src $inNs $container $pod (printf "^%s-[0-9]+$" $pairNames | toJson) | toJson }}
       - {{ printf "set(%s, \"telemetry-collector\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^telemetry-collector-\")" $src $inNs $container $pod | toJson }}
       - {{ printf "set(%s, \"node-log-agent\") where %s and %s == \"otelcol\" and IsMatch(%s, \"^node-log-agent-\")" $src $inNs $container $pod | toJson }}
+      {{- if $a.kernelLog }}
+      - {{ printf "set(%s, \"node-kernel\") where log.attributes[\"log.file.path\"] == %s" $src (toJson $kernelLog) | toJson }}
+      {{- end }}
       - {{ printf "set(%s, \"c8s\") where %s or (%s and (%s))" $src (join " or " $c8sNs) $inNs (join " or " $c8sCtr) | toJson }}
       - {{ printf "set(%s, log.attributes[\"record\"]) where %s != nil and IsMap(log.attributes[\"record\"])" $r $src | toJson }}
       # The gateway: the audit record as its own fields, or a fixed message.
@@ -131,21 +192,37 @@ processors:
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $out "when" (printf "%s == %s and %s != nil" $src (toJson $source) $out) "fields" $spec.fields) | nindent 6 }}
       {{- end }}
       # Text sources: the message, with tokens, addresses and user agents
-      # replaced, cut to 256 characters.
+      # replaced, cut to 256 characters. For c8s, only reviewed messages in
+      # c8sMessages leave. IPv6 runs before IPv4 so IPv4-mapped addresses
+      # (::ffff:198.51.100.77) collapse to one [ip].
       - {{ printf "set(%s, %s[\"msg\"]) where %s and IsString(%s[\"msg\"])" $msg $r $isText $r | toJson }}
       - {{ printf "replace_pattern(%s, \"^\\\"(.*)\\\"$\", \"$1\")" $msg | toJson }}
+      {{- if $a.kernelLog }}
+      # A kernel PCI address names the GPU: keep it out of the IPv6 replacement.
+      # Any PCI domain (not only 0000): after "PCI:", or as a bus:device.function.
+      - {{ printf "replace_pattern(%s, \"PCI:([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\\\\b\", \"PCI:$1-$2-$3\") where %s == \"node-kernel\"" $msg $src | toJson }}
+      - {{ printf "replace_pattern(%s, \"\\\\b([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\\\\.([0-7])\\\\b\", \"$1-$2-$3.$4\") where %s == \"node-kernel\"" $msg $src | toJson }}
+      {{- end }}
       - {{ printf "replace_pattern(%s, \"(?i)bearer\\\\s+[A-Za-z0-9._~+/=-]+\", \"Bearer [REDACTED]\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, \"(?i)(authorization|user-agent|x-api-key)[\\\"']?\\\\s*[:=]\\\\s*.*\", \"$1=[REDACTED]\")" $msg | toJson }}
+      - {{ printf "replace_pattern(%s, %s, \"[ip]\")" $msg (toJson `(?i)(\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){1,5}:([0-9]{1,3}\.){3}[0-9]{1,3}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){1,6}:[0-9a-f]{1,4}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,6}::|::(([0-9a-f]{1,4}:){0,5}([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,6})\b)`) | toJson }}
       - {{ printf "replace_pattern(%s, \"\\\\b([0-9]{1,3}\\\\.){3}[0-9]{1,3}\\\\b\", \"[ip]\")" $msg | toJson }}
-      - {{ printf "replace_pattern(%s, \"(?i)\\\\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,7}\\\\b\", \"[ip]\")" $msg | toJson }}
       - {{ printf "set(%s, Substring(%s, 0, 256)) where %s != nil and Len(%s) > 256" $msg $msg $msg $msg | toJson }}
-      - {{ printf "set(%s, {\"msg\": %s}) where %s and %s != nil" $out $msg $isText $msg | toJson }}
+      - {{ printf "set(%s, {\"msg\": %s}) where %s == \"c8s\" and %s != nil and (%s)" $out $msg $src $msg (join " or " $c8sKeep) | toJson }}
+      - {{ printf "set(%s, {\"msg\": %s}) where %s and %s != \"c8s\" and %s != nil" $out $msg $isText $src $msg | toJson }}
       # The c8s router's backend-failure diagnostic fields: backend and a fixed
       # error_class derived from the raw error text (the raw error never leaves).
       {{- $c8sWhen := printf "%s == \"c8s\" and %s != nil" $src $out }}
       {{- include "confidential-inference.logPolicy.c8sTextFields.classify" (dict "out" $out "record" $r "when" $c8sWhen "policy" $p) | nindent 6 }}
       {{- include "confidential-inference.logPolicy.fieldChecks" (dict "path" $out "when" $c8sWhen "fields" $p.c8sTextFields) | nindent 6 }}
       - {{ printf "set(%s[\"level\"], ToLowerCase(%s[\"level\"])) where (%s or %s == \"gateway\") and %s != nil and IsString(%s[\"level\"]) and IsMatch(%s[\"level\"], \"^(?i)(trace|debug|info|warn|warning|error|dpanic|panic|fatal)$\")" $out $r $isText $src $out $r $r | toJson }}
+      {{- if $a.kernelLog }}
+      # A kernel line's level from its syslog priority: 0-3 error, 4 warn, 5-7 info.
+      {{- $kernelOut := printf "%s == \"node-kernel\" and %s != nil and (IsInt(%s[\"priority\"]) or IsDouble(%s[\"priority\"]))" $src $out $r $r }}
+      - {{ printf "set(%s[\"level\"], \"error\") where %s and Int(%s[\"priority\"]) <= 3" $out $kernelOut $r | toJson }}
+      - {{ printf "set(%s[\"level\"], \"warn\") where %s and Int(%s[\"priority\"]) == 4" $out $kernelOut $r | toJson }}
+      - {{ printf "set(%s[\"level\"], \"info\") where %s and Int(%s[\"priority\"]) >= 5" $out $kernelOut $r | toJson }}
+      {{- end }}
       # Identity. The node name comes from spec.nodeName (NODE_NAME).
       - 'set(log.cache["node"], "${env:NODE_NAME}")'
       - 'set(log.cache["node"], "invalid") where not IsMatch(log.cache["node"], "^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$")'
@@ -192,6 +269,14 @@ connectors:
         attributes:
           - {key: source, default_value: unlisted}
           - {key: kept, default_value: false}
+      {{- if $a.kernelLog }}
+      # node_log_agent.kernel_gpu_faults: the node's kernel lines of a GPU fault
+      # (an NVIDIA Xid or SXid, or a GPU that fell off the bus), for alerts.
+      node_log_agent.kernel_gpu_faults:
+        description: Guest kernel lines of an NVIDIA Xid or SXid, or of a GPU that fell off the bus.
+        conditions:
+          - 'log.attributes["source"] == "node-kernel" and log.attributes["kept"] == true and IsMatch(log.body, "Xid|GPU has fallen off")'
+      {{- end }}
   forward/kept: {}
 exporters:
   otlphttp/collector:
@@ -212,7 +297,7 @@ service:
         - pull: {exporter: {prometheus: {host: 127.0.0.1, port: {{ $a.metricsPort }}}}}
   pipelines:
     logs/read:
-      receivers: [filelog]
+      receivers: [filelog{{ if $a.kernelLog }}, filelog/kernel{{ end }}]
       processors: [memory_limiter, transform/classify]
       exporters: [count, forward/kept]
     logs:
@@ -303,11 +388,24 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/node-log-agent
+            {{- if $a.kernelLog }}
+            - name: kernel-log
+              mountPath: /var/log/c8s-kernel
+              readOnly: true
+            {{- end }}
       volumes:
         - name: pod-logs
           hostPath:
             path: /var/log/pods
             type: Directory
+        {{- if $a.kernelLog }}
+        # The C8s worker image's kernel-log-export.service writes it. On an
+        # older image the kubelet creates it empty, and nothing is read.
+        - name: kernel-log
+          hostPath:
+            path: /var/log/c8s-kernel
+            type: DirectoryOrCreate
+        {{- end }}
         - name: state
           emptyDir:
             medium: Memory

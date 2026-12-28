@@ -54,6 +54,10 @@ GATEWAY_SENT = [
     '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0002","route":"/v1/chat/completions","status":400}',
     '{"event":"gateway_request_completed","key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0003",'
     '"route":"/v1/responses","status":200}',
+    '{"event":"gateway_request_completed","key_ref":"kp_0123456789abcdef01234567",'
+    '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0004","route":"/v1/messages","status":200}',
+    '{"event":"gateway_request_completed","key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0005",'
+    '"route":"/v1/provider/models","status":200}',
     '{"event":"the key snapshot pull failed","level":"warn"}',
 ]
 GATEWAY_KEPT = [
@@ -61,6 +65,10 @@ GATEWAY_KEPT = [
     '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0002","route":"/v1/chat/completions","status":400}' % IDENTITY,
     '{"event":"gateway_request_completed"%s,"key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0003",'
     '"route":"/v1/responses","status":200}' % IDENTITY,
+    '{"event":"gateway_request_completed"%s,"key_ref":"kp_0123456789abcdef01234567",'
+    '"request_id":"c0ffee00-cafe-4000-8000-deadbeef0004","route":"/v1/messages","status":200}' % IDENTITY,
+    '{"event":"gateway_request_completed"%s,"key_ref":null,"request_id":"c0ffee00-cafe-4000-8000-deadbeef0005",'
+    '"route":"/v1/provider/models","status":200}' % IDENTITY,
     '{"event":"the key snapshot pull failed"%s,"level":"warn"}' % IDENTITY,
 ]
 # Gateway bodies that are not reviewed records. The collector drops them, or
@@ -80,12 +88,20 @@ GATEWAY_BODIES = GATEWAY_SENT + GATEWAY_DROPPED + [GATEWAY_STRIPPED]
 ROUTER_RECORD = ('{"event":"worker_request_failed","role":"router","source_revision":"unknown",'
                  '"status":502,"timestamp":"2026-11-13T10:00:00.123456+00:00"}')
 OTHER_BODIES = [
-    ("c8s", {"stringValue": '{"msg":"peer %s and 2001:db8::1 and fe80::1:2 failed"}' % CLIENT_ADDRESS}),
+    # Text source (telemetry-collector): IPv4, full/compressed IPv6 (including
+    # ::1, ::ffff:..., and trailing ::), Bearer tokens, and sensitive headers
+    # are redacted.
+    ("telemetry-collector", {"stringValue": '{"msg":"peer %s and 2001:db8::1 and fe80::1:2 and ::1 and ::ffff:%s and 2001:db8:: failed"}' % (CLIENT_ADDRESS, CLIENT_ADDRESS)}),
+    ("telemetry-collector", {"stringValue": '{"msg":"auth Bearer %s done"}' % SECRET}),
+    ("telemetry-collector", {"stringValue": '{"msg":"hdr Authorization: %s"}' % SECRET}),
+    ("telemetry-collector", {"stringValue": '{"msg":"hdr User-Agent: %s"}' % SECRET}),
+    ("telemetry-collector", {"stringValue": '{"msg":"hdr X-Api-Key=%s"}' % SECRET}),
+    # Unlisted c8s messages (and non-string bodies) are dropped by c8sMessages.
+    ("c8s", {"stringValue": '{"msg":"unlisted message %s"}' % SECRET}),
     ("c8s", {"kvlistValue": {"values": [{"key": "prompt", "value": {"stringValue": SECRET}}]}}),
     ("sglang-router", {"stringValue": ROUTER_RECORD}),
     ("sglang-router", {"stringValue": '{"event":"worker_request_failed","role":"router","url":"%s"}' % SECRET}),
     ("inference-worker", {"stringValue": '{"event":"worker_ready","prompt":"%s"}' % SECRET}),
-    ("c8s", {"stringValue": '{"msg":"auth Bearer %s done"}' % SECRET}),
     # The router backend-failure record (confidential-kubernetes#2115): backend
     # and the fixed error_class are kept; an address in backend is replaced; an
     # error_class outside the enum is dropped.
@@ -97,12 +113,12 @@ OTHER_BODIES = [
     # marker) is dropped by the collector's second c8sTextFields check.
     ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn",'
              '"backend":"agent.c8s.svc:8443/x?q=%s","error_class":"timeout"}' % SECRET}),
-    # The front door's access log line keeps its status as a number; a status
-    # that is no number goes.
+    # Integer status is kept on any reviewed c8s line; a non-integer status goes.
     ("c8s", {"stringValue": '{"msg":"front door response","level":"info","status":502}'}),
     ("c8s", {"stringValue": '{"msg":"front door response","level":"info","status":"%s"}' % SECRET}),
-    # A sender that names a status on another message keeps the message only.
-    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn","status":502}'}),
+    ("c8s", {"stringValue": '{"msg":"backend request failed","level":"warn","status":502,"error_class":"canceled"}'}),
+    ("c8s", {"stringValue": '{"msg":"tunnel response error","level":"warn","status":502,"error_class":"timeout"}'}),
+    ("c8s", {"stringValue": '{"msg":"request","level":"info","status":404}'}),
 ]
 AGENT_NAMES = [{"key": f"k8s.{key}.name", "value": {"stringValue": value}} for key, value in
                (("namespace", "default"), ("pod", "node-log-agent-abc12"), ("container", "otelcol"))]
@@ -110,7 +126,11 @@ AGENT_RECORD = ('{"msg":"exporting failed","level":"warn","service":"node-log-ag
                 '"pod":"node-log-agent-abc12","container":"otelcol","node":"node-1.example"}')
 METRICS = (
     "# TYPE gateway_requests counter\n"
-    'gateway_requests{model="m",key_id="k1",status="200",prompt="%s"} 3\n' % SECRET
+    'gateway_requests{model="m",key_id="kp_0123456789abcdef01234567",status="200",prompt="%s"} 3\n' % SECRET
+    + "# TYPE sgl_router_requests_total counter\n"
+    'sgl_router_requests_total{model="m",path="/v1/chat/completions",endpoint="chat",status_code="200"} 2\n'
+    'sgl_router_requests_total{model="m",path="/v1/completions",endpoint="completions",status_code="200"} 3\n'
+    'sgl_router_requests_total{model="m",path="/v1/%s",endpoint="/v1/%s",status_code="200"} 1\n' % (SECRET, SECRET)
     + "# TYPE kube_pod_owner gauge\n"
     'kube_pod_owner{namespace="n",pod="p",uid="%s",owner_kind="ReplicaSet",owner_name="r",owner_is_controller="true"} 1\n' % SECRET
 )
@@ -136,9 +156,6 @@ def local_pipeline(config: dict, target: str) -> dict:
     config = json.loads(json.dumps(config))
     for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]:
         job.pop("dns_sd_configs", None)
-        # What comes from a replica's DNS record is not there without one.
-        job["relabel_configs"] = [rule for rule in job.get("relabel_configs", [])
-                                  if "__meta_dns_srv_record_target" not in rule.get("source_labels", [])]
         labels = (job.get("static_configs") or [{}])[0].get("labels", {})
         own = job["job_name"] == "otelcol"
         job["static_configs"] = [{"targets": ["127.0.0.1:18888" if own else target], "labels": labels}]
@@ -208,7 +225,7 @@ def forged(now: str) -> list[dict]:
          "scopeLogs": [{"logRecords": [{"timeUnixNano": now, "body": {"stringValue": '{"msg":"ok"}'}}]}]},
         {"resource": {"attributes": [attribute("service.name", "c8s")]},
          "scopeLogs": [{"logRecords": [{"timeUnixNano": now, "body": {"stringValue": json.dumps(
-             {"msg": "ok", "level": {"text": text}, "node": 7, "pod": [text]})}}]}]},
+             {"msg": "certificate obtained", "level": {"text": text}, "node": 7, "pod": [text]})}}]}]},
         # What a node log agent sends: its names pass.
         {"resource": {"attributes": [attribute("service.name", "node-log-agent"), *AGENT_NAMES]},
          "scopeLogs": [{"logRecords": [{"timeUnixNano": now, "body": {"stringValue": AGENT_RECORD}}]}]},
@@ -224,6 +241,15 @@ class CollectorTests(unittest.TestCase):
             secrets.mkdir()
             for name in ("ingest-tls.crt", "ingest-tls.key", "loki-password"):
                 (secrets / name).write_text("test")
+            subprocess.run([RUNTIME, "run", "--rm", "-v", f"{secrets}:/mnt/c8s-data/telemetry-relay:ro", image,
+                            "validate", "--config=yaml:" + json.dumps(config)], check=True)
+
+            # Metrics alone, without a relay: the log password isn't read.
+            (secrets / "loki-password").unlink()
+            metrics_only = {key: value for key, value in VALUES.items()
+                            if not key.startswith(("telemetry.relay.", "telemetry.metrics."))}
+            image, config = render({**metrics_only, "telemetry.metrics.ingest.serverName": "ingest.example.com",
+                                    "telemetry.metrics.ingest.address": "203.0.113.9"})
             subprocess.run([RUNTIME, "run", "--rm", "-v", f"{secrets}:/mnt/c8s-data/telemetry-relay:ro", image,
                             "validate", "--config=yaml:" + json.dumps(config)], check=True)
 
@@ -295,10 +321,14 @@ class CollectorTests(unittest.TestCase):
             for name, text in outputs.items():
                 self.assertFalse(SECRET in text, f"{name} carries the secret: {text}")
                 self.assertFalse(CLIENT_ADDRESS in text, f"{name} carries a client address")
+                for ipv6 in ("::1", "::ffff:", "2001:db8::"):
+                    self.assertFalse(ipv6 in text, f"{name} carries {ipv6}")
             self.check_logs(outputs["logs.json"])
             for name, expected in (("metrics.json", "gateway_requests"), ("metrics.json", '"key_id"'),
+                                   ("metrics.json", "sgl_router_requests_total"),
+                                   ("metrics.json", "/v1/chat/completions"),
+                                   ("metrics.json", "/v1/completions"),
                                    ("metrics.json", '"owner_kind"'),
-                                   ("metrics.json", '"inference-worker"'),
                                    ("metrics.json", "otelcol_receiver_accepted_metric_points"),
                                    ("metrics.json", '"otel.signal"'),
                                    ("metrics.json", "traces.span.metrics.duration"),
@@ -351,11 +381,18 @@ class CollectorTests(unittest.TestCase):
         # A service.name that is no reviewed source, sglang or free text.
         self.assertEqual(bodies["unlisted"], [dropped, dropped])
         self.assertEqual(set(bodies), {"gateway", "unlisted", "c8s", "sglang-router", "inference-worker",
-                                       "node-log-agent"})
+                                       "node-log-agent", "telemetry-collector"})
         self.assertFalse('"other"' in text, "a namespace the agents read no source from left")
+        tc = lambda body: kept("telemetry-collector", body)
+        self.assertEqual(parsed(bodies["telemetry-collector"]), [
+            tc('{"msg":"peer [ip] and [ip] and [ip] and [ip] and [ip] and [ip] failed"}'),
+            tc('{"msg":"auth Bearer [REDACTED] done"}'),
+            tc('{"msg":"hdr Authorization=[REDACTED]"}'),
+            tc('{"msg":"hdr User-Agent=[REDACTED]"}'),
+            tc('{"msg":"hdr X-Api-Key=[REDACTED]"}'),
+        ])
         c8s = lambda body: kept("c8s", body)
-        self.assertEqual(parsed(bodies["c8s"]), [c8s('{"msg":"peer [ip] and [ip] and [ip] failed"}'), dropped,
-                                                 c8s('{"msg":"auth Bearer [REDACTED] done"}'),
+        self.assertEqual(parsed(bodies["c8s"]), [dropped, dropped,
                                                  c8s('{"msg":"backend request failed","level":"warn",'
                                                      '"backend":"[ip]:443","error_class":"connection_refused"}'),
                                                  c8s('{"msg":"backend request failed","level":"warn",'
@@ -364,8 +401,10 @@ class CollectorTests(unittest.TestCase):
                                                      '"error_class":"timeout"}'),
                                                  c8s('{"msg":"front door response","level":"info","status":502}'),
                                                  c8s('{"msg":"front door response","level":"info"}'),
-                                                 c8s('{"msg":"backend request failed","level":"warn"}'),
-                                                 c8s('{"msg":"ok"}')])
+                                                 c8s('{"msg":"backend request failed","level":"warn","status":502,"error_class":"canceled"}'),
+                                                 c8s('{"msg":"tunnel response error","level":"warn","status":502,"error_class":"timeout"}'),
+                                                 c8s('{"msg":"request","level":"info","status":404}'),
+                                                 c8s('{"msg":"certificate obtained"}')])
         self.assertEqual(parsed(bodies["sglang-router"]), [kept("sglang-router", ROUTER_RECORD), kept(
             "sglang-router", '{"event":"worker_request_failed","role":"router"}')])
         self.assertEqual(parsed(bodies["inference-worker"]), [kept("inference-worker", '{"event":"worker_ready"}')])

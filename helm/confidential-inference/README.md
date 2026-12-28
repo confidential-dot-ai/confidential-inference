@@ -146,8 +146,8 @@ only the form `org-[A-Za-z0-9_-]{1,64}`). Runbook:
 
 ## Upgrade and rollback
 
-`helm upgrade` and `helm rollback` roll the gateway and the router
-(`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
+A change to the pod template during `helm upgrade` or `helm rollback`
+rolls the affected gateway or router (`RollingUpdate`, one extra pod each). The router Deployment (`sglang-router`)
 and the gateway's router Service (`router-headless`) keep their names across
 releases, so the old router serves until the new one is Ready. The old
 router then keeps serving for `router.endpointDrainSeconds` (35, a preStop
@@ -156,8 +156,10 @@ lets running requests finish for `router.shutdownGraceSeconds` (900, raised to a
 least `gateway.protection.upstreamTimeoutSeconds`). A node
 drain or scale-down still ends a request longer than both. A settings
 or routes change changes the gateway's or the router's pod template, so it
-rolls that pod. A release that changes neither the gateway image nor its
-settings does not roll the gateway.
+rolls that pod. The gateway also pins the framework version and bundle
+digest. A new release normally changes both fields and rolls the gateway
+even when the image stays the same. Check the rendered environment for
+stale overrides.
 
 The inference workers use `updateStrategy: OnDelete`. One StatefulSet,
 `inference-worker`, runs every worker: pods `inference-worker-0` to
@@ -203,7 +205,8 @@ To move from the serving Deployment `gateway` (or `gateway-a`) to slot `b`:
    Keep the serving entry. Wait for the node delay (90 s).
 2. `helm upgrade` with `gateway.slot=b` and `gateway.previousDeployment=gateway`.
    Wait until `gateway-b` is Ready (it has its key snapshot).
-3. Move the route: `c8s routes add --host <host> --path / --workload gateway-b
+3. Publish the new route digest before moving the gateway slot, then move the
+   route: `c8s routes add --host <host> --path / --workload gateway-b
    --address c8s-gateway-b.<namespace>.svc.cluster.local:9443`.
    To roll back, move the route back to the serving Deployment.
 4. `helm upgrade` without `gateway.previousDeployment`. Helm deletes the old
@@ -254,8 +257,12 @@ through Services, so the selector may spread them over the pool.
 Every node the selector matches must be able to run the gateway: the C8s
 node image and mesh. Together the matched nodes need room for
 `gateway.replicas` gateway pods plus one surge pod during a roll (both
-gateway Deployments during a slot change), the telemetry collector and the
-staging validation client. A selector that
+gateway Deployments during a slot change), the telemetry collector, the
+staging validation client, and the PD routers when
+`scheduling.pdRouterNodeSelector` puts them on the same nodes (each requests
+`inference.pair.pdRouter.resources`, one surge pod per roll, and with
+`pdRouterSpread` no node may take more than one more of a pool's PD routers
+than another). A selector that
 matches no node leaves the pods Pending; after setting it, check that
 `kubectl get nodes -l <selector>` lists a node and that the pods are Ready.
 The router has its own placement: `scheduling.routerNodeName` (or
@@ -389,7 +396,9 @@ each boot. The chart does this:
    the `mountVerification` pin of `revisionMetadata`, or the render fails.
 3. Then `wait-for-model --plain-cache` checks every file again on a read-only
    mount of the same volume, at the model path
-   (`volumeDirectory/<volume name>`). Then it starts SGLang. The model path is
+   (`volumeDirectory/<volume name>`). The serving container keeps a writable
+   mount of the same volume; the read-only mount protects against the engine's
+   own writes to the model path only. Then it starts SGLang. The model path is
    the same as with the C8s model volume, so the worker argv does not change.
 
 From C8s v0.99.29 a worker drops all outbound traffic of a pod, except to the
@@ -498,9 +507,74 @@ router is Ready while its pair's prefill and decode are. Only that router
 talks to the Kubernetes API, at the deploy-time address of
 `router.discovery.apiServer`.
 
+The PD routers of every pool run where `scheduling.inferenceNodeSelector`
+places them, which is any node when it is empty. `scheduling.pdRouterNodeSelector`
+places them by other node labels instead, for example the CPU pool of the
+gateway (`cloud.confidential.ai/node-pool: gateway`), so a PD router does not
+share a GPU node with a pair or add a hop through a remote GPU site.
+`scheduling.pdRouterSpread: true` adds a topology spread constraint: a node
+takes at most one more of a pool's PD routers than any other node it may use
+(cordoned and unreachable nodes do not count). It is checked only when a pod
+is scheduled, so after a roll of several PD routers at once check
+`kubectl get pods -l app.kubernetes.io/component=pd-router -o wide`. Both
+settings change only the PD router Deployments, which roll one pod each with
+`maxUnavailable: 0`. Changing these two settings changes no allowlist entry:
+an entry pins the containers, their environment and mounts, not the node. A
+chart release that adds them still changes the framework bundle digest, so
+render and sign its allowlist as for every release. On a shared pool, size it
+as "Gateway placement" says.
+
 The environment sets `inference.replicas`, `inference.pair.resources` (the
 defaults are conservative, not measured), the model source, and the router's
 API server.
+
+### Pair sets: one model on several node pools
+
+An `inference.additionalPairPools` entry serves one model. Its `pairSets`
+split it into sets that differ in where they run, for example nodes with
+another guest NVIDIA driver. Each set renders what a pool renders, named after
+the set: the StatefulSet `inference-pair-<set>`, the headless Service
+`inference-pairs-<set>`, the PD routers `pd-router-<set>-<i>`, the
+NetworkPolicies `pair-ingress-<set>` and `pd-router-paths-<set>` (and the
+seed's), all labelled `confidential.ai/pair-pool: <set>`. The cache-aware
+router discovers the PD routers of every set and balances the model over all
+of them. The model routes, the gateway settings and the usage binding name the
+model once, so adding or removing a set of a pool that already serves does not
+change the router or the gateway. The first active set of a new pool (a new
+model) adds its route and model name, as a new pool does.
+
+A set takes the pool's `model`, `servedModelName` and `engineImage`, and the
+pool's `pair` merged with its own `pair`. It has its own `name` and
+`replicas`, and optionally its own placement and driver; else it takes the
+pool's. A set that sets `poolSelector` or `nodePools` takes neither from the
+pool.
+
+- `nodePools`: Cloud node pool names. The pairs run on any node of one of them
+  (node affinity `cloud.confidential.ai/node-pool In [...]`). Like
+  `inferencePoolSelector`, they replace `scheduling.inferencePoolSelector`,
+  `inferenceNodeName(s)` and `inferenceNodeSelector` for the pairs. Only a
+  `poolSelector` of the set or pool (a nodeSelector) combines with them.
+- `nvidiaDriver`: the guest driver of those nodes. The StatefulSet carries it
+  as the annotation `confidential.ai/nvidia-driver`, and the allowlist
+  generator takes that driver's CDI record for the set's entry. A kernel cache
+  seed of the set may be keyed by it.
+- `pair.attestedWorkload`: each set's pair has its own allowlist entry. A set
+  without one gets `<inference.pair.attestedWorkload>-<set>`, or the pool's
+  when the pool names one. The chart refuses two sets with one entry.
+
+A pool without `pairSets` is one set with the pool's name. To split such a pool
+without touching its running pairs, give its first set the pool's name and the
+pool's placement: the objects of that set keep their names, labels and
+selectors. The StatefulSets update `OnDelete`, so a change to a set's pod
+template (a new seed, placement or entry) applies to the pairs that are
+created after it.
+
+The telemetry collector scrapes every set (`inference-pair-<set>-*` by DNS SRV
+of `inference-pairs-<set>`), and the node log agent reads its pods, including
+sets at 0 replicas. A new set, even at `replicas: 0`, changes the arguments
+of both, and so their allowlist entries, once; scaling a set changes neither.
+Declare a set at `replicas: 0` ahead of time to keep both unchanged when it is
+scaled up.
 
 ### The pair on a C8s model volume
 
@@ -589,6 +663,11 @@ place, fetch-model also removes every file under the directory that the
 manifest does not list (after a container restart, what the last run compiled
 beyond the seed). If no host gives the whole seed, the gate goes on with the
 files it verified and the workers compile the rest, as without a seed.
+Each host's fetch is bounded by `seed.timeoutSeconds` (900 by default, with
+coreutils `timeout`). fetch-model has no total deadline of its own, so a
+host whose packets are dropped would otherwise hold the gate for hours, up to
+`startupTimeoutSeconds`. At the deadline the host counts as failed and the
+next one is tried; after the last host the pair starts cold.
 
 The seed is the whole tree. `inference.pair.kernelCache.planDirectory` is
 rendered by `scripts/recipe-values.py` from the plan's `paths.kernel_cache_dir`.
@@ -616,9 +695,9 @@ manifest pin does.
 
 A host or mirror that changes a seed byte cannot make the pair run it:
 fetch-model refuses the file, and the worker compiles that kernel itself. A
-host that withholds the seed only makes the start cold. A wrong seed that
-matches its manifest (for example one made from another image) is refused at
-render time by the revision check below, not at run time.
+host that withholds the seed only makes the start cold. A seed whose manifest
+names another image or plan is refused at render time by the revision check
+below, not at run time.
 
 Without the seed, the workers compile at start inside the TEE with the
 compilers of the measured image; those kernels are not pinned either, but they
@@ -646,17 +725,30 @@ failed pair.
 
 #### Platform, owner and lifetime
 
-A seed is tied to one engine image, one plan, one GPU model and one driver.
-CUDA, Triton and FlashInfer binaries are built for the bring-up host's GPU
-architecture and driver, and the cache keys include them. The manifest's
-revision is `sha256-<engine image digest>-<plan>`, and the chart refuses to
-render a seed of another engine image or plan. The plan fixes the GPU model
+A seed is tied to one engine image, one plan and one GPU model, and to one
+driver when it holds the CUDA driver cache (`nv/`). CUDA, Triton and
+FlashInfer binaries are built for the bring-up host's GPU architecture. The
+manifest's revision is `sha256-<engine image digest>-<plan>`, or
+`sha256-<engine image digest>-<plan>-nvidia-<driver>` for a seed with `nv/`,
+and the chart refuses to render a seed of another engine image, plan or
+driver. The plan fixes the GPU model
 (its layout's `target.gpu_models`, B200 for dsv41-262k), so make the seed on
-that GPU. The revision does not name the driver: a seed made on another
-driver still renders, and its Triton and Inductor binaries load as they were
-built (only the CUDA driver's own PTX cache is keyed by driver and misses).
-So make the seed on the driver of the release's C8s node image, and make a
-new one when that driver changes.
+that GPU.
+
+The CUDA driver's own cache (`CUDA_CACHE_PATH`, `nv/`: PTX compiled to the
+GPU's code by the driver) is keyed by the driver version, and the driver drops
+its entries on a mismatch. A seed that holds `nv/` is therefore keyed by the
+driver too: make its manifest with `--nvidia-driver <version>`, which gives the
+revision `sha256-<engine image digest>-<plan>-nvidia-<version>`, and set
+`nvidiaDriver` on the pair (`inference.pair.nvidiaDriver`, or a pool's or pair
+set's `nvidiaDriver`) to the guest driver of its nodes. The chart renders such
+a seed only for pairs of that driver, and refuses a seed with `nv/` whose
+revision names no driver. A seed without `nv/` keeps the revision without the
+driver and renders for any driver: its Triton and Inductor binaries load as
+they were built, and only the driver's PTX cache starts cold. Make the seed on
+the driver of the nodes the pairs run on, and make a new one when that driver
+changes. Pair sets on different drivers (`pairSets`, below) each name their
+own seed.
 
 A new engine image starts cold: its seed is refused at render time, so turn
 the seed off or make a new one in the same release change. The engineer who
@@ -665,7 +757,9 @@ changes:
 
 - the engine image digest (a confidential-sglang release record);
 - the launch plan, or its target GPU;
-- the node image's NVIDIA driver (a C8s pin change).
+- the node image's NVIDIA driver (a C8s pin change), for a seed that holds
+  `nv/`. A seed without `nv/` keeps working; only the driver's PTX cache
+  starts cold.
 
 Retire a seed when its image or plan leaves the release; remove its files from
 the mirror once no deployed release names its revision. After a deploy,
@@ -681,13 +775,29 @@ To make a seed:
    TEE (a bring-up host with the target GPU and driver), and send it the
    warmup. Copy its whole `paths.kernel_cache_dir` (`/tmp/dsv41/kernel-cache`).
 2. `scripts/kernel-cache-manifest.py <copy> --repository <owner>/<name>
-   --engine-image <engine image@sha256:...> --plan <plan> > manifest.json`.
-   It leaves out lock files and partial writes. fetch-model writes every file
-   read-only, so a seeded lock file could not be opened for writing.
+   --engine-image <engine image@sha256:...> --plan <plan>
+   [--nvidia-driver <version>] > manifest.json`. Pass `--nvidia-driver` (the
+   capture host's driver, `nvidia-smi`) when the copy holds `nv/`; the tool
+   refuses such a copy without it. Or delete `nv/` from the copy for a seed
+   that renders for any driver.
+   It leaves out the cache's run-time state: lock files (a file named `lock`,
+   `*.lock`, `locks/`), partial writes (`*.partial`, `*.tmp`, Triton's `tmp.*`
+   directories), run logs (`*.log`) and pid files. They are not cache: a
+   seeded `torch_extensions/<name>/lock` makes torch wait forever, and
+   fetch-model deletes every file the manifest does not list. fetch-model writes
+   files read-only; the seed gate then makes the cache writable, because
+   FlashInfer, ninja and the compilers write into it. DeepGEMM's `.committed`
+   markers and ninja's `.ninja_log` and `.ninja_deps` are kept. Regenerate and
+   republish a seed whose manifest still lists a lock or a log: its revision
+   does not change (with `nv/`, make it with `--nvidia-driver`, which gives
+   the driver-keyed revision).
 3. Serve each listed file on the seed host at
-   `<repository>/resolve/sha256-<digest>-<plan>/<path>`.
-4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
-   true` and `inference.pair.kernelCache.seed.manifest` to the manifest text.
+   `<repository>/resolve/<immutable_revision>/<path>`:
+   `sha256-<digest>-<plan>`, or `sha256-<digest>-<plan>-nvidia-<version>`.
+4. In the environment values, set `kernelCache.seed.enabled: true` and
+   `kernelCache.seed.manifest` to the manifest text (on `inference.pair`, a
+   pool's `pair` or a pair set's `pair`). With a driver-keyed seed, also set
+   `nvidiaDriver` to `<version>` on the same pair, pool or set.
 
 The chart does not keep the cache on the node. The pinned C8s (v0.124.3)
 refuses every tenant `hostPath` (its `deny-host-namespaces` policy) and has no
@@ -696,6 +806,112 @@ writable disk is dm-crypt with a per-boot key and no integrity, so the host
 could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
+
+### Drain one pair
+
+Enable `replicaControl.enabled` only with the pair layout and one discovery
+router. The chart adds a PodTemplate and three NetworkPolicies. It starts no
+server. The operator runs [scripts/ci](../../scripts/ci) with a kubeconfig.
+Even `status` creates a short-lived Job. The client has no service account
+token. It uses the router's internal
+[`/workers/{worker_id}/drain` API](https://github.com/confidential-dot-ai/confidential-sglang/blob/945d1e37d3ae6e851f7e4d1f8da7708653beaaeb/sgl-model-gateway/src/server.rs#L1066-L1069).
+No public admin endpoint is needed.
+
+Include the exact `replica-control` workload in the signed C8s policy. Check
+the allowed model and replica list after a scale or a pool change. Before
+installing over a manual control, check its Helm ownership and rollback
+plan. Grant Job creation and PD router pod label changes only to trusted operators.
+
+For example, set `CTX` and `NS` for the reviewed cluster and namespace.
+Replica `0` is the primary pool's first pair. For a named pool `blue`, use
+`blue-0`. Use a separate command for each decision.
+
+```sh
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+scripts/ci replica status blue-1 --context "$CTX" -n "$NS"
+```
+
+Check that another replica of the same model can carry the load. Stop if
+another operation holds `Job/replica-drain`. The control probes a peer,
+asks the router to stop new requests to the selected pair, disables its
+discovery label and waits for active requests to finish. Set the drain
+timeout above the deployment's `router.requestTimeoutSeconds` (14460 by
+default, so 15000 below). The CLI's own default of 300 seconds is below
+normal production timeouts.
+
+```sh
+scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 15000
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+```
+
+Only `drained` with zero active requests and a healthy peer permits planned
+maintenance. The command never deletes a worker. Keep the PD router pod and the
+discovery router stable. Keep the signed C8s allowlist entries for both
+the old and the replacement worker templates through the rollback window.
+Each must authorize its own image digest and process arguments. Keep the
+pool's `pair-ingress` and `pd-router-paths` NetworkPolicies in place
+(append `-<pool>` for an additional pool). After the worker is Ready,
+or to cancel a completed drain, run
+
+```sh
+scripts/ci replica resume blue-0 --context "$CTX" -n "$NS"
+scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
+```
+
+The client verifies the pair before restoring traffic. Confirm `serving`,
+ordinary and streaming requests, logs and metrics before any other drain.
+On a timeout or incomplete drain, keep the worker up. Inspect status and
+the retained Job. It preserves the worker ID and excludes another drain.
+If the router or PD router identity has changed, stop and reconcile the live
+registration and eligibility label. Never clear a stale Job just to retry.
+
+Before a planned Helm upgrade or rollback, finish or resume every drain. A
+rollback can remove the PodTemplate while a live PD router pod still has
+`confidential.ai/traffic-eligible=false`. In that case the CLI cannot
+launch its resume Job. Check that the retained Job is absent and every
+PD router pod is eligible. Stop on any error.
+
+```bash
+set -euo pipefail
+k=(kubectl --context "$CTX" -n "$NS")
+hold=$("${k[@]}" get job replica-drain --ignore-not-found -o name)
+test -z "$hold"
+"${k[@]}" get pod -l app.kubernetes.io/component=pd-router -o json |
+  jq -e '(.items | length) > 0 and all(.items[];
+    .metadata.labels["confidential.ai/traffic-eligible"] == "true")'
+```
+
+If a replacement fails while drained, keep the hold and the healthy peer.
+For this recovery only, use a reviewed forward Helm upgrade that restores
+just the previous approved worker template. Verify the diff first. Keep
+the `OnDelete` strategy, both worker allowlist entries, the replica control
+template and its allowlist entry, all NetworkPolicies, the gateway,
+the PD routers and the discovery router unchanged. Never roll back to a
+revision that removes the control. Replace only the failed pod after
+checking its UID. Once it is Ready, use `resume` to test it and restore
+traffic. Confirm `serving` and repeat the check above.
+
+If the check fails, keep the current control and its signed policy.
+Read the saved target, pod UIDs and router process ID. Compare them with
+the live pods. These commands do not change discovery.
+
+```bash
+"${k[@]}" get job replica-drain -o json |
+  jq -er '.spec.template.metadata.annotations["confidential.ai/replica-request"] |
+          fromjson | {replica,worker,pd_uid,router_uid,router_start}'
+"${k[@]}" get pods -l 'app.kubernetes.io/component in (pd-router,sglang-router)' -o json |
+  jq '.items[] | {name:.metadata.name,uid:.metadata.uid,
+      eligible:.metadata.labels["confidential.ai/traffic-eligible"],
+      processes:[.status.containerStatuses[] | {name,containerID,ready}]}'
+```
+
+With matching identities, use `status` and then `resume` as shown above.
+If the template was removed, restore the reviewed control and policy
+before using those commands. If identities differ, the old registration
+cannot establish the state of a new process. Verify the current router
+registry and the target's readiness under the incident procedure before
+any manual change. Do not delete the hold or force eligibility to make
+the preflight pass.
 
 ## C8s front door load balancer
 

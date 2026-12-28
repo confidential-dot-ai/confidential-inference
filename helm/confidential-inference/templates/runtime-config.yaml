@@ -1,7 +1,7 @@
 {{- /* The gateway settings and the router routes are environment, so the
        exact allowlist pins them, and a change rolls the pod. */}}
 {{- define "confidential-inference.modelRoutes" -}}
-{{- $extraPools := .Values.inference.additionalPairPools | default list }}
+{{- $extraPools := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if and (gt (len $extraPools) 0) (or (not .Values.inference.enabled) (ne (.Values.inference.layout | default "worker") "pair")) }}
 {{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
 {{- end }}
@@ -25,6 +25,8 @@
        canary/active/ramp pools; the gateway owns public-to-backend selection. */}}
 {{- if not (hasKey $routes $backendName) }}
 {{- $_ := set $routes $backendName (list $backendName) }}
+{{- else if ne (toJson (get $routes $backendName)) (toJson (list $backendName)) }}
+{{- fail (printf "inference.additionalPairPools entry %q serves %q, which already routes to %v (inference.servedModelName or runtimeConfig.modelRoutes): set a distinct servedModelName on the pool" $pool.name $backendName (get $routes $backendName)) }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -41,7 +43,7 @@
 {{- else }}
 {{- $_ := set $nameSet .Values.inference.model.name true }}
 {{- end }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $publicName := $.Values.inference.model.name }}
 {{- if and $pool.model $pool.model.name }}
@@ -52,7 +54,7 @@
 {{- end }}
 {{- $names := keys $nameSet | sortAlpha }}
 {{- $settings := dict "schemaVersion" 1 "catalogModelIds" $names "inferenceModelIds" $names "attestationCacheSeconds" .Values.runtimeConfig.attestationCacheSeconds }}
-{{- if or .Values.runtimeConfig.modelRoutes .Values.inference.servedModelName (gt (len (.Values.inference.additionalPairPools | default list)) 0) }}
+{{- if or .Values.runtimeConfig.modelRoutes .Values.inference.servedModelName (gt (len (include "confidential-inference.additionalPairPools" . | fromJsonArray)) 0) }}
 {{- $_ := set $settings "modelRoutes" $computedRoutes }}
 {{- end }}
 {{- if .Values.router.enabled }}

@@ -285,22 +285,56 @@ async fn live_pricing_updates_feed_and_rejects_invalid_payloads()
 }
 
 #[test]
-fn pricing_url_requires_plain_https() {
-    let base = |pricing_url: &str| admin_client::Config {
-        endpoint: "https://admin.example.com/api/usage/ingest".into(),
+fn pricing_url_requires_plain_https_on_admin_origin() {
+    let base = |endpoint: &str, pricing_url: &str| admin_client::Config {
+        endpoint: endpoint.into(),
         token: "a".repeat(40),
         pricing_url: Some(pricing_url.into()),
         tls_ca_pem: None,
         connect_address: None,
         models: std::collections::BTreeMap::new(),
     };
-    assert!(AdminClient::new(&base("https://admin.example.com/api/gateway/pricing")).is_ok());
-    assert!(AdminClient::new(&base("http://admin.example.com/api/gateway/pricing")).is_err());
+    let endpoint = "https://admin.example.com/api/usage/ingest";
     assert!(
         AdminClient::new(&base(
-            "https://user:pass@admin.example.com/api/gateway/pricing"
+            endpoint,
+            "https://admin.example.com/api/gateway/pricing"
+        ))
+        .is_ok()
+    );
+    assert!(
+        AdminClient::new(&base(
+            endpoint,
+            "https://admin.example.com:443/api/gateway/pricing"
+        ))
+        .is_ok()
+    );
+    assert!(
+        AdminClient::new(&base(
+            "https://admin.example.com:8443/api/usage/ingest",
+            "https://admin.example.com:8443/api/gateway/pricing"
+        ))
+        .is_ok()
+    );
+    // Reject non-https, credentials, queries, and any host or port mismatch.
+    for invalid in [
+        "http://admin.example.com/api/gateway/pricing",
+        "https://user:pass@admin.example.com/api/gateway/pricing",
+        "https://admin.example.com/api/gateway/pricing?x=1",
+        "https://other.example.com/api/gateway/pricing",
+        "https://sub.admin.example.com/api/gateway/pricing",
+        "https://admin.example.com:8443/api/gateway/pricing",
+    ] {
+        assert!(
+            AdminClient::new(&base(endpoint, invalid)).is_err(),
+            "accepted invalid pricing URL: {invalid}"
+        );
+    }
+    assert!(
+        AdminClient::new(&base(
+            "https://admin.example.com:8443/api/usage/ingest",
+            "https://admin.example.com/api/gateway/pricing"
         ))
         .is_err()
     );
-    assert!(AdminClient::new(&base("https://admin.example.com/api/gateway/pricing?x=1")).is_err());
 }

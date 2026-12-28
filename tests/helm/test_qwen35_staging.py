@@ -70,7 +70,9 @@ class Qwen35StagingTests(unittest.TestCase):
             template = worker["spec"]["template"]
             container = sglang(worker)
             self.assertEqual(ENGINE, container["image"])
-            self.assertEqual("1", template["metadata"]["annotations"]["confidential.ai/attested-gpu-count"])
+            annotations = template["metadata"]["annotations"]
+            self.assertNotIn("confidential.ai/attested-gpu-count", annotations)
+            self.assertNotIn("confidential.ai/gpu-architectures", annotations)
             self.assertEqual(1, int(container["resources"]["limits"]["nvidia.com/gpu"]))
             args = container["args"]
             self.assertIn(f"--expected-repository={MODEL}", args)
