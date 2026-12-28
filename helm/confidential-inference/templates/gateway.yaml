@@ -276,7 +276,7 @@ spec:
               value: /mnt/c8s-data/admin-api-key/..data/sha256
             {{- end }}
             - name: DEPLOYMENT_ENVIRONMENT
-              value: {{ .Values.environment | quote }}
+              value: {{ .Values.gateway.deploymentEnvironment | default .Values.environment | quote }}
           ports:
             - name: http
               containerPort: {{ .Values.gateway.containerPorts.public }}

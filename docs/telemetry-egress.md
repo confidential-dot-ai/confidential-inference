@@ -77,8 +77,8 @@ recording rules and alerts can group by `environment` alone. Scope:
 
 Select one deployment with `deployment_name`. For direct ingest, the
 certificate also binds that name. Workload settings stay unchanged.
-The gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label still use
-the chart environment. Changing the collector identity changes its
+The gateway's `DEPLOYMENT_ENVIRONMENT` and emitted `env` label use
+`gateway.deploymentEnvironment`, or the chart environment when it is empty. Changing the collector identity changes its
 arguments. Render and sign the new C8s allowlist before rollout. Keep
 the generated arguments intact.
 
