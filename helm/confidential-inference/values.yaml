@@ -154,6 +154,12 @@ runtimeConfig:
 gateway:
   # This is the exact c8s policy entry for this workload.
   attestedWorkload: gateway
+  # The gateway's DEPLOYMENT_ENVIRONMENT (its usage events and `env` metric
+  # label). Empty: `environment`. Set it when the gateway must report another
+  # environment than the one that labels every pod, for example a deployment
+  # that serves production but keeps the `environment` it was brought up with:
+  # changing `environment` relabels every pod template and rolls the routers.
+  deploymentEnvironment: ""
   # Upgrade slots (README.md, "Gateway slots"). A slot names the Deployment and
   # its allowlist entry gateway-<slot>, so a new gateway version gets a new
   # entry next to the serving one. previousDeployment keeps the serving

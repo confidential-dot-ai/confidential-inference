@@ -806,6 +806,12 @@ def check_telemetry_collector() -> None:
     assert Gateway(override).env["DEPLOYMENT_ENVIRONMENT"] == "candidate"
     assert node_log_agent(override)[1] == node_log_agent(expected)[1]
     assert Gateway(override).env == Gateway(render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a")).env
+    # gateway.deploymentEnvironment changes the gateway's environment alone: no pod label of another workload.
+    labelled = render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a,gateway.deploymentEnvironment=production")
+    assert Gateway(labelled).env["DEPLOYMENT_ENVIRONMENT"] == "production"
+    plain = render(*TELEMETRY, "--set", "environment=candidate,deployment=candidate-a")
+    changed = [(a["kind"], a["metadata"]["name"]) for a, b in zip(plain, labelled) if a != b]
+    assert changed == [("Deployment", "gateway")], changed
     for bad in ("telemetry.identity.environment=bad/name", "telemetry.identity.deploymentName=UPPER",
                 "telemetry.metrics.ingest.serverName=e-test.ingest.example.com,telemetry.metrics.ingest.address=203.0.113.9,"
                 "deployment=real,telemetry.identity.deploymentName=other"):
