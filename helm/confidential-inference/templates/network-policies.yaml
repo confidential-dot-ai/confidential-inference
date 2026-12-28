@@ -446,7 +446,8 @@ spec:
         - {protocol: TCP, port: {{ .Values.inference.pair.router.metricsPort }}}
     {{- end }}
     # The relay and the metrics ingest endpoint, whichever are set: the exits, also
-    # declared in the collector's allowlist entry.
+    # declared in the collector's allowlist entry. The ingest is on 443, and so is
+    # the relay: values.schema.json takes no other telemetry.relay.port.
     - to:
         {{- with .Values.telemetry.relay }}{{ if .serverName }}
         - ipBlock: {cidr: {{ printf "%s/32" .address | quote }} }

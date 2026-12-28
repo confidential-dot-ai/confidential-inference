@@ -151,10 +151,12 @@ output against the worker log policy.
 
 ## 3. Destinations
 
-The collector has two exporters and no others (it is the only workload with a
-telemetry exit). The gateway also has exits to the admin service (key
-snapshots and usage events), or with `gateway.keySource: cloud` to
-Confidential Cloud (3.4); to the live catalog endpoint when
+The collector is the only workload with a telemetry exit. With a relay it has
+two exporters and no others: `prometheusremotewrite` (3.1) and `otlphttp/loki`
+(3.2). With `telemetry.metrics.ingest` and no relay it has only
+`prometheusremotewrite`, and section 3.2 doesn't apply. The gateway also has
+exits to the admin service (key snapshots and usage events), or with
+`gateway.keySource: cloud` to Confidential Cloud (3.4); to the live catalog endpoint when
 `gateway.providerFeed.pricingUrl` is set; to
 `attestationReceipts.evidenceEgressCidrs` on TCP 443 when configured; and to
 the C8s front door on TCP 443. The maintenance gateway has no application
@@ -170,11 +172,12 @@ exit; like every pod it reaches DNS and the Trust Authority.
   OAuth 2.0 client credentials, through the relay.
 - **With `telemetry.metrics.ingest`**: the destination is instead
   `https://<telemetry.metrics.ingest.serverName>/api/v1/write`, a Prometheus
-  remote-write endpoint at its own fixed address (a second exit) on port 443
+  remote-write endpoint at its own fixed address on port 443
   (there is no port setting) that authenticates the collector by client
   certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
-  host name must differ from the relay's. Logs still go to the relay, when
-  there is one.
+  host name must differ from the relay's. With a relay, it is the collector's
+  second exit, and logs still go to the relay. Without one, it is the only
+  exit, and no log leaves.
   Both modes use the same label lists and fixed discovery label
   described in the table below. The receiver must accept at least
   the series the acceptance checks read (`gateway_requests`,
@@ -184,9 +187,13 @@ exit; like every pod it reaches DNS and the Trust Authority.
   of the table below, since the dashboards, per-key views and deploy
   checks read them;
   its store, retention and per-key views are the receiver's,
-  not those of the relay rows of section 5. The collector's
-  argument differs only in the exporter's endpoint and `tls` block and the
-  absence of `oauth2client`; the external labels are the same. The
+  not those of the relay rows of section 5. With a relay, the collector's
+  argument differs from the one without `telemetry.metrics.ingest` only in the
+  exporter's endpoint and `tls` block and the absence of `oauth2client`; the
+  external labels are the same. Without a relay, all that takes, checks and
+  sends logs and agent metrics is absent too: the `basicauth/loki` extension,
+  the `otlp/agents` receiver, the processors of both, their pipelines and the
+  `otlphttp/loki` exporter. The
   receiver's store replaces the workspace: no series reach the workspace,
   so its recording rules, alerts, dashboards and per-key views see nothing.
   The deployment's operator points those at the receiver's store; this
@@ -210,10 +217,13 @@ exit; like every pod it reaches DNS and the Trust Authority.
   Metrics go to exactly one destination per render; dual delivery or a
   runtime fallback to the relay is a non-goal, and going back is a new
   render. The deployment's operator requests the client certificate from the
-  receiver's operator and installs and rotates it in the same Secret as
-  `loki-password`. Both keys must be in the Secret before
+  receiver's operator and installs and rotates it in the Secret
+  `telemetry.secretName`. With a relay, that Secret also holds
+  `loki-password`; without one, the collector doesn't read that key. Both
+  `ingest-tls.crt` and `ingest-tls.key` must be in the Secret before
   the render is applied: the collector reads them at start, and a missing or
-  malformed key stops the collector from starting, so logs stop too (the
+  malformed one stops the collector from starting, so no metrics leave and,
+  with a relay, no logs either (the
   start error is on the collector's stderr). The collector does not reload
   the files, so after a rotation restart it
   (`kubectl rollout restart deployment/telemetry-collector`). The endpoint's
@@ -230,8 +240,9 @@ exit; like every pod it reaches DNS and the Trust Authority.
   they never reach it. When sends fail, the collector's export warnings tell a refused
   client certificate (TLS alert), a server name mismatch and an unreachable
   address apart. Read those causes on the collector pod's stderr
-  (`kubectl logs`): the node log agent keeps only the level and message of
-  collector records, so Loki shows the warning without its cause. The
+  (`kubectl logs`): with a relay, the node log agent keeps only the level and
+  message of collector records, so Loki shows the warning without its cause;
+  without one, no collector record leaves the cluster. The
   receiver's operator owns its accepted names: it accepts a new name before
   the framework release that sends it ships (section 7). The
   collector checks the endpoint's server certificate against the image's
@@ -553,9 +564,10 @@ events keep millisecond time for billing.
 - A new worker or router event or field must be added to the log policy, to
   the writer's schema, and to this document.
 - Staging and production use the same log policy. The log pipelines of two
-  deployments differ only in the identity labels (`tests/helm/test_render.py`);
-  the metrics exporter also differs when one of them sets
-  `telemetry.metrics.ingest`.
+  deployments that both have a relay differ only in the identity labels
+  (`tests/helm/test_render.py`); the metrics exporter also differs when one of
+  them sets `telemetry.metrics.ingest`. A deployment without a relay has no node
+  log agent and no log pipeline.
 - Add new exporter labels to `telemetry.labels` and explain each one
   in this document. Audit `telemetry.commonLabels` separately. The fixed
   worker and GPU discovery label `model_name` is the exception. The worker
@@ -590,11 +602,12 @@ events keep millisecond time for billing.
   that port, and the Kubernetes control plane, which is outside the TEE, holds
   that policy. Follow-up: an exact list of the messages of the remaining text
   sources.
-- Telemetry relay credentials (`telemetry.secretName`, holding
-  `entra-client-secret` and `loki-password`): mounted from a Kubernetes Secret
-  rather than a Trust Authority `confidential.ai/c8s-secrets` mount, so the
+- The collector's credentials (`telemetry.secretName`, holding
+  `loki-password` with a relay, and `entra-client-secret` or, with
+  `telemetry.metrics.ingest`, `ingest-tls.crt` and `ingest-tls.key`): mounted
+  from a Kubernetes Secret rather than a Trust Authority `confidential.ai/c8s-secrets` mount, so the
   Kubernetes control plane can read those credentials and write to the
-  telemetry stores. Follow-up: deliver relay credentials through
+  telemetry stores. Follow-up: deliver them through
   `confidential.ai/c8s-secrets`.
 - A forged agent metric. The same sender can post a `node_log_agent.records`
   or `otelcol_process_*` metric with free text in the `source`, `kept`,

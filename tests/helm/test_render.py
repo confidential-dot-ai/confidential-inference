@@ -901,6 +901,10 @@ def check_telemetry_collector() -> None:
     paths = next(item for item in metrics_only if item["metadata"]["name"] == "telemetry-collector-paths")
     assert [peer["ipBlock"]["cidr"] for rule in paths["spec"]["egress"] for peer in rule.get("to", []) if "ipBlock" in peer] == [
         "203.0.113.9/32"]
+    assert [rule["ports"] for rule in paths["spec"]["egress"] if any("ipBlock" in peer for peer in rule.get("to", []))] == [
+        [{"protocol": "TCP", "port": 443}]]
+    # That port is the relay's too, which can have no other.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.relay.port=8443", success=False)
     # Half a relay is a mistake, not a wish for metrics alone.
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:4], "--set", "deployment=staging-0123456789ab",
          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
