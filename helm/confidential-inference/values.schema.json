@@ -329,6 +329,7 @@
                   "properties": {
                     "enabled": {"type": "boolean"},
                     "manifest": {"type": "string"},
+                    "timeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 21600},
                     "hosts": {
                       "description": "The seed's model servers, in order. Empty: the inference.model.download hosts.",
                       "type": "array",
