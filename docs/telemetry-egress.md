@@ -16,7 +16,11 @@ Terms:
   kubelet writes under `/var/log/pods` (a read-only host mount) and sends
   only reviewed records to the collector over the C8s mesh. It has no exit,
   no secret, and no Kubernetes API access. Its configuration is one argument
-  too.
+  too. With `telemetry.nodeAgent.kernelLog` it also reads, through a second
+  read-only host mount, `/var/log/c8s-kernel/kernel.log`: the guest kernel's
+  warnings and NVIDIA driver lines (NVRM, Xid, NVLink) that the C8s worker
+  image's `kernel-log-export.service` selects. They leave as the
+  `node-kernel` text source, with no namespace, pod or container.
 - **Log policy**: `helm/confidential-inference/templates/_log-policy.tpl`.
   The list of the records and fields that may leave, for each source. The
   agent and the collector both apply it.
@@ -129,9 +133,9 @@ output against the worker log policy.
 | Maintenance gateway | The same HTTP library filter and panic hook. It sends no telemetry. | `services/maintenance-gateway/src/main.rs` |
 | Worker | `wait-for-model` keeps SGLang's output in memory and writes only `worker_ready`, `request_failed`, `gpu_oom`, `cuda_error`, `nccl_error`, `worker_error`, `worker_exit` and `jit_compile`, and before the server starts its model gate's `model_verified` and `model_prefetched`. A traceback becomes the exception type and one SGLang code location; the message is dropped. An unknown error is `unclassified`. | confidential-sglang `confidential/helpers/wait_for_model.py`, `confidential/tests/helpers/test_server_output.py`; `tests/images/engine-contract` |
 | Router | The launcher keeps the router's output in memory and writes only the reviewed events. | confidential-sglang `confidential/router/private_router.py`, `confidential/tests/router/test_private_router.py` |
-| Node log agent | Reads `/var/log/pods` read-only. Takes namespace, pod and container from the file path. Anchors the slog text parser to `^time=\S+ level=[A-Z]+ msg=`. Keeps a record only when the log policy lists its source and event (for `c8s`, its level and a message on `c8sMessages`; for `telemetry-collector` and `node-log-agent`, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend`, `error_class` and `status`); collector and agent `msg` values are bounded by the next row (pattern-based token, header and address replacement and the 256-character cut). A statement that fails is skipped without a log line (`error_mode: silent`); a record leaves only with a listed event or message. | `templates/node-log-agent.yaml`, `transform/classify` |
-| Node log agent | In a message of a text source, applies pattern-based replacement for Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses (including compressed forms such as `::1`, `::ffff:...` and `2001:db8::`), and cuts it to 256 characters. | `transform/classify` |
-| Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. | `count` connector |
+| Node log agent | Reads `/var/log/pods` read-only, and with `kernelLog` also `/var/log/c8s-kernel/kernel.log` read-only (one JSON object per line: `time`, `priority`, `msg`). Takes namespace, pod and container from the file path. Anchors the slog text parser to `^time=\S+ level=[A-Z]+ msg=`. Keeps a record only when the log policy lists its source and event (for `c8s`, its level and a message on `c8sMessages`; for `telemetry-collector` and `node-log-agent`, its level and message). Keeps only the listed fields and drops the others, checking each listed field against its pattern (including the c8s `backend`, `error_class` and `status`); collector and agent `msg` values are bounded by the next row (pattern-based token, header and address replacement and the 256-character cut). A statement that fails is skipped without a log line (`error_mode: silent`); a record leaves only with a listed event or message. | `templates/node-log-agent.yaml`, `transform/classify` |
+| Node log agent | In a `node-kernel` message, first writes a PCI address (`PCI:<domain>:<bus>:<dev>` or `<domain>:<bus>:<dev>.<fn>`) with dashes so the address replacement keeps it. In a message of a text source, applies pattern-based replacement for Bearer tokens, `Authorization`, `User-Agent` and `X-Api-Key` values, and IPv4 and IPv6 addresses (including compressed forms such as `::1`, `::ffff:...` and `2001:db8::`), and cuts it to 256 characters. | `transform/classify` |
+| Node log agent | Counts every record it reads, kept or dropped, by source: `node_log_agent.records{source, kept}`. With `kernelLog`, also counts the kept kernel lines of a GPU fault (an Xid or SXid, or a GPU that fell off the bus): `node_log_agent.kernel_gpu_faults`. | `count` connector |
 | Collector | Takes logs and agent metrics only on the OTLP/HTTP port, and traces only on the OTLP/gRPC port, which it opens only with `telemetry.traces.enabled`. A sender on the trace port reaches no log or metric pipeline. | receivers `otlp/agents` and `otlp/traces` |
 | Collector | Removes all log attributes, scope attributes, and resource attributes except `service.name` and the pod identity. A `service.name` that is no log source becomes `unlisted`. A namespace that the agents read no source from is removed, and so is a pod or container that is no Kubernetes name. | `transform/logs` |
 | Collector | Clears every field of a record outside its time and body: severity, trace and span IDs, flags, event name, scope name and version, and schema URLs. | `transform/logs` |
@@ -296,6 +300,10 @@ Each body holds the event fields of its source and these identity fields:
 `service`, `namespace`, `pod`, `container`, `node` (the node name, from
 `spec.nodeName`), `environment`, `deployment` and `framework_release`. Loki
 keeps no structured metadata, so the identity is in the body too.
+`node-kernel` bodies (with `telemetry.nodeAgent.kernelLog`) are `level` and
+`msg` with `service`, `node` and the deployment identity, and no `namespace`,
+`pod` or `container`: the line is the guest kernel's, not a container's. Their
+`level` comes from the syslog priority (0-3 `error`, 4 `warn`, 5-7 `info`).
 
 Gateway bodies. The log policy lets only these leave:
 
@@ -439,7 +447,8 @@ both) and the raw error string.
 
 ### 3.2a Node log agent metrics (OTLP to the collector, then 3.1)
 
-The agents send `node_log_agent.records{source, kept, node}` and their own
+The agents send `node_log_agent.records{source, kept, node}`,
+`node_log_agent.kernel_gpu_faults{node}` (with `kernelLog`) and their own
 `otelcol_process_*` and export counters. The collector keeps only these
 names and these labels.
 
