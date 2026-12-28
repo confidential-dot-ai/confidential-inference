@@ -40,7 +40,7 @@ These tests run without a cluster. They must pass on the release commit.
 | 2: the worker supervisor emits no marker from prompts, exception messages, code lines or access-log paths; tracebacks become a type and an SGLang location; unknown errors are `unclassified` | confidential-sglang `confidential/tests/helpers/test_server_output.py`; `tests/images/engine-contract` (the pinned image) |
 | 2: the router launcher emits only contract keys | confidential-sglang `confidential/tests/router/test_private_router.py` |
 | 2: every gateway line is JSON, with a listed message or the audit record | `cargo test -p confidential-gateway --test log_privacy` |
-| 6: the agent has a read-only `/var/log/pods` mount, no other host path, no secret, no service account token, no exit | `tests/helm/test_render.py` (`check_node_log_agent`) |
+| 6: the agent has a read-only `/var/log/pods` mount (and with `telemetry.nodeAgent.kernelLog` a read-only `/var/log/c8s-kernel`), no other host path, no secret, no service account token, no exit | `tests/helm/test_render.py` (`check_node_log_agent`) |
 | 6: the agent's allowlist entry pins its argv and mounts, admits only `NODE_NAME` as an open variable, and has no secrets grant and no egress | `tests/release-v1/fixtures/staging-allowlist.json` (entry `node-log-agent`), `tests/release-v1` |
 | 7: the agent and collector log pipelines of two deployments differ only in the identity values | `tests/helm/test_render.py` (`check_node_log_agent`) |
 
@@ -60,7 +60,8 @@ sum by (service_name) (count_over_time({k8s_cluster_name="<deployment>"}[10m]))
 Pass when each of these sources has at least one record: `gateway`,
 `sglang-router`, `inference-worker` (one or more records for each worker
 pod: `inference-worker-0`, `inference-worker-1`), `c8s`,
-`node-log-agent`, `telemetry-collector`.
+`node-log-agent`, `telemetry-collector`, and with `telemetry.nodeAgent.kernelLog`
+`node-kernel` (records without namespace, pod or container).
 
 For one record of each source, check that the body has `environment`,
 `deployment`, `framework_release`, `namespace`, `service` and `node`, with
@@ -154,7 +155,8 @@ Pass when the entry:
 - has one container of the pinned collector image digest, `command` and
   `args` `exact`;
 - has `mounts` `exact` with only a `host` rule for `/var/log/pods` with
-  `readOnly: true` and an `emptyDir` rule;
+  `readOnly: true` (with `kernelLog`, also one for `/var/log/c8s-kernel`) and
+  an `emptyDir` rule;
 - has `env` `match`, with `NODE_NAME` `present` and every other variable
   `exact`;
 - has no `secrets` grant and no `egress`.
