@@ -1132,6 +1132,19 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         self.assertEqual(spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
                          [0]["matchExpressions"][0]["values"], ["gpu-b2"])
 
+    def test_pair_sets_qualify_a_pool_pd_router_prefix(self):
+        """A PD router prefix the pool names stays the pool's set's; another set gets it with its name."""
+        pool = {"name": "b", "servedModelName": "example-b",
+                "pair": {"attestedWorkload": "inference-pair-b", "pdRouter": {"attestedWorkloadPrefix": "router-own"}},
+                "pairSets": [{"name": "b", "replicas": 1},
+                             {"name": "c", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-c"}},
+                             {"name": "d", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-d",
+                                                                  "pdRouter": {"attestedWorkloadPrefix": "router-d"}}}]}
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values))
+        routers = sorted(item["metadata"]["name"] for item in found
+                         if item["kind"] == "Deployment" and item["metadata"]["name"].startswith("router-"))
+        self.assertEqual(routers, ["router-d-0", "router-own-0", "router-own-c-0"])
+
     def test_pair_sets_refusals(self):
         pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
         cases = {
@@ -1141,6 +1154,14 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
             "duplicate inference.additionalPairPools entry name": [
                 {**pool, "pairSets": [{"name": "b", "replicas": 1}, {"name": "b", "replicas": 1, "pair": {"attestedWorkload": "y"}}]}],
             "values don't meet the specifications": [{**pool, "replicas": 1, "pairSets": [{"name": "b", "replicas": 1}]}],
+            # Two pool entries of one name do not become sets of one pool.
+            "duplicate inference.additionalPairPools entry name \"b\"": [
+                {**pool, "pairSets": [{"name": "x", "replicas": 1}]},
+                {**pool, "pairSets": [{"name": "y", "replicas": 1, "pair": {"attestedWorkload": "y"}}]}],
+            "duplicate pdRouter.attestedWorkloadPrefix": [
+                {**pool, "replicas": 1, "pair": {"attestedWorkload": "p", "pdRouter": {"attestedWorkloadPrefix": "router-own"}}},
+                {**pool, "name": "c", "servedModelName": "example-c", "replicas": 1,
+                 "pair": {"attestedWorkload": "q", "pdRouter": {"attestedWorkloadPrefix": "router-own"}}}],
         }
         for message, pools in cases.items():
             with self.subTest(case=message):
