@@ -1852,6 +1852,18 @@ def check_served_model_name() -> None:
     served, settings = rendered("--set", "inference.servedModelName=deployment-1")
     assert served == "deployment-1" and settings["inferenceModelIds"] == [model]
     assert settings["modelRoutes"] == {model: [served], served: [served]}
+    # The collector labels the workers' series with the served name.
+    production = str(ROOT / "tests/fixtures/deployments/production-values.yaml")
+    collector = next(item for item in render("-f", production, "--set", "gateway.usage.enabled=false", "--set", "inference.servedModelName=deployment-1")
+                     if item["kind"] == "Deployment" and item["metadata"]["name"] == "telemetry-collector")
+    config = collector["spec"]["template"]["spec"]["containers"][0]["args"][0]
+    assert '"replacement":"deployment-1","target_label":"model_name"' in config.replace(" ", ""), config[:400]
+    # With usage on, the served name must be an approved served model of the public one.
+    usage = ["--set", "gateway.usage.enabled=true", "--set-json",
+             f'gateway.usage.models={{"{model}": {{"served_model": "{model}", "model_revision": "r"}}}}']
+    refused = subprocess.run(["helm", "template", "example", str(CHART), *NEUTRAL_MODE, *usage,
+                              "--set", "inference.servedModelName=deployment-1"], capture_output=True, text=True)
+    assert refused.returncode != 0 and "approved served models must include inference.servedModelName" in refused.stderr, refused.stderr
 
 
 def check_worker_probes(production: list[dict]) -> None:

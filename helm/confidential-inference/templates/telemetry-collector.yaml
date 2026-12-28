@@ -135,12 +135,12 @@ receivers:
         {{- else if .Values.inference.enabled }}
         {{- $inf := .Values.inference }}
         - job_name: inference-worker
-          {{- include "confidential-inference.telemetry.replicas" (dict "port" "inference" "number" $inf.port "service" "inference-workers" "pod" "inference-worker" "component" "inference-worker" "namespace" $ns "model" $inf.model.name) | nindent 10 }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "inference" "number" $inf.port "service" "inference-workers" "pod" "inference-worker" "component" "inference-worker" "namespace" $ns "model" ($inf.servedModelName | default $inf.model.name)) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.worker (list "model_name") | uniq)) | quote }}}
         {{- if and $inf.gpuMetricsEnabled (gt (int $inf.gpusPerReplica) 0) }}
         - job_name: inference-gpu
-          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "number" $inf.metricsPort "service" "inference-workers" "pod" "inference-worker" "component" "inference-gpu" "namespace" $ns "model" $inf.model.name) | nindent 10 }}
+          {{- include "confidential-inference.telemetry.replicas" (dict "port" "gpu-metrics" "number" $inf.metricsPort "service" "inference-workers" "pod" "inference-worker" "component" "inference-gpu" "namespace" $ns "model" ($inf.servedModelName | default $inf.model.name)) | nindent 10 }}
           metric_relabel_configs:
             - {action: labelkeep, regex: {{ printf "(%s)" (join "|" (concat $t.commonLabels $t.labels.gpu (list "model_name") | uniq)) | quote }}}
         {{- end }}

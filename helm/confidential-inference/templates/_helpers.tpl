@@ -315,7 +315,7 @@ the `suffix` of its object names, its `replicas`, and the `name`, `role` and
 `port` of each of its `workers`. */}}
 {{- define "confidential-inference.pairPools" -}}
 {{- $found := list -}}
-{{- range $pool := prepend (include "confidential-inference.additionalPairPools" . | fromJsonArray) (dict "replicas" .Values.inference.replicas) -}}
+{{- range $pool := prepend (include "confidential-inference.additionalPairPools" . | fromJsonArray) (dict "replicas" .Values.inference.replicas "servedModelName" (.Values.inference.servedModelName | default "")) -}}
 {{- $suffix := "" -}}
 {{- with $pool.name }}{{ $suffix = printf "-%s" . }}{{ end -}}
 {{- $inference := dict "pair" $.Values.inference.pair -}}

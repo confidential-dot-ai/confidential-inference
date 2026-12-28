@@ -25,6 +25,8 @@
        canary/active/ramp pools; the gateway owns public-to-backend selection. */}}
 {{- if not (hasKey $routes $backendName) }}
 {{- $_ := set $routes $backendName (list $backendName) }}
+{{- else if ne (toJson (get $routes $backendName)) (toJson (list $backendName)) }}
+{{- fail (printf "inference.additionalPairPools entry %q serves %q, which already routes to %v (inference.servedModelName or runtimeConfig.modelRoutes): set a distinct servedModelName on the pool" $pool.name $backendName (get $routes $backendName)) }}
 {{- end }}
 {{- end }}
 {{- end }}
