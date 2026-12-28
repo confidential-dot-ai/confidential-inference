@@ -522,6 +522,54 @@ The environment sets `inference.replicas`, `inference.pair.resources` (the
 defaults are conservative, not measured), the model source, and the router's
 API server.
 
+### Pair sets: one model on several node pools
+
+An `inference.additionalPairPools` entry serves one model. Its `pairSets`
+split it into sets that differ in where they run, for example nodes with
+another guest NVIDIA driver. Each set renders what a pool renders, named after
+the set: the StatefulSet `inference-pair-<set>`, the headless Service
+`inference-pairs-<set>`, the PD routers `pd-router-<set>-<i>`, the
+NetworkPolicies `pair-ingress-<set>` and `pd-router-paths-<set>` (and the
+seed's), all labelled `confidential.ai/pair-pool: <set>`. The cache-aware
+router discovers the PD routers of every set and balances the model over all
+of them. The model routes, the gateway settings and the usage binding name the
+model once, so adding or removing a set of a pool that already serves does not
+change the router or the gateway. The first active set of a new pool (a new
+model) adds its route and model name, as a new pool does.
+
+A set takes the pool's `model`, `servedModelName` and `engineImage`, and the
+pool's `pair` merged with its own `pair`. It has its own `name` and
+`replicas`, and optionally its own placement and driver; else it takes the
+pool's. A set that sets `poolSelector` or `nodePools` takes neither from the
+pool.
+
+- `nodePools`: Cloud node pool names. The pairs run on any node of one of them
+  (node affinity `cloud.confidential.ai/node-pool In [...]`). Like
+  `inferencePoolSelector`, they replace `scheduling.inferencePoolSelector`,
+  `inferenceNodeName(s)` and `inferenceNodeSelector` for the pairs. Only a
+  `poolSelector` of the set or pool (a nodeSelector) combines with them.
+- `nvidiaDriver`: the guest driver of those nodes. The StatefulSet carries it
+  as the annotation `confidential.ai/nvidia-driver`, and the allowlist
+  generator takes that driver's CDI record for the set's entry. A kernel cache
+  seed of the set may be keyed by it.
+- `pair.attestedWorkload`: each set's pair has its own allowlist entry. A set
+  without one gets `<inference.pair.attestedWorkload>-<set>`, or the pool's
+  when the pool names one. The chart refuses two sets with one entry.
+
+A pool without `pairSets` is one set with the pool's name. To split such a pool
+without touching its running pairs, give its first set the pool's name and the
+pool's placement: the objects of that set keep their names, labels and
+selectors. The StatefulSets update `OnDelete`, so a change to a set's pod
+template (a new seed, placement or entry) applies to the pairs that are
+created after it.
+
+The telemetry collector scrapes every set (`inference-pair-<set>-*` by DNS SRV
+of `inference-pairs-<set>`), and the node log agent reads its pods, including
+sets at 0 replicas. A new set, even at `replicas: 0`, changes the arguments
+of both, and so their allowlist entries, once; scaling a set changes neither.
+Declare a set at `replicas: 0` ahead of time to keep both unchanged when it is
+scaled up.
+
 ### The pair on a C8s model volume
 
 With `inference.model.download.enabled: false`, the pair reads its weights
@@ -609,6 +657,11 @@ place, fetch-model also removes every file under the directory that the
 manifest does not list (after a container restart, what the last run compiled
 beyond the seed). If no host gives the whole seed, the gate goes on with the
 files it verified and the workers compile the rest, as without a seed.
+Each host's fetch is bounded by `seed.timeoutSeconds` (900 by default, with
+coreutils `timeout`). fetch-model has no total deadline of its own, so a
+host whose packets are dropped would otherwise hold the gate for hours, up to
+`startupTimeoutSeconds`. At the deadline the host counts as failed and the
+next one is tried; after the last host the pair starts cold.
 
 The seed is the whole tree. `inference.pair.kernelCache.planDirectory` is
 rendered by `scripts/recipe-values.py` from the plan's `paths.kernel_cache_dir`.
@@ -666,17 +719,30 @@ failed pair.
 
 #### Platform, owner and lifetime
 
-A seed is tied to one engine image, one plan, one GPU model and one driver.
-CUDA, Triton and FlashInfer binaries are built for the bring-up host's GPU
-architecture and driver, and the cache keys include them. The manifest's
-revision is `sha256-<engine image digest>-<plan>`, and the chart refuses to
-render a seed of another engine image or plan. The plan fixes the GPU model
+A seed is tied to one engine image, one plan and one GPU model, and to one
+driver when it holds the CUDA driver cache (`nv/`). CUDA, Triton and
+FlashInfer binaries are built for the bring-up host's GPU architecture. The
+manifest's revision is `sha256-<engine image digest>-<plan>`, or
+`sha256-<engine image digest>-<plan>-nvidia-<driver>` for a seed with `nv/`,
+and the chart refuses to render a seed of another engine image, plan or
+driver. The plan fixes the GPU model
 (its layout's `target.gpu_models`, B200 for dsv41-262k), so make the seed on
-that GPU. The revision does not name the driver: a seed made on another
-driver still renders, and its Triton and Inductor binaries load as they were
-built (only the CUDA driver's own PTX cache is keyed by driver and misses).
-So make the seed on the driver of the release's C8s node image, and make a
-new one when that driver changes.
+that GPU.
+
+The CUDA driver's own cache (`CUDA_CACHE_PATH`, `nv/`: PTX compiled to the
+GPU's code by the driver) is keyed by the driver version, and the driver drops
+its entries on a mismatch. A seed that holds `nv/` is therefore keyed by the
+driver too: make its manifest with `--nvidia-driver <version>`, which gives the
+revision `sha256-<engine image digest>-<plan>-nvidia-<version>`, and set
+`nvidiaDriver` on the pair (`inference.pair.nvidiaDriver`, or a pool's or pair
+set's `nvidiaDriver`) to the guest driver of its nodes. The chart renders such
+a seed only for pairs of that driver, and refuses a seed with `nv/` whose
+revision names no driver. A seed without `nv/` keeps the revision without the
+driver and renders for any driver: its Triton and Inductor binaries load as
+they were built, and only the driver's PTX cache starts cold. Make the seed on
+the driver of the nodes the pairs run on, and make a new one when that driver
+changes. Pair sets on different drivers (`pairSets`, below) each name their
+own seed.
 
 A new engine image starts cold: its seed is refused at render time, so turn
 the seed off or make a new one in the same release change. The engineer who
@@ -685,7 +751,9 @@ changes:
 
 - the engine image digest (a confidential-sglang release record);
 - the launch plan, or its target GPU;
-- the node image's NVIDIA driver (a C8s pin change).
+- the node image's NVIDIA driver (a C8s pin change), for a seed that holds
+  `nv/`. A seed without `nv/` keeps working; only the driver's PTX cache
+  starts cold.
 
 Retire a seed when its image or plan leaves the release; remove its files from
 the mirror once no deployed release names its revision. After a deploy,
@@ -701,7 +769,11 @@ To make a seed:
    TEE (a bring-up host with the target GPU and driver), and send it the
    warmup. Copy its whole `paths.kernel_cache_dir` (`/tmp/dsv41/kernel-cache`).
 2. `scripts/kernel-cache-manifest.py <copy> --repository <owner>/<name>
-   --engine-image <engine image@sha256:...> --plan <plan> > manifest.json`.
+   --engine-image <engine image@sha256:...> --plan <plan>
+   [--nvidia-driver <version>] > manifest.json`. Pass `--nvidia-driver` (the
+   capture host's driver, `nvidia-smi`) when the copy holds `nv/`; the tool
+   refuses such a copy without it. Or delete `nv/` from the copy for a seed
+   that renders for any driver.
    It leaves out the cache's run-time state: lock files (a file named `lock`,
    `*.lock`, `locks/`), partial writes (`*.partial`, `*.tmp`, Triton's `tmp.*`
    directories), run logs (`*.log`) and pid files. They are not cache: a
@@ -711,11 +783,15 @@ To make a seed:
    FlashInfer, ninja and the compilers write into it. DeepGEMM's `.committed`
    markers and ninja's `.ninja_log` and `.ninja_deps` are kept. Regenerate and
    republish a seed whose manifest still lists a lock or a log: its revision
-   does not change.
+   does not change (with `nv/`, make it with `--nvidia-driver`, which gives
+   the driver-keyed revision).
 3. Serve each listed file on the seed host at
-   `<repository>/resolve/sha256-<digest>-<plan>/<path>`.
-4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
-   true` and `inference.pair.kernelCache.seed.manifest` to the manifest text.
+   `<repository>/resolve/<immutable_revision>/<path>`:
+   `sha256-<digest>-<plan>`, or `sha256-<digest>-<plan>-nvidia-<version>`.
+4. In the environment values, set `kernelCache.seed.enabled: true` and
+   `kernelCache.seed.manifest` to the manifest text (on `inference.pair`, a
+   pool's `pair` or a pair set's `pair`). With a driver-keyed seed, also set
+   `nvidiaDriver` to `<version>` on the same pair, pool or set.
 
 The chart does not keep the cache on the node. The pinned C8s (v0.124.3)
 refuses every tenant `hostPath` (its `deny-host-namespaces` policy) and has no

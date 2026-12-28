@@ -604,6 +604,10 @@ inference:
     # in about 9 minutes instead of 26. The README of this chart ("Kernel
     # cache seed") explains why the chart seeds from a model server and does
     # not keep the cache on the node.
+    # nvidiaDriver: the guest NVIDIA driver of the pairs' nodes ("595.112.13").
+    # Unset by default. When set, the StatefulSet carries it (annotation
+    # confidential.ai/nvidia-driver) for the allowlist generator's CDI record,
+    # and a kernel cache seed may be keyed by it (seed below).
     kernelCache:
       # The plan's cache root (paths.kernel_cache_dir of the plan), in the
       # /tmp emptyDir. The seed is fetched here. scripts/recipe-values.py
@@ -618,10 +622,17 @@ inference:
         # <repository>/resolve/<immutable_revision>/<path> of each file from
         # the seed hosts in order and checks its SHA-256 and size;
         # the manifest's own SHA-256 is in the pair's attested argv. Its
-        # immutable_revision must be sha256-<engine image digest>-<plan>: the
-        # chart refuses a seed of another engine image or plan. A seed that no
+        # immutable_revision must be sha256-<engine image digest>-<plan>, or
+        # with pair.nvidiaDriver set sha256-<digest>-<plan>-nvidia-<driver>:
+        # the chart refuses a seed of another engine image, plan or driver, and
+        # a seed with the CUDA driver cache (nv/) whose revision names no
+        # driver. A seed that no
         # host gives is skipped, and the pair compiles its kernels as before.
         manifest: ""
+        # The most one host's fetch may take. A host that is not done by then
+        # counts as failed, so a dropped connection costs at most this per
+        # host before the pair starts cold.
+        timeoutSeconds: 900
         # The seed's model servers, in order, each as an
         # inference.model.download host ({serverName, address}, optional
         # scheme and port; https on 443 by default). Each address goes into
@@ -645,6 +656,33 @@ inference:
   # (confidentialSglangEngine or confidentialSglangEngineSecondary).
   # servedModelName overrides --served-model-name so two pools can serve the
   # same public model on different engine images behind one sglang-router.
+  # nodePools places a pool's pairs on any node of the listed Cloud node pools
+  # (cloud.confidential.ai/node-pool In [...]) instead of the inherited
+  # scheduling.inferencePoolSelector, inferenceNodeName(s) and
+  # inferenceNodeSelector; only the pool's own poolSelector combines with it.
+  # nvidiaDriver names the guest NVIDIA driver of those nodes: the kernel cache
+  # seed key and the CDI record of the pair's allowlist entry depend on it.
+  #
+  # pairSets splits one pool (one model) into sets that differ in where they
+  # run: each set renders its own StatefulSet inference-pair-<set>, PD routers
+  # pd-router-<set>-<i>, Service, NetworkPolicies and allowlist entry, and the
+  # cache-aware router balances the model over all of them. A set takes the
+  # pool's model, servedModelName and engineImage, the pool's pair merged with
+  # its own pair (attestedWorkload, kernelCache.seed, ...), and its own name,
+  # replicas, poolSelector, nodePools and nvidiaDriver (or the pool's; a set
+  # with poolSelector or nodePools takes neither from the pool). Each
+  # set needs its own pair.attestedWorkload when the pool sets one. Example,
+  # one model on two guest drivers:
+  #   - name: v1214
+  #     servedModelName: example/model-1214
+  #     pair: {attestedWorkload: inference-pair-v1214}
+  #     pairSets:
+  #       - {name: v1214, replicas: 6, nodePools: [gpu-a, gpu-b]}
+  #       - name: v1214d
+  #         replicas: 2
+  #         nodePools: [gpu-c]
+  #         nvidiaDriver: "595.112.13"
+  #         pair: {attestedWorkload: inference-pair-v1214d}
   additionalPairPools: []
 
 router:

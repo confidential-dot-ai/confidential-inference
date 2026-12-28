@@ -1,7 +1,7 @@
 {{- /* The gateway settings and the router routes are environment, so the
        exact allowlist pins them, and a change rolls the pod. */}}
 {{- define "confidential-inference.modelRoutes" -}}
-{{- $extraPools := .Values.inference.additionalPairPools | default list }}
+{{- $extraPools := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if and (gt (len $extraPools) 0) (or (not .Values.inference.enabled) (ne (.Values.inference.layout | default "worker") "pair")) }}
 {{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
 {{- end }}
@@ -37,7 +37,7 @@
 {{- else }}
 {{- $_ := set $nameSet .Values.inference.model.name true }}
 {{- end }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $publicName := $.Values.inference.model.name }}
 {{- if and $pool.model $pool.model.name }}
@@ -48,7 +48,7 @@
 {{- end }}
 {{- $names := keys $nameSet | sortAlpha }}
 {{- $settings := dict "schemaVersion" 1 "catalogModelIds" $names "inferenceModelIds" $names "attestationCacheSeconds" .Values.runtimeConfig.attestationCacheSeconds }}
-{{- if or .Values.runtimeConfig.modelRoutes (gt (len (.Values.inference.additionalPairPools | default list)) 0) }}
+{{- if or .Values.runtimeConfig.modelRoutes (gt (len (include "confidential-inference.additionalPairPools" . | fromJsonArray)) 0) }}
 {{- $_ := set $settings "modelRoutes" $computedRoutes }}
 {{- end }}
 {{- if .Values.router.enabled }}
