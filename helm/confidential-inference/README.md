@@ -257,8 +257,12 @@ through Services, so the selector may spread them over the pool.
 Every node the selector matches must be able to run the gateway: the C8s
 node image and mesh. Together the matched nodes need room for
 `gateway.replicas` gateway pods plus one surge pod during a roll (both
-gateway Deployments during a slot change), the telemetry collector and the
-staging validation client. A selector that
+gateway Deployments during a slot change), the telemetry collector, the
+staging validation client, and the PD routers when
+`scheduling.pdRouterNodeSelector` puts them on the same nodes (each requests
+`inference.pair.pdRouter.resources`, one surge pod per roll, and with
+`pdRouterSpread` no node may take more than one more of a pool's PD routers
+than another). A selector that
 matches no node leaves the pods Pending; after setting it, check that
 `kubectl get nodes -l <selector>` lists a node and that the pods are Ready.
 The router has its own placement: `scheduling.routerNodeName` (or
@@ -496,6 +500,23 @@ The cache-aware router (`sglang-router`) discovers the Ready PD router pods
 router is Ready while its pair's prefill and decode are. Only that router
 talks to the Kubernetes API, at the deploy-time address of
 `router.discovery.apiServer`.
+
+The PD routers of every pool run where `scheduling.inferenceNodeSelector`
+places them, which is any node when it is empty. `scheduling.pdRouterNodeSelector`
+places them by other node labels instead, for example the CPU pool of the
+gateway (`cloud.confidential.ai/node-pool: gateway`), so a PD router does not
+share a GPU node with a pair or add a hop through a remote GPU site.
+`scheduling.pdRouterSpread: true` adds a topology spread constraint: a node
+takes at most one more of a pool's PD routers than any other node it may use
+(cordoned and unreachable nodes do not count). It is checked only when a pod
+is scheduled, so after a roll of several PD routers at once check
+`kubectl get pods -l app.kubernetes.io/component=pd-router -o wide`. Both
+settings change only the PD router Deployments, which roll one pod each with
+`maxUnavailable: 0`. Changing these two settings changes no allowlist entry:
+an entry pins the containers, their environment and mounts, not the node. A
+chart release that adds them still changes the framework bundle digest, so
+render and sign its allowlist as for every release. On a shared pool, size it
+as "Gateway placement" says.
 
 The environment sets `inference.replicas`, `inference.pair.resources` (the
 defaults are conservative, not measured), the model source, and the router's
