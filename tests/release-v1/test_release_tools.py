@@ -23,6 +23,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -339,6 +340,29 @@ class EnvironmentTests(unittest.TestCase):
             self.env(controller(container=container))
         cdi = {"env": {"NVIDIA_VISIBLE_DEVICES": "void"}, "mounts": []}
         self.assertEqual(self.env(controller(container=container), cdi=cdi)["NVIDIA_VISIBLE_DEVICES"], "void")
+
+
+class CdiRecordTests(unittest.TestCase):
+    def test_a_pair_set_takes_the_cdi_record_of_its_driver(self):
+        pinned = "ghcr.io/confidential-dot-ai/guests/worker@sha256:" + "a" * 64
+        later = "ghcr.io/confidential-dot-ai/guests/worker@sha256:" + "b" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            old, new = Path(directory) / "old.json", Path(directory) / "new.json"
+            record = {"env": {"NVIDIA_VISIBLE_DEVICES": "void"},
+                      "mounts": [{"kind": "nodeRootFile", "readOnly": True, "source": "/usr/lib/a.so.1", "destination": "/usr/lib/a.so.1"}]}
+            old.write_text(json.dumps({**record, "driverVersion": "1.0", "nodeImages": [pinned]}))
+            new.write_text(json.dumps({**record, "driverVersion": "2.0", "nodeImages": [later]}))
+            policy = {"cdi": {"input": str(old), "driverVersion": "1.0"}}
+            self.assertEqual(GEN.read_cdi(policy, pinned)["driverVersion"], "1.0")
+            self.assertEqual(GEN.read_cdi(policy, pinned, "1.0")["driverVersion"], "1.0")
+            with self.assertRaisesRegex(GEN.GenerationError, "no CDI record of the NVIDIA driver 2.0"):
+                GEN.read_cdi(policy, pinned, "2.0")
+            # The later driver runs on a later node image, which its record must list.
+            policy["additionalCdi"] = [{"input": str(new), "driverVersion": "2.0"}]
+            with self.assertRaisesRegex(GEN.GenerationError, "does not hold for the node image " + re.escape(pinned)):
+                GEN.read_cdi(policy, pinned, "2.0")
+            policy["additionalCdi"][0]["nodeImage"] = later
+            self.assertEqual(GEN.read_cdi(policy, pinned, "2.0")["driverVersion"], "2.0")
 
 
 class MountTests(unittest.TestCase):

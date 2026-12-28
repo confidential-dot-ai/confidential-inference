@@ -483,13 +483,30 @@ def container_mounts(
     return sorted(rules, key=lambda rule: rule["destination"])
 
 
-def read_cdi(policy: dict[str, Any], node_image: str) -> dict[str, Any] | None:
+NVIDIA_DRIVER_ANNOTATION = "confidential.ai/nvidia-driver"
+
+
+def read_cdi(policy: dict[str, Any], node_image: str, driver: str | None = None) -> dict[str, Any] | None:
     """Read the CDI record. It must list the pinned node image when one is given.
 
     A record lists every node image that it holds for. scripts/bump-c8s.py adds
     a node image only when the pinned NVIDIA driver inputs did not change.
+
+    `driver` is the guest driver that a pair set names (the StatefulSet's
+    confidential.ai/nvidia-driver annotation, from the chart's nvidiaDriver).
+    Its record is the policy's `cdi` when that is of the same driver, else the
+    entry of `additionalCdi` with that driverVersion. An additionalCdi entry may
+    name the `nodeImage` of the node pools that run that driver (a later C8s
+    worker than the release's pin); the record must list it.
     """
     record = policy.get("cdi")
+    if driver is not None and (record is None or record.get("driverVersion") != driver):
+        found = [item for item in policy.get("additionalCdi", []) if item.get("driverVersion") == driver]
+        if len(found) != 1:
+            raise GenerationError(f"the policy names no CDI record of the NVIDIA driver {driver} "
+                                  "(cdi or one additionalCdi entry with that driverVersion)")
+        record = found[0]
+        node_image = record.get("nodeImage", node_image)
     if record is None:
         return None
     path = ROOT / record["input"]
@@ -883,13 +900,17 @@ def generate(
             f"extra={sorted(set(rendered) - expected)}"
         )
     cdi = read_cdi(policy, node_image)
+    for item in policy.get("additionalCdi", []):
+        read_cdi(policy, node_image, item.get("driverVersion"))
     core_digests = {split_image(image)[1] for image in c8s["coreImages"]}
     workloads: dict[str, Any] = {}
     errors: list[str] = []
     for item in sorted(policy["workloads"], key=lambda value: value["name"]):
         controller = rendered[item["controller"]]
+        driver = controller["metadata"].get("annotations", {}).get(NVIDIA_DRIVER_ANNOTATION)
+        controller_cdi = cdi if driver is None else read_cdi(policy, node_image, driver)
         env_policies, mount_policies = container_policies(
-            controller, accounts, image_env, policy, cdi, c8s, core_digests, errors)
+            controller, accounts, image_env, policy, controller_cdi, c8s, core_digests, errors)
         if errors:
             continue
         reads = sorted(set(item.get("secretReads", [])) | set(volume_reads(controller)))
