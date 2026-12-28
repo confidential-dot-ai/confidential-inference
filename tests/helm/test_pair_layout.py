@@ -798,6 +798,37 @@ class PairLayoutTests(unittest.TestCase):
         spec = named(documents(render(values=values)), "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
         self.assertEqual(spec["hostAliases"], [{"ip": "192.0.2.20", "hostnames": ["models.example.invalid"]}])
 
+    def test_the_kernel_cache_seed_key_names_the_driver_with_the_cuda_driver_cache(self):
+        """nv/ (CUDA_CACHE_PATH) is keyed by the driver: a seed with it must name the pair's nvidiaDriver;
+        a seed without it renders for any driver."""
+        base = json.loads(self.seed_values()["inference"]["pair"]["kernelCache"]["seed"]["manifest"])
+        revision = base["immutable_revision"]
+        nv = [{"content_sha256": "0" * 64, "path": "nv/ComputeCache/index", "size": 1}]
+
+        def values(revision: str, files: list | None = None, driver: str | None = None) -> dict:
+            manifest = {**base, "immutable_revision": revision, "files": files or base["files"]}
+            result = self.seed_values()
+            result["inference"]["pair"]["kernelCache"]["seed"]["manifest"] = json.dumps(manifest)
+            if driver:
+                result["inference"]["pair"]["nvidiaDriver"] = driver
+            return result
+
+        self.assertEqual(values(revision)["inference"]["pair"]["decode"]["env"]["CUDA_CACHE_PATH"], "/tmp/dsv41/kernel-cache/nv")
+        accepted = {"no nv/, no driver": values(revision), "no nv/, a driver": values(revision, driver="595.112.13"),
+                    "nv/ and its driver": values(f"{revision}-nvidia-595.112.13", base["files"] + nv, "595.112.13")}
+        for name, given in accepted.items():
+            with self.subTest(case=name):
+                self.assertEqual(render(values=given, check=False).returncode, 0, name)
+        refused = {"holds the CUDA driver cache (nv/)": values(revision, base["files"] + nv, "595.112.13"),
+                   f"not of this engine image and plan ({revision}-nvidia-595.71.05)":
+                       values(f"{revision}-nvidia-595.112.13", base["files"] + nv, "595.71.05"),
+                   f"not of this engine image and plan ({revision})": values(f"{revision}-nvidia-595.112.13", base["files"] + nv)}
+        for message, given in refused.items():
+            with self.subTest(case=message):
+                result = render(values=given, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
     def test_the_kernel_cache_manifest_tool(self):
         with tempfile.TemporaryDirectory() as temporary:
             cache = Path(temporary)
@@ -805,14 +836,20 @@ class PairLayoutTests(unittest.TestCase):
             (cache / "nv/index").write_bytes(b"index")
             (cache / "x.partial").write_bytes(b"")
             (cache / ".kernel-cache-manifest.json").write_bytes(b"{}")
-            manifest = json.loads(KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k"))
+            # nv/ is the CUDA driver cache: keyed by the driver, so the revision must name it.
+            with self.assertRaisesRegex(KCM["ManifestError"], "pass --nvidia-driver"):
+                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k")
+            with self.assertRaisesRegex(KCM["ManifestError"], "not a version"):
+                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k", "latest")
+            manifest = json.loads(KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k", "595.112.13"))
+            self.assertEqual(manifest["immutable_revision"], f"sha256-{ENGINE.split(':')[-1]}-dsv41-262k-nvidia-595.112.13")
             self.assertEqual(manifest["files"], [{"path": "nv/index", "size": 5,
                                                   "content_sha256": hashlib.sha256(b"index").hexdigest()}])
             self.assertEqual(manifest["schema"], "confidential-benchmark/local-model-byte-manifest/v1")
             self.assertEqual(manifest["repository"], "confidential-ai/kernel-cache")
             (cache / "link").symlink_to(cache / "nv/index")
             with self.assertRaisesRegex(KCM["ManifestError"], "symbolic link"):
-                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k")
+                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k", "595.112.13")
             (cache / "link").unlink()
             with self.assertRaisesRegex(KCM["ManifestError"], "digest-pinned"):
                 KCM["manifest"](cache, "confidential-ai/kernel-cache", "engine:latest", "dsv41-262k")
@@ -1047,6 +1084,70 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         gw_cfg = json.loads(gw_env["GATEWAY_RUNTIME_CONFIG"])
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
         self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
+
+    def test_pair_sets_split_one_pool_without_touching_its_first_set(self):
+        """A pool's pairSets: the set named after the pool renders the pool's objects unchanged; another
+        set adds its own StatefulSet, Service, PD routers and NetworkPolicies, and the model routes, the
+        cache-aware router and the gateway stay the same."""
+        pool = {"name": "b", "servedModelName": "example-b", "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-b"},
+                "pair": {"attestedWorkload": "inference-pair-b"}}
+        plain = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'replicas': 2}])}",
+                                 values=self.values))
+        sets = [{"name": "b", "replicas": 2},
+                {"name": "c", "replicas": 1, "nodePools": ["gpu-c1", "gpu-c2"], "nvidiaDriver": "595.112.13",
+                 "pair": {"attestedWorkload": "inference-pair-c"}}]
+        split = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'pairSets': sets}])}",
+                                 values=self.values))
+        key = lambda item: (item["kind"], item["metadata"]["name"])
+        before, after = {key(item): item for item in plain}, {key(item): item for item in split}
+        self.assertEqual(sorted(set(after) - set(before)), [
+            ("Deployment", "pd-router-c-0"), ("NetworkPolicy", "pair-ingress-c"), ("NetworkPolicy", "pd-router-paths-c"),
+            ("Service", "inference-pairs-c"), ("StatefulSet", "inference-pair-c")])
+        self.assertEqual(set(before) - set(after), set())
+        # Only the collector (it scrapes the new set) and the log agent (it reads it) may change.
+        self.assertLessEqual({k for k in before if before[k] != after[k]},
+                             {("DaemonSet", "node-log-agent"), ("Deployment", "telemetry-collector")})
+        statefulset = after[("StatefulSet", "inference-pair-c")]
+        self.assertEqual(statefulset["metadata"]["annotations"], {"confidential.ai/nvidia-driver": "595.112.13"})
+        self.assertNotIn("annotations", after[("StatefulSet", "inference-pair-b")]["metadata"])
+        pod = statefulset["spec"]["template"]
+        self.assertEqual(pod["metadata"]["annotations"]["confidential.ai/cw"], "inference-pair-c")
+        self.assertEqual(pod["metadata"]["labels"]["confidential.ai/pair-pool"], "c")
+        self.assertNotIn("nodeSelector", pod["spec"])
+        self.assertEqual(pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"],
+                         {"nodeSelectorTerms": [{"matchExpressions": [
+                             {"key": "cloud.confidential.ai/node-pool", "operator": "In", "values": ["gpu-c1", "gpu-c2"]}]}]})
+        router = after[("Deployment", "pd-router-c-0")]["spec"]["template"]
+        self.assertEqual(router["metadata"]["annotations"]["confidential.ai/cw"], "pd-router-c-0")
+        self.assertIn("http://inference-pair-c-0.inference-pairs-c.", json.dumps(router["spec"]["containers"][0]["args"]))
+        if ("Deployment", "telemetry-collector") in after:
+            collector = after[("Deployment", "telemetry-collector")]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+            self.assertIn("_gpu-metrics._tcp.inference-pairs-c.", collector)
+        # A set's own placement may combine a selector and node pools.
+        both = [{"name": "b", "replicas": 1, "nodePools": ["gpu-b2"], "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-b"}}]
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'pairSets': both}])}",
+                                 values=self.values))
+        spec = named(found, "StatefulSet", "inference-pair-b")["spec"]["template"]["spec"]
+        self.assertEqual(spec["nodeSelector"], {"cloud.confidential.ai/node-pool": "gpu-b"})
+        self.assertEqual(spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                         [0]["matchExpressions"][0]["values"], ["gpu-b2"])
+
+    def test_pair_sets_refusals(self):
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
+        cases = {
+            "duplicate attestedWorkload": [{**pool, "pairSets": [{"name": "b", "replicas": 1}, {"name": "c", "replicas": 1}]}],
+            "collides with another active pool": [{**pool, "replicas": 1},
+                                                  {**pool, "name": "c", "replicas": 1, "pair": {"attestedWorkload": "x"}}],
+            "duplicate inference.additionalPairPools entry name": [
+                {**pool, "pairSets": [{"name": "b", "replicas": 1}, {"name": "b", "replicas": 1, "pair": {"attestedWorkload": "y"}}]}],
+            "values don't meet the specifications": [{**pool, "replicas": 1, "pairSets": [{"name": "b", "replicas": 1}]}],
+        }
+        for message, pools in cases.items():
+            with self.subTest(case=message):
+                result = render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps(pools)}",
+                                values=self.values, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_additional_pair_pool_usage_rejects_ambiguous_admin_engine_ramp(self):
         primary_model = self.values["inference"]["model"]["name"]

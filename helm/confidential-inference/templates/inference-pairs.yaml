@@ -25,7 +25,7 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 
 {{- define "confidential-inference.source.inference-pairs" -}}
-{{- $extraPools := .Values.inference.additionalPairPools | default list }}
+{{- $extraPools := include "confidential-inference.additionalPairPools" . | fromJsonArray }}
 {{- if and (gt (len $extraPools) 0) (or (not .Values.inference.enabled) (ne (.Values.inference.layout | default "worker") "pair")) }}
 {{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
 {{- end }}
@@ -35,7 +35,7 @@ differ in the pair they reach, so each claims its own entry
 {{- $seenWorkloads := dict .Values.inference.pair.attestedWorkload true }}
 {{- $seenServedNames := dict }}
 {{- if gt (int .Values.inference.replicas) 0 }}
-{{- $_ := set $seenServedNames .Values.inference.model.name true }}
+{{- $_ := set $seenServedNames .Values.inference.model.name "" }}
 {{- end }}
 {{- $primaryRouterPort := int .Values.inference.pair.router.port }}
 {{- range $pool := $extraPools }}
@@ -70,14 +70,17 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 {{- $_ := set $seenWorkloads $inf.pair.attestedWorkload true }}
 {{- $effectiveServedName := $pool.servedModelName | default $inf.model.name }}
-{{- if hasKey $seenServedNames $effectiveServedName }}
-{{- fail (printf "inference.additionalPairPools entry %q effective servedModelName %q collides with another active pool; set a distinct servedModelName" $pool.name $effectiveServedName) }}
+{{- /* The pair sets of one pool serve the same model; separate pools do not. */}}
+{{- if and (hasKey $seenServedNames $effectiveServedName) (or (not $pool.pairSetOf) (ne (get $seenServedNames $effectiveServedName) $pool.pairSetOf)) }}
+{{- fail (printf "inference.additionalPairPools entry %q effective servedModelName %q collides with another active pool; set a distinct servedModelName, or make both pairSets of one pool" $pool.name $effectiveServedName) }}
 {{- end }}
-{{- $_ := set $seenServedNames $effectiveServedName true }}
+{{- $_ := set $seenServedNames $effectiveServedName ($pool.pairSetOf | default "") }}
 {{- $_ := set $vals "inference" $inf }}
-{{- if $pool.poolSelector }}
+{{- if or $pool.poolSelector $pool.nodePools }}
 {{- $sched := deepCopy $vals.scheduling }}
-{{- $_ := set $sched "inferencePoolSelector" (deepCopy $pool.poolSelector) }}
+{{- /* nodePools replace the inherited inferencePoolSelector; a set's own poolSelector adds to them. */}}
+{{- $_ := set $sched "inferencePoolSelector" (deepCopy ($pool.poolSelector | default dict)) }}
+{{- with $pool.nodePools }}{{ $_ := set $sched "inferenceNodePools" (deepCopy .) }}{{ end }}
 {{- $_ := set $vals "scheduling" $sched }}
 {{- end }}
 {{- $poolCtx := dict "Values" $vals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
@@ -220,9 +223,17 @@ differ in the pair they reach, so each claims its own entry
 {{- if or (hasKey $manifest "Error") (ne ($manifest.schema | default "") "confidential-benchmark/local-model-byte-manifest/v1") }}
 {{- fail "inference.pair.kernelCache.seed.manifest is not a fetch-model byte manifest (schema confidential-benchmark/local-model-byte-manifest/v1)" }}
 {{- end }}
+{{- /* The seed key: sha256-<engine image digest>-<plan>, and -nvidia-<driver>
+       when the pair names its guest driver (nvidiaDriver). The CUDA driver
+       cache (CUDA_CACHE_PATH, nv/) is keyed by driver, so a seed that holds
+       it must name the driver and match the pair's; a seed without it may
+       keep the key without the driver (checked below). */}}
 {{- $revision := printf "sha256-%s-%s" $digest $pair.plan }}
-{{- if ne ($manifest.immutable_revision | default "") $revision }}
-{{- fail (printf "inference.pair.kernelCache.seed.manifest is the seed of %v, not of this engine image and plan (%s): make a seed for this image, or turn the seed off" ($manifest.immutable_revision | default "no revision") $revision) }}
+{{- $seedRevision := $manifest.immutable_revision | default "" }}
+{{- $driverRevision := "" }}
+{{- with $pair.nvidiaDriver }}{{ $driverRevision = printf "%s-nvidia-%s" $revision . }}{{ end }}
+{{- if not (or (eq $seedRevision $revision) (and $driverRevision (eq $seedRevision $driverRevision))) }}
+{{- fail (printf "inference.pair.kernelCache.seed.manifest is the seed of %v, not of this engine image and plan (%s): make a seed for this image, or turn the seed off" ($seedRevision | default "no revision") ($driverRevision | default $revision)) }}
 {{- end }}
 {{- if not (and $manifest.repository $manifest.files) }}
 {{- fail "inference.pair.kernelCache.seed.manifest names no repository or no file" }}
@@ -241,6 +252,21 @@ differ in the pair they reach, so each claims its own entry
 {{- range $name := list "CUDA_CACHE_PATH" "FLASHINFER_WORKSPACE_BASE" "TORCHINDUCTOR_CACHE_DIR" "TRITON_CACHE_DIR" }}
 {{- if and (hasKey $env $name) (not (hasPrefix (printf "%s/" $cacheDir) (index $env $name))) }}
 {{- fail (printf "%s.env %s %s is not below inference.pair.kernelCache.planDirectory %s: the seed would leave that cache cold" $item.where $name (index $env $name) $cacheDir) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if eq $seedRevision $revision }}
+{{- $driverCaches := list }}
+{{- range $item := $named }}
+{{- with index ($item.worker.env | default dict) "CUDA_CACHE_PATH" }}
+{{- $driverCaches = append $driverCaches (printf "%s/" (trimSuffix "/" (trimPrefix (printf "%s/" $cacheDir) .))) }}
+{{- end }}
+{{- end }}
+{{- range $file := $manifest.files }}
+{{- range $prefix := $driverCaches | uniq }}
+{{- if hasPrefix $prefix $file.path }}
+{{- fail (printf "inference.pair.kernelCache.seed.manifest holds the CUDA driver cache (%s), which is keyed by the driver, but its revision %s names no driver: capture it again with the revision %s-nvidia-<driver> and set the pair set's nvidiaDriver" $prefix $seedRevision $revision) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -342,6 +368,13 @@ metadata:
     {{- if $poolName }}
     confidential.ai/pair-pool: {{ $poolName | quote }}
     {{- end }}
+  {{- with $pair.nvidiaDriver }}
+  # The guest NVIDIA driver of the nodes this set runs on. The allowlist
+  # generator takes the CDI record of this driver for the pair's entry. On the
+  # StatefulSet, not the pod template: a change rolls no pod.
+  annotations:
+    confidential.ai/nvidia-driver: {{ . | quote }}
+  {{- end }}
 spec:
   serviceName: inference-pairs{{ $suffix }}
   replicas: {{ int .Values.inference.replicas }}
@@ -376,9 +409,12 @@ spec:
       # The model and seed source addresses are also the pod's allowlist exits.
       {{- include "confidential-inference.sourceHostAliases" $aliasHosts | nindent 6 }}
       {{- end }}
+      {{- $nodePools := .Values.scheduling.inferenceNodePools | default list }}
       {{- if .Values.scheduling.inferencePoolSelector }}
       nodeSelector:
         {{- toYaml .Values.scheduling.inferencePoolSelector | nindent 8 }}
+      {{- else if $nodePools }}
+      {{- /* The node pools below place the pair. */}}
       {{- else if $download }}
       {{- with .Values.scheduling.inferenceNodeSelector }}
       nodeSelector:
@@ -396,6 +432,17 @@ spec:
       {{- else }}
       nodeSelector:
         kubernetes.io/hostname: {{ .Values.scheduling.inferenceNodeName | quote }}
+      {{- end }}
+      {{- with $nodePools }}
+      # A pair set's Cloud node pools (nodePools): any node of one of them.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.confidential.ai/node-pool
+                    operator: In
+                    values: {{ toJson . }}
       {{- end }}
       {{- include "confidential-inference.nodeLossTolerations" . | nindent 6 }}
       enableServiceLinks: false

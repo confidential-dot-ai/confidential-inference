@@ -214,7 +214,7 @@ spec:
 {{- if $pair }}
 # Each PD router takes requests from the cache-aware router and sends them to
 # the prefill and decode workers of its pair. Decode reaches prefill's KV
-{{- $hasExtraPools := gt (len (.Values.inference.additionalPairPools | default list)) 0 }}
+{{- $hasExtraPools := gt (len (include "confidential-inference.additionalPairPools" . | fromJsonArray)) 0 }}
 # bootstrap server on loopback inside the pair pod, so no policy opens it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -302,7 +302,7 @@ spec:
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
     {{- end }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $poolVals := deepCopy $.Values }}
 {{- $poolInf := deepCopy $poolVals.inference }}
@@ -571,7 +571,7 @@ spec:
     {{- end }}
 {{- end }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $poolVals := deepCopy $.Values }}
 {{- $poolInf := deepCopy $poolVals.inference }}

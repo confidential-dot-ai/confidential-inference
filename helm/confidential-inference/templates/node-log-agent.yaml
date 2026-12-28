@@ -46,7 +46,7 @@ only the configured pools match. A pool scaled to 0 stays, so its last records l
 {{- with .Values.router.previousDeployment }}{{ $outer = printf "(%s|%s)" $outer . }}{{ end -}}
 {{- $podSuffix := "-[a-z0-9]{1,10}-[a-z0-9]{5}$" -}}
 {{- $kernelLog := "/var/log/c8s-kernel/kernel.log" -}}
-{{- with .Values.inference.additionalPairPools -}}
+{{- with include "confidential-inference.additionalPairPools" . | fromJsonArray -}}
 {{- range . -}}
 {{- $inference := dict "pair" $.Values.inference.pair -}}
 {{- include "confidential-inference.mergePoolPair" (dict "inference" $inference "pool" .) -}}

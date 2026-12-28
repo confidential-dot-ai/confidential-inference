@@ -522,6 +522,51 @@ The environment sets `inference.replicas`, `inference.pair.resources` (the
 defaults are conservative, not measured), the model source, and the router's
 API server.
 
+### Pair sets: one model on several node pools
+
+An `inference.additionalPairPools` entry serves one model. Its `pairSets`
+split it into sets that differ in where they run, for example nodes with
+another guest NVIDIA driver. Each set renders what a pool renders, named after
+the set: the StatefulSet `inference-pair-<set>`, the headless Service
+`inference-pairs-<set>`, the PD routers `pd-router-<set>-<i>`, the
+NetworkPolicies `pair-ingress-<set>` and `pd-router-paths-<set>` (and the
+seed's), all labelled `confidential.ai/pair-pool: <set>`. The cache-aware
+router discovers the PD routers of every set and balances the model over all
+of them. The model routes, the gateway settings and the usage binding name the
+model once, so adding or removing a set does not change the router or the
+gateway.
+
+A set takes the pool's `model`, `servedModelName` and `engineImage`, and the
+pool's `pair` merged with its own `pair`. It has its own `name` and
+`replicas`, and optionally its own placement and driver; else it takes the
+pool's. A set that sets `poolSelector` or `nodePools` takes neither from the
+pool.
+
+- `nodePools`: Cloud node pool names. The pairs run on any node of one of them
+  (node affinity `cloud.confidential.ai/node-pool In [...]`). They replace
+  the inherited `scheduling.inferencePoolSelector`; a `poolSelector` of the
+  set or pool applies as well.
+- `nvidiaDriver`: the guest driver of those nodes. The StatefulSet carries it
+  as the annotation `confidential.ai/nvidia-driver`, and the allowlist
+  generator takes that driver's CDI record for the set's entry. A kernel cache
+  seed of the set may be keyed by it.
+- `pair.attestedWorkload`: each set's pair has its own allowlist entry. A set
+  without one gets `<inference.pair.attestedWorkload>-<set>`, or the pool's
+  when the pool names one. The chart refuses two sets with one entry.
+
+A pool without `pairSets` is one set with the pool's name. To split such a pool
+without touching its running pairs, give its first set the pool's name and the
+pool's placement: the objects of that set keep their names, labels and
+selectors. The StatefulSets update `OnDelete`, so a change to a set's pod
+template (a new seed, placement or entry) applies to the pairs that are
+created after it.
+
+The telemetry collector scrapes every set (`inference-pair-<set>-*` by DNS SRV
+of `inference-pairs-<set>`), including sets at 0 replicas. A new set changes
+the collector's arguments, and so its allowlist entry, once; scaling a set
+does not. Declare a set at `replicas: 0` ahead of time to keep the collector
+unchanged when it is scaled up.
+
 ### The pair on a C8s model volume
 
 With `inference.model.download.enabled: false`, the pair reads its weights
@@ -677,11 +722,22 @@ architecture and driver, and the cache keys include them. The manifest's
 revision is `sha256-<engine image digest>-<plan>`, and the chart refuses to
 render a seed of another engine image or plan. The plan fixes the GPU model
 (its layout's `target.gpu_models`, B200 for dsv41-262k), so make the seed on
-that GPU. The revision does not name the driver: a seed made on another
-driver still renders, and its Triton and Inductor binaries load as they were
-built (only the CUDA driver's own PTX cache is keyed by driver and misses).
-So make the seed on the driver of the release's C8s node image, and make a
-new one when that driver changes.
+that GPU.
+
+The CUDA driver's own cache (`CUDA_CACHE_PATH`, `nv/`: PTX compiled to the
+GPU's code by the driver) is keyed by the driver version, and the driver drops
+its entries on a mismatch. A seed that holds `nv/` is therefore keyed by the
+driver too: make its manifest with `--nvidia-driver <version>`, which gives the
+revision `sha256-<engine image digest>-<plan>-nvidia-<version>`, and set
+`nvidiaDriver` on the pair (`inference.pair.nvidiaDriver`, or a pool's or pair
+set's `nvidiaDriver`) to the guest driver of its nodes. The chart renders such
+a seed only for pairs of that driver, and refuses a seed with `nv/` whose
+revision names no driver. A seed without `nv/` keeps the revision without the
+driver and renders for any driver: its Triton and Inductor binaries load as
+they were built, and only the driver's PTX cache starts cold. Make the seed on
+the driver of the nodes the pairs run on, and make a new one when that driver
+changes. Pair sets on different drivers (`pairSets`, below) each name their
+own seed.
 
 A new engine image starts cold: its seed is refused at render time, so turn
 the seed off or make a new one in the same release change. The engineer who
