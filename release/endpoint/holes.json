@@ -11,7 +11,7 @@
   },
   "organization": {
     "placeholder": "org-0000000000000000",
-    "pattern": "org-[a-z0-9]([-a-z0-9]{0,58}[a-z0-9])?",
+    "pattern": "org-[A-Za-z0-9_-]{1,64}",
     "description": "The organization whose API keys the gateway serves."
   },
   "cloudHost": {
@@ -21,7 +21,7 @@
   },
   "cloudAddress": {
     "placeholder": "192.0.2.101",
-    "pattern": "[0-9]{1,3}([.][0-9]{1,3}){3}",
+    "pattern": "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}",
     "description": "The IPv4 address of that API, the gateway's only exit."
   },
   "kubernetesHost": {
@@ -31,7 +31,7 @@
   },
   "kubernetesAddress": {
     "placeholder": "192.0.2.102",
-    "pattern": "[0-9]{1,3}([.][0-9]{1,3}){3}",
+    "pattern": "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}",
     "description": "The IPv4 address of that API, the router's only exit."
   },
   "metricsHost": {
@@ -41,7 +41,7 @@
   },
   "metricsAddress": {
     "placeholder": "192.0.2.103",
-    "pattern": "[0-9]{1,3}([.][0-9]{1,3}){3}",
+    "pattern": "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}",
     "description": "The IPv4 address of that receiver, the telemetry collector's only exit."
   }
 }

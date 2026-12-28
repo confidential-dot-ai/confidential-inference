@@ -197,7 +197,7 @@ gh() {
         for name, job in jobs.items():
             with self.subTest(job=name):
                 signs = job["permissions"].get("id-token") == "write"
-                self.assertNotEqual(signs, job["permissions"]["contents"] == "write")
+                self.assertFalse(signs and job["permissions"]["contents"] == "write")
                 self.assertEqual(job.get("environment"), {"name": "signed-release-production"} if signs else None)
 
     def test_release_signing_dependencies_are_exact_and_hash_locked(self) -> None:

@@ -106,10 +106,20 @@ allowlist seed) in addition to `cosign`; the render stops without both.
 
 A release can also have `dedicated-endpoints.json`: for each
 recipe, the allowlist and the chart values of a dedicated endpoint. The same
-workflow signs it. Verify it with the Cosign command above, with
-`dedicated-endpoints.sigstore.json` as the bundle, and require
-`.release.bundleSha256` in it to be the SHA-256 of the `release-bundle.json`
-that you verified.
+workflow signs it:
+
+```sh
+curl -fsSL --remote-name-all "https://github.com/confidential-dot-ai/confidential-inference/releases/download/$RELEASE/"{dedicated-endpoints.json,dedicated-endpoints.sigstore.json}
+cosign verify-blob --bundle dedicated-endpoints.sigstore.json \
+  --certificate-identity "https://github.com/confidential-dot-ai/confidential-inference/.github/workflows/release-bundle.yml@refs/tags/$RELEASE" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com dedicated-endpoints.json
+test "$(jq -r .release.bundleSha256 dedicated-endpoints.json)" = "sha256:$(sha256sum release-bundle.json | cut -d' ' -f1)" && echo "same release"
+diff <(jq -r '.recipes | keys[]' dedicated-endpoints.json) <(jq -r '.recipes.recipes | keys[]' release-bundle.json) && echo "same recipes"
+```
+
+Require `Verified OK`, `same release` and `same recipes`. The top of
+[scripts/render-endpoints.py](../scripts/render-endpoints.py) says how to fill
+in a recipe.
 
 ## 3. Pin the worker's launch file
 

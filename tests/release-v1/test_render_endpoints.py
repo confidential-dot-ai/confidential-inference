@@ -10,7 +10,10 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import re
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -72,10 +75,15 @@ def filled(value, own=OWN):
     return json.loads(text)
 
 
-def render(recipe: str, settings: dict, holes: dict) -> dict:
+def of_release(recipe: str) -> tuple:
+    """What endpoint() and render() take of the release, for one of its recipes."""
+    return (release.ROOT / "recipes" / recipe, release.framework_manifest(), ENDPOINTS.RENDER["MAN"]["read_spec"](),
+            Path("c8s"), None, BUNDLE_SHA256)
+
+
+def endpoint(recipe: str, settings: dict, holes: dict) -> dict:
     with without_a_cli():
-        return ENDPOINTS.endpoint(release.ROOT / "recipes" / recipe, release.framework_manifest(),
-                                  ENDPOINTS.RENDER["MAN"]["read_spec"](), Path("c8s"), None, BUNDLE_SHA256, settings, holes)
+        return ENDPOINTS.endpoint(*of_release(recipe), settings, holes)
 
 
 class EndpointTests(unittest.TestCase):
@@ -84,14 +92,17 @@ class EndpointTests(unittest.TestCase):
         cls.settings = yaml.safe_load((ENDPOINTS.SETTINGS / "values.yaml").read_text())
         cls.holes = ENDPOINTS.read_holes()
         # Every recipe, so a change that the release couldn't render fails here first.
-        cls.found = {recipe.parent.name: render(recipe.parent.name, cls.settings, cls.holes)
+        cls.found = {recipe.parent.name: endpoint(recipe.parent.name, cls.settings, cls.holes)
                      for recipe in sorted((release.ROOT / "recipes").glob("*/recipe.yaml"))}
 
     def test_a_filled_recipe_is_what_a_render_with_the_endpoints_own_values_gives(self):
-        holes = {name: {**hole, "placeholder": OWN[name]} for name, hole in self.holes.items()}
         for recipe, found in self.found.items():
-            with self.subTest(recipe=recipe):
-                self.assertEqual(filled(found), render(recipe, filled(self.settings), holes))
+            own = filled(found)
+            for replicas in (1, 3, 12):
+                with self.subTest(recipe=recipe, replicas=replicas), without_a_cli():
+                    allowlist, values = ENDPOINTS.render(*of_release(recipe), filled(self.settings), replicas)
+                    self.assertEqual(ENDPOINTS.with_replicas(own["allowlist"], own["perReplica"], replicas), allowlist)
+                    self.assertEqual(ENDPOINTS.merged(own["values"], {"inference": {"replicas": replicas}}), values)
 
     def test_each_exit_is_one_address_of_the_endpoints_own(self):
         for recipe, found in self.found.items():
@@ -122,20 +133,52 @@ class EndpointTests(unittest.TestCase):
         self.assertIn("pd-router-0", found["allowlist"]["workloads"])
         self.assertNotIn("pd-router-1", found["allowlist"]["workloads"])
 
-    def test_an_entry_of_a_replica_that_differs_in_more_is_refused(self):
-        entry = {"containers": [{"args": ["--prefill", "http://inference-pair-0.pairs:8041"]}]}
-        second = json.loads(json.dumps(entry).replace("pair-0", "pair-1"))
-        allowlist = {"workloads": {"pd-router-0": entry, "pd-router-1": second}}
-        self.assertEqual(list(ENDPOINTS.per_replica(copy.deepcopy(allowlist))), ["pd-router-0"])
-        second["containers"][0]["args"].append("--more")
-        with self.assertRaisesRegex(ENDPOINTS.ManifestError, "in more than its number"):
-            ENDPOINTS.per_replica(allowlist)
+    def test_entries_that_do_not_follow_from_one_replica_are_refused(self):
+        # The router without a circuit breaker for one replica, as the chart has it by itself.
+        settings = copy.deepcopy(self.settings)
+        settings["router"]["circuitBreaker"] = "auto"
+        for recipe in (WORKER, PAIR):
+            with self.subTest(recipe=recipe), self.assertRaisesRegex(ENDPOINTS.ManifestError, "don't follow from those of one"):
+                endpoint(recipe, settings, self.holes)
+
+    def test_only_the_recipes_of_the_signed_release_are_rendered(self):
+        manifest, spec = release.framework_manifest(), ENDPOINTS.RENDER["MAN"]["read_spec"]()
+        recipes = release.ROOT / "recipes"
+        with without_a_cli(), tempfile.TemporaryDirectory() as directory:
+            _data, manifest["recipes"] = ENDPOINTS.RENDER["MAN"]["recipes_file"](
+                manifest["images"], manifest["confidentialSglang"], recipes)
+            with mock.patch.dict(ENDPOINTS.endpoints.__globals__, {"endpoint": lambda recipe, *_args: recipe.name}):
+                document = json.loads(ENDPOINTS.endpoints(manifest, BUNDLE_SHA256, spec, Path("c8s")))
+                self.assertEqual(list(document["recipes"].values()), sorted(self.found))
+                changed, more = Path(directory) / "changed", Path(directory) / "more"
+                shutil.copytree(recipes, changed)
+                with (changed / WORKER / "recipe.yaml").open("a") as file:
+                    file.write("# changed\n")
+                shutil.copytree(recipes, more)
+                shutil.copytree(recipes / WORKER, more / "another-model")
+                recipe = more / "another-model/recipe.yaml"
+                recipe.write_text(recipe.read_text().replace(f"name: {WORKER}", "name: another-model"))
+                for others in (changed, more):
+                    with self.subTest(others.name), self.assertRaisesRegex(
+                            ENDPOINTS.ManifestError, "differ from those of the framework release"):
+                        ENDPOINTS.endpoints(manifest, BUNDLE_SHA256, spec, Path("c8s"), recipes=others)
+
+    def test_the_holes_take_what_the_chart_takes(self):
+        def takes(hole, value):
+            return re.fullmatch(self.holes[hole]["pattern"], value) is not None
+        for value, good in (("org-Acme_1", True), ("org-" + "a" * 64, True), ("org-", False), ("org-" + "a" * 65, False),
+                            ("org-a b", False), ('org-a"', False)):
+            self.assertEqual(takes("organization", value), good, value)
+        for hole in ("cloudAddress", "kubernetesAddress", "metricsAddress"):
+            for value, good in (("0.0.0.0", True), ("255.249.199.9", True), ("256.1.1.1", False), ("999.999.999.999", False),
+                                ("192.168.001.1", False), ("1.2.3", False), ("1.2.3.4.5", False)):
+                self.assertEqual(takes(hole, value), good, value)
 
     def test_a_hole_without_a_place_is_refused(self):
         settings = copy.deepcopy(self.settings)
         settings["gateway"]["cloud"]["allowedOrgs"] = ["org-of-everybody"]
         with self.assertRaisesRegex(ENDPOINTS.ManifestError, "no place for organization"):
-            render(WORKER, settings, self.holes)
+            endpoint(WORKER, settings, self.holes)
 
     def test_values_merge_as_helm_merges_them(self):
         self.assertEqual(ENDPOINTS.merged({"a": {"b": 1, "c": [1, 2]}, "d": 1}, {"a": {"c": [3]}, "e": 2}),

@@ -1500,6 +1500,12 @@ def check_long_request_limits(production: list[dict]) -> None:
     args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
     assert '--disable-circuit-breaker' in args and not any(
         a.startswith('--cb-failure-threshold=') for a in args), args
+    # Unless the router has to be the same for any number of workers.
+    for replicas in (1, 2):
+        accepted = attempt('--set', f'inference.replicas={replicas}', '--set', 'router.circuitBreaker=enabled')
+        assert accepted.returncode == 0, accepted.stderr
+        args = router_args([item for item in yaml.safe_load_all(accepted.stdout) if item])
+        assert '--cb-failure-threshold=5' in args and '--disable-circuit-breaker' not in args, args
     # The first token cannot wait longer than the whole request.
     rejected = attempt('--set', 'gateway.protection.firstTokenTimeoutSeconds=14401',
                        '--set', 'router.requestTimeoutSeconds=86400',

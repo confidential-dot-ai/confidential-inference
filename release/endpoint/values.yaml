@@ -3,10 +3,23 @@
 # at Confidential Cloud, metrics go to its receiver, and no log leaves.
 #
 # scripts/render-endpoints.py applies them after the recipe's values and writes
-# the result for each recipe into the release file dedicated-endpoints.json.
-# What differs from one endpoint to the next is a placeholder of holes.json.
-# Requests, limits and replica counts are not in an allowlist, so whoever
-# installs the chart can set others.
+# the result for each recipe into the release file dedicated-endpoints.json. Its
+# top says how to use that file. What differs from one endpoint to the next is a
+# placeholder of holes.json. Requests and limits are not in an allowlist, so
+# whoever installs the chart can set others. The number of replicas is in the
+# entries of a pair's PD routers.
+#
+# An endpoint's cluster has:
+# - its kubernetes Service at 10.95.0.1 (allowlist-policy.json) and its pods in
+#   10.243.0.0/16 (gateway.protection.trustedProxyCidrs)
+# - the node pool front, and one with the deployment's ID as its name for the
+#   model, which nodes have as the label cloud.confidential.ai/node-pool
+# - on each node of the model, the C8s volume persistent with the model's files
+# - the C8s release that the framework release pins, with its worker image and
+#   that image's NVIDIA driver (allowlist-policy.json, cdi)
+# - in its Trust Authority, the gateway's two secrets (allowlist-policy.json,
+#   secretReads), and the Kubernetes Secret telemetry-relay with the certificate
+#   for the metrics (docs/telemetry-egress.md, 3.1)
 c8s:
   frontDoorPodLabelName: router
   frontDoorNamespace: c8s-router
@@ -78,6 +91,9 @@ scheduling:
 router:
   enabled: true
   replicas: 1
+  # Also with one replica of the model, so that the router stays as it was signed
+  # when there are more.
+  circuitBreaker: enabled
   discovery:
     apiServer:
       serverName: cl-0000000000000000.k8s.example.com

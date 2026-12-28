@@ -30,15 +30,23 @@ that stands in the output wherever the endpoint's own value goes. The output:
       }}
     }
 
-To use a recipe, check the file's signature, refuse a value that doesn't
-match its hole's whole pattern, and replace every placeholder with its value
-in `allowlist` and in `values`. Nothing else is to be filled in: the result
-is what scripts/render-allowlist.py writes for these values.
+To use a recipe:
 
-An entry of `perReplica` is the one of replica 0. Another replica's is the
-same with its number in the place of the 0 in each of the listed texts, the
-entry's name among them. Every other entry fits any number of replicas. The
-values have two, so whoever installs the chart sets inference.replicas.
+1. Check the file's signature (docs/verification.md).
+2. For each hole, take the endpoint's own value, refuse one that doesn't match
+   the hole's whole pattern, and put it in the place of the hole's placeholder
+   everywhere in `allowlist` and in `values`.
+3. The allowlist and the values are now those of one replica. For more, set
+   inference.replicas in the values. For each entry of `perReplica`, which is
+   replica 0's, add one for each other replica to the allowlist: a copy, name
+   included, with the replica's number in the place of the 0 in each of the
+   listed texts. Every other entry is the same for any number of replicas.
+4. Set c8s.ta in the values to where the cluster's Trust Authority answers
+   (`cidrs`, and `port` if it isn't the chart's). It is in no allowlist, and
+   the chart's own address reaches nothing.
+
+The allowlist is then the one that scripts/render-allowlist.py writes for these
+values. release/endpoint/values.yaml says what the cluster has to be like.
 """
 
 from __future__ import annotations
@@ -69,14 +77,6 @@ require = RENDER["require"]
 SCHEMA = "confidential.ai/dedicated-endpoints/v1"
 # The chart's environment value: every endpoint is one of this kind.
 ENVIRONMENT = "dedicated"
-# Two show which entries are one replica's own.
-REPLICAS = 2
-# The controllers that run the model in each layout, named as their entries.
-WORKERS = {
-    "worker": {"inference-worker": "StatefulSet/inference-worker"},
-    "pair": {"inference-pair": "StatefulSet/inference-pair",
-             **{f"pd-router-{replica}": f"Deployment/pd-router-{replica}" for replica in range(REPLICAS)}},
-}
 # What names a replica in the entry of its PD router: itself and its pair.
 REPLICA_TEXTS = ("pd-router-0", "inference-pair-0")
 
@@ -104,33 +104,26 @@ def merged(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def per_replica(allowlist: dict[str, Any]) -> dict[str, list[str]]:
-    """Take the entries of the replicas after 0 out of the allowlist, and return those of replica 0
-    with the texts that have its number. Each one taken out must follow from them."""
-    workloads = allowlist["workloads"]
-    if "pd-router-0" not in workloads:
-        return {}
-    first = json.dumps(workloads["pd-router-0"])
-    for replica in range(1, REPLICAS):
-        text = first
-        for name in REPLICA_TEXTS:
-            text = text.replace(name, f"{name[:-1]}{replica}")
-        require(json.loads(text) == workloads.pop(f"pd-router-{replica}"),
-                f"the entry of replica {replica} differs from the one of replica 0 in more than its number")
-    return {"pd-router-0": list(REPLICA_TEXTS)}
+def controllers(layout: str, replicas: int) -> dict[str, str]:
+    """The controllers that run the model, by the name of their allowlist entry."""
+    if layout == "worker":
+        return {"inference-worker": "StatefulSet/inference-worker"}
+    return {"inference-pair": "StatefulSet/inference-pair",
+            **{f"pd-router-{replica}": f"Deployment/pd-router-{replica}" for replica in range(replicas)}}
 
 
-def endpoint(recipe: Path, manifest: dict[str, Any], spec: dict[str, Any], c8s: Path, canonical_tool: Path | None,
-             bundle_sha256: str, settings: dict[str, Any], holes: dict[str, dict[str, str]]) -> dict[str, Any]:
-    """The recipe's part of the output. `settings` are the values of every endpoint."""
+def render(recipe: Path, manifest: dict[str, Any], spec: dict[str, Any], c8s: Path, canonical_tool: Path | None,
+           bundle_sha256: str, settings: dict[str, Any], replicas: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The allowlist and the chart values of the recipe with `settings`, the values of every endpoint."""
     try:
         values = RECIPES["recipe_values"](RECIPES["load"](recipe / "recipe.yaml"), manifest["images"], manifest)
     except RECIPES["RecipeError"] as error:
         raise ManifestError(f"recipe {recipe.name}: {error}") from error
     layout = values["inference"]["layout"]
-    values = merged(merged(values, settings), {"inference": {"replicas": REPLICAS}})
+    values = merged(merged(values, settings), {"inference": {"replicas": replicas}})
     policy = json.loads((SETTINGS / "allowlist-policy.json").read_text(encoding="utf-8"))
-    policy["workloads"] += [{"name": name, "controller": controller} for name, controller in WORKERS[layout].items()]
+    policy["workloads"] += [{"name": name, "controller": controller}
+                            for name, controller in controllers(layout, replicas).items()]
     with tempfile.TemporaryDirectory(prefix="render-endpoints-") as directory:
         values_file, policy_file = Path(directory) / "values.yaml", Path(directory) / "policy.json"
         # As JSON, which Helm reads as the YAML it is: a YAML dump leaves the string n, a request
@@ -142,17 +135,41 @@ def endpoint(recipe: Path, manifest: dict[str, Any], spec: dict[str, Any], c8s: 
                                      canonical_tool, bundle_sha256, ENVIRONMENT, settings["telemetry"]["deployment"])
         except ManifestError as error:
             raise ManifestError(f"recipe {recipe.name}: {error}") from error
-    allowlist = json.loads(files["allowlist.json"])
-    values = merged(values, yaml.safe_load(files["release-values.yaml"]))
+    return json.loads(files["allowlist.json"]), merged(values, yaml.safe_load(files["release-values.yaml"]))
+
+
+def with_replicas(allowlist: dict[str, Any], per_replica: dict[str, list[str]], replicas: int) -> dict[str, Any]:
+    """The allowlist of that many replicas, made as step 3 at the top says."""
+    workloads = dict(allowlist["workloads"])
+    for name, texts in per_replica.items():
+        for replica in range(1, replicas):
+            entry = json.dumps({name: allowlist["workloads"][name]})
+            for text in texts:
+                entry = entry.replace(text, text.replace("0", str(replica)))
+            workloads.update(json.loads(entry))
+    return {**allowlist, "workloads": workloads}
+
+
+def endpoint(recipe: Path, manifest: dict[str, Any], spec: dict[str, Any], c8s: Path, canonical_tool: Path | None,
+             bundle_sha256: str, settings: dict[str, Any], holes: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """The recipe's part of the output. `settings` are the values of every endpoint."""
+    allowlist, values = render(recipe, manifest, spec, c8s, canonical_tool, bundle_sha256, settings, 1)
+    per_replica = {"pd-router-0": list(REPLICA_TEXTS)} if "pd-router-0" in allowlist["workloads"] else {}
+    # Nobody can see from the file that the list of more replicas is right, so check it before it is signed.
+    two, _values = render(recipe, manifest, spec, c8s, canonical_tool, bundle_sha256, settings, 2)
+    require(with_replicas(allowlist, per_replica, 2) == two,
+            f"recipe {recipe.name}: the entries of two replicas don't follow from those of one")
     for name, hole in holes.items():
         for what, value in (("allowlist", allowlist), ("values", values)):
             require(hole["placeholder"] in json.dumps(value), f"recipe {recipe.name}: the {what} has no place for {name}")
-    return {"allowlist": allowlist, "perReplica": per_replica(allowlist), "values": values}
+    return {"allowlist": allowlist, "perReplica": per_replica, "values": values}
 
 
 def endpoints(manifest: dict[str, Any], bundle_sha256: str, spec: dict[str, Any], c8s: Path,
               canonical_tool: Path | None = None, recipes: Path = RECIPES["RECIPES"]) -> bytes:
     """The file for the release `manifest`, whose bytes have the SHA-256 `bundle_sha256`."""
+    _data, bound = RENDER["MAN"]["recipes_file"](manifest["images"], manifest["confidentialSglang"], recipes)
+    require(bound == manifest["recipes"], "the recipes differ from those of the framework release")
     settings = yaml.safe_load((SETTINGS / "values.yaml").read_text(encoding="utf-8"))
     holes = read_holes()
     document = {
@@ -160,8 +177,8 @@ def endpoints(manifest: dict[str, Any], bundle_sha256: str, spec: dict[str, Any]
         "release": {"name": manifest["release"]["name"], "sourceCommit": manifest["source"]["commit"],
                     "bundleSha256": bundle_sha256},
         "holes": holes,
-        "recipes": {recipe.name: endpoint(recipe, manifest, spec, c8s, canonical_tool, bundle_sha256, settings, holes)
-                    for recipe in sorted(path for path in recipes.iterdir() if path.is_dir())},
+        "recipes": {name: endpoint(recipes / name, manifest, spec, c8s, canonical_tool, bundle_sha256, settings, holes)
+                    for name in bound["recipes"]},
     }
     return (json.dumps(document, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode()
 
@@ -181,13 +198,13 @@ def main() -> int:
     parser.add_argument("--c8s", type=Path,
                         help="the c8s CLI of the C8s release that the framework release pins (default: download it)")
     parser.add_argument("--canonical-tool", type=Path, help="a built tools/c8s-allowlist-canonical binary")
-    parser.add_argument("--cosign", type=Path, help="the Cosign verifier (default: cosign on PATH)")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        cosign = args.cosign or (Path(found) if (found := shutil.which("cosign")) else None)
-        require(cosign is not None, "verifying the framework release needs cosign")
-        manifest, bundle = RENDER["verify_release"](args.release, args.signature, cosign.resolve())
+        # The checks of the C8s release take cosign from PATH too.
+        cosign = shutil.which("cosign")
+        require(cosign is not None, "verifying the releases needs cosign on PATH")
+        manifest, bundle = RENDER["verify_release"](args.release, args.signature, Path(cosign).resolve())
         spec = RENDER["require_checkout"](manifest)
         with tempfile.TemporaryDirectory(prefix="render-endpoints-") as directory:
             c8s = args.c8s.resolve() if args.c8s else signed_c8s(spec, Path(directory))
