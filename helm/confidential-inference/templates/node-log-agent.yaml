@@ -17,8 +17,12 @@ With telemetry.nodeAgent.kernelLog, the agent also reads the guest kernel's
 warnings and GPU driver lines (NVRM, Xid, NVLink) that the C8s worker image
 writes to /var/log/c8s-kernel/kernel.log (kernel-log-export.service), as the
 node-kernel text source: the message, with addresses replaced, cut to 256
-characters. A kernel PCI address (0000:1b:00) is written 0000-1b-00 first, so
-the address replacement keeps the GPU it names.
+characters. A kernel PCI address (PCI:0000:1b:00, or 0001:1b:00.0 in any
+domain) is written with dashes first, so the address replacement keeps the GPU
+it names. The agent keeps its read position in its own storage: a new agent
+pod (a roll, an eviction) reads the boot's kernel log again from its start, so
+node_log_agent.kernel_gpu_faults counts those lines again. Alert on new faults
+by the records' kernel time, not on the counter's increase alone.
 */ -}}
 {{- define "confidential-inference.nodeLogAgent.config" -}}
 {{- $t := .Values.telemetry -}}
@@ -195,7 +199,9 @@ processors:
       - {{ printf "replace_pattern(%s, \"^\\\"(.*)\\\"$\", \"$1\")" $msg | toJson }}
       {{- if $a.kernelLog }}
       # A kernel PCI address names the GPU: keep it out of the IPv6 replacement.
-      - {{ printf "replace_pattern(%s, \"\\\\b0000:([0-9a-f]{2}):([0-9a-f]{2})\\\\b\", \"0000-$1-$2\") where %s == \"node-kernel\"" $msg $src | toJson }}
+      # Any PCI domain (not only 0000): after "PCI:", or as a bus:device.function.
+      - {{ printf "replace_pattern(%s, \"PCI:([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\\\\b\", \"PCI:$1-$2-$3\") where %s == \"node-kernel\"" $msg $src | toJson }}
+      - {{ printf "replace_pattern(%s, \"\\\\b([0-9a-f]{4}):([0-9a-f]{2}):([0-9a-f]{2})\\\\.([0-7])\\\\b\", \"$1-$2-$3.$4\") where %s == \"node-kernel\"" $msg $src | toJson }}
       {{- end }}
       - {{ printf "replace_pattern(%s, \"(?i)bearer\\\\s+[A-Za-z0-9._~+/=-]+\", \"Bearer [REDACTED]\")" $msg | toJson }}
       - {{ printf "replace_pattern(%s, \"(?i)(authorization|user-agent|x-api-key)[\\\"']?\\\\s*[:=]\\\\s*.*\", \"$1=[REDACTED]\")" $msg | toJson }}
