@@ -622,6 +622,10 @@ inference:
         # chart refuses a seed of another engine image or plan. A seed that no
         # host gives is skipped, and the pair compiles its kernels as before.
         manifest: ""
+        # The most one host's fetch may take. A host that is not done by then
+        # counts as failed, so a dropped connection costs at most this per
+        # host before the pair starts cold.
+        timeoutSeconds: 900
         # The seed's model servers, in order, each as an
         # inference.model.download host ({serverName, address}, optional
         # scheme and port; https on 443 by default). Each address goes into

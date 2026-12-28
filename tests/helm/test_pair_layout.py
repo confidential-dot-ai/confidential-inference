@@ -499,7 +499,7 @@ class PairLayoutTests(unittest.TestCase):
         gate = pair_config(found)["modelGate"]
         self.assertEqual(gate[:2], ["/bin/sh", "-c"])
         self.assertEqual(gate[3], "sh")
-        self.assertIn("for e in http://models.example.invalid:8080; do (ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec /usr/local/bin/fetch-model --endpoint=$e fetch "
+        self.assertIn("for e in http://models.example.invalid:8080; do (ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model --endpoint=$e fetch "
                       "--path=/tmp/dsv41/kernel-cache --manifest=/mnt/c8s-data/kernel-cache-manifest/manifest.json "
                       f"--manifest-sha256={hashlib.sha256(manifest.encode()).hexdigest()} "
                       "--revision-metadata=.kernel-cache-manifest.json", gate[2])
@@ -557,7 +557,7 @@ class PairLayoutTests(unittest.TestCase):
                  {"serverName": "models.example.invalid", "address": "192.0.2.20"}]
         script = self.seed_gate("--set-json", f"inference.model.download.hosts={json.dumps(hosts)}")[2]
         self.assertIn("for e in http://cache.example.invalid:8080 http://models.example.invalid:8080; do "
-                      "(ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec /usr/local/bin/fetch-model --endpoint=$e fetch ", script)
+                      "(ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model --endpoint=$e fetch ", script)
         self.assertIn('if wait $f; then f=; break; fi; echo "kernel cache seed: $e failed" >&2; done; '
                       '[ -z "$f" ] || echo ', script)
         self.assertIn('[ ! -d /tmp/dsv41/kernel-cache ] || chmod -R u+w /tmp/dsv41/kernel-cache; ', script)
@@ -665,6 +665,16 @@ class PairLayoutTests(unittest.TestCase):
             process.send_signal(signal.SIGTERM)
             self.assertEqual(process.wait(timeout=10), 143)
             self.assertEqual(log.read_text().split("\n")[:-1], [f"fetch {cache} {path}"])
+            # A host that hangs counts as failed at the timeout, and the next one is tried.
+            log.write_text("")
+            hung = command(two)
+            hung[2] = hung[2].replace("exec timeout 900 ", "exec timeout 1 ")
+            done = subprocess.run(hung, env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": "30"},
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text().split("\n")[:-1],
+                             [f"fetch {cache} {path}", f"fetch {server} {path}", "gate --model-gate-arg"])
+            self.assertIn("no source gave it", done.stderr)
 
     def test_the_chart_refuses_a_kernel_cache_seed_of_another_image_or_plan(self):
         other = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "d" * 64
@@ -761,7 +771,7 @@ class PairLayoutTests(unittest.TestCase):
         gate = pair_config(found)["modelGate"]
         self.assertEqual(gate[:2], ["/bin/sh", "-c"])
         # https on 443 by default, not the download's http on 8080.
-        self.assertIn(f"for e in https://{SEED_HOST['serverName']}; do (ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec /usr/local/bin/fetch-model", gate[2])
+        self.assertIn(f"for e in https://{SEED_HOST['serverName']}; do (ulimit -n \"$(ulimit -Hn)\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model", gate[2])
         self.assertEqual(gate[4], "/usr/local/bin/wait-for-model")
         self.assertNotIn("--plain-cache", gate)
         policy = named(found, "NetworkPolicy", "inference-pair-kernel-cache-seed")["spec"]

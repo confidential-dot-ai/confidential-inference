@@ -609,6 +609,11 @@ place, fetch-model also removes every file under the directory that the
 manifest does not list (after a container restart, what the last run compiled
 beyond the seed). If no host gives the whole seed, the gate goes on with the
 files it verified and the workers compile the rest, as without a seed.
+Each host's fetch is bounded by `seed.timeoutSeconds` (900 by default, with
+coreutils `timeout`). fetch-model has no total deadline of its own, so a
+host whose packets are dropped would otherwise hold the gate for hours, up to
+`startupTimeoutSeconds`. At the deadline the host counts as failed and the
+next one is tried; after the last host the pair starts cold.
 
 The seed is the whole tree. `inference.pair.kernelCache.planDirectory` is
 rendered by `scripts/recipe-values.py` from the plan's `paths.kernel_cache_dir`.
