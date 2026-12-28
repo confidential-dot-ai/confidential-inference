@@ -60,10 +60,16 @@ inherit the chart's `environment` and `deployment`, respectively.
 Keep both identities stable during an upgrade. Override
 `telemetry.identity.environment` only to preserve the intended telemetry
 identity when the chart environment differs. The relay dashboards,
-recording rules and alerts can group by `environment` alone. Use a
-distinct value for each deployment that shares those rules. Reusing
-one can combine unrelated series. Changing it splits history and can
-exclude the deployment from existing selectors.
+recording rules and alerts can group by `environment` alone. Scope:
+
+- A deployment that replaces another after the old one stops keeps the
+  old identity, so history and selectors continue.
+- Deployments that run at the same time against the same relay rules need
+  distinct `environment` values. Reusing one combines their series. For
+  example, a candidate next to production uses `candidate` while both run.
+  When it takes over, either keep `candidate` and update the selectors, or
+  move it to `production` after the old deployment stops (that splits the
+  candidate's history at the switch).
 
 Select one deployment with `deployment_name`. For direct ingest, the
 certificate also binds that name. Workload settings stay unchanged.
@@ -251,10 +257,13 @@ exit; like every pod it reaches DNS and the Trust Authority.
 - **Authentication**: HTTP basic authentication, user `telemetry.logs.username`.
 - **Log sources in the cluster**: every container writes to its stdout. The
   node log agent on each node reads them and keeps the records of these
-  sources: `gateway`, `sglang-router`, `inference-worker`, `inference-pair-<i>`
-  and `pd-router-<i>`. Each configured additional pool contributes
+  sources (`service.name`): `gateway`, `sglang-router` (the cache-aware router
+  and every PD router), `inference-worker` and `inference-pair` (the pairs of
+  every pool). It selects the records by pod name: `inference-pair-<i>` and
+  `pd-router-<i>`, and for each configured additional pool
   `inference-pair-<pool>-<i>` and `pd-router-<pool>-<i>`. The agent matches
-  only configured pool names and router prefixes. It also reads `c8s` (the
+  only configured pool names and router prefixes. Query one replica or pool by
+  `k8s.pod.name`, not by source. It also reads `c8s` (the
   containers C8s injects into a pod, and the pods in `c8s-router` and
   `c8s-system`), `telemetry-collector` and `node-log-agent`. It drops the
   records of every other container (for example kube-system pods) and counts

@@ -732,10 +732,12 @@ Check that another replica of the same model can carry the load. Stop if
 another operation holds `Job/replica-drain`. The control probes a peer,
 asks the router to stop new requests to the selected pair, disables its
 discovery label and waits for active requests to finish. Set the drain
-timeout above the maximum router request time for the deployment.
+timeout above the deployment's `router.requestTimeoutSeconds` (14460 by
+default, so 15000 below). The CLI's own default of 300 seconds is below
+normal production timeouts.
 
 ```sh
-scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 3900
+scripts/ci replica drain blue-0 --context "$CTX" -n "$NS" --timeout 15000
 scripts/ci replica status blue-0 --context "$CTX" -n "$NS"
 ```
 

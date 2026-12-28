@@ -23,10 +23,12 @@ Terms:
 
 Design and field list: [docs/telemetry-egress.md](../telemetry-egress.md).
 
-Before you start, record the deployment name (`deployment`, for example
-`staging-0123456789ab`), the environment, and the framework release.
-Every Loki query below selects the deployment with
-`{k8s_cluster_name="<deployment>"}`. If the relay maps the labels with
+Before you start, record the effective telemetry identities, the
+environment and the framework release. The deployment name is
+`telemetry.identity.deploymentName`, or the chart's `deployment` when it is
+empty (for example `staging-0123456789ab`); with direct ingest the two must
+match. Every Loki query below selects the deployment with
+`{k8s_cluster_name="<effective deployment name>"}`. If the relay maps the labels with
 other names, use those names and write them in the record.
 
 ## Checks that the tests in the repository cover
