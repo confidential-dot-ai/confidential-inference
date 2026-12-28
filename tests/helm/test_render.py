@@ -883,6 +883,28 @@ def check_telemetry_collector() -> None:
     assert {"203.0.113.7/32", "203.0.113.9/32"} <= set(blocks), blocks
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:8],
          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com", success=False)
+
+    # Without a relay only metrics leave: no log agent, no port that takes
+    # logs, no log credential, and the ingest is the only exit.
+    metrics_only = render(*TELEMETRY[:4], "--set", "deployment=staging-0123456789ab", "--set", "telemetry.traces.enabled=true",
+                          "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+                          "--set", "telemetry.metrics.ingest.address=203.0.113.9")
+    config = collector_config(metrics_only)
+    assert set(config["exporters"]) == {"prometheusremotewrite"} and config["service"]["extensions"] == ["health_check"]
+    assert set(config["receivers"]) == {"prometheus", "otlp/traces"}
+    assert set(config["service"]["pipelines"]) == {"metrics", "metrics/spans", "traces"}
+    assert "loki" not in json.dumps(config) and "relay.example" not in json.dumps(metrics_only)
+    names = [{(item["kind"], item["metadata"]["name"]) for item in found} for found in (documents, metrics_only)]
+    assert names[0] - names[1] == {("DaemonSet", "node-log-agent"), ("NetworkPolicy", "node-log-agent-paths")}
+    pod = next(item for item in metrics_only if (item["kind"], item["metadata"]["name"]) == ("Deployment", "telemetry-collector"))
+    assert pod["spec"]["template"]["spec"]["hostAliases"] == [{"ip": "203.0.113.9", "hostnames": ["e-test.ingest.example.com"]}]
+    paths = next(item for item in metrics_only if item["metadata"]["name"] == "telemetry-collector-paths")
+    assert [peer["ipBlock"]["cidr"] for rule in paths["spec"]["egress"] for peer in rule.get("to", []) if "ipBlock" in peer] == [
+        "203.0.113.9/32"]
+    # Half a relay is a mistake, not a wish for metrics alone.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY[:4], "--set", "deployment=staging-0123456789ab",
+         "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",
+         "--set", "telemetry.metrics.ingest.address=203.0.113.9", "--set", "telemetry.relay.address=203.0.113.7", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *TELEMETRY, "--set", "telemetry.metrics.ingest.address=203.0.113.9",
          success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *ingest_base, "--set", "telemetry.metrics.ingest.serverName=e-test.ingest.example.com",

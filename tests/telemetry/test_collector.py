@@ -244,6 +244,15 @@ class CollectorTests(unittest.TestCase):
             subprocess.run([RUNTIME, "run", "--rm", "-v", f"{secrets}:/mnt/c8s-data/telemetry-relay:ro", image,
                             "validate", "--config=yaml:" + json.dumps(config)], check=True)
 
+            # Metrics alone, without a relay: the log password isn't read.
+            (secrets / "loki-password").unlink()
+            metrics_only = {key: value for key, value in VALUES.items()
+                            if not key.startswith(("telemetry.relay.", "telemetry.metrics."))}
+            image, config = render({**metrics_only, "telemetry.metrics.ingest.serverName": "ingest.example.com",
+                                    "telemetry.metrics.ingest.address": "203.0.113.9"})
+            subprocess.run([RUNTIME, "run", "--rm", "-v", f"{secrets}:/mnt/c8s-data/telemetry-relay:ro", image,
+                            "validate", "--config=yaml:" + json.dumps(config)], check=True)
+
     def test_only_the_pinned_labels_and_attributes_leave(self) -> None:
         image, config = render()
         with tempfile.TemporaryDirectory() as directory:

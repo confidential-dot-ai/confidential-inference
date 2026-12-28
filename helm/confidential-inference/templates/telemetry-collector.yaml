@@ -2,8 +2,10 @@
 The telemetry collector: the stock OpenTelemetry Collector (contrib) and the
 only pod of the release with a telemetry exit out of the TEE. Its allowlist entry
 declares its egress, TCP to telemetry.relay.address, port telemetry.relay.port,
-and with telemetry.metrics.ingest the ingest's address too (C8s #1047). The whole pipeline is one argument, so `args: exact` in the
-allowlist pins what is scraped, what is dropped, and where it is sent.
+and with telemetry.metrics.ingest the ingest's address too (C8s #1047). With
+the ingest alone (no relay), only metrics leave. The whole pipeline is one
+argument, so `args: exact` in the allowlist pins what is scraped, what is
+dropped, and where it is sent.
 Credentials come from the telemetry.secretName Secret; they cannot change the
 destination.
 */ -}}
@@ -41,6 +43,7 @@ relabel_configs:
 {{- $ns := .Release.Namespace -}}
 {{- $auth := "/mnt/c8s-data/telemetry-relay" -}}
 {{- $ingest := $t.metrics.ingest.serverName -}}
+{{- $logs := ne $t.relay.serverName "" -}}
 {{- /*
 The log policy (templates/_log-policy.tpl). The node log agents apply it
 first; the collector applies it again to every record they send.
@@ -67,10 +70,12 @@ extensions:
     token_url: {{ printf "%s/entra/%s/oauth2/v2.0/token" $relay $t.metrics.tenantId | quote }}
     scopes: ["https://monitor.azure.com/.default"]
   {{- end }}
+  {{- if $logs }}
   basicauth/loki:
     client_auth:
       username: {{ $t.logs.username | quote }}
       password: {{ printf "${file:%s/loki-password}" $auth | quote }}
+  {{- end }}
 receivers:
   prometheus:
     config:
@@ -170,10 +175,12 @@ receivers:
         {{- end }}
   # One receiver per sender, so the port that takes the workers' traces
   # feeds no log or metric pipeline.
+  {{- if $logs }}
   otlp/agents:
     protocols:
       http:
         endpoint: 0.0.0.0:{{ $t.otlpHttpPort }}
+  {{- end }}
   {{- if $t.traces.enabled }}
   otlp/traces:
     protocols:
@@ -204,6 +211,7 @@ processors:
       - 'keep_keys(resource.attributes, ["service.name"])'
       - {{ printf "keep_keys(span.attributes, %s)" (toJson $t.spanAttributes) | quote }}
       - 'keep_keys(spanevent.attributes, [])'
+  {{- if $logs }}
   # The node log agents (templates/node-log-agent.yaml) send only reviewed
   # records: a JSON body of the fields of templates/_log-policy.tpl. These
   # statements are a second gate (docs/telemetry-egress.md):
@@ -305,6 +313,7 @@ processors:
       - 'set(resource.attributes["service.name"], "node-log-agent")'
       - 'keep_keys(datapoint.attributes, ["source", "kept", "node", "receiver", "exporter"])'
       - 'replace_pattern(datapoint.attributes["node"], "[^a-z0-9.-]", "_")'
+  {{- end }}
 connectors:
   spanmetrics:
     histogram:
@@ -339,11 +348,13 @@ exporters:
       {{- end }}
     target_info: {enabled: false}
     resource_to_telemetry_conversion: {enabled: false}
+  {{- if $logs }}
   otlphttp/loki:
     logs_endpoint: {{ printf "%s/otlp/v1/logs" $relay | quote }}
     auth: {authenticator: basicauth/loki}
+  {{- end }}
 service:
-  extensions: [health_check, {{ if not $ingest }}oauth2client, {{ end }}basicauth/loki]
+  extensions: [health_check{{ if not $ingest }}, oauth2client{{ end }}{{ if $logs }}, basicauth/loki{{ end }}]
   telemetry:
     # JSON lines on stderr: the node log agent keeps their level and message.
     logs: {level: info, encoding: json}
@@ -366,6 +377,7 @@ service:
       processors: [resource/identity, batch]
       exporters: [prometheusremotewrite]
     {{- end }}
+    {{- if $logs }}
     metrics/agents:
       receivers: [otlp/agents]
       processors: [memory_limiter, filter/agent-metrics, transform/agent-metrics, resource/identity, batch]
@@ -374,13 +386,16 @@ service:
       receivers: [otlp/agents]
       processors: [memory_limiter, transform/logs, resource/identity, resource/logs, batch]
       exporters: [otlphttp/loki]
+    {{- end }}
 {{- end -}}
 
 {{- define "confidential-inference.source.telemetry" -}}
 {{- if .Values.telemetry.enabled }}
 {{- $t := .Values.telemetry }}
+{{- if or $t.relay.serverName $t.relay.address (not $t.metrics.ingest.serverName) }}
 {{- $_ := required "telemetry.relay.serverName is required" $t.relay.serverName }}
 {{- $_ := required "telemetry.relay.address is required" $t.relay.address }}
+{{- end }}
 {{- $_ := required "telemetry.deployment is required" $t.deployment }}
 {{- if $t.metrics.ingest.serverName }}
 {{- if and $t.identity.deploymentName (ne $t.identity.deploymentName .Values.deployment) }}
@@ -420,8 +435,10 @@ spec:
         {{- include "confidential-inference.gatewayNodeSelector" . | nindent 8 }}
       # Each address is also an allowlist exit; no DNS answer can move it.
       hostAliases:
-        - ip: {{ $t.relay.address | quote }}
-          hostnames: [{{ $t.relay.serverName | quote }}]
+        {{- with $t.relay }}{{ if .serverName }}
+        - ip: {{ .address | quote }}
+          hostnames: [{{ .serverName | quote }}]
+        {{- end }}{{ end }}
         {{- with $t.metrics.ingest }}{{ if .serverName }}
         - ip: {{ .address | quote }}
           hostnames: [{{ .serverName | quote }}]

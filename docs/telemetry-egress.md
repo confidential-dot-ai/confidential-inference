@@ -28,6 +28,8 @@ Terms:
   `telemetry.relay.address`. The collector sends all telemetry to this host
   over TLS (Transport Layer Security), except metrics when
   `telemetry.metrics.ingest` is set: those go to that endpoint (section 3.1).
+  With `telemetry.metrics.ingest` and no relay, only metrics leave: the chart
+  runs no node log agent, and the collector takes and sends no log.
 - **Pseudonym**: a keyed hash (HMAC-SHA256, Hash-based Message
   Authentication Code with SHA-256) of an identifier. Only a holder of the key
   can link the pseudonym to the identifier from the pseudonym alone; usage
@@ -171,7 +173,8 @@ exit; like every pod it reaches DNS and the Trust Authority.
   remote-write endpoint at its own fixed address (a second exit) on port 443
   (there is no port setting) that authenticates the collector by client
   certificate (Secret keys `ingest-tls.crt`, `ingest-tls.key`, TLS 1.3). Its
-  host name must differ from the relay's. Logs still go to the relay.
+  host name must differ from the relay's. Logs still go to the relay, when
+  there is one.
   Both modes use the same label lists and fixed discovery label
   described in the table below. The receiver must accept at least
   the series the acceptance checks read (`gateway_requests`,
