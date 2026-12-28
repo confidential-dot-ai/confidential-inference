@@ -10,6 +10,10 @@ deployment: ""
 stagingValidation:
   enabled: false
 
+# Allow an operator to run a one-shot Job against the pair router.
+replicaControl:
+  enabled: false
+
 imagePullSecret:
   name: registry-pull
 
@@ -737,6 +741,10 @@ telemetry:
   # The cluster label of every series (external label `cluster`) and the
   # service.namespace of every log stream.
   deployment: ""
+  # Optional signed telemetry labels. Empty values inherit the render identity.
+  identity:
+    environment: ""
+    deploymentName: ""
   relay:
     serverName: ""
     address: ""

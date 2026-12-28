@@ -18,7 +18,7 @@ receipts in a separate private deployment repository.
 - **Environment**: one configuration, for example `staging` or `production`.
   The deployment repository keeps it: Helm values and an allowlist policy.
 - **Deployment**: an immutable snapshot of one environment at one commit. It
-  has its own cluster.
+  can run on a new cluster or replace a release on existing infrastructure.
 - **Alias**: a name (`staging`, `candidate`, or `production`) that points to
   one deployment.
 
