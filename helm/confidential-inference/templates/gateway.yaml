@@ -219,7 +219,7 @@ spec:
             {{- if .Values.gateway.usage.enabled }}
             {{- $usageModels := .Values.gateway.usage.models | default dict }}
             {{- $primaryPublicName := .Values.inference.model.name }}
-            {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+            {{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
             {{- if gt (int $pool.replicas) 0 }}
             {{- $publicName := $primaryPublicName }}
             {{- if and $pool.model $pool.model.name }}
