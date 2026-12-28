@@ -41,6 +41,23 @@ for the old node images, for rollback), and a new record covers the new driver:
 5. Cut a framework release that contains the record. The deployment policy can
    name it in `cdi.input` and `cdi.driverVersion` only from that release on.
 
+Before the release's own node image moves to the new driver, some node pools
+can run it already (a pair set with `nvidiaDriver`, on a later C8s worker).
+The deployment policy then keeps `cdi` for the pinned driver and lists the new
+record in `additionalCdi`:
+
+```json
+"additionalCdi": [{"input": "release/inputs/cdi/nvidia-<driver>.json",
+                   "driverVersion": "<driver>", "nodeImage": "<worker image@sha256:...>"}]
+```
+
+The generator checks every entry: the record must list `nodeImage` (the
+worker those pools run; the pinned node image when it is absent). A
+StatefulSet with the annotation `confidential.ai/nvidia-driver` (the chart's
+`nvidiaDriver`) takes the record of that driver: `cdi` when it matches, else
+the one `additionalCdi` entry with that `driverVersion`. Every other workload
+takes `cdi`.
+
 `source` describes how the record was derived and, for a new driver, how its
 first node image was checked. It does not change when the record is reused for
 a later node image.

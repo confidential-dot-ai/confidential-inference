@@ -287,6 +287,8 @@ template reads the pools through this helper, never the value directly. */}}
 {{- end -}}
 {{- $_ := set $entry "pairSetOf" $pool.name -}}
 {{- $pair := mergeOverwrite (deepCopy ($pool.pair | default dict)) (deepCopy ($set.pair | default dict)) -}}
+{{- /* A set's prefill or prefills replaces the pool's, whichever that is. */ -}}
+{{- if ($set.pair | default dict).prefills }}{{ $_ := unset $pair "prefill" }}{{ else if ($set.pair | default dict).prefill }}{{ $_ := unset $pair "prefills" }}{{ end -}}
 {{- /* A PD router prefix that the pool names is the pool's set's; another set
        without its own gets it with the set's name, so no two sets share PD
        router names (and allowlist entries). */ -}}

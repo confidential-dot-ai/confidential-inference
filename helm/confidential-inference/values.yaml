@@ -658,7 +658,8 @@ inference:
   # same public model on different engine images behind one sglang-router.
   # nodePools places a pool's pairs on any node of the listed Cloud node pools
   # (cloud.confidential.ai/node-pool In [...]) instead of the inherited
-  # scheduling.inferencePoolSelector; the pool's own poolSelector still applies.
+  # scheduling.inferencePoolSelector, inferenceNodeName(s) and
+  # inferenceNodeSelector; only the pool's own poolSelector combines with it.
   # nvidiaDriver names the guest NVIDIA driver of those nodes: the kernel cache
   # seed key and the CDI record of the pair's allowlist entry depend on it.
   #
