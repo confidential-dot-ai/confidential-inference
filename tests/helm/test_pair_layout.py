@@ -1139,6 +1139,18 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                          if item["kind"] == "Deployment" and item["metadata"]["name"].startswith("router-"))
         self.assertEqual(routers, ["router-d-0", "router-own-0", "router-own-c-0"])
 
+    def test_a_pair_set_prefill_replaces_the_pools_prefills(self):
+        prefills = self.values["inference"]["pair"].get("prefills") or [self.values["inference"]["pair"]["prefill"]]
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b", "prefills": prefills},
+                "pairSets": [{"name": "b", "replicas": 1},
+                             {"name": "c", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-c",
+                                                                  "prefill": {**prefills[0], "gpus": sum(int(p["gpus"]) for p in prefills)}}}]}
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values))
+        ports = {item["metadata"]["name"]: [port["name"] for port in item["spec"]["ports"]]
+                 for item in found if item["kind"] == "Service" and item["metadata"]["name"].startswith("inference-pairs-")}
+        self.assertEqual(ports["inference-pairs-c"][0], "prefill")
+        self.assertEqual(len(ports["inference-pairs-b"]) - len(ports["inference-pairs-c"]), len(prefills) - 1)
+
     def test_pair_sets_refusals(self):
         pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
         cases = {

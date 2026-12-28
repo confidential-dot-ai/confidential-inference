@@ -523,8 +523,9 @@ NetworkPolicies `pair-ingress-<set>` and `pd-router-paths-<set>` (and the
 seed's), all labelled `confidential.ai/pair-pool: <set>`. The cache-aware
 router discovers the PD routers of every set and balances the model over all
 of them. The model routes, the gateway settings and the usage binding name the
-model once, so adding or removing a set does not change the router or the
-gateway.
+model once, so adding or removing a set of a pool that already serves does not
+change the router or the gateway. The first active set of a new pool (a new
+model) adds its route and model name, as a new pool does.
 
 A set takes the pool's `model`, `servedModelName` and `engineImage`, and the
 pool's `pair` merged with its own `pair`. It has its own `name` and
@@ -533,9 +534,10 @@ pool's. A set that sets `poolSelector` or `nodePools` takes neither from the
 pool.
 
 - `nodePools`: Cloud node pool names. The pairs run on any node of one of them
-  (node affinity `cloud.confidential.ai/node-pool In [...]`). They replace
-  the inherited `scheduling.inferencePoolSelector`; a `poolSelector` of the
-  set or pool applies as well.
+  (node affinity `cloud.confidential.ai/node-pool In [...]`). Like
+  `inferencePoolSelector`, they replace `scheduling.inferencePoolSelector`,
+  `inferenceNodeName(s)` and `inferenceNodeSelector` for the pairs. Only a
+  `poolSelector` of the set or pool (a nodeSelector) combines with them.
 - `nvidiaDriver`: the guest driver of those nodes. The StatefulSet carries it
   as the annotation `confidential.ai/nvidia-driver`, and the allowlist
   generator takes that driver's CDI record for the set's entry. A kernel cache
@@ -552,10 +554,11 @@ template (a new seed, placement or entry) applies to the pairs that are
 created after it.
 
 The telemetry collector scrapes every set (`inference-pair-<set>-*` by DNS SRV
-of `inference-pairs-<set>`), including sets at 0 replicas. A new set changes
-the collector's arguments, and so its allowlist entry, once; scaling a set
-does not. Declare a set at `replicas: 0` ahead of time to keep the collector
-unchanged when it is scaled up.
+of `inference-pairs-<set>`), and the node log agent reads its pods, including
+sets at 0 replicas. A new set, even at `replicas: 0`, changes the arguments
+of both, and so their allowlist entries, once; scaling a set changes neither.
+Declare a set at `replicas: 0` ahead of time to keep both unchanged when it is
+scaled up.
 
 ### The pair on a C8s model volume
 
@@ -706,11 +709,13 @@ failed pair.
 
 #### Platform, owner and lifetime
 
-A seed is tied to one engine image, one plan, one GPU model and one driver.
-CUDA, Triton and FlashInfer binaries are built for the bring-up host's GPU
-architecture and driver, and the cache keys include them. The manifest's
-revision is `sha256-<engine image digest>-<plan>`, and the chart refuses to
-render a seed of another engine image or plan. The plan fixes the GPU model
+A seed is tied to one engine image, one plan and one GPU model, and to one
+driver when it holds the CUDA driver cache (`nv/`). CUDA, Triton and
+FlashInfer binaries are built for the bring-up host's GPU architecture. The
+manifest's revision is `sha256-<engine image digest>-<plan>`, or
+`sha256-<engine image digest>-<plan>-nvidia-<driver>` for a seed with `nv/`,
+and the chart refuses to render a seed of another engine image, plan or
+driver. The plan fixes the GPU model
 (its layout's `target.gpu_models`, B200 for dsv41-262k), so make the seed on
 that GPU.
 
@@ -736,7 +741,9 @@ changes:
 
 - the engine image digest (a confidential-sglang release record);
 - the launch plan, or its target GPU;
-- the node image's NVIDIA driver (a C8s pin change).
+- the node image's NVIDIA driver (a C8s pin change), for a seed that holds
+  `nv/`. A seed without `nv/` keeps working; only the driver's PTX cache
+  starts cold.
 
 Retire a seed when its image or plan leaves the release; remove its files from
 the mirror once no deployed release names its revision. After a deploy,
@@ -752,7 +759,11 @@ To make a seed:
    TEE (a bring-up host with the target GPU and driver), and send it the
    warmup. Copy its whole `paths.kernel_cache_dir` (`/tmp/dsv41/kernel-cache`).
 2. `scripts/kernel-cache-manifest.py <copy> --repository <owner>/<name>
-   --engine-image <engine image@sha256:...> --plan <plan> > manifest.json`.
+   --engine-image <engine image@sha256:...> --plan <plan>
+   [--nvidia-driver <version>] > manifest.json`. Pass `--nvidia-driver` (the
+   capture host's driver, `nvidia-smi`) when the copy holds `nv/`; the tool
+   refuses such a copy without it. Or delete `nv/` from the copy for a seed
+   that renders for any driver.
    It leaves out the cache's run-time state: lock files (a file named `lock`,
    `*.lock`, `locks/`), partial writes (`*.partial`, `*.tmp`, Triton's `tmp.*`
    directories), run logs (`*.log`) and pid files. They are not cache: a
@@ -762,11 +773,15 @@ To make a seed:
    FlashInfer, ninja and the compilers write into it. DeepGEMM's `.committed`
    markers and ninja's `.ninja_log` and `.ninja_deps` are kept. Regenerate and
    republish a seed whose manifest still lists a lock or a log: its revision
-   does not change.
+   does not change (with `nv/`, make it with `--nvidia-driver`, which gives
+   the driver-keyed revision).
 3. Serve each listed file on the seed host at
-   `<repository>/resolve/sha256-<digest>-<plan>/<path>`.
-4. In the environment values, set `inference.pair.kernelCache.seed.enabled:
-   true` and `inference.pair.kernelCache.seed.manifest` to the manifest text.
+   `<repository>/resolve/<immutable_revision>/<path>`:
+   `sha256-<digest>-<plan>`, or `sha256-<digest>-<plan>-nvidia-<version>`.
+4. In the environment values, set `kernelCache.seed.enabled: true` and
+   `kernelCache.seed.manifest` to the manifest text (on `inference.pair`, a
+   pool's `pair` or a pair set's `pair`). With a driver-keyed seed, also set
+   `nvidiaDriver` to `<version>` on the same pair, pool or set.
 
 The chart does not keep the cache on the node. The pinned C8s (v0.124.3)
 refuses every tenant `hostPath` (its `deny-host-namespaces` policy) and has no
