@@ -37,6 +37,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -93,11 +94,20 @@ class HarnessSpec:
     protocol: str
     endpoint: str
     binary: str
+    # "npm" and "pip" take a package at an exact version. "archive" and "script" take the URL of a
+    # versioned file with its SHA-256.
     install_kind: str
     install_target: str
+    install_sha256: str = ""
+    install_args: tuple[str, ...] = ()
     version_args: tuple[str, ...] = ("--version",)
 
 
+# npm resolves the dependencies of the npm harnesses as the registry was at this time.
+NPM_BEFORE = "2026-12-29T00:00:00Z"
+
+# The one place that pins what the harness jobs install. To bump a harness, change its version, its
+# SHA-256 when it has one, and NPM_BEFORE when the npm version is newer.
 HARNESSES: tuple[HarnessSpec, ...] = (
     HarnessSpec(
         name="claude-code",
@@ -106,7 +116,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/messages",
         binary="claude",
         install_kind="npm",
-        install_target="@anthropic-ai/claude-code@latest",
+        install_target="@anthropic-ai/claude-code@2.1.358",
     ),
     HarnessSpec(
         name="codex",
@@ -115,7 +125,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/responses",
         binary="codex",
         install_kind="npm",
-        install_target="@openai/codex@latest",
+        install_target="@openai/codex@0.180.0",
     ),
     HarnessSpec(
         name="prime-agent",
@@ -123,8 +133,12 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         protocol="openai-completions",
         endpoint="/v1/chat/completions",
         binary="prime-agent",
-        install_kind="shell",
-        install_target="curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+        install_kind="archive",
+        install_target=(
+            "https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v0.10.10/"
+            "prime-agent-0.10.10-linux-x64.tar.gz"
+        ),
+        install_sha256="e9296ca88b4a452d2557b43121d9ef13854ea879cf64cb4bd2a92adc73c2a8e2",
     ),
     HarnessSpec(
         name="pi",
@@ -133,7 +147,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/chat/completions",
         binary="pi",
         install_kind="npm",
-        install_target="@mariozechner/pi-coding-agent@latest",
+        install_target="@mariozechner/pi-coding-agent@0.73.1",
     ),
     HarnessSpec(
         name="openclaw",
@@ -142,7 +156,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/chat/completions",
         binary="openclaw",
         install_kind="npm",
-        install_target="openclaw@latest",
+        install_target="openclaw@2026.12.22",
     ),
     HarnessSpec(
         name="hermes",
@@ -150,10 +164,15 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         protocol="openai-completions",
         endpoint="/v1/chat/completions",
         binary="hermes",
-        install_kind="shell",
+        install_kind="script",
+        # v1.1.2. The script pins uv by SHA-256 and installs the locked dependencies of --commit.
         install_target=(
-            "curl -fsSL https://hermes-agent.nousresearch.com/install.sh "
-            "| bash -s -- --skip-setup --skip-browser"
+            "https://raw.githubusercontent.com/NousResearch/hermes-agent/"
+            "d8778557d325ba4ad5c7da02ec9717c7e7b72e66/scripts/install.sh"
+        ),
+        install_sha256="3ed57075cda8a8301b3f39347852db0dbaad6fdd9c2f3c92c8719fd7b93cb084",
+        install_args=(
+            "--commit", "d8778557d325ba4ad5c7da02ec9717c7e7b72e66", "--skip-setup", "--skip-browser",
         ),
     ),
     HarnessSpec(
@@ -163,7 +182,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/chat/completions",
         binary="opencode",
         install_kind="npm",
-        install_target="opencode-ai@latest",
+        install_target="opencode-ai@1.19.6",
     ),
     HarnessSpec(
         name="aider",
@@ -172,7 +191,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/chat/completions",
         binary="aider",
         install_kind="pip",
-        install_target="aider-chat",
+        install_target="aider-chat==0.86.2",
     ),
     HarnessSpec(
         name="cline",
@@ -181,7 +200,7 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         endpoint="/v1/chat/completions",
         binary="cline",
         install_kind="npm",
-        install_target="cline@latest",
+        install_target="cline@3.0.77",
     ),
     HarnessSpec(
         name="goose",
@@ -189,11 +208,12 @@ HARNESSES: tuple[HarnessSpec, ...] = (
         protocol="openai-completions",
         endpoint="/v1/chat/completions",
         binary="goose",
-        install_kind="shell",
+        install_kind="archive",
         install_target=(
-            "curl -fsSL https://github.com/aaif-goose/goose/releases/download/"
-            "stable/download_cli.sh | CONFIGURE=false bash"
+            "https://github.com/aaif-goose/goose/releases/download/v1.64.0/"
+            "goose-x86_64-unknown-linux-gnu.tar.bz2"
         ),
+        install_sha256="60d18abe7a93a38b4986192e317e11346761c4d25a5bd6faf831a1fc3246f4ad",
     ),
 )
 
@@ -900,14 +920,31 @@ def prepare_harness(
     raise HarnessError(f"unknown harness: {spec.name}")
 
 
+def download_pinned(spec: HarnessSpec, directory: Path, *, timeout: int) -> Path:
+    """Download the install file of `spec` and return it only when it has the pinned SHA-256."""
+    path = directory / spec.install_target.rsplit("/", 1)[-1]
+    proc = subprocess.run(
+        ["curl", "-fsSL", "--proto", "=https", "--retry", "3", "-o", str(path), spec.install_target],
+        capture_output=True, text=True, timeout=timeout, check=False,
+    )
+    if proc.returncode != 0:
+        raise HarnessError(f"download of {spec.install_target} failed ({proc.returncode}): {proc.stderr.strip()[-400:]}")
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != spec.install_sha256:
+        path.unlink()
+        raise HarnessError(f"{spec.install_target} has SHA-256 {actual}, not the pinned {spec.install_sha256}")
+    return path
+
+
 def install_harness(spec: HarnessSpec, tools_dir: Path, *, timeout: int = 300) -> list[str]:
-    """Install the latest version of `spec` into `tools_dir` and return bin directories."""
+    """Install the pinned version of `spec` into `tools_dir` and return bin directories."""
     tools_dir.mkdir(parents=True, exist_ok=True)
     if spec.install_kind == "npm":
         prefix = tools_dir / f"npm-{spec.name}"
         prefix.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
-            ["npm", "install", "-g", "--no-audit", "--no-fund", "--prefix", str(prefix), spec.install_target],
+            ["npm", "install", "-g", "--no-audit", "--no-fund", "--before", NPM_BEFORE,
+             "--prefix", str(prefix), spec.install_target],
             capture_output=True, text=True, timeout=timeout, check=False,
         )
         if proc.returncode != 0:
@@ -958,14 +995,21 @@ def install_harness(spec: HarnessSpec, tools_dir: Path, *, timeout: int = 300) -
             raise HarnessError(f"pip install {spec.install_target} failed ({proc.returncode}): {detail}")
         return [str(venv / "bin")]
 
-    if spec.install_kind == "shell":
+    if spec.install_kind == "archive":
+        payload = tools_dir / f"archive-{spec.name}"
+        payload.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(download_pinned(spec, tools_dir, timeout=timeout)) as archive:
+            archive.extractall(payload, filter="data")
+        return [str(payload)]
+
+    if spec.install_kind == "script":
         install_home = tools_dir / f"home-{spec.name}"
         install_home.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
         env["HOME"] = str(install_home)
-        env["CONFIGURE"] = "false"
+        script = download_pinned(spec, tools_dir, timeout=timeout)
         proc = subprocess.run(
-            ["bash", "-lc", spec.install_target],
+            ["bash", str(script), *spec.install_args],
             env=env, capture_output=True, text=True, timeout=timeout, check=False,
         )
         if proc.returncode != 0:
@@ -973,11 +1017,7 @@ def install_harness(spec: HarnessSpec, tools_dir: Path, *, timeout: int = 300) -
             raise HarnessError(f"installer for {spec.name} failed ({proc.returncode}): {detail}")
         candidates = [
             install_home / ".local" / "bin",
-            install_home / ".prime" / "bin",
             install_home / ".hermes" / "bin",
-            install_home / ".cargo" / "bin",
-            install_home / ".opencode" / "bin",
-            install_home / "bin",
         ]
         return [str(p) for p in candidates if p.is_dir()]
 
@@ -1261,7 +1301,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_group = run_cmd.add_mutually_exclusive_group()
     install_group.add_argument(
         "--install", action="store_true",
-        help="Install the latest version of each selected harness before running",
+        help="Install the pinned version of each selected harness before running",
     )
     install_group.add_argument(
         "--skip-install", action="store_true",

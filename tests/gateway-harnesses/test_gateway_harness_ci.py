@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
+import subprocess
+import tarfile
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "gateway-harness-ci.py"
@@ -123,6 +129,51 @@ class TestGatewayHarnessCI(unittest.TestCase):
 
     def test_scrub_secret(self) -> None:
         self.assertEqual(MOD.scrub_secret("token=abc123 ok", "abc123"), "token=[REDACTED] ok")
+
+    def test_every_harness_is_pinned(self) -> None:
+        exact = {
+            "npm": r"(@[a-z0-9-]+/)?[a-z0-9-]+@[0-9]+\.[0-9]+\.[0-9]+",
+            "pip": r"[a-z0-9-]+==[0-9]+(\.[0-9]+)+",
+            "archive": r"https://\S+/v[0-9]+\.[0-9]+\.[0-9]+/\S+",
+            "script": r"https://\S+/[0-9a-f]{40}/\S+",
+        }
+        for spec in MOD.HARNESSES:
+            with self.subTest(spec.name):
+                self.assertRegex(spec.install_target, rf"\A{exact[spec.install_kind]}\Z")
+                self.assertRegex(spec.install_sha256,
+                                 r"\A[0-9a-f]{64}\Z" if spec.install_kind in ("archive", "script") else r"\A\Z")
+
+    def test_a_downloaded_file_is_used_only_with_its_pinned_sha256(self) -> None:
+        def tar_of(name: str, data: bytes) -> bytes:
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            return buffer.getvalue()
+
+        for name, data in (("goose", tar_of("goose", b"binary")), ("hermes", b"echo installed")):
+            commands: list[list[str]] = []
+
+            def run(command, **_kwargs):
+                commands.append(command)
+                if command[0] == "curl":
+                    Path(command[command.index("-o") + 1]).write_bytes(data)
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            pinned = replace(MOD.HARNESS_BY_NAME[name], install_sha256=hashlib.sha256(data).hexdigest())
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(MOD.subprocess, "run", side_effect=run):
+                tools = Path(directory)
+                with self.assertRaisesRegex(MOD.HarnessError, "not the pinned"):
+                    MOD.install_harness(replace(pinned, install_sha256="0" * 64), tools)
+                self.assertEqual([command[0] for command in commands], ["curl"])
+                self.assertFalse((tools / f"archive-{name}" / name).exists())
+                MOD.install_harness(pinned, tools)
+                if pinned.install_kind == "archive":
+                    self.assertEqual((tools / f"archive-{name}" / name).read_bytes(), b"binary")
+                else:
+                    self.assertEqual(commands[-1], ["bash", str(tools / "install.sh"), *pinned.install_args])
 
     def test_merge_reports_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
