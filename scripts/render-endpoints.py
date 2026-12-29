@@ -35,7 +35,8 @@ To use a recipe:
 1. Check the file's signature (docs/verification.md).
 2. For each hole, take the endpoint's own value, refuse one that doesn't match
    the hole's whole pattern, and put it in the place of the hole's placeholder
-   everywhere in `allowlist` and in `values`.
+   everywhere in `allowlist` and in `values`. Do all of them in one pass, so
+   that a value is never taken for the placeholder of another hole.
 3. The allowlist and the values are now those of one replica. For more, set
    inference.replicas in the values. For each entry of `perReplica`, which is
    replica 0's, add one for each other replica to the allowlist: a copy, name
@@ -46,16 +47,19 @@ To use a recipe:
    the chart's own address reaches nothing.
 5. Sign the allowlist with the cluster's operator key and write it to the
    Trust Authority, with the c8s CLI of the release's C8s: `c8s allowlist
-   upload`. The signature of step 1 says who made the file, not that this
-   cluster may run it. Wait 90 s, until the nodes have it: a pod that C8s
-   refuses before that stays refused until it is deleted.
+   upload --cvm-mode bare-metal`. Without that mode the CLI refuses the list,
+   which leaves out two components that C8s's node image has. The signature of
+   step 1 says who made the file, not that this cluster may run it. Wait 90 s,
+   until the nodes have it: a pod that C8s refuses before that stays refused
+   until it is deleted.
 6. Install the chart in the namespace confidential-inference. The allowlist
    has that name in it, so in another namespace C8s refuses the pods. The name
    of the Helm release isn't in it.
-7. Send the endpoint's host name to the gateway: `c8s routes add --host <host>
-   --path / --workload gateway --address
+7. Send the endpoint's host name to the gateway: `c8s routes add --new --host
+   <host> --path / --workload gateway --address
    c8s-gateway.confidential-inference.svc.cluster.local:9443`, signed with the
-   same key.
+   same key. `--new` is for the first route of a cluster. If the cluster has
+   routes, leave it out and name its operator keys with `--operator-keys`.
 
 After step 4, the allowlist is the one that scripts/render-allowlist.py writes
 for these values. release/endpoint/values.yaml says what the cluster has to be

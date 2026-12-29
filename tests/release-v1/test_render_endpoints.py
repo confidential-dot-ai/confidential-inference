@@ -131,6 +131,25 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(gateway["secrets"], ["/confidential-inference/gateway/api-key-pepper",
                                               "/confidential-inference/gateway/catalog-token"])
 
+    def test_the_workers_serve_the_deployments_id_and_run_alone_on_its_nodes(self):
+        chart = json.loads((ENDPOINTS.SETTINGS / "allowlist-policy.json").read_text())["chart"]
+        for recipe, found in self.found.items():
+            with self.subTest(recipe=recipe), tempfile.TemporaryDirectory() as directory:
+                values = Path(directory) / "values.yaml"
+                values.write_text(json.dumps(filled(found)["values"]))
+                own = ENDPOINTS.release_spec.Deployment((values,), ENDPOINTS.SETTINGS / "allowlist-policy.json")
+                documents = ENDPOINTS.RENDER["render_chart"](release.ROOT / "helm/confidential-inference", own, chart, values)
+                pods = {document["metadata"]["name"]: document["spec"]["template"]["spec"]
+                        for document in documents if "template" in document.get("spec", {})}
+                models = {name: pod for name, pod in pods.items() if "nvidia.com/gpu" in json.dumps(pod["containers"])}
+                self.assertTrue(models)
+                for name, pod in pods.items():
+                    pool = "dep-7h1q" if name in models else "front"
+                    self.assertEqual(pod.get("nodeSelector"), {"cloud.confidential.ai/node-pool": pool}, name)
+                for name, pod in models.items():
+                    names = re.findall(r"--served-model-name\W+([-\w./]+)", json.dumps(pod["containers"]))
+                    self.assertEqual(set(names), {"dep-7h1q"}, name)
+
     def test_a_replica_has_an_entry_of_its_own_only_where_its_number_is_in_it(self):
         self.assertEqual(self.found[WORKER]["perReplica"], {})
         found = self.found[PAIR]

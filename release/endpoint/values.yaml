@@ -14,17 +14,23 @@
 #   (allowlist-policy.json, chart)
 # - its kubernetes Service at 10.95.0.1 (allowlist-policy.json) and its pods in
 #   10.243.0.0/16 (gateway.protection.trustedProxyCidrs)
-# - in the launch file of each worker, the endpoint's host name and room for the
-#   largest body that the gateway takes: `c8s worker new --router-hostname <host>
-#   --router-max-request-body-bytes 33554432`. Without the second, C8s's front
-#   door answers 413 to a body over 1 MiB (docs/request-body-limit.md)
+# - its Kubernetes API also at an address outside both, on port 443 and under a
+#   host name of its own that its certificate has (router.discovery.apiServer)
+# - in the launch file of each worker, the endpoint's host name, room for the
+#   largest body that the gateway takes, and a disk for the container images:
+#   `c8s worker new --router-hostname <host> --router-max-request-body-bytes
+#   33554432 --image-cache-disk`. Without the second, C8s's front door answers
+#   413 to a body over 1 MiB (docs/request-body-limit.md). Without the third,
+#   the images stay in 32G of memory, too little for the engine's
+# - on each worker, that disk: a blank one with the serial confai-containerd. The
+#   host can change the files on it unseen (C8s docs/launch-configuration.md,
+#   imageCacheDisk)
 # - a public address for that front door, the pod router in the namespace
 #   c8s-router. The chart makes one with c8s.frontDoorLoadBalancer, which is off
 #   here
-# - on each worker, a disk for the container images (serial confai-containerd,
-#   release/README.md)
 # - the node pool front, and one with the deployment's ID as its name for the
-#   model, which nodes have as the label cloud.confidential.ai/node-pool
+#   model, which nodes have as the label cloud.confidential.ai/node-pool. The
+#   model's workers run on the second, and the chart's other pods on front
 # - on each node of the model, the C8s volume persistent with the model's files
 # - the C8s release that the framework release pins, with its worker image. The
 #   entries of the model admit only that image's NVIDIA driver
@@ -33,6 +39,11 @@
 # - in its Trust Authority, the gateway's two secrets (allowlist-policy.json,
 #   secretReads), and the Kubernetes Secret telemetry-relay with the certificate
 #   for the metrics (docs/telemetry-egress.md, 3.1)
+# - in the feed of its gateway (gateway.providerFeed.pricingUrl), the
+#   deployment's ID as the deployment's backendModel, since the workers answer to
+#   no other name (inference.servedModelName). A deployment that is attached to
+#   an endpoint without a backendModel gets the model's name there, and then no
+#   request finds a worker
 c8s:
   frontDoorPodLabelName: router
   frontDoorNamespace: c8s-router
@@ -99,6 +110,7 @@ inference:
 scheduling:
   gatewayNodeSelector: {cloud.confidential.ai/node-pool: front}
   routerNodeSelector: {cloud.confidential.ai/node-pool: front}
+  pdRouterNodeSelector: {cloud.confidential.ai/node-pool: front}
   inferencePoolSelector: {cloud.confidential.ai/node-pool: dep-0000000000000001}
   nodeLossTolerationSeconds: 1800
 router:
