@@ -160,11 +160,14 @@ A deployment can instead download the model at each start
 `emptyDir` on the encrypted scratch disk. Before SGLang starts, `fetch-model`
 and `wait-for-model` check every byte against the byte manifest that the
 release pins. The model source is untrusted: a changed byte stops the start.
-The scratch disk has no integrity protection, so after the start the host can
-replace a block with random data or with an earlier content of that block.
-That can corrupt output or stop the worker. It cannot put chosen bytes in the
-model, and it cannot read the model. The C8s model volume checks every read
-with dm-verity.
+That check covers the bytes as they are read at start. It does not cover later
+reads, because the scratch disk is encrypted but has no integrity protection:
+the host can later replace a block with random data or with an earlier content
+of that block, including content written before the check. That can change
+output or stop the worker; it does not let the host read the model. The C8s
+model volume checks every read against the pinned root hash with dm-verity, so
+its guarantee holds for the life of the pod. Use the C8s model volume where the
+host is an adversary.
 
 Hardware memory protection excludes host reads of guest and GPU memory. It
 does not stop approved application code from deliberately exposing data.
