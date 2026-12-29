@@ -124,7 +124,12 @@ class ReleaseSignatureTests(unittest.TestCase):
         self.assertEqual(gate["steps"][0]["with"]["fetch-depth"], 0)
         self.assertEqual(gate["steps"][1]["run"],
                          'python3 -I scripts/release_line.py --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --pushed')
-        self.assertEqual(jobs["sign-release-bundle"]["needs"], "authorize-release")
+        signer = jobs["sign-release-bundle"]
+        # The signing job reads no cache that another run can write.
+        self.assertFalse([step for step in signer["steps"] if "cache" in step.get("with", {})])
+        self.assertIn("pip install --no-cache-dir --require-hashes",
+                      next(step["run"] for step in signer["steps"] if "pip install" in step.get("run", "")))
+        self.assertEqual(signer["needs"], "authorize-release")
         self.assertEqual(jobs["publish-release"]["needs"], "sign-release-bundle")
         self.assertEqual(jobs["publish-release"]["concurrency"],
                          {"group": "publish-framework-release", "queue": "max"})
