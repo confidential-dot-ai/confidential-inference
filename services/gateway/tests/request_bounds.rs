@@ -268,6 +268,49 @@ async fn at_most_8192_messages_reach_the_router() -> TestResult {
 }
 
 #[tokio::test]
+async fn stop_accepts_4_sequences_of_256_bytes() -> TestResult {
+    let longest = "a".repeat(256);
+    let accepted = [
+        json!(longest),
+        json!(vec![longest.as_str(); 4]),
+        json!([]),
+        Value::Null,
+    ];
+    let mut cases = Vec::new();
+    for route in [CHAT, COMPLETIONS, RESPONSES] {
+        cases.extend(accepted.iter().map(|stop| (route, json!({"stop": stop}))));
+    }
+    cases.push((MESSAGES, json!({"stop_sequences": vec![longest; 4]})));
+    assert_accepted(&gateway(Vec::new()).await?, &cases).await?;
+
+    let refused = gateway(any_value()).await?;
+    // 86 characters, 258 bytes.
+    let multibyte = "\u{20ac}".repeat(86);
+    let lists = [
+        json!(["a", "b", "c", "d", "e"]),
+        json!(["a", "a".repeat(257)]),
+        json!([multibyte]),
+    ];
+    let mut cases = Vec::new();
+    for route in [CHAT, COMPLETIONS, RESPONSES] {
+        cases.push((route, json!({"stop": "a".repeat(257)}), "stop"));
+        cases.extend(
+            lists
+                .iter()
+                .map(|stop| (route, json!({"stop": stop}), "stop")),
+        );
+    }
+    assert_unsupported(&refused, &cases).await?;
+    for stop in lists {
+        let (status, body) = send(&refused, MESSAGES, &json!({"stop_sequences": stop})).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{stop}");
+        assert_eq!(body["error"]["message"], "unsupported_parameter", "{stop}");
+    }
+    assert_eq!(refused.hits.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn common_client_requests_pass() -> TestResult {
     let tools = json!([{"type":"function","function":{"name":"get_time","parameters":{}}}]);
     let nulls = json!({

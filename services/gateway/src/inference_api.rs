@@ -20,6 +20,8 @@ const MAXIMUM_MESSAGES: usize = 8192;
 /// The largest counts the `OpenAI` API accepts.
 const MAXIMUM_COMPLETION_LOGPROBS: f64 = 5.0;
 const MAXIMUM_TOP_LOGPROBS: f64 = 20.0;
+const MAXIMUM_STOP_SEQUENCES: usize = 4;
+const MAXIMUM_STOP_SEQUENCE_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Api {
@@ -141,6 +143,9 @@ impl Api {
         if count_exceeds(&payload["top_logprobs"], MAXIMUM_TOP_LOGPROBS) {
             return Err(RequestError::Unsupported("top_logprobs"));
         }
+        if !valid_stop(&payload["stop"]) {
+            return Err(RequestError::Unsupported("stop"));
+        }
         if !matches!(self, Self::Completions) {
             if payload["messages"]
                 .as_array()
@@ -182,6 +187,19 @@ impl Api {
 /// engine could read it as a number; `null` and booleans are not counts.
 fn count_exceeds(value: &Value, maximum: f64) -> bool {
     !(value.is_null() || value.is_boolean() || value.as_f64().is_some_and(|count| count <= maximum))
+}
+
+/// Bounds the count and length only; the router checks the types.
+fn valid_stop(value: &Value) -> bool {
+    let sequences = match value {
+        Value::Array(sequences) => sequences.as_slice(),
+        sequence => std::slice::from_ref(sequence),
+    };
+    sequences.len() <= MAXIMUM_STOP_SEQUENCES
+        && sequences
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|sequence| sequence.len() <= MAXIMUM_STOP_SEQUENCE_BYTES)
 }
 
 fn check_completions(payload: &Value) -> Result<(), RequestError> {

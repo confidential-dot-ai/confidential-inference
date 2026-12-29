@@ -388,9 +388,12 @@
                     "type": "integer"
                   },
                   "stop_sequences": {
+                    "description": "Each sequence is at most 256 bytes. More or longer sequences return 400 with the message `unsupported_parameter`.",
                     "type": "array",
+                    "maxItems": 4,
                     "items": {
-                      "type": "string"
+                      "type": "string",
+                      "maxLength": 256
                     }
                   },
                   "thinking": {
@@ -862,6 +865,7 @@
           },
           "n": {"$ref": "#/components/schemas/ChoiceCount"},
           "top_logprobs": {"$ref": "#/components/schemas/TopLogprobs"},
+          "stop": {"$ref": "#/components/schemas/Stop"},
           "reasoning_effort": {
             "description": "Reasoning effort tier (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or numeric budget (`1`..`100` integer or `0.0`..`0.99` float). Normalized with `chat_template_kwargs` at the gateway; invalid shapes return 400 `invalid_reasoning_parameter`.",
             "oneOf": [
@@ -892,6 +896,14 @@
         "maximum": 20,
         "description": "A deployment's `supportedParameters` can accept fewer values. Refused values return 400 `unsupported_parameter`."
       },
+      "Stop": {
+        "description": "One stop sequence or an array of at most 4, each at most 256 bytes. Refused values return 400 `unsupported_parameter`.",
+        "anyOf": [
+          {"type": "null"},
+          {"type": "string", "maxLength": 256},
+          {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 256}}
+        ]
+      },
       "CompletionRequest": {
         "type": "object",
         "required": ["model"],
@@ -908,6 +920,7 @@
           },
           "n": {"$ref": "#/components/schemas/ChoiceCount"},
           "best_of": {"$ref": "#/components/schemas/ChoiceCount"},
+          "stop": {"$ref": "#/components/schemas/Stop"},
           "logprobs": {"type": ["integer", "null"], "maximum": 5, "description": "Not accepted together with `echo: true`. Refused values return 400 `unsupported_parameter`."},
           "echo": {"type": ["boolean", "null"], "default": false},
           "stream": {"type": "boolean", "default": false},
@@ -1044,6 +1057,7 @@
           "model": {"type": "string"},
           "input": {"type": ["string", "array"], "description": "At most 8192 chat messages after translation."},
           "top_logprobs": {"$ref": "#/components/schemas/TopLogprobs"},
+          "stop": {"$ref": "#/components/schemas/Stop"},
           "instructions": {"type": "string"},
           "stream": {"type": "boolean", "default": false},
           "max_output_tokens": {"type": "integer"},

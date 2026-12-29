@@ -121,10 +121,11 @@ HTTP 400, before the router. `null` counts as absent.
 | `n`, `best_of` | 1, unless the configured `supportedParameters` accept more | `unsupported_parameter` |
 | Completions `logprobs` | At most 5, and not together with `echo: true` | `unsupported_parameter` |
 | `top_logprobs` | At most 20 | `unsupported_parameter` |
+| `stop`, Messages `stop_sequences` | At most 4 sequences of at most 256 bytes each | `unsupported_parameter` |
 | Chat Completions `tool_choice` | `auto`, `none`, `required`, or one named function | `unsupported_parameter` |
 
 A configured `supportedParameters` allowlist can narrow the bounds on
-`logprobs`, `top_logprobs` and `tool_choice`, but not widen them. On
+`logprobs`, `top_logprobs`, `stop` and `tool_choice`, but not widen them. On
 `/v1/messages`, the error carries the code as its `message`.
 
 ## Maintenance
