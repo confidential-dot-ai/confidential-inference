@@ -15,8 +15,9 @@ measurements and the mesh identity. The gateway authenticates API keys and
 forwards inference to the router and workers. It does not forward the API key
 to the inference engine. When it can identify a conversation from the opening
 text, the gateway derives its own opaque `X-SMG-Routing-Key` (an HMAC under a
-secret drawn at gateway start) and ignores any caller-supplied routing header,
-so the router cannot recover the API key or prompt text from it. That header
+secret derived from the API-key pepper and the caller's bearer) and ignores
+any caller-supplied routing header, so the router cannot recover the API key or
+prompt text from it. That header
 is read by any PD router whose launch plan sets `--prefill-policy manual` (in
 the pinned release, `dsv41-b300-4x-ced`, `dsv41-b200-1m`, `dsv41-b300-1m`, and
 `dsv41-b300-1m-ced`); the aggregated `sglang-router` (`cache_aware`) and plans

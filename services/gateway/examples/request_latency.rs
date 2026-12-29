@@ -2,12 +2,12 @@
 //! Run with `cargo run --release -p confidential-gateway --example request_latency`.
 //! Synthetic single-turn requests exclude networking, queuing and inference.
 
-use confidential_gateway::{request_body::shape, routing_key::RoutingKeys};
+use confidential_gateway::{request_body::shape, routing_key::RoutingPepper};
 use serde_json::{Value, json};
 use std::{hint::black_box, time::Instant};
 
 fn main() -> anyhow::Result<()> {
-    let keys = RoutingKeys::generate().map_err(|error| anyhow::anyhow!("{error}"))?;
+    let pepper = RoutingPepper::new(b"test pepper");
     for (name, unit, count, repetitions) in [
         ("short", "hello ", 32, 5000),
         ("text", "some words here ", 65_536, 24),
@@ -23,6 +23,7 @@ fn main() -> anyhow::Result<()> {
             for _ in 0..repetitions {
                 black_box(shape(black_box(&bytes)));
                 let payload: Value = serde_json::from_slice(&bytes)?;
+                let keys = pepper.routing_keys(black_box("bearer"));
                 black_box(keys.derive("key", "/v1/chat/completions", &payload));
                 let mut out = Vec::with_capacity(bytes.len() + 256);
                 serde_json::to_writer(&mut out, &payload)?;

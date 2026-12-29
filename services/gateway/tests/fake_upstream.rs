@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -14,22 +15,57 @@ use axum::{
     routing::post,
 };
 use confidential_gateway::{
-    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, metrics::GatewayMetrics, router,
+    ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, api_keys::KeyStore,
+    live_catalog::LiveModelCatalog, metrics::GatewayMetrics, router, router_with_admin_and_catalog,
+    routing_key::RoutingKeys,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 
-struct Keys;
+const PEPPER: &[u8; 32] = b"fake-upstream-api-key-pepper-001";
+const OTHER_PEPPER: &[u8; 32] = b"fake-upstream-api-key-pepper-002";
+const CHAT: &str = "/v1/chat/completions";
+/// A chat opening with its keys out of order. `routing_key_vectors.py` holds
+/// the same text.
+const CHAT_OPENING: &str = r#"{"model":"deepseek","messages":[{"role":"system","content":"Réponds en une ligne.\n\"brief\"\u2028\u0007"},{"role":"assistant"},{"role":"user","content":[{"type":"text","text":"Grüße, 世界","cache_control":{"type":"ephemeral","ttl":1.0}},{"type":"text","text":"second part"}]},{"role":"assistant","content":"later"}]}"#;
+// The output of `python3 routing_key_vectors.py`.
+const CHAT_KEY: &str = "3c3ac72ae1ae10561c9bbc231353ca27";
+const RESPONSES_KEY: &str = "b8887cffa9879b93f7c86b816f230e6e";
+const MESSAGES_KEY: &str = "b73844fbf86dd85bc68e875a8e531287";
+const SECOND_BEARER_KEY: &str = "76d69b33225d76191b3f4874a57dc4af";
+const OTHER_PEPPER_KEY: &str = "a4c79c236af207355d9b9c92efae387b";
+const ACCEPTED_SALT: &str = "7e842c1d3a0f00326cd612fea1561bce369c156cdca4fb5050004026c62dea51";
+const SECOND_BEARER_SALT: &str = "b73f992bc9bc688ed6ccd027850cc85520aae7ccfd8a9168ecd766062cf65299";
+const PARTITIONED_SALT: &str = "90c7c228ab4589942ed7a193db1fac1813de58b68946f86f27db1e2e2933be8a";
+
+/// Fixed bearers, and the routing keys of a key store.
+struct Keys(KeyStore);
 
 impl ApiKeyVerifier for Keys {
     fn verify_bearer(&self, value: &str) -> Option<String> {
         match value {
             "accepted" => Some("key_record_1".to_owned()),
+            value if value == second_bearer() => Some("key_record_1".to_owned()),
             "accepted-2" => Some("key_record_2".to_owned()),
             _ => None,
         }
     }
+
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        self.0.routing_keys(bearer)
+    }
+}
+
+fn keys(pepper: &[u8; 32]) -> Arc<Keys> {
+    Arc::new(Keys(
+        KeyStore::new(pepper.to_vec(), "").unwrap_or_else(|_| unreachable!()),
+    ))
+}
+
+/// A second bearer of `key_record_1`, at the 256-byte limit.
+fn second_bearer() -> String {
+    "0123456789abcdef".repeat(16)
 }
 
 struct Audit;
@@ -164,26 +200,31 @@ fn no_redirect_client() -> reqwest::Client {
 }
 
 fn app_with_client(address: SocketAddr, client: reqwest::Client) -> Router {
-    app_with_audit(address, client, Arc::new(Audit))
+    app_with_audit(address, client, Arc::new(Audit), PEPPER)
+}
+
+fn config(address: SocketAddr) -> GatewayConfig {
+    GatewayConfig {
+        catalog_model_ids: vec!["deepseek".to_owned()],
+        inference_model_ids: vec!["deepseek".to_owned()],
+        upstream_base_url: format!("http://{address}"),
+        maximum_body_bytes: 1_024 * 1_024,
+        upstream_timeout: Duration::from_secs(5),
+        protection: confidential_gateway::protection::ProtectionConfig::default(),
+        supported_parameters: Vec::new(),
+        provider_feed: None,
+    }
 }
 
 fn app_with_audit(
     address: SocketAddr,
     client: reqwest::Client,
     audit: Arc<dyn AuditSink>,
+    pepper: &[u8; 32],
 ) -> Router {
     router(
-        GatewayConfig {
-            catalog_model_ids: vec!["deepseek".to_owned()],
-            inference_model_ids: vec!["deepseek".to_owned()],
-            upstream_base_url: format!("http://{address}"),
-            maximum_body_bytes: 1_024 * 1_024,
-            upstream_timeout: Duration::from_secs(5),
-            protection: confidential_gateway::protection::ProtectionConfig::default(),
-            supported_parameters: Vec::new(),
-            provider_feed: None,
-        },
-        Arc::new(Keys),
+        config(address),
+        keys(pepper),
         audit,
         Arc::new(GatewayMetrics::new("test")),
         client,
@@ -224,7 +265,7 @@ async fn caller_ids_cannot_enter_audit_records_or_upstream_headers() {
         .await;
     });
     let audit = Arc::new(CapturedAudit::default());
-    let gateway = app_with_audit(address, no_redirect_client(), audit.clone());
+    let gateway = app_with_audit(address, no_redirect_client(), audit.clone(), PEPPER);
     let private = "PRIVATE_PROMPT_RESPONSE_CREDENTIAL_IN_CLIENT_ID";
     let mut public_ids = Vec::new();
     for (route, caller_id) in [
@@ -492,7 +533,7 @@ async fn gateway_preserves_public_model_for_both_completion_routes_and_streams()
 
 type RoutingCapture = Arc<Mutex<Vec<(Option<String>, Value)>>>;
 
-/// Record the routing header and cache salt received by the upstream.
+/// Record the routing header and body received by the upstream.
 async fn spawn_routing_capture() -> (SocketAddr, RoutingCapture, oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -506,11 +547,14 @@ async fn spawn_routing_capture() -> (SocketAddr, RoutingCapture, oneshot::Sender
             let key = headers
                 .get("x-smg-routing-key")
                 .map(|value| value.to_str().unwrap_or_default().to_owned());
+            let model = payload["model"].clone();
             observed
                 .lock()
                 .unwrap_or_else(|_| unreachable!())
-                .push((key, payload["cache_salt"].clone()));
-            Json(json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}))
+                .push((key, payload));
+            Json(
+                json!({"model": model, "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}),
+            )
         }
     };
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -535,7 +579,7 @@ async fn post_inference(
     route: &str,
     bearer: &str,
     client_key: Option<&str>,
-    body: &Value,
+    body: impl std::fmt::Display,
 ) {
     let mut request = Request::builder()
         .method("POST")
@@ -591,7 +635,7 @@ async fn gateway_keeps_a_conversation_on_one_routing_key() {
     for (route, bearer, client_key, body) in requests {
         post_inference(&app, route, bearer, client_key, body).await;
     }
-    let captured = keys.lock().unwrap_or_else(|_| unreachable!()).clone();
+    let captured = routed(&keys, "cache_salt");
     assert_eq!(captured.len(), 8);
     let (keys, salts): (Vec<_>, Vec<_>) = captured.into_iter().unzip();
     for key in [&keys[0], &keys[2], &keys[3], &keys[4]] {
@@ -615,5 +659,133 @@ async fn gateway_keeps_a_conversation_on_one_routing_key() {
             assert_eq!(salt, salts[0]);
         }
     }
+    let _ = stop.send(());
+}
+
+fn routed(captured: &RoutingCapture, field: &str) -> Vec<(Option<String>, Value)> {
+    let captured = captured.lock().unwrap_or_else(|_| unreachable!());
+    captured
+        .iter()
+        .map(|(key, payload)| (key.clone(), payload[field].clone()))
+        .collect()
+}
+
+fn expected(pairs: &[(&str, &str)]) -> Vec<(Option<String>, Value)> {
+    pairs
+        .iter()
+        .map(|(key, value)| (Some((*key).to_owned()), json!(value)))
+        .collect()
+}
+
+fn messages_request() -> Value {
+    json!({"model": "deepseek", "max_tokens": 16,
+    "system": [{"type": "text", "text": "Be "}, {"type": "text", "text": "brief."}],
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Hi"}, {"type": "text", "text": " there"}
+    ]}]})
+}
+
+fn parse(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| unreachable!())
+}
+
+#[tokio::test]
+async fn routing_keys_and_salts_match_the_derivation_vectors() {
+    let (address, captured, stop) = spawn_routing_capture().await;
+    let app = app(address);
+    let responses =
+        json!({"model": "deepseek", "instructions": "Sois bref.", "input": "Name a prime ≥ 7."});
+    let mut partitioned = parse(CHAT_OPENING);
+    partitioned["prompt_cache_key"] = json!("user-42");
+    let second_bearer = second_bearer();
+    let requests = [
+        (CHAT, "accepted", CHAT_OPENING.to_owned()),
+        ("/v1/responses", "accepted", responses.to_string()),
+        ("/v1/messages", "accepted", messages_request().to_string()),
+        (CHAT, second_bearer.as_str(), CHAT_OPENING.to_owned()),
+        (CHAT, "accepted", partitioned.to_string()),
+    ];
+    for (route, bearer, body) in requests {
+        post_inference(&app, route, bearer, None, body).await;
+    }
+    let vectors = expected(&[
+        (CHAT_KEY, ACCEPTED_SALT),
+        (RESPONSES_KEY, ACCEPTED_SALT),
+        (MESSAGES_KEY, ACCEPTED_SALT),
+        (SECOND_BEARER_KEY, SECOND_BEARER_SALT),
+        (CHAT_KEY, PARTITIONED_SALT),
+    ]);
+    assert_eq!(routed(&captured, "cache_salt"), vectors);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn gateways_with_one_pepper_give_a_conversation_one_routing_key() {
+    let (address, captured, stop) = spawn_routing_capture().await;
+    let mut next_turn = parse(CHAT_OPENING);
+    if let Some(messages) = next_turn["messages"].as_array_mut() {
+        messages.push(json!({"role": "user", "content": "again"}));
+    }
+    let first_gateway = app(address);
+    let second_gateway = app(address);
+    post_inference(&first_gateway, CHAT, "accepted", None, CHAT_OPENING).await;
+    post_inference(&second_gateway, CHAT, "accepted", None, &next_turn).await;
+    let vectors = expected(&[(CHAT_KEY, ACCEPTED_SALT), (CHAT_KEY, ACCEPTED_SALT)]);
+    assert_eq!(routed(&captured, "cache_salt"), vectors);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn another_pepper_gives_another_routing_key() {
+    let (address, captured, stop) = spawn_routing_capture().await;
+    let app = app_with_audit(address, no_redirect_client(), Arc::new(Audit), OTHER_PEPPER);
+    post_inference(&app, CHAT, "accepted", None, CHAT_OPENING).await;
+    let vectors = expected(&[(OTHER_PEPPER_KEY, ACCEPTED_SALT)]);
+    assert_eq!(routed(&captured, "cache_salt"), vectors);
+    let _ = stop.send(());
+}
+
+/// Two active deployments of `deepseek` at 50% each.
+fn two_deployments() -> Arc<LiveModelCatalog> {
+    let models = vec!["deepseek".to_owned()];
+    let catalog = LiveModelCatalog::with_routes_and_canary_keys(
+        models.clone(),
+        models,
+        BTreeMap::new(),
+        BTreeSet::new(),
+        true,
+        false,
+        None,
+    );
+    catalog.apply_upstream_models(BTreeSet::from(["deepseek-a".into(), "deepseek-b".into()]));
+    let deployment = |name: &str| {
+        json!({"deploymentId": name, "id": "deepseek", "backendModel": name, "state": "active",
+            "trafficPercent": 50, "price": {"currency": "USD", "inputPerMillionTokens": "1",
+            "outputPerMillionTokens": "1"}})
+    };
+    let feed = json!({"items": [deployment("deepseek-a"), deployment("deepseek-b")]});
+    catalog
+        .apply_catalog(&serde_json::from_value(feed).unwrap_or_else(|_| unreachable!()))
+        .unwrap_or_else(|_| unreachable!());
+    Arc::new(catalog)
+}
+
+#[tokio::test]
+async fn the_routing_key_picks_the_stated_deployment() {
+    let (address, captured, stop) = spawn_routing_capture().await;
+    let app = router_with_admin_and_catalog(
+        config(address),
+        two_deployments(),
+        keys(PEPPER),
+        Arc::new(Audit),
+        Arc::new(GatewayMetrics::new("test")),
+        no_redirect_client(),
+        None,
+        Router::new(),
+    );
+    post_inference(&app, CHAT, "accepted", None, CHAT_OPENING).await;
+    post_inference(&app, "/v1/messages", "accepted", None, messages_request()).await;
+    let vectors = expected(&[(CHAT_KEY, "deepseek-b"), (MESSAGES_KEY, "deepseek-a")]);
+    assert_eq!(routed(&captured, "model"), vectors);
     let _ = stop.send(());
 }

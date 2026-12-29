@@ -10,6 +10,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
+use confidential_gateway::routing_key::{RoutingKeys, RoutingPepper};
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
     admin_client::{self, AdminClient},
@@ -26,6 +27,9 @@ struct Keys;
 impl ApiKeyVerifier for Keys {
     fn verify_bearer(&self, _: &str) -> Option<String> {
         None
+    }
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        RoutingPepper::new(b"test pepper").routing_keys(bearer)
     }
 }
 

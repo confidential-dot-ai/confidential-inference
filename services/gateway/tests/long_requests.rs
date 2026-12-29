@@ -12,6 +12,7 @@ use axum::{
     response::Response,
     routing::post,
 };
+use confidential_gateway::routing_key::{RoutingKeys, RoutingPepper};
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
     metrics::{GatewayMetrics, MetricsSource},
@@ -28,6 +29,9 @@ impl ApiKeyVerifier for Keys {
         bearer
             .strip_prefix("valid-")
             .map(|key| format!("key-{key}"))
+    }
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        RoutingPepper::new(b"test pepper").routing_keys(bearer)
     }
 }
 
