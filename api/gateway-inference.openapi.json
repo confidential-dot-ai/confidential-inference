@@ -3,7 +3,7 @@
   "info": {
     "title": "Confidential Inference Public Gateway API",
     "version": "1.0.0",
-    "description": "This contract defines the real public API of the Rust gateway in services/gateway. The gateway sits behind the c8s tls-lb, which terminates public TLS inside the TEE and forwards HTTP to the gateway process. `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` are OpenAI-compatible: request and response bodies follow the OpenAI chat-completions, legacy-completions, and Responses API shapes. The SGLang worker serves `/v1/responses` natively and the sglang-router forwards it; the gateway does not translate it. The gateway translates `/v1/messages` to Chat Completions. On the OpenAI routes, the gateway itself validates the `model` field on inference requests (services/gateway/src/lib.rs, `proxy_inference`); it forwards the rest of the body to the upstream sglang-router unchanged. Bearer tokens authenticate with `Authorization: Bearer <api-key>` (services/gateway/src/lib.rs, `authenticate`). Every response carries an `X-Request-ID` header (services/gateway/src/lib.rs, `request_id`); a caller may supply this header on the request, and the gateway echoes a valid value back or generates one. Every response also carries a fresh server-generated `X-CI-Request-ID`, which identifies the internal audit record and upstream request. Caller values cannot set this ID. It is exposed to browser clients. The caller-facing `X-Request-ID` is never used as the audit ID. The gateway sends the router an `X-SMG-Routing-Key` header that keeps one conversation on one inference worker (services/gateway/src/routing_key.rs); a caller may supply its own conversation key in the same header."
+    "description": "This contract defines the real public API of the Rust gateway in services/gateway. The gateway sits behind the c8s tls-lb, which terminates public TLS inside the TEE and forwards HTTP to the gateway process. `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` are OpenAI-compatible: request and response bodies follow the OpenAI chat-completions, legacy-completions, and Responses API shapes. The SGLang worker serves `/v1/responses` natively and the sglang-router forwards it; the gateway does not translate it. The gateway translates `/v1/messages` to Chat Completions. On the OpenAI routes, the gateway itself validates the `model` field on inference requests (services/gateway/src/lib.rs, `proxy_inference`) and bounds the request parameters (services/gateway/src/inference_api.rs). Bearer tokens authenticate with `Authorization: Bearer <api-key>` (services/gateway/src/lib.rs, `authenticate`). Every response carries an `X-Request-ID` header (services/gateway/src/lib.rs, `request_id`); a caller may supply this header on the request, and the gateway echoes a valid value back or generates one. Every response also carries a fresh server-generated `X-CI-Request-ID`, which identifies the internal audit record and upstream request. Caller values cannot set this ID. It is exposed to browser clients. The caller-facing `X-Request-ID` is never used as the audit ID. The gateway sends the router an `X-SMG-Routing-Key` header that keeps one conversation on one inference worker (services/gateway/src/routing_key.rs); a caller may supply its own conversation key in the same header."
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "servers": [
@@ -158,7 +158,7 @@
         "operationId": "createChatCompletion",
         "tags": ["inference"],
         "summary": "Create an OpenAI-compatible chat completion",
-        "description": "This route accepts an OpenAI chat-completions request and proxies it to the sglang-router upstream (services/gateway/src/lib.rs, `chat_completions` calls `proxy_inference`). The gateway itself checks only that the body is valid JSON and that `model` names one authorized model. It does not validate `messages`; the upstream sglang service performs OpenAI request validation. Set `stream: true` for a `text/event-stream` response.",
+        "description": "This route accepts an OpenAI chat-completions request and proxies it to the sglang-router upstream (services/gateway/src/lib.rs, `chat_completions` calls `proxy_inference`). The gateway itself checks that the body is valid JSON and that `model` names one authorized model. It also applies the bounds in the request schema; the upstream sglang service performs OpenAI request validation. Set `stream: true` for a `text/event-stream` response.",
         "security": [{"bearerAuth": []}],
         "parameters": [{"$ref": "#/components/parameters/RoutingKey"}],
         "requestBody": {
@@ -279,7 +279,7 @@
           "inference"
         ],
         "summary": "Create an Anthropic-compatible message",
-        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request. Text, thinking blocks, thinking controls, output_config.effort, custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Image blocks are rejected with 400 `unsupported_modality`. Thinking controls mirror Anthropic's vocabulary: `thinking.type: 'disabled'` wins over `output_config.effort`, `budget_tokens` (>= 1024) is validated but not forwarded as an upstream token cap, `display` is accepted for SDK compatibility, and thinking output is read from upstream `reasoning_content`. Set stream to true for Messages SSE events. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`). The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. Version and beta headers do not enable provider-specific features.",
+        "description": "The gateway converts Messages requests to Chat Completions on the hosted model. Use the full conversation in each request, at most 8192 chat messages after translation. Text, thinking blocks, thinking controls, output_config.effort, custom tool definitions, tool_use, tool_result, system text, stop_sequences and tool_choice are supported. Image blocks are rejected with 400 `unsupported_modality`. Thinking controls mirror Anthropic's vocabulary: `thinking.type: 'disabled'` wins over `output_config.effort`, `budget_tokens` (>= 1024) is validated but not forwarded as an upstream token cap, `display` is accepted for SDK compatibility, and thinking output is read from upstream `reasoning_content`. Set stream to true for Messages SSE events. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`). The final message_delta carries token counts because Chat Completions reports usage at the end. Cache reads are excluded from input_tokens and reported in cache_read_input_tokens. Cache-control hints are accepted but do not guarantee a cache entry. Customer metadata is discarded. Server tools, documents and other unsupported fields return 400. This route does not add Claude model weights or implement count_tokens. A matched stop string is reported as stop_sequence when the upstream supplies matched_stop. Otherwise a normal stop is reported as end_turn. Authorization takes precedence over x-api-key. Version and beta headers do not enable provider-specific features.",
         "security": [
           {
             "bearerAuth": []
@@ -826,10 +826,10 @@
       "ChatCompletionRequest": {
         "type": "object",
         "required": ["model"],
-        "description": "The gateway itself requires only `model` (services/gateway/src/lib.rs, `proxy_inference`). The upstream sglang-router enforces the full OpenAI chat-completions contract, including a `messages` array. `tools` and `tool_choice` pass through to the upstream unchanged.",
+        "description": "The gateway itself requires only `model` (services/gateway/src/lib.rs, `proxy_inference`). The upstream sglang-router enforces the full OpenAI chat-completions contract, including a `messages` array. `tools` passes through to the upstream unchanged.",
         "properties": {
           "model": {"type": "string", "description": "Must equal the one model the deployment authorizes for inference. GET /v1/models may list additional catalog entries that are not accepted here."},
-          "messages": {"type": "array", "items": {"$ref": "#/components/schemas/ChatMessage"}},
+          "messages": {"type": "array", "maxItems": 8192, "items": {"$ref": "#/components/schemas/ChatMessage"}},
           "stream": {"type": "boolean", "default": false},
           "stream_options": {
             "type": "object",
@@ -840,14 +840,28 @@
           },
           "tools": {"type": "array", "items": {"$ref": "#/components/schemas/Tool"}},
           "tool_choice": {
-            "description": "\"auto\", \"none\", \"required\", or an object naming one required tool.",
+            "description": "\"auto\", \"none\", \"required\", or an object naming one function. Other values return 400 `unsupported_parameter`.",
             "anyOf": [
+              {"type": "null"},
               {"const": "auto"},
               {"const": "none"},
               {"const": "required"},
-              {"type": "object"}
+              {
+                "type": "object",
+                "required": ["type", "function"],
+                "properties": {
+                  "type": {"const": "function"},
+                  "function": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {"name": {"type": "string", "minLength": 1}}
+                  }
+                }
+              }
             ]
           },
+          "n": {"$ref": "#/components/schemas/ChoiceCount"},
+          "top_logprobs": {"$ref": "#/components/schemas/TopLogprobs"},
           "reasoning_effort": {
             "description": "Reasoning effort tier (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) or numeric budget (`1`..`100` integer or `0.0`..`0.99` float). Normalized with `chat_template_kwargs` at the gateway; invalid shapes return 400 `invalid_reasoning_parameter`.",
             "oneOf": [
@@ -869,13 +883,33 @@
           }
         }
       },
+      "ChoiceCount": {
+        "type": ["integer", "null"],
+        "description": "Only `1` by default. A deployment's `supportedParameters` can accept other values. Refused values return 400 `unsupported_parameter`."
+      },
+      "TopLogprobs": {
+        "type": ["integer", "null"],
+        "maximum": 20,
+        "description": "A deployment's `supportedParameters` can accept fewer values. Refused values return 400 `unsupported_parameter`."
+      },
       "CompletionRequest": {
         "type": "object",
         "required": ["model"],
         "description": "The gateway itself requires only `model`. The upstream enforces the full OpenAI legacy-completions contract, including a `prompt`.",
         "properties": {
           "model": {"type": "string"},
-          "prompt": {"type": ["string", "array"]},
+          "prompt": {
+            "description": "One prompt (a string or one flat list of token IDs), or an array of at most 16 prompts. More prompts return 400 `too_many_prompts`.",
+            "anyOf": [
+              {"type": "string"},
+              {"type": "array", "items": {"type": "integer"}},
+              {"type": "array", "maxItems": 16, "items": {"type": ["string", "array"]}}
+            ]
+          },
+          "n": {"$ref": "#/components/schemas/ChoiceCount"},
+          "best_of": {"$ref": "#/components/schemas/ChoiceCount"},
+          "logprobs": {"type": ["integer", "null"], "maximum": 5, "description": "Not accepted together with `echo: true`. Refused values return 400 `unsupported_parameter`."},
+          "echo": {"type": ["boolean", "null"], "default": false},
           "stream": {"type": "boolean", "default": false},
           "stream_options": {
             "type": "object",
@@ -1008,7 +1042,8 @@
         "description": "The gateway itself requires only `model` and the stateless rules below. The upstream enforces the rest of the OpenAI Responses API request contract, including `input`.",
         "properties": {
           "model": {"type": "string"},
-          "input": {"type": ["string", "array"]},
+          "input": {"type": ["string", "array"], "description": "At most 8192 chat messages after translation."},
+          "top_logprobs": {"$ref": "#/components/schemas/TopLogprobs"},
           "instructions": {"type": "string"},
           "stream": {"type": "boolean", "default": false},
           "max_output_tokens": {"type": "integer"},
@@ -1108,20 +1143,22 @@
     },
     "responses": {
       "InvalidJson": {
-        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`). Any non-null upstream request parameter not in the gateway's `supportedParameters` allowlist (from the recipe's `behavior.supportedParameters`, or the built-in OpenAI default), or set to a disallowed value, gets `unsupported_parameter`, before the router; the message names the parameter when it is a safe identifier.",
+        "description": "The body is not valid JSON (`invalid_json`), or `model` is missing (`model_required`). A completions request with more than 16 prompts gets `too_many_prompts`, and a request that translates to more than 8192 chat messages gets `too_many_messages`. Any non-null upstream request parameter not in the gateway's `supportedParameters` allowlist (from the recipe's `behavior.supportedParameters`, or the built-in OpenAI default), or set to a value that the allowlist or a fixed bound does not accept, gets `unsupported_parameter`, before the router; the message names the parameter when it is a safe identifier.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
             "examples": {
               "invalidJson": {"value": {"error": {"code": "invalid_json", "message": "Bad Request"}}},
               "modelRequired": {"value": {"error": {"code": "model_required", "message": "Bad Request"}}},
+              "tooManyPrompts": {"value": {"error": {"code": "too_many_prompts", "message": "Bad Request"}}},
+              "tooManyMessages": {"value": {"error": {"code": "too_many_messages", "message": "Bad Request"}}},
               "unsupportedParameter": {"value": {"error": {"code": "unsupported_parameter", "message": "The model does not support the request parameter `n` with this value. Remove it."}}}
             }
           }
         }
       },
       "InvalidResponsesRequest": {
-        "description": "The body is not valid JSON (`invalid_json`), `model` is missing (`model_required`), or the request asks for server-side state (`stateful_responses_not_supported`): a non-null `previous_response_id` or `conversation`, or `store` or `background` with a value other than `false` or `null`. The message names the refused field. Any non-null upstream request parameter not in the gateway's `supportedParameters` allowlist (from the recipe's `behavior.supportedParameters`, or the built-in OpenAI default), or set to a disallowed value, gets `unsupported_parameter`, before the router; the message names the parameter when it is a safe identifier.",
+        "description": "The body is not valid JSON (`invalid_json`), `model` is missing (`model_required`), or the request asks for server-side state (`stateful_responses_not_supported`): a non-null `previous_response_id` or `conversation`, or `store` or `background` with a value other than `false` or `null`. The message names the refused field. An `input` that translates to more than 8192 chat messages gets `too_many_messages`. Any non-null upstream request parameter not in the gateway's `supportedParameters` allowlist (from the recipe's `behavior.supportedParameters`, or the built-in OpenAI default), or set to a value that the allowlist or a fixed bound does not accept, gets `unsupported_parameter`, before the router; the message names the parameter when it is a safe identifier.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
