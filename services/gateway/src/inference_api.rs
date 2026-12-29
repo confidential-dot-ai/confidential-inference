@@ -14,6 +14,13 @@ use axum::{
 use serde_json::{Value, json};
 use std::io;
 
+const MAXIMUM_PROMPTS: usize = 16;
+/// Counted on the translated Chat Completions body.
+const MAXIMUM_MESSAGES: usize = 8192;
+/// The largest counts the `OpenAI` API accepts.
+const MAXIMUM_COMPLETION_LOGPROBS: f64 = 5.0;
+const MAXIMUM_TOP_LOGPROBS: f64 = 20.0;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Api {
     Completions,
@@ -40,21 +47,27 @@ pub(crate) enum RequestError {
     Messages(&'static str),
     Responses(ResponsesError),
     Chat(&'static str),
+    /// The request holds more items than the gateway accepts.
+    TooMany(&'static str),
+    /// The value of this parameter is not supported.
+    Unsupported(&'static str),
 }
 
 impl RequestError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Responses(err) => err.code(),
-            Self::Messages(code) | Self::Chat(code) => code,
+            Self::Messages(code) | Self::Chat(code) | Self::TooMany(code) => code,
+            Self::Unsupported(_) => "unsupported_parameter",
         }
     }
     pub(crate) fn response(self) -> Response<Body> {
         match self {
             Self::Responses(err) => err.response(),
-            Self::Messages(code) | Self::Chat(code) => {
+            Self::Messages(code) | Self::Chat(code) | Self::TooMany(code) => {
                 crate::client_error(StatusCode::BAD_REQUEST, code)
             }
+            Self::Unsupported(name) => unsupported_parameter_response(name),
         }
     }
 }
@@ -113,15 +126,30 @@ impl Api {
                 }
             }
             Self::ChatCompletions => {
+                if !valid_chat_tool_choice(&payload["tool_choice"]) {
+                    return Err(RequestError::Unsupported("tool_choice"));
+                }
                 prepare_chat_completions(payload).map_err(RequestError::Chat)?
             }
             Self::Completions => {
-                return Ok(PreparedRequest {
+                check_completions(payload)?;
+                PreparedRequest {
                     exclude_reasoning: false,
-                });
+                }
             }
         };
-        merge_leading_system_messages(payload);
+        if count_exceeds(&payload["top_logprobs"], MAXIMUM_TOP_LOGPROBS) {
+            return Err(RequestError::Unsupported("top_logprobs"));
+        }
+        if !matches!(self, Self::Completions) {
+            if payload["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.len() > MAXIMUM_MESSAGES)
+            {
+                return Err(RequestError::TooMany("too_many_messages"));
+            }
+            merge_leading_system_messages(payload);
+        }
         Ok(prepared)
     }
 
@@ -146,6 +174,42 @@ impl Api {
             Self::ChatCompletions => IntermediateUsage::Remove,
             // Their converted events never carry an upstream `usage` object.
             Self::Messages | Self::Responses => IntermediateUsage::Pass,
+        }
+    }
+}
+
+/// Whether a count is above `maximum`. A string is refused too, because the
+/// engine could read it as a number; `null` and booleans are not counts.
+fn count_exceeds(value: &Value, maximum: f64) -> bool {
+    !(value.is_null() || value.is_boolean() || value.as_f64().is_some_and(|count| count <= maximum))
+}
+
+fn check_completions(payload: &Value) -> Result<(), RequestError> {
+    // One flat list of token IDs is one prompt.
+    if payload["prompt"].as_array().is_some_and(|prompts| {
+        prompts.len() > MAXIMUM_PROMPTS && !prompts.iter().all(Value::is_number)
+    }) {
+        return Err(RequestError::TooMany("too_many_prompts"));
+    }
+    // `echo` with `logprobs` asks for the logprobs of every prompt token.
+    let logprobs = &payload["logprobs"];
+    let echo = !matches!(payload["echo"], Value::Null | Value::Bool(false));
+    if count_exceeds(logprobs, MAXIMUM_COMPLETION_LOGPROBS) || (echo && !logprobs.is_null()) {
+        return Err(RequestError::Unsupported("logprobs"));
+    }
+    Ok(())
+}
+
+/// The same choices as the Responses translation: a mode or one named function.
+fn valid_chat_tool_choice(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(mode) => matches!(mode.as_str(), "auto" | "none" | "required"),
+        _ => {
+            value["type"] == "function"
+                && value["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
         }
     }
 }
