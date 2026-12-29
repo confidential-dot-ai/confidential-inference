@@ -40,6 +40,9 @@ for the old node images, for rollback), and a new record covers the new driver:
    how it was compared) to `source`.
 5. Cut a framework release that contains the record. The deployment policy can
    name it in `cdi.input` and `cdi.driverVersion` only from that release on.
+   For dedicated endpoints, `scripts/render-endpoints.py` takes the record
+   that lists the release's node image. A release where none does comes
+   without `dedicated-endpoints.json`.
 
 Before the release's own node image moves to the new driver, some node pools
 can run it already (a pair set with `nvidiaDriver`, on a later C8s worker).

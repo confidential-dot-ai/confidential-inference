@@ -6,12 +6,18 @@ snapshots remain in Git history.
 
 The framework release is the software: the image digests, the Helm chart,
 the C8s release with its node and Trust Authority guest images, and the tools that
-render an allowlist. It holds no environment value: no allowlist, no Helm
+render an allowlist. Its manifest holds no environment value: no allowlist, no Helm
 values, no model, no hostname, no address, no mesh CA. Each environment keeps
 its own values and allowlist policy in the deployment repository. Each
 deployment renders its allowlist from a verified framework release and its
 environment with `scripts/render-allowlist.py`. See the terms in
 [README.md](../README.md#terms).
+
+A dedicated endpoint, one gateway for one organization and the model of one
+recipe, needs no render of its own when the release has
+`dedicated-endpoints.json`: its allowlist and values, in a file with a
+signature of its own and with placeholders for what is the endpoint's own. A
+release can come without that file ("The release build" below).
 
 The repository holds no digest of an image that it builds. The release build
 takes each one from the publication evidence and base release manifest, so a
@@ -34,6 +40,7 @@ publication controls. See the evidence checks below.
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit |
 | `inputs/c8s-component-sets/<commit>.json` | `bump-c8s.py` | The component set file of a pinned C8s commit: the bytes of the `component-set-tdx.json` asset of its release. The release manifest binds its SHA-256 as `c8s.componentSet.sha256` |
+| `endpoint/` | A person | What `render-endpoints.py` renders a dedicated endpoint with: the settings that every endpoint has (`values.yaml`), the values that each one has of its own (`holes.json`), and the allowlist policy of its containers (`allowlist-policy.json`) |
 | `trust/` | A person | The release-signing policy and the Sigstore trusted root |
 
 ## The release build
@@ -58,6 +65,22 @@ the manifest with no credentials (`check-public-images.py`). It refuses to
 sign a manifest that names an image a client cannot pull. To run the same
 check on a downloaded release: `python3 scripts/check-public-images.py
 release-bundle.json`.
+
+The workflow then renders what a dedicated endpoint runs, for each recipe, and
+adds two more assets to the release: `dedicated-endpoints.json`, with the
+allowlist and the chart values of an endpoint, and its signature
+`dedicated-endpoints.sigstore.json`. The top of `scripts/render-endpoints.py`
+describes the file and how to use it, and `docs/verification.md` how to check
+the signature. The file names the release manifest by its SHA-256, so it is
+not in the manifest. When this step fails, the release stays as it is, without
+the file or with only its signature; run the failed jobs again.
+
+The tests compare the file with direct renders of every recipe, without a
+cluster. So before the first endpoint is installed from it, and again when
+`release/endpoint/` changes, try one recipe on a cluster like the one that
+`release/endpoint/values.yaml` describes: take the steps at the top of
+`scripts/render-endpoints.py`, and send a small request and one of more than
+1 MiB. Nobody has done that yet.
 
 The build takes the image digests from two sources — the publication artifact
 of a `release-images` run on `main` or the matching protected `release/X.Y`
@@ -399,7 +422,10 @@ that reads it before the deployment takes an allowlist that has it. A
 deployment on an older C8s moves through such a release first, or starts
 again on the new one.
 
-The allowlist pins the `kubernetes` Service address `10.53.0.1`. From C8s
+The allowlist pins the `kubernetes` Service address that its policy names
+(`kubernetes.serviceHost`): `10.53.0.1`, and `10.95.0.1` for a dedicated
+endpoint (`endpoint/allowlist-policy.json`). From C8s
 v0.99.29 the control plane runs outside the TEE and the worker's launch file
 sets the Service range (`kubernetes.serviceCIDR`). Both must give the
-`kubernetes` Service `10.53.0.1`; the charts assume `10.53.0.0/16`.
+`kubernetes` Service the same address. The chart's staging validation assumes
+`10.53.0.1`, and an endpoint doesn't have it.

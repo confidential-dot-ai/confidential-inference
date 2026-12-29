@@ -756,6 +756,11 @@ router:
   # queue of queueSize for up to queueTimeoutSeconds); the chart refuses a
   # value below inference.replicas x the worker's maxRunningRequests.
   maxConcurrentRequests: 0
+  # Whether the router stops sending to a worker for 5 s after 5 transport
+  # faults in a row. auto: only with inference.replicas above 1, since one
+  # worker has no peer. enabled: with one too, so the router's arguments, and
+  # its allowlist entry, are the same for any number of replicas.
+  circuitBreaker: auto
   queueSize: 100
   queueTimeoutSeconds: 60
   # A router roll must not cut streams. The old pod leaves the Service at

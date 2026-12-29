@@ -266,7 +266,7 @@ spec:
             - --health-check-interval-secs=2
             - --health-check-timeout-secs=5
             - --health-failure-threshold=3
-            {{- if eq (int .Values.inference.replicas) 1 }}
+            {{- if and (eq (int .Values.inference.replicas) 1) (ne .Values.router.circuitBreaker "enabled") }}
             # One worker: with no peer to fail over to, an open circuit would
             # only turn transient failures into a service-wide 503 window for
             # the cooldown, so the breaker is disabled. The health checks above

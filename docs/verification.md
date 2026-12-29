@@ -104,6 +104,23 @@ re-render a deployment allowlist with `scripts/render-allowlist.py`, you need
 `gh` signed in to GitHub (it downloads the pinned C8s release statement and its
 allowlist seed) in addition to `cosign`; the render stops without both.
 
+A release can also have `dedicated-endpoints.json`: for each
+recipe, the allowlist and the chart values of a dedicated endpoint. The same
+workflow signs it:
+
+```sh
+curl -fsSL --remote-name-all "https://github.com/confidential-dot-ai/confidential-inference/releases/download/$RELEASE/"{dedicated-endpoints.json,dedicated-endpoints.sigstore.json}
+cosign verify-blob --bundle dedicated-endpoints.sigstore.json \
+  --certificate-identity "https://github.com/confidential-dot-ai/confidential-inference/.github/workflows/release-bundle.yml@refs/tags/$RELEASE" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com dedicated-endpoints.json
+test "$(jq -r .release.bundleSha256 dedicated-endpoints.json)" = "sha256:$(sha256sum release-bundle.json | cut -d' ' -f1)" && echo "same release"
+diff <(jq -r '.recipes | keys[]' dedicated-endpoints.json) <(jq -r '.recipes.recipes | keys[]' release-bundle.json) && echo "same recipes"
+```
+
+Require `Verified OK`, `same release` and `same recipes`. The top of
+[scripts/render-endpoints.py](../scripts/render-endpoints.py) says how to fill
+in a recipe.
+
 ## 3. Pin the worker's launch file
 
 This step applies to every release that pins C8s v0.99.29 or later. The release's MRTD,
