@@ -43,7 +43,9 @@ C8S_GUEST_STATEMENT = "guest-statement.json"
 C8S_GUEST_BUNDLE = "guest-statement.sigstore.json"
 # This workflow runs on main and signs the guest images of every release, betas included.
 C8S_GUEST_SIGNER = f"https://github.com/{C8S_REPOSITORY}/.github/workflows/c8s-image-publish.yml@refs/heads/main"
-C8S_REGISTRY = "ghcr.io/confidential-dot-ai/"
+# The router image, the only core image that C8s does not build. No C8s statement names it: the
+# component inventory of the signed commit pins it.
+NGINX_REPOSITORY = "nginx/nginx-unprivileged"
 C8S_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHART = re.compile(r"ghcr\.io/confidential-dot-ai/charts/c8s-cloud@sha256:[0-9a-f]{64}")
@@ -192,13 +194,13 @@ def signed_guest_statement(tag: str, commit: str, directory: Path,
 
 def require_signed_images(c8s: dict[str, Any], signed: dict[str, Any]) -> None:
     """Require the pinned C8s images to be the ones that the signed statements of the release name:
-    the core images in the release statement `signed`, the guest images in the guest statement."""
+    the core images except NGINX_REPOSITORY in the release statement `signed`, the guest images in
+    the guest statement."""
     tag = c8s["release"]
     images = signed.get("images")
     for reference in c8s["coreImages"]:
         repository, _, digest = reference.partition("@")
-        # The router nginx image comes from another registry; the chart of the signed commit pins it.
-        if repository.startswith(C8S_REGISTRY) and (not isinstance(images, dict) or images.get(repository) != digest):
+        if repository != NGINX_REPOSITORY and (not isinstance(images, dict) or images.get(repository) != digest):
             raise ReleaseError(f"the signed c8s {tag} statement does not name the pinned core image {reference}")
     with tempfile.TemporaryDirectory(prefix="c8s-guests-") as directory:
         statement = signed_guest_statement(tag, c8s["sourceCommit"], Path(directory))

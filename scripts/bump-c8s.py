@@ -12,7 +12,8 @@ Usage:
 1. reads the published digests of the tag from the registry with crane: the
    core images of the chart component inventory, the worker guest image and
    the Trust Authority guest image (C8s v0.99.0 and later). The signed
-   release and guest statements of the tag must name the same digests;
+   release and guest statements of the tag must name the same digests,
+   except the nginx image, which C8s does not build;
 2. writes the new `c8s` mapping and the c8s operator image
    (images.c8sOperator) into release/spec.yaml, and the operator image into
    the release test overlay (tests/release-v1/fixtures/release-values.yaml).

@@ -152,7 +152,8 @@ Downloading the base release needs no token; the build sends `GH_TOKEN` to
 GitHub when it is set. Verifying the base release needs `cosign`. The build
 also takes the C8s seed images from the signed release of the pinned C8s
 commit, so it needs `gh` signed in to GitHub and `cosign`. The signed release
-statement must name each pinned C8s core image, and the signed guest statement
+statement must name each pinned C8s core image except `nginx/nginx-unprivileged`,
+which C8s does not build, and the signed guest statement
 (`guest-statement.json`) the pinned worker and Trust Authority guest images and
 their manifests. Otherwise the build stops.
 

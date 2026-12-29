@@ -14,8 +14,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import c8s_release  # noqa: E402
 
 TAG, COMMIT = "v0.144.0", "a" * 40
-WORKER, TA = c8s_release.C8S_REGISTRY + "guests/worker", c8s_release.C8S_REGISTRY + "guests/trust-authority"
-OPERATOR = c8s_release.C8S_REGISTRY + "c8s-operator"
+REGISTRY = "ghcr.io/confidential-dot-ai/"
+WORKER, TA = REGISTRY + "guests/worker", REGISTRY + "guests/trust-authority"
+OPERATOR = REGISTRY + "c8s-operator"
 
 
 def digest(digit: str) -> str:
@@ -30,7 +31,7 @@ PINS = {
     "taImage": {"reference": TA, "digest": digest("6")},
     "taManifestArtifact": {"digest": digest("7"), "manifestJson": digest("8")},
 }
-SIGNED = {"images": {OPERATOR: digest("1"), c8s_release.C8S_REGISTRY + "get-cert": digest("9")}}
+SIGNED = {"images": {OPERATOR: digest("1"), REGISTRY + "get-cert": digest("9")}}
 GUESTS = {
     "repository": c8s_release.C8S_REPOSITORY, "tag": TAG, "commit": COMMIT,
     "guests": {
@@ -52,6 +53,9 @@ class SignedImageTests(unittest.TestCase):
         for images in ({}, None, {OPERATOR: digest("0")}):
             with self.subTest(images=images), self.assertRaisesRegex(c8s_release.ReleaseError, "pinned core image"):
                 self.require(signed={"images": images})
+        for moved in ("registry.example/c8s-operator", "c8s-operator", "registry.example/nginx/nginx-unprivileged"):
+            with self.subTest(moved=moved), self.assertRaisesRegex(c8s_release.ReleaseError, "pinned core image"):
+                self.require(pins={**PINS, "coreImages": [f"{moved}@{digest('1')}"]})
         for path in (("nodeImage", "digest"), ("nodeManifestArtifact", "digest"), ("nodeManifestArtifact", "manifestJson"),
                      ("taImage", "digest"), ("taManifestArtifact", "digest"), ("taManifestArtifact", "manifestJson")):
             pins = copy.deepcopy(PINS)
