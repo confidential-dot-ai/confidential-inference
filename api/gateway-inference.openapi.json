@@ -30,12 +30,12 @@
     "requestBodyTimeoutSeconds": 10,
     "streamIdleTimeoutSeconds": 60,
     "globalRequestConcurrency": 256,
-    "perClientAddressConcurrency": 16,
+    "perClientAddressConcurrency": 128,
     "requestsPerClientAddressPerSecond": 30,
     "inferenceConcurrency": 64,
     "inferenceQueueDepth": 64,
     "inferenceQueueTimeoutSeconds": 2,
-    "perApiKeyInferenceConcurrency": 4
+    "perApiKeyInferenceConcurrency": 24
   },
   "tags": [
     {"name": "health", "description": "Liveness and readiness."},
