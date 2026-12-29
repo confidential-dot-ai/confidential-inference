@@ -39,6 +39,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   BUILDX_VERSION: v0.36.1
+  BUILDX_SHA256: 48af8a397ebd60178778bf63611dbcebe5f5e7a9be90eb9147b24b9587455778
   BUILDKIT_IMAGE: moby/buildkit@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8
 
 jobs:
@@ -145,13 +146,22 @@ jobs:
           test -f "${{ matrix.dockerfile }}"
           printf 'epoch=%s\n' "$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
 
+      - name: install buildx
+        run: |
+          curl -fsSL -o /tmp/docker-buildx \
+            "https://github.com/docker/buildx/releases/download/$BUILDX_VERSION/buildx-$BUILDX_VERSION.linux-amd64"
+          echo "$BUILDX_SHA256  /tmp/docker-buildx" | sha256sum --check --strict
+          install -D -m 0755 /tmp/docker-buildx "$HOME/.docker/cli-plugins/docker-buildx"
+          docker buildx version | grep -F " $BUILDX_VERSION "
+
+      # Without a version, the action runs the Buildx of the step before and downloads none.
       - name: setup buildx
         id: builder
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
         with:
           name: release-${{ matrix.pass }}-${{ github.run_id }}-${{ matrix.image }}
           driver: docker-container
-          version: ${{ env.BUILDX_VERSION }}
+          cache-binary: false
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       - name: build image

@@ -122,7 +122,18 @@ class ImagePublicationTests(unittest.TestCase):
         self.assertNotIn("concurrency", workflow)
         for name, job in workflow["jobs"].items():
             self.assertNotIn("concurrency", job, name)
-        self.assertIn("github.run_id", workflow["jobs"]["reproducibility"]["steps"][2]["with"]["name"])
+        self.assertIn("github.run_id", workflow["jobs"]["reproducibility"]["steps"][3]["with"]["name"])
+
+    def test_the_audit_builds_with_the_checked_buildx_binary(self):
+        import yaml
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-images.yml").read_text())
+        self.assertRegex(workflow["env"]["BUILDX_SHA256"], r"\A[0-9a-f]{64}\Z")
+        steps = workflow["jobs"]["reproducibility"]["steps"]
+        setup = next(i for i, step in enumerate(steps) if "docker/setup-buildx-action@" in step.get("uses", ""))
+        self.assertIn('echo "$BUILDX_SHA256  /tmp/docker-buildx" | sha256sum --check --strict', steps[setup - 1]["run"])
+        # A version would make the action download another binary.
+        self.assertNotIn("version", steps[setup]["with"])
+        self.assertIs(steps[setup]["with"]["cache-binary"], False)
 
     def test_publication_installs_the_pinned_validator_before_use(self):
         import yaml
