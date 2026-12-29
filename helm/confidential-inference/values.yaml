@@ -792,7 +792,7 @@ router:
 # agents' records and SGLang traces over OTLP, and sends logs, and metrics
 # unless metrics.ingest names their own endpoint, to one relay. The relay
 # address, and metrics.ingest.address when set, are the collector's
-# allowlist egress (C8s #1047), so they are public in the served allowlist. With telemetry on, the chart also
+# allowlist egress (C8s #1047), so they are public in the served allowlist. With a relay, the chart also
 # runs the node log agent (templates/node-log-agent.yaml) on every node: it
 # reads the container output under /var/log/pods, keeps only the reviewed
 # records of templates/_log-policy.tpl, and sends them to the collector over
@@ -851,8 +851,8 @@ telemetry:
     # kubernetes-mixin alerts read. C8s exports no Secrets or ConfigMaps and
     # no object labels or annotations.
     metrics: kube_(node|pod|deployment|statefulset|daemonset|job|persistentvolumeclaim|namespace)_.*
-  # The node log agent (templates/node-log-agent.yaml). A DaemonSet of the
-  # same pinned collector image.
+  # The node log agent (templates/node-log-agent.yaml), which runs only with a
+  # relay. A DaemonSet of the same pinned collector image.
   nodeAgent:
     attestedWorkload: node-log-agent
     # Also ship the guest kernel's warnings and GPU driver lines (NVRM, Xid,
