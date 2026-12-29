@@ -297,7 +297,7 @@ gateway:
       presence_penalty: {type: range, min: -2, max: 2}
       repetition_penalty: {type: range, min: 0, max: 2}
       seed: {type: integer}
-      stop: {type: array, maxItems: 16}
+      stop: {type: array, maxItems: 4}
       logit_bias: {type: boolean}
       logprobs: {type: boolean}
       top_logprobs: {type: integer, min: 0, max: 20}

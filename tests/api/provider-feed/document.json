@@ -78,7 +78,7 @@
             },
             "stop": {
               "type": "array",
-              "max_items": 16
+              "max_items": 4
             },
             "structured_outputs": {
               "type": "boolean"

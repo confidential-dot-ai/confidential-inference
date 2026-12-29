@@ -61,7 +61,7 @@
       "type": "integer"
     },
     "stop": {
-      "maxItems": 16,
+      "maxItems": 4,
       "type": "array"
     },
     "structured_outputs": {
