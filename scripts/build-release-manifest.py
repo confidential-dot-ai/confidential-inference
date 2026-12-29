@@ -220,8 +220,10 @@ def validate_spec(spec: Any) -> dict[str, Any]:
 
 
 def confidential_sglang(spec: dict[str, Any]) -> dict[str, Any]:
-    """The confidential-sglang pin of the manifest. The placeholder record stops the build."""
+    """The confidential-sglang pin of the manifest. The placeholder record, or a record without a valid
+    signature, stops the build."""
     try:
+        confidential_sglang_release.verify_pins(spec["confidentialSglang"])
         return confidential_sglang_release.release_pin(spec["confidentialSglang"])
     except confidential_sglang_release.RecordError as error:
         raise ManifestError(str(error)) from error

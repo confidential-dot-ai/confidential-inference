@@ -132,7 +132,7 @@ class ConfidentialSglangPinTests(unittest.TestCase):
             MAN.validate_spec({**spec, "images": images})
 
     def test_pin_writes_the_record_and_changes_one_line(self):
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(CSR, "verify_record"):
             spec = Path(temporary) / "spec.yaml"
             shutil.copy(ROOT / "release/spec.yaml", spec)
             inputs = Path(temporary) / "inputs"
@@ -171,7 +171,8 @@ class ConfidentialSglangPinTests(unittest.TestCase):
         record = json.dumps(fixture_record()).replace(source, "a" * 40).replace("e" * 64, "b" * 64).encode()
         primary = CSR.read_layouts(RECORD, source, FIXTURES)
         plan = primary[LAYOUT].replace(source.encode(), b"a" * 40)
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(CSR, "INPUTS", Path(tmp) / "inputs"):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(CSR, "INPUTS", Path(tmp) / "inputs"), \
+                mock.patch.object(CSR, "verify_record"):
             inputs = CSR.INPUTS
             shutil.copytree(FIXTURES, inputs)
             spec = Path(tmp) / "spec.yaml"

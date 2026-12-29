@@ -17,6 +17,9 @@ record instead, as it carries the C8s release for the C8s images:
   example `images-0123456789ab`. That one line is the pin.
 - release/inputs/confidential-sglang/<record>.json holds the record bytes.
   `pin` downloads them and writes the file and the line.
+- <record>.sigstore.json beside it is the keyless signature of the record by
+  confidential-sglang's images workflow on main. `pin` and the release build
+  verify it with cosign. UNSIGNED_RECORDS lists the only records without one.
 - The release build (scripts/build-release-manifest.py) reads the file,
   checks it, adds its images to the release images by chart image key,
   and binds the record and its SHA-256 in the signed manifest.
@@ -54,6 +57,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import c8s_release
+
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "release/spec.yaml"
 INPUTS = ROOT / "release/inputs/confidential-sglang"
@@ -77,6 +83,14 @@ REQUIRED_COMPONENTS = ("engine", "router")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 MAX_RECORD_BYTES = 65536
+# The only workflow that signs a record. images.yml publishes only from main.
+RECORD_SIGNER = f"https://github.com/{REPOSITORY}/.github/workflows/images.yml@refs/heads/main"
+# The records that were pinned before images.yml signed them, with the SHA-256 of the committed
+# file. Add no record here: a new pin needs a bundle.
+UNSIGNED_RECORDS = {
+    "images-945d1e37d3ae": "sha256:914a29d99d921d3e5a74069d829bab45fc5a958b29cd529250db7eec20d5836c",
+    "images-2f18f91b70fd": "sha256:b956fd42a3133876b068269d492d30c051fa58b253e211aad0469db69b0c61dc",
+}
 # The baked launch plans of the engine image (confidential-sglang confidential/layouts).
 LAYOUT_SCHEMA = "confidential-sglang/dsv41-layout/v1"
 LAYOUT_DIRECTORY = "opt/sglang/layouts"
@@ -186,6 +200,29 @@ def read_record(name: str, inputs: Path = INPUTS) -> tuple[bytes, dict[str, Any]
     return data, validate_record(record, name)
 
 
+def verify_record(name: str, data: bytes, directory: Path,
+                  run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+                  cosign: str | None = None) -> None:
+    """Require the signature bundle of the record `name` in `directory` to sign its bytes `data`,
+    or the record to be one of UNSIGNED_RECORDS."""
+    if UNSIGNED_RECORDS.get(name) == sha256(data):
+        return
+    record, bundle = directory / f"{name}.json", directory / f"{name}.sigstore.json"
+    require(bundle.is_file(), f"the record {name} has no signature bundle {bundle.name}")
+    try:
+        c8s_release.verify_blob(record, bundle, RECORD_SIGNER, f"the record {name}", run, cosign)
+    except c8s_release.ReleaseError as error:
+        raise RecordError(str(error)) from error
+
+
+def verify_pins(spec_section: dict[str, Any], inputs: Path = INPUTS) -> None:
+    """Verify the committed bundle of each pinned record."""
+    for key in ("record", "secondaryRecord"):
+        if key in spec_section:
+            data, _record = read_record(spec_section[key], inputs)
+            verify_record(spec_section[key], data, inputs)
+
+
 def layouts_directory(name: str, inputs: Path = INPUTS) -> Path:
     """release/inputs/confidential-sglang/layouts/<record>: the layouts of the record's engine image."""
     return inputs / "layouts" / validate_name(name)
@@ -285,10 +322,10 @@ def chart_images(pin: dict[str, Any]) -> dict[str, str]:
 
 def download(name: str, directory: Path,
              run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run) -> bytes:
-    """Download the record asset of release `name` with gh."""
+    """Download the record asset of release `name`, and its signature bundle when it has one, with gh."""
     asset = f"{validate_name(name)}.json"
     result = run(["gh", "release", "download", name, "--repo", REPOSITORY, "--pattern", asset,
-                  "--dir", str(directory), "--clobber"], text=True, capture_output=True, check=False)
+                  "--pattern", f"{name}.sigstore.json", "--dir", str(directory), "--clobber"], text=True, capture_output=True, check=False)
     require(result.returncode == 0, f"cannot download {asset} of {REPOSITORY} {name}: {result.stderr.strip()}")
     data = (directory / asset).read_bytes()
     require(len(data) <= MAX_RECORD_BYTES, "the record is too large")
@@ -384,7 +421,7 @@ SECONDARY_LINE = re.compile(r"^(  secondaryRecord: )(images-[0-9a-f]{12})([ \t]*
 def pin(name: str, spec: Path = SPEC, inputs: Path = INPUTS,
         fetch: Callable[[str, Path], bytes] = download,
         extract: Callable[[str], dict[str, bytes]] = image_layouts, *, secondary: bool = False) -> None:
-    """Download a checked record and layouts. Change only the selected spec key."""
+    """Download a verified record, its signature bundle and layouts. Change only the selected spec key."""
     import yaml
 
     validate_name(name)
@@ -406,15 +443,20 @@ def pin(name: str, spec: Path = SPEC, inputs: Path = INPUTS,
     require(yaml.safe_load(updated) == expected, f"cannot update only confidentialSglang.{key}")
     with tempfile.TemporaryDirectory(prefix="confidential-sglang-record-") as directory:
         data = fetch(name, Path(directory))
-    try:
-        record = validate_record(json.loads(data), name)
-    except json.JSONDecodeError as error:
-        raise RecordError(f"the record is not JSON: {error}") from error
+        try:
+            record = validate_record(json.loads(data), name)
+        except json.JSONDecodeError as error:
+            raise RecordError(f"the record is not JSON: {error}") from error
+        verify_record(name, data, Path(directory))
+        bundle = Path(directory) / f"{name}.sigstore.json"
+        signature = bundle.read_bytes() if bundle.is_file() else None
     engine = record["images"]["engine"]
     layouts = extract(f"{engine['image']}@{engine['digest']}")
     inputs.mkdir(parents=True, exist_ok=True)
     write_layouts(name, layouts, record["sourceCommit"], inputs)
     (inputs / f"{name}.json").write_bytes(data)
+    if signature is not None:
+        (inputs / f"{name}.sigstore.json").write_bytes(signature)
     spec.write_text(updated, encoding="utf-8")
 
 
@@ -424,7 +466,7 @@ def main() -> int:
     pin_command = commands.add_parser("pin", help="download a record and pin it in release/spec.yaml")
     pin_command.add_argument("--secondary", action="store_true", help="set only the additional GPU engine record")
     pin_command.add_argument("record", help="the record release name, images-<12hex>")
-    commands.add_parser("check", help="check the pinned record")
+    commands.add_parser("check", help="check the pinned records and their signatures")
     commands.add_parser("check-image", help="check the committed layouts against the pinned engine image")
     args = parser.parse_args()
     try:
@@ -433,6 +475,8 @@ def main() -> int:
         if args.command == "pin":
             pin(args.record, secondary=args.secondary)
         section = yaml.safe_load(SPEC.read_text(encoding="utf-8")).get("confidentialSglang")
+        if args.command == "check":
+            verify_pins(section)
         if args.command == "check-image":
             check_image(validate_name(section["record"]))
             if "secondaryRecord" in section:

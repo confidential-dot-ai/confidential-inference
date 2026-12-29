@@ -11,8 +11,9 @@ not by its own image publication.
 confidential-sglang's image workflow (`.github/workflows/images.yml`) builds
 each image twice on clean runners, requires equal digests, and pushes the
 image. It then creates the GitHub release `images-<12hex>`, where `<12hex>`
-is the first 12 hex digits of the source commit, with one asset,
-`images-<12hex>.json`. confidential-sglang defines the format in
+is the first 12 hex digits of the source commit, with two assets: the record
+`images-<12hex>.json` and its signature bundle `images-<12hex>.sigstore.json`.
+confidential-sglang defines the record format in
 `confidential/ci/release_record.py`:
 
 ```json
@@ -53,9 +54,8 @@ is the first 12 hex digits of the source commit, with one asset,
   `ghcr.io/confidential-dot-ai/confidential-sglang/`; its `reference` and
   `tag` must match its digest and source commit.
 - `builds` are the digests of the two clean builds run by confidential-sglang's
-  own workflow. Both must equal `digest`. The release record is not signed;
-  this repository checks the record's schema and field consistency rather than
-  verifying a signature or rebuilding the engine and router images itself.
+  own workflow. Both must equal `digest`. This repository does not rebuild the
+  engine and router images itself.
 - `run` names a run of the images workflow **on `main`** in confidential-sglang
   itself. Records naming any other repository are refused, including those of
   the archived `confidential-sglang-ci`, which built the first record
@@ -63,6 +63,16 @@ is the first 12 hex digits of the source commit, with one asset,
 - The run ID and attempt are positive integers. Its URL names that
   repository, ID and attempt; its workflow names that repository's
   `.github/workflows/images.yml@refs/heads/main`.
+
+The images workflow signs the record keyless with Sigstore. `pin`, `check` and
+the release build verify the bundle with cosign, offline, against the pinned
+trusted root (`release/trust/`). The signer must be exactly
+`https://github.com/confidential-dot-ai/confidential-sglang/.github/workflows/images.yml@refs/heads/main`
+with the GitHub Actions issuer. A record without a valid bundle is refused. The
+only exceptions are the two records in `UNSIGNED_RECORDS` of
+`scripts/confidential_sglang_release.py`, which were pinned before the workflow
+signed its records. They are accepted by name and SHA-256. Do not add to that
+list.
 
 The manifest stores the record normalized: each image by digest with its
 `buildDigests`, and the run ID as `runId`. Its record hash binds the original
@@ -77,15 +87,16 @@ confidentialSglang:
   record: images-0123456789ab
 ```
 
-`release/inputs/confidential-sglang/<record>.json` holds the record bytes.
-To pin a published record:
+`release/inputs/confidential-sglang/<record>.json` holds the record bytes, and
+`<record>.sigstore.json` beside it the signature bundle. To pin a published
+record, with `gh`, `cosign` and `crane` on `PATH`:
 
 ```sh
 python3 scripts/confidential_sglang_release.py pin images-0123456789ab
 ```
 
-The script downloads `images-<12hex>.json` with `gh`, checks it, writes the input
-file, and changes the record line only. It also copies every launch plan that
+The script downloads the record and its bundle with `gh`, checks and verifies
+them, writes both input files, and changes the record line only. It also copies every launch plan that
 the record's engine image bakes (`/opt/sglang/layouts/<name>.json`) to
 `release/inputs/confidential-sglang/layouts/<record>/`. It reads the image's
 layers by digest with `crane` from the top down, merges their layouts as the
@@ -126,7 +137,7 @@ git status --short -- release/inputs/confidential-sglang
 ```
 
 Only `secondaryRecord` may change in the spec. Review and commit
-the new record and its layout files with the spec. The image check reads
+the new record, its signature bundle and its layout files with the spec. The image check reads
 both pinned digests. The contract test runs separately for each image.
 
 All pair pools use the primary record's `confidentialSglangRouter` image.
@@ -170,7 +181,7 @@ and workload entries for rollback.
    reject a duplicate record. Promotion also changes the primary CPU
    image and router if the promoted record supplies different digests.
 2. Keep the selected record and layouts. Search the tree for the old
-   record name. Remove its JSON file and layout directory from
+   record name. Remove its JSON file, signature bundle and layout directory from
    `release/inputs/confidential-sglang/` only when no remaining input,
    test or compatibility fixture needs them.
 3. Run `python3 -I scripts/confidential_sglang_release.py check-image`.
@@ -183,7 +194,7 @@ and workload entries for rollback.
 
 ## In a framework release
 
-The release build reads the record file and adds its images to the release
+The release build reads the record file, verifies its signature bundle and adds its images to the release
 images by chart image key: `engine` as `images.confidentialSglangEngine`,
 `engine-cpu` (when present) as `images.confidentialSglangEngineCpu` and
 `router` as `images.confidentialSglangRouter`. The signed manifest binds
