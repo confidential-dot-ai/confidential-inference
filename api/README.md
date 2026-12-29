@@ -112,7 +112,8 @@ Fields of a `200` body other than these three are ignored: not stored, logged or
 ### Request bounds
 
 With either key source, the gateway refuses a request outside these bounds with
-HTTP 400, before the router. `null` counts as absent.
+HTTP 400, before the router. `null` counts as absent, except for Messages
+`stop_sequences`, which must be an array of strings.
 
 | Field | Accepted | Error code |
 | --- | --- | --- |
