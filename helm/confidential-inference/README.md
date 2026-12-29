@@ -642,9 +642,9 @@ dsv41-262k). The plan's worker env puts every compiler cache under it:
 `SGLANG_CACHE_DIR` is the root, and `CUDA_CACHE_PATH` (`nv`),
 `FLASHINFER_WORKSPACE_BASE` (`flashinfer`), `TORCHINDUCTOR_CACHE_DIR`
 (`inductor`) and `TRITON_CACHE_DIR` (`triton`) are below it. The tree lives in
-the pod's `/tmp` emptyDir, so every new pod starts cold: dsv41-262k on a 4x
-B200 takes about 26 minutes to `/readyz` cold and about 9 minutes warm. The
-warm tree is about 145 MB.
+the pod's `/tmp` emptyDir by default, so every new pod starts cold: dsv41-262k
+on a 4x B200 takes about 26 minutes to `/readyz` cold and about 9 minutes warm.
+The warm tree is about 145 MB.
 
 With `inference.pair.kernelCache.seed.enabled`, the pair fetches a warm tree
 from a model server before the model gate. fetch-model reads each file at
@@ -656,8 +656,8 @@ hosts when that list is empty. With the C8s model volume (no download),
 own. Each seed address goes into the pair's `hostAliases`, so it is one
 allowlist exit on its port: the pair's policy item declares `"egress":
 {"port": <port>}` (or `ports`). The NetworkPolicy
-`inference-pair-kernel-cache-seed` admits the same addresses and ports. It checks every file's SHA-256 and size against the seed
-manifest, whose own SHA-256 is in the pair's argv and so in its allowlist
+`inference-pair-kernel-cache-seed` admits the same addresses and ports.
+fetch-model checks every file's SHA-256 and size against the seed manifest, whose own SHA-256 is in the pair's argv and so in its allowlist
 entry. A file that does not match is not written. When the whole seed is in
 place, fetch-model also removes every file under the directory that the
 manifest does not list (after a container restart, what the last run compiled
@@ -668,6 +668,12 @@ coreutils `timeout`). fetch-model has no total deadline of its own, so a
 host whose packets are dropped would otherwise hold the gate for hours, up to
 `startupTimeoutSeconds`. At the deadline the host counts as failed and the
 next one is tried; after the last host the pair starts cold.
+
+With the seed on, the cache tree is a memory `emptyDir` of its own at
+`planDirectory`, not part of the `/tmp` scratch volume. Its size limit is twice
+the size of the seed's files plus 1 GiB, for the kernels compiled at run time.
+The chart adds that size to the pod's memory request
+(`inference.pair.resources.memory`).
 
 The seed is the whole tree. `inference.pair.kernelCache.planDirectory` is
 rendered by `scripts/recipe-values.py` from the plan's `paths.kernel_cache_dir`.

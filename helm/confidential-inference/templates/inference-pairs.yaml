@@ -200,6 +200,10 @@ differ in the pair they reach, so each claims its own entry
        download), seed.hosts is required. */}}
 {{- $seed := ($pair.kernelCache | default dict).seed | default dict }}
 {{- $seedHosts := list }}
+{{- $cacheDir := trimSuffix "/" (($pair.kernelCache | default dict).planDirectory | default "") }}
+{{- $cacheSizeLimit := "" }}
+{{- $scratchDir := "" }}
+{{- $podMemory := $pair.resources.memory }}
 {{- $aliasHosts := list }}
 {{- if $download }}{{ $aliasHosts = .Values.inference.model.download.hosts }}{{ end }}
 {{- if $seed.enabled }}
@@ -249,7 +253,6 @@ differ in the pair they reach, so each claims its own entry
        scripts/recipe-values.py renders), and every other compiler cache of
        the plan must be below it. A seed of a subdirectory, or of another
        directory, would leave the other caches cold. */}}
-{{- $cacheDir := trimSuffix "/" ($pair.kernelCache.planDirectory | default "") }}
 {{- range $item := $named }}
 {{- $env := $item.worker.env | default dict }}
 {{- if ne (index $env "SGLANG_CACHE_DIR" | default "") $cacheDir }}
@@ -291,8 +294,27 @@ differ in the pair they reach, so each claims its own entry
 {{- /* Backquotes, not $(...): the kubelet expands $( in args, and the release
        generator refuses an argv it would rewrite. */}}
 {{- $fetch := printf "(ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout %d /usr/local/bin/fetch-model --endpoint=$e fetch --path=%s --manifest=%s/manifest.json --manifest-sha256=%s --revision-metadata=.kernel-cache-manifest.json)" (int ($seed.timeoutSeconds | default 900)) $cacheDir (include "confidential-inference.kernelCacheManifestDirectory" .) (sha256sum $seed.manifest) }}
-{{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"kernel cache seed: $e failed\" >&2; done; [ -z \"$f\" ] || echo 'kernel cache seed: no source gave it; the workers compile their kernels' >&2; [ ! -d %s ] || chmod -R u+w %s; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $cacheDir $cacheDir }}
+{{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"kernel cache seed: $e failed\" >&2; done; [ -z \"$f\" ] || echo 'kernel cache seed: no source gave it; the workers compile their kernels' >&2; [ ! -d %s ] || find %s -type f -exec chmod u+w {} +; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $cacheDir $cacheDir }}
 {{- $gate = concat (list "/bin/sh" "-c" $script "sh") $gate }}
+{{- /* The seeded cache is a memory emptyDir: twice the seed's pages, room for
+       a full compile beside it, plus 1 GiB for what the seed lacks and for
+       build files. The pod requests that memory on top of
+       inference.pair.resources.memory. */}}
+{{- $seedBytes := 0 }}
+{{- range $manifest.files }}{{ $seedBytes = add $seedBytes (mul 4096 (div (add (int64 .size) 4095) 4096)) }}{{ end }}
+{{- $cacheMi := add 1024 (div (add (mul 2 $seedBytes) 1048575) 1048576) }}
+{{- $cacheSizeLimit = printf "%dMi" $cacheMi }}
+{{- $memory := kindIs "string" $podMemory | ternary $podMemory (toString (int64 $podMemory)) }}
+{{- if not (regexMatch "^[0-9]+([.][0-9]+)?([KMGT]i|[kMGT])?$" $memory) }}
+{{- fail (printf "inference.pair.resources.memory %s: with inference.pair.kernelCache.seed, use a number of bytes or a Ki, Mi, Gi, Ti, k, M, G or T suffix" $memory) }}
+{{- end }}
+{{- $unit := get (dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000) (regexFind "[A-Za-z]+$" $memory) | default 1 }}
+{{- $podMemory = printf "%dMi" (add $cacheMi (int64 (ceil (divf (mulf (regexFind "^[0-9.]+" $memory) $unit) 1048576)))) }}
+{{- /* The runtime creates the cache's mount point, and its parents, as root.
+       The scratch volume is mounted again at the first directory below /tmp,
+       so that the pair (uid 1001) can still write beside the cache. */}}
+{{- $parts := splitList "/" (trimPrefix "/tmp/" $cacheDir) }}
+{{- if gt (len $parts) 1 }}{{ $scratchDir = printf "/tmp/%s" (first $parts) }}{{ end }}
 {{- end }}
 {{- $workers := list }}
 {{- range $item := $named }}
@@ -491,7 +513,7 @@ spec:
           resources:
             requests:
               cpu: {{ $pair.resources.cpu | quote }}
-              memory: {{ $pair.resources.memory }}
+              memory: {{ $podMemory }}
               nvidia.com/gpu: {{ int .Values.inference.gpusPerReplica }}
             limits:
               nvidia.com/gpu: {{ int .Values.inference.gpusPerReplica }}
@@ -521,6 +543,14 @@ spec:
             # sglang-pair's run directory.
             - name: scratch
               mountPath: /tmp
+            {{- if $seed.enabled }}
+            {{- with $scratchDir }}
+            - name: scratch
+              mountPath: {{ . }}
+            {{- end }}
+            - name: kernel-cache
+              mountPath: {{ $cacheDir }}
+            {{- end }}
             {{- if $download }}
             {{- include "confidential-inference.modelDownloadMounts" (dict "root" . "path" $modelPath) | nindent 12 }}
             {{- end }}
@@ -537,6 +567,12 @@ spec:
         - name: scratch
           emptyDir:
             sizeLimit: {{ $pair.scratchSizeLimit }}
+        {{- if $seed.enabled }}
+        - name: kernel-cache
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ $cacheSizeLimit }}
+        {{- end }}
         {{- if $download }}
         {{- if $poolName }}
         - name: model-download
