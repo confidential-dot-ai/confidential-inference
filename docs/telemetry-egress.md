@@ -180,7 +180,7 @@ exit; like every pod it reaches DNS and the Trust Authority.
   exit, and no log leaves.
   Both modes use the same label lists and fixed discovery label
   described in the table below. The receiver must accept at least
-  the series the acceptance checks read (`gateway_requests`,
+  the series the acceptance checks read (`gateway_requests`, and with a relay
   `node_log_agent_records` and `otelcol_process_memory_rss`;
   docs/plans/logging-acceptance.md and this section); it may drop only
   names that no check reads. On each series it keeps it keeps every label

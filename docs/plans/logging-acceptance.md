@@ -31,6 +31,19 @@ match. Every Loki query below selects the deployment with
 `{k8s_cluster_name="<effective deployment name>"}`. If the relay maps the labels with
 other names, use those names and write them in the record.
 
+## Without a relay
+
+A deployment with `telemetry.metrics.ingest` and no relay sends no log and has
+no node log agent (docs/telemetry-egress.md, section 3). The tests below must
+pass on its release commit too. On the deployment itself:
+
+| Check | Without a relay |
+|---|---|
+| 1, 3, 4, 7 | They don't apply: they read logs, or compare how two deployments handle them. |
+| 2 | Send the requests. Only the search of the metrics' label values applies. |
+| 5 | Run the load. The count of log records and the series of the agent don't apply. In their place, pass when the metrics still arrive at the end of the load, as section 3.1 of docs/telemetry-egress.md says for a deploy in ingest mode. |
+| 6 | Pass when the allowlist of the Trust Authority has no entry `node-log-agent`. |
+
 ## Checks that the tests in the repository cover
 
 These tests run without a cluster. They must pass on the release commit.
