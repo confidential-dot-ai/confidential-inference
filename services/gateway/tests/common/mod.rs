@@ -25,6 +25,7 @@ use confidential_gateway::{
     metrics::{GatewayMetrics, MetricsSource},
     protection::ProtectionConfig,
     router_with_usage,
+    settings::{DEFAULT_SUPPORTED_PARAMETER_NAMES, SupportedParameter},
     usage::{Event, MAX_PENDING_EVENTS, Model, Outcome, Recorder},
 };
 use futures_util::StreamExt as _;
@@ -221,7 +222,14 @@ pub async fn start(script: Script, protection: ProtectionConfig) -> TestResult<G
             maximum_body_bytes: 4096,
             upstream_timeout: Duration::from_secs(30),
             protection,
-            supported_parameters: Vec::new(),
+            // The default accepts one choice; these tests also stream several.
+            supported_parameters: DEFAULT_SUPPORTED_PARAMETER_NAMES
+                .iter()
+                .map(|name| SupportedParameter {
+                    name: (*name).to_owned(),
+                    allowed: Vec::new(),
+                })
+                .collect(),
             provider_feed: None,
         },
         keys.clone(),
