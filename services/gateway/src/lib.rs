@@ -672,7 +672,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let body_memory = &state.protection.body_memory;
     let mut body_reservation = match body_memory
         .reserve(
-            request_body::read_cost(declared.unwrap_or(config.maximum_body_bytes)),
+            &key_slot.body_memory,
+            request_body::first_cost(declared, config.maximum_body_bytes),
             config.protection.queue_timeout,
         )
         .await
@@ -693,7 +694,13 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     };
     let body = match tokio::time::timeout(
         config.protection.body_timeout,
-        request_body::read(request.into_body(), declared, config.maximum_body_bytes),
+        request_body::read(
+            request.into_body(),
+            declared,
+            config.maximum_body_bytes,
+            &mut body_reservation,
+            body_memory,
+        ),
     )
     .await
     {
@@ -703,6 +710,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         }
         Ok(Err(request_body::ReadError::Failed)) => {
             return client_error(StatusCode::BAD_REQUEST, "request_body_failed");
+        }
+        Ok(Err(request_body::ReadError::Memory(error))) => {
+            // The rest of the body is unread (`protection::refuse_unread`).
+            let mut refusal = body_memory_refused(&state, &error);
+            refusal
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return refusal;
         }
         Err(_) => return client_error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
     };

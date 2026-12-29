@@ -1002,7 +1002,8 @@ For 1M-token requests, size the gateway, the router and the workers from the
 GPU capacity with [docs/long-context-sizing.md](../../docs/long-context-sizing.md):
 
 - `gateway.protection.bodyMemoryBytes` bounds the memory of all request
-  bodies together (`docs/request-body-limit.md`).
+  bodies together, and one API key holds only a share of it
+  (`docs/request-body-limit.md`).
 - `gateway.protection.firstTokenTimeoutSeconds` (default 1800) is the wait
   from the router's response headers to the first chunk of a stream: the
   worker's queue and the prefill. It must be below

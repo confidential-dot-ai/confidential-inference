@@ -116,6 +116,10 @@ gets 429 `body_memory_capacity`. After the parse a request holds 1 x its
 body until the router sends the response headers, so `N` requests in flight
 hold at most `N x maximumBodyBytes`.
 
+One API key holds at most half of `bodyMemoryBytes`
+(`docs/request-body-limit.md`). When one key sends all `U` bodies at the same
+time, as in a load test, set `bodyMemoryBytes` to twice the value above.
+
 | `U` | `bodyMemoryBytes` at 32 MiB | `gateway.resources.memory` |
 | --- | --- | --- |
 | 16 | 2147483648 (2 GiB) | 3Gi |

@@ -9,8 +9,9 @@
 //! A request reserves its share of the budget before the gateway reads its
 //! body, and keeps part of it until the router sends the response headers:
 //!
-//! 1. Before the read: `read_cost`, 4 x the `Content-Length` (or 4 x the
-//!    limit when the length is not known).
+//! 1. Before the read: `read_cost`, 4 x the `Content-Length`. A body with no
+//!    declared length starts with a small reservation, which grows to 4 x the
+//!    read buffer before the buffer grows (`first_cost`).
 //! 2. After the read: `parse_cost`, the body, the parser's scratch buffer,
 //!    and the parsed JSON value. It returns the excess, or takes the
 //!    difference at once or gets 429 `body_memory_capacity`: the value of a
@@ -20,6 +21,10 @@
 //!    For a non-streaming request the router sends its headers only at the
 //!    end, so this part stays for the whole request.
 //!
+//! The bodies of one API key together hold at most a share of the budget
+//! (`KeyShare`). Only the first reservation of a request waits, and it holds
+//! nothing of the budget then; a growth succeeds at once or fails.
+//!
 //! `docs/request-body-limit.md` has the measured memory of each body shape
 //! against `parse_cost`, and the sizing rules.
 
@@ -27,7 +32,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::body::{Body, Bytes};
 use futures_util::StreamExt as _;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// The budget counts in units of this many bytes, so that a `u32` permit
 /// count covers every allowed budget.
@@ -37,6 +42,10 @@ const UNIT: usize = 1_024;
 /// request of the largest size must fit, also with the structure of an agent
 /// transcript (about 4.5 x its body in `parse_cost`).
 pub const MINIMUM_BUDGET_BODIES: usize = 5;
+
+/// The read buffer of a body with no declared length starts at this size. Its
+/// `read_cost` also covers the first item (hyper reads at most 128 KiB).
+const FIRST_BUFFER_BYTES: usize = 32 * 1_024;
 
 /// A fixed part of each reservation for small allocations.
 const MARGIN: usize = 64 * 1_024;
@@ -141,8 +150,15 @@ pub fn parse_cost(length: usize, shape: Shape) -> usize {
 /// escapes of non-ASCII text 3 x). A body that needs more takes the
 /// difference after the read, without a wait.
 #[must_use]
-pub fn read_cost(declared_or_limit: usize) -> usize {
-    declared_or_limit.saturating_mul(4).saturating_add(MARGIN)
+pub fn read_cost(length: usize) -> usize {
+    length.saturating_mul(4).saturating_add(MARGIN)
+}
+
+/// The reservation a request takes before `read`: `read_cost` of the declared
+/// length, or of the first buffer when the length is not known.
+#[must_use]
+pub fn first_cost(declared: Option<usize>, limit: usize) -> usize {
+    read_cost(declared.unwrap_or(FIRST_BUFFER_BYTES.min(limit)))
 }
 
 /// The smallest budget for a body limit (`MINIMUM_BUDGET_BODIES`).
@@ -162,32 +178,50 @@ fn units(bytes: usize) -> u32 {
 pub struct BodyMemory {
     budget: usize,
     units: Arc<Semaphore>,
+    key_units: u32,
 }
+
+/// What the bodies of one API key can hold of the budget together: half of
+/// it, or more where one body of the largest size needs more
+/// (`minimum_budget`). One request that costs more than the share still
+/// parses, but only while its key holds nothing else.
+#[derive(Clone, Debug)]
+pub struct KeyShare(Arc<Semaphore>);
 
 /// Why a reservation failed.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ReserveError {
     /// The request alone is larger than the whole budget.
     TooLarge,
-    /// Other requests hold the budget now.
+    /// Other requests hold the budget, or the key's share of it, now.
     Busy,
 }
 
 /// One request's share of the body budget. Dropping it returns the share.
 #[derive(Debug)]
 pub struct Reservation {
-    budget: Arc<Semaphore>,
     permit: OwnedSemaphorePermit,
+    key_permit: OwnedSemaphorePermit,
 }
 
 impl BodyMemory {
     #[must_use]
-    pub fn new(budget: usize) -> Self {
+    pub fn new(budget: usize, maximum_body_bytes: usize) -> Self {
         let budget = budget.min(MAXIMUM_BODY_MEMORY_BYTES);
+        let key_share = (budget / 2)
+            .max(minimum_budget(maximum_body_bytes))
+            .min(budget);
         Self {
             budget,
             units: Arc::new(Semaphore::new(units(budget) as usize)),
+            key_units: units(key_share),
         }
+    }
+
+    /// An unused share for one API key.
+    #[must_use]
+    pub fn key_share(&self) -> KeyShare {
+        KeyShare(Arc::new(Semaphore::new(self.key_units as usize)))
     }
 
     /// The configured budget in bytes.
@@ -202,26 +236,36 @@ impl BodyMemory {
         self.units.available_permits().saturating_mul(UNIT)
     }
 
-    /// Reserve `bytes`, and wait up to `wait` for other requests to return
-    /// their share.
+    /// Reserve `bytes` for a request of the key that has `share`, and wait up
+    /// to `wait` for other requests to return theirs. The key's share comes
+    /// first, so a key over its share does not queue for the budget.
     ///
     /// # Errors
     ///
     /// Returns `TooLarge` when `bytes` is more than the whole budget, and
     /// `Busy` when the wait ends first.
-    pub async fn reserve(&self, bytes: usize, wait: Duration) -> Result<Reservation, ReserveError> {
+    pub async fn reserve(
+        &self,
+        share: &KeyShare,
+        bytes: usize,
+        wait: Duration,
+    ) -> Result<Reservation, ReserveError> {
         if bytes > self.budget {
             return Err(ReserveError::TooLarge);
         }
-        let permit =
-            tokio::time::timeout(wait, self.units.clone().acquire_many_owned(units(bytes)))
-                .await
-                .map_err(|_| ReserveError::Busy)?
-                .map_err(|_| ReserveError::Busy)?;
-        Ok(Reservation {
-            budget: self.units.clone(),
-            permit,
+        let wanted = units(bytes);
+        tokio::time::timeout(wait, async {
+            let key_permit = share
+                .0
+                .clone()
+                .acquire_many_owned(wanted.min(self.key_units))
+                .await?;
+            let permit = self.units.clone().acquire_many_owned(wanted).await?;
+            Ok::<_, AcquireError>(Reservation { permit, key_permit })
         })
+        .await
+        .map_err(|_| ReserveError::Busy)?
+        .map_err(|_| ReserveError::Busy)
     }
 }
 
@@ -237,27 +281,39 @@ impl Reservation {
     ///
     /// # Errors
     ///
-    /// Returns `Busy` when the budget does not have the difference now. The
-    /// reservation does not change then.
+    /// Returns `Busy` when the budget or the key's share does not have the
+    /// difference now, and `TooLarge` when `bytes` is more than the whole
+    /// budget. The reservation does not change then.
     pub fn resize(&mut self, bytes: usize, budget: &BodyMemory) -> Result<(), ReserveError> {
         if bytes > budget.budget {
             return Err(ReserveError::TooLarge);
         }
-        let wanted = units(bytes) as usize;
-        let held = self.permit.num_permits();
-        if wanted < held {
-            drop(self.permit.split(held - wanted));
-        } else if wanted > held {
-            let extra = u32::try_from(wanted - held).map_err(|_| ReserveError::TooLarge)?;
-            let more = self
-                .budget
-                .clone()
-                .try_acquire_many_owned(extra)
-                .map_err(|_| ReserveError::Busy)?;
-            self.permit.merge(more);
+        let wanted = units(bytes);
+        let key_held = self.key_permit.num_permits();
+        resize_permit(&mut self.key_permit, wanted.min(budget.key_units) as usize)?;
+        let resized = resize_permit(&mut self.permit, wanted as usize);
+        if resized.is_err() {
+            // A shrink cannot fail.
+            let _ = resize_permit(&mut self.key_permit, key_held);
         }
-        Ok(())
+        resized
     }
+}
+
+fn resize_permit(permit: &mut OwnedSemaphorePermit, wanted: usize) -> Result<(), ReserveError> {
+    let held = permit.num_permits();
+    if wanted < held {
+        drop(permit.split(held - wanted));
+    } else if wanted > held {
+        let extra = u32::try_from(wanted - held).map_err(|_| ReserveError::TooLarge)?;
+        let more = permit
+            .semaphore()
+            .clone()
+            .try_acquire_many_owned(extra)
+            .map_err(|_| ReserveError::Busy)?;
+        permit.merge(more);
+    }
+    Ok(())
 }
 
 /// Why a body read failed.
@@ -267,6 +323,8 @@ pub enum ReadError {
     TooLarge,
     /// The client stopped, or the connection failed.
     Failed,
+    /// The reservation could not grow with the body.
+    Memory(ReserveError),
 }
 
 fn stream_error(error: &axum::Error) -> ReadError {
@@ -286,24 +344,33 @@ fn stream_error(error: &axum::Error) -> ReadError {
 /// buffer has that size from the start, so the read never holds two copies.
 ///
 /// Without one, each stream item is copied into one buffer and dropped. The
-/// buffer doubles, capped at `limit`, so a growth or the final shrink holds
-/// at most 2 x `limit` (the old and the new buffer) plus the current item,
-/// inside `read_cost`. The returned `Bytes` has no spare capacity.
+/// buffer doubles, capped at `limit`, and `reservation` (`first_cost` before
+/// the read) grows to the `read_cost` of the new buffer first. A growth or the
+/// final shrink holds the old and the new buffer plus the current item, inside
+/// that cost. The returned `Bytes` has no spare capacity.
 ///
 /// # Errors
 ///
-/// Returns `TooLarge` above the limit, and `Failed` when the body stream
-/// fails.
-pub async fn read(body: Body, declared: Option<usize>, limit: usize) -> Result<Bytes, ReadError> {
+/// Returns `TooLarge` above the limit, `Failed` when the body stream fails,
+/// and `Memory` when `reservation` cannot grow.
+pub async fn read(
+    body: Body,
+    declared: Option<usize>,
+    limit: usize,
+    reservation: &mut Reservation,
+    memory: &BodyMemory,
+) -> Result<Bytes, ReadError> {
     if declared.is_some_and(|length| length > limit) {
         return Err(ReadError::TooLarge);
     }
     let mut stream = body.into_data_stream();
     let Some(declared) = declared else {
-        let mut buffer = Vec::new();
+        let mut buffer = Vec::with_capacity(FIRST_BUFFER_BYTES.min(limit));
         while let Some(item) = stream.next().await {
             let item = item.map_err(|error| stream_error(&error))?;
-            append(&mut buffer, &item, limit)?;
+            append(&mut buffer, &item, limit, |capacity| {
+                reservation.resize(read_cost(capacity), memory)
+            })?;
         }
         buffer.shrink_to_fit();
         return Ok(Bytes::from(buffer));
@@ -350,14 +417,21 @@ pub async fn read(body: Body, declared: Option<usize>, limit: usize) -> Result<B
 }
 
 /// Copy `item` to the end of `buffer`, whose capacity never exceeds `limit`.
-/// An item that would cross the limit is refused before the copy.
-fn append(buffer: &mut Vec<u8>, item: &[u8], limit: usize) -> Result<(), ReadError> {
+/// An item that would cross the limit is refused before the copy. A growth
+/// calls `reserve` with the new capacity before it allocates.
+fn append(
+    buffer: &mut Vec<u8>,
+    item: &[u8],
+    limit: usize,
+    reserve: impl FnOnce(usize) -> Result<(), ReserveError>,
+) -> Result<(), ReadError> {
     let length = buffer.len().saturating_add(item.len());
     if length > limit {
         return Err(ReadError::TooLarge);
     }
     if length > buffer.capacity() {
         let capacity = buffer.capacity().saturating_mul(2).clamp(length, limit);
+        reserve(capacity).map_err(ReadError::Memory)?;
         buffer.reserve_exact(capacity - buffer.len());
     }
     buffer.extend_from_slice(item);
@@ -435,21 +509,22 @@ mod tests {
 
     #[tokio::test]
     async fn reservations_share_one_budget() {
-        let memory = BodyMemory::new(4 * UNIT);
+        let memory = BodyMemory::new(4 * UNIT, 0);
+        let (key, other) = (memory.key_share(), memory.key_share());
         let mut first = memory
-            .reserve(3 * UNIT, Duration::from_millis(10))
+            .reserve(&key, 3 * UNIT, Duration::from_millis(10))
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(
             memory
-                .reserve(2 * UNIT, Duration::from_millis(10))
+                .reserve(&other, 2 * UNIT, Duration::from_millis(10))
                 .await
                 .err(),
             Some(ReserveError::Busy)
         );
         assert_eq!(
             memory
-                .reserve(5 * UNIT, Duration::from_millis(10))
+                .reserve(&other, 5 * UNIT, Duration::from_millis(10))
                 .await
                 .err(),
             Some(ReserveError::TooLarge)
@@ -470,46 +545,215 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_reservation_gets_the_returned_share() {
-        let memory = BodyMemory::new(2 * UNIT);
+        let memory = BodyMemory::new(2 * UNIT, 0);
         let held = memory
-            .reserve(2 * UNIT, Duration::from_millis(10))
+            .reserve(&memory.key_share(), 2 * UNIT, Duration::from_millis(10))
             .await
             .unwrap_or_else(|_| unreachable!());
         let waiting = {
             let memory = memory.clone();
-            tokio::spawn(async move { memory.reserve(UNIT, Duration::from_secs(5)).await })
+            tokio::spawn(async move {
+                memory
+                    .reserve(&memory.key_share(), UNIT, Duration::from_secs(5))
+                    .await
+            })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(held);
         assert!(waiting.await.unwrap_or_else(|_| unreachable!()).is_ok());
     }
 
+    /// `read` with a budget that never refuses a growth.
+    async fn read_body(
+        body: Body,
+        declared: Option<usize>,
+        limit: usize,
+    ) -> Result<Bytes, ReadError> {
+        let memory = BodyMemory::new(1 << 30, limit);
+        let mut reservation = reserve(&memory, &memory.key_share(), first_cost(declared, limit))
+            .await
+            .map_err(ReadError::Memory)?;
+        read(body, declared, limit, &mut reservation, &memory).await
+    }
+
+    async fn reserve(
+        memory: &BodyMemory,
+        share: &KeyShare,
+        bytes: usize,
+    ) -> Result<Reservation, ReserveError> {
+        memory
+            .reserve(share, bytes, Duration::from_millis(10))
+            .await
+    }
+
+    #[tokio::test]
+    async fn one_key_holds_at_most_its_share() {
+        let limit = 1 << 20;
+        let budget = 40 * limit;
+        let memory = BodyMemory::new(budget, limit);
+        let (key, other) = (memory.key_share(), memory.key_share());
+        let mut held = Vec::new();
+        while let Ok(reservation) = reserve(&memory, &key, read_cost(limit)).await {
+            held.push(reservation);
+        }
+        assert_eq!(held.len(), 4, "the key holds half of the budget");
+        assert_eq!(
+            held[0].resize(minimum_budget(4 * limit), &memory),
+            Err(ReserveError::Busy)
+        );
+        assert_eq!(
+            held[0].bytes(),
+            read_cost(limit),
+            "a refusal changes nothing"
+        );
+        assert!(memory.available() >= budget / 2);
+        assert!(reserve(&memory, &other, read_cost(limit)).await.is_ok());
+        held.pop();
+        assert!(reserve(&memory, &key, read_cost(limit)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_growth_returns_what_it_took_of_the_key_share() {
+        let memory = BodyMemory::new(8 * UNIT, 0);
+        let memory = BodyMemory {
+            key_units: 4,
+            ..memory
+        };
+        let (key, other) = (memory.key_share(), memory.key_share());
+        let mut growing = reserve(&memory, &key, UNIT)
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        let _held = memory
+            .units
+            .clone()
+            .try_acquire_many_owned(6)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            growing.resize(4 * UNIT, &memory),
+            Err(ReserveError::Busy),
+            "the budget has one unit left"
+        );
+        assert_eq!(key.0.available_permits(), 3);
+        assert!(reserve(&memory, &other, UNIT).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_share_always_holds_one_body_of_the_largest_size() {
+        let limit = 1 << 20;
+        for budget in [minimum_budget(limit), 8 * limit, 64 * limit] {
+            let memory = BodyMemory::new(budget, limit);
+            let key = memory.key_share();
+            let mut only = reserve(&memory, &key, read_cost(limit))
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            // A parse can cost more than the share, up to the whole budget,
+            // while the key holds nothing else.
+            assert_eq!(only.resize(minimum_budget(limit), &memory), Ok(()));
+            assert_eq!(only.resize(budget, &memory), Ok(()));
+            assert_eq!(key.0.available_permits(), 0);
+            assert_eq!(only.resize(limit, &memory), Ok(()));
+            assert_eq!(only.bytes(), limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undeclared_body_reserves_as_its_bytes_arrive() {
+        let limit = 8 << 20;
+        let memory = BodyMemory::new(64 * limit, limit);
+        let key = memory.key_share();
+        let mut reservation = reserve(&memory, &key, first_cost(None, limit))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+        assert!(reservation.bytes() <= 256 * 1_024);
+        let small = Body::from(vec![b'x'; 1_024]);
+        let read_small = read(small, None, limit, &mut reservation, &memory).await;
+        assert_eq!(read_small.map(|body| body.len()), Ok(1_024));
+        assert!(reservation.bytes() <= 256 * 1_024, "no growth was needed");
+
+        let chunks = futures_util::stream::iter(vec![Bytes::from(vec![b'x'; 65_536]); 16])
+            .map(Ok::<_, std::io::Error>);
+        let body = read(
+            Body::from_stream(chunks),
+            None,
+            limit,
+            &mut reservation,
+            &memory,
+        )
+        .await;
+        assert_eq!(body.map(|body| body.len()), Ok(1 << 20));
+        assert_eq!(reservation.bytes(), read_cost(1 << 20));
+    }
+
+    #[tokio::test]
+    async fn two_growing_bodies_never_wait_for_each_other() {
+        // Neither body can grow to the limit while the other one is held.
+        let limit = 1 << 20;
+        let memory = BodyMemory::new(minimum_budget(limit), limit);
+        let mut reservations = Vec::new();
+        for _ in 0..2 {
+            let share = memory.key_share();
+            let mut reservation = reserve(&memory, &share, first_cost(None, limit))
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            assert_eq!(reservation.resize(2 * limit, &memory), Ok(()));
+            reservations.push(reservation);
+        }
+        for reservation in &mut reservations {
+            let grown = tokio::time::timeout(
+                Duration::from_secs(60),
+                read(
+                    Body::from(vec![b'x'; limit]),
+                    None,
+                    limit,
+                    reservation,
+                    &memory,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the growth waited"));
+            assert_eq!(grown, Err(ReadError::Memory(ReserveError::Busy)));
+        }
+        reservations.pop();
+        let body = Body::from(vec![b'x'; limit]);
+        let read = read(body, None, limit, &mut reservations[0], &memory).await;
+        assert_eq!(read.map(|body| body.len()), Ok(limit));
+    }
+
     #[tokio::test]
     async fn read_bounds_the_body_with_and_without_a_declared_length() {
         let body = || Body::from(vec![b'x'; 2_048]);
         assert_eq!(
-            read(body(), Some(2_048), 2_048).await.map(|b| b.len()),
+            read_body(body(), Some(2_048), 2_048).await.map(|b| b.len()),
             Ok(2_048)
         );
-        assert_eq!(read(body(), None, 2_048).await.map(|b| b.len()), Ok(2_048));
         assert_eq!(
-            read(body(), Some(2_048), 2_047).await,
+            read_body(body(), None, 2_048).await.map(|b| b.len()),
+            Ok(2_048)
+        );
+        assert_eq!(
+            read_body(body(), Some(2_048), 2_047).await,
             Err(ReadError::TooLarge)
         );
-        assert_eq!(read(body(), None, 2_047).await, Err(ReadError::TooLarge));
+        assert_eq!(
+            read_body(body(), None, 2_047).await,
+            Err(ReadError::TooLarge)
+        );
         // A sender that sends more than it declared.
         assert_eq!(
-            read(body(), Some(1_024), 4_096).await,
+            read_body(body(), Some(1_024), 4_096).await,
             Err(ReadError::Failed)
         );
         // Empty and multi-chunk bodies with declared length.
-        assert_eq!(read(Body::empty(), Some(0), 1_024).await, Ok(Bytes::new()));
+        assert_eq!(
+            read_body(Body::empty(), Some(0), 1_024).await,
+            Ok(Bytes::new())
+        );
         let chunks = futures_util::stream::iter([
             Ok::<_, std::io::Error>(Bytes::from_static(b"hello ")),
             Ok(Bytes::from_static(b"world")),
         ]);
         assert_eq!(
-            read(Body::from_stream(chunks), Some(11), 1_024).await,
+            read_body(Body::from_stream(chunks), Some(11), 1_024).await,
             Ok(Bytes::from_static(b"hello world"))
         );
     }
@@ -565,7 +809,7 @@ mod tests {
             .collect();
         let expected: Vec<u8> = items.concat();
         let (body, most) = tracked_body(items);
-        let read = read(body, None, expected.len()).await;
+        let read = read_body(body, None, expected.len()).await;
         assert_eq!(read.as_deref(), Ok(&expected[..]));
         let most = most.load(std::sync::atomic::Ordering::Relaxed);
         assert!(most <= 1, "{most} items alive at once");
@@ -575,20 +819,39 @@ mod tests {
     fn append_refuses_the_item_that_crosses_the_limit_before_the_copy() {
         let mut buffer = Vec::new();
         for _ in 0..5 {
-            assert_eq!(append(&mut buffer, b"ab", 11), Ok(()));
+            assert_eq!(append(&mut buffer, b"ab", 11, |_| Ok(())), Ok(()));
             assert!(buffer.capacity() <= 11, "{}", buffer.capacity());
         }
-        assert_eq!(append(&mut buffer, b"ab", 11), Err(ReadError::TooLarge));
+        assert_eq!(
+            append(&mut buffer, b"ab", 11, |_| Ok(())),
+            Err(ReadError::TooLarge)
+        );
         assert_eq!(buffer, b"ababababab");
-        assert_eq!(append(&mut buffer, b"", 11), Ok(()));
-        assert_eq!(append(&mut buffer, b"a", 11), Ok(()));
+        assert_eq!(append(&mut buffer, b"", 11, |_| Ok(())), Ok(()));
+        assert_eq!(append(&mut buffer, b"a", 11, |_| Ok(())), Ok(()));
         assert_eq!(buffer.capacity(), 11);
+    }
+
+    #[test]
+    fn append_reserves_before_the_buffer_grows() {
+        let mut buffer = Vec::with_capacity(4);
+        let unused = |_| unreachable!("no growth");
+        assert_eq!(append(&mut buffer, b"abcd", 64, unused), Ok(()));
+        let refuse = |capacity| {
+            assert_eq!(capacity, 8);
+            Err(ReserveError::Busy)
+        };
+        assert_eq!(
+            append(&mut buffer, b"e", 64, refuse),
+            Err(ReadError::Memory(ReserveError::Busy))
+        );
+        assert_eq!((buffer.len(), buffer.capacity()), (4, 4));
     }
 
     #[tokio::test]
     async fn read_returns_no_spare_capacity() {
         let (body, _) = tracked_body(vec![b"a", b"b", b"c"]);
-        let read = read(body, None, 1_024)
+        let read = read_body(body, None, 1_024)
             .await
             .unwrap_or_else(|_| unreachable!());
         assert_eq!(Vec::from(read).capacity(), 3);
@@ -604,7 +867,7 @@ mod tests {
             Ok::<_, std::io::Error>(Bytes::from_static(item))
         });
         assert_eq!(
-            read(Body::from_stream(stream), None, 6).await,
+            read_body(Body::from_stream(stream), None, 6).await,
             Err(ReadError::TooLarge)
         );
         assert_eq!(pulled.load(std::sync::atomic::Ordering::Relaxed), 3);
@@ -613,8 +876,8 @@ mod tests {
     #[tokio::test]
     async fn read_ignores_empty_items() {
         let (body, _) = tracked_body(vec![b"", b"ab", b"", b"", b"c", b""]);
-        assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b"abc"[..]));
+        assert_eq!(read_body(body, None, 3).await.as_deref(), Ok(&b"abc"[..]));
         let (body, _) = tracked_body(vec![b"", b""]);
-        assert_eq!(read(body, None, 3).await.as_deref(), Ok(&b""[..]));
+        assert_eq!(read_body(body, None, 3).await.as_deref(), Ok(&b""[..]));
     }
 }

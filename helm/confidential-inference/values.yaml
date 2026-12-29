@@ -329,7 +329,8 @@ gateway:
     # The memory budget of all request bodies in progress together, in
     # bytes. A request reserves 4 x its body before the read, and 1 x after
     # the parse until the router answers; above the budget it waits up to
-    # queueTimeoutSeconds, then gets 429 body_memory_capacity. At least
+    # queueTimeoutSeconds, then gets 429 body_memory_capacity. One API key
+    # holds at most half of it, or 5 x maximumBodyBytes if more. At least
     # 5 x maximumBodyBytes. Set gateway.resources.memory to 256Mi plus this
     # value or more. See docs/long-context-sizing.md.
     bodyMemoryBytes: 268435456
