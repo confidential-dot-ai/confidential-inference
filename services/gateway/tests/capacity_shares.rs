@@ -1,4 +1,5 @@
-//! One key's bodies hold only its share of the body memory.
+//! The probes answer while the public request limits are full, and one key's
+//! bodies hold only its share of the body memory.
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
@@ -141,6 +142,40 @@ async fn stalled_upload(
         .await
         .unwrap_or_else(|| unreachable!("the gateway reads the body"));
     (chunks, task)
+}
+
+#[tokio::test]
+async fn probes_answer_while_the_request_limits_are_full() {
+    let app = app(ProtectionConfig {
+        global_request_concurrency: 1,
+        requests_per_address_per_second: 1,
+        ..ProtectionConfig::default()
+    })
+    .await;
+    let get = |path: &str| {
+        Request::get(path)
+            .body(Body::empty())
+            .unwrap_or_else(|_| unreachable!())
+    };
+    let (_chunks, _upload) = stalled_upload(&app, "key-a", Bytes::new(), Some(LIMIT)).await;
+    for _ in 0..3 {
+        for path in ["/health", "/ready"] {
+            assert_eq!(send(&app, get(path)).await.status(), StatusCode::OK);
+        }
+    }
+    // Only the exact probe paths are outside of the limits.
+    for path in [
+        "/v1/models",
+        "/v1/provider/models",
+        "/v1/chat/completions",
+        "/health/",
+        "/ready/x",
+        "/unknown",
+    ] {
+        let response = send(&app, get(path)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(error_code(response).await, "request_capacity", "{path}");
+    }
 }
 
 #[tokio::test]

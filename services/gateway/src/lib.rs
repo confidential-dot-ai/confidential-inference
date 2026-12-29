@@ -381,16 +381,21 @@ pub fn router_with_admin_and_catalog(
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(messages))
         .layer(middleware::from_fn(no_store));
-    Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
+    let limited = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/provider/models", get(provider_models))
         .merge(inference)
         // The handler enforces the configured limit with the API error body.
         // This layer only bounds the largest limit the settings accept.
         .layer(RequestBodyLimitLayer::new(MAXIMUM_BODY_BYTES_CEILING))
-        .layer(limits.clone())
+        .layer(limits.clone());
+    // The kubelet's probes share the listener with clients, so they take no
+    // slot of the request limits: a full gateway stays live and ready. They
+    // read no body and only answer from state in memory.
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .merge(limited)
         .layer(middleware::from_fn(messages_errors))
         .layer(middleware::from_fn(request_id))
         .layer(
@@ -1889,12 +1894,12 @@ mod tests {
         assert!(futures_util::poll!(&mut waiting).is_pending());
         let response = app
             .clone()
-            .oneshot(Request::get("/health").body(Body::empty())?)
+            .oneshot(Request::get("/v1/models").body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(waiting);
         let response = app
-            .oneshot(Request::get("/health").body(Body::empty())?)
+            .oneshot(Request::get("/v1/models").body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         Ok(())
