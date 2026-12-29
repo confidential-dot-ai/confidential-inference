@@ -76,11 +76,11 @@ impl Default for ProtectionConfig {
             body_memory_bytes: 256 << 20,
             maximum_body_bytes: 32 << 20,
             global_request_concurrency: 256,
-            per_address_concurrency: 16,
+            per_address_concurrency: 128,
             inference_concurrency: 64,
             inference_queue: 64,
             queue_timeout: Duration::from_secs(2),
-            per_key_concurrency: 4,
+            per_key_concurrency: 24,
             requests_per_address_per_second: 30,
             trusted_proxy_cidrs: Vec::new(),
         }

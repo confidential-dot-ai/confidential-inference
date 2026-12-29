@@ -149,7 +149,10 @@ fn gateway(
             upstream_base_url: format!("http://{upstream}"),
             maximum_body_bytes: 4096,
             upstream_timeout: Duration::from_secs(5),
-            protection: ProtectionConfig::default(),
+            protection: ProtectionConfig {
+                per_key_concurrency: 4,
+                ..ProtectionConfig::default()
+            },
             supported_parameters: Vec::new(),
             provider_feed: None,
         },
@@ -516,7 +519,7 @@ async fn a_key_concurrency_replaces_the_deployment_value() -> Result<(), Box<dyn
         start_slow_upstream().await?,
         Arc::new(GatewayMetrics::new("staging")),
     );
-    // ProtectionConfig::default() allows 4 requests of a key at once.
+    // The app allows 4 requests of a key at once.
     let answers = burst(&app, "high-volume-key", 13).await;
     let ok = answers
         .iter()

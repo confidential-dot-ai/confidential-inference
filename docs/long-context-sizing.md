@@ -87,6 +87,9 @@ gateway:
 both are bounded by `globalRequestConcurrency`: a per-key or per-address value
 above it has no extra effect, because the global limit admits a request first.
 Raise `globalRequestConcurrency` to match when you raise either one.
+The defaults (24 of 48, and 128 of 256) leave half of the capacity to other
+keys and addresses. One key at or above `inferenceConcurrency` can use all of
+it.
 
 `inferenceQueue` holds a request at the gateway for `queueTimeoutSeconds`
 (30 s at most). A long request waits longer than that, so let the worker

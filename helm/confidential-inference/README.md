@@ -982,9 +982,12 @@ The gateway admits at most `gateway.protection.inferenceConcurrency`
 inference requests, holds up to `gateway.protection.inferenceQueue` more for
 `queueTimeoutSeconds`, and answers the rest with 429 `inference_capacity` at
 once. The chart default is 48 with no queue.
-`perKeyConcurrency` (128 by default) still bounds one API key. A key row of
-the admin snapshot may set its own `concurrency` in its place
-(`api/README.md`). `/health` and `/ready` are outside of the request limits,
+`perKeyConcurrency` (24 by default, half of `inferenceConcurrency`) bounds one
+API key. A key row of the admin snapshot may set its own `concurrency` in its
+place (`api/README.md`). `perAddressConcurrency` (128 by default, half of
+`globalRequestConcurrency`) bounds one client address. Both may be at or above
+the total, for a deployment with one large client: that key or address can
+then use all of the capacity. `/health` and `/ready` are outside these limits,
 so the pod's probes pass while the gateway is full.
 
 ## Provider models feed
