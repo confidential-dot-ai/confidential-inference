@@ -27,6 +27,10 @@ ENDPOINTS = release.load("render_endpoints", "scripts/render-endpoints.py")
 GENERATOR = ENDPOINTS.RENDER["ALLOWLIST_GENERATOR"]
 BUNDLE_SHA256 = "sha256:" + "e" * 64
 WORKER, PAIR = "qwen35-0.8b-1xb200", "deepseek-v41-flash-1m-4xb300"
+# A node image of each NVIDIA driver. Right after a C8s bump the pinned image can be in no record yet.
+NODE_IMAGES = {record["driverVersion"]: record["nodeImages"][-1]
+               for path in sorted((release.ROOT / "release/inputs/cdi").glob("*.json"))
+               for record in [json.loads(path.read_text())] if record["nodeImages"]}
 OWN = {
     "endpoint": "ep-3f9k2m", "deployment": "dep-7h1q", "organization": "org-acme",
     "cloudHost": "api.example.org", "cloudAddress": "198.51.100.7",
@@ -75,15 +79,16 @@ def filled(value, own=OWN):
     return json.loads(text)
 
 
-def of_release(recipe: str) -> tuple:
+def of_release(recipe: str, node_image: str = next(iter(NODE_IMAGES.values()))) -> tuple:
     """What endpoint() and render() take of the release, for one of its recipes."""
-    return (release.ROOT / "recipes" / recipe, release.framework_manifest(), ENDPOINTS.RENDER["MAN"]["read_spec"](),
-            Path("c8s"), None, BUNDLE_SHA256)
+    spec = ENDPOINTS.RENDER["MAN"]["read_spec"]()
+    spec["c8s"]["nodeImage"]["reference"], spec["c8s"]["nodeImage"]["digest"] = node_image.split("@")
+    return release.ROOT / "recipes" / recipe, release.framework_manifest(), spec, Path("c8s"), None, BUNDLE_SHA256
 
 
-def endpoint(recipe: str, settings: dict, holes: dict) -> dict:
+def endpoint(recipe: str, settings: dict, holes: dict, **of) -> dict:
     with without_a_cli():
-        return ENDPOINTS.endpoint(*of_release(recipe), settings, holes)
+        return ENDPOINTS.endpoint(*of_release(recipe, **of), settings, holes)
 
 
 class EndpointTests(unittest.TestCase):
@@ -132,6 +137,16 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(found["perReplica"], {"pd-router-0": ["pd-router-0", "inference-pair-0"]})
         self.assertIn("pd-router-0", found["allowlist"]["workloads"])
         self.assertNotIn("pd-router-1", found["allowlist"]["workloads"])
+
+    def test_the_model_gets_the_nvidia_driver_of_the_releases_node_image(self):
+        self.assertGreater(len(NODE_IMAGES), 1)
+        for driver, node_image in NODE_IMAGES.items():
+            with self.subTest(driver=driver):
+                entries = endpoint(WORKER, self.settings, self.holes, node_image=node_image)["allowlist"]["workloads"]
+                mounts = json.dumps([container["mounts"] for container in entries["inference-worker"]["containers"]])
+                self.assertEqual(set(re.findall(r"libcuda[.]so[.]([0-9.]+[0-9])", mounts)), {driver})
+        with self.assertRaisesRegex(ENDPOINTS.ManifestError, "0 NVIDIA CDI records list the node image example/node@sha256:1"):
+            endpoint(WORKER, self.settings, self.holes, node_image="example/node@sha256:1")
 
     def test_entries_that_do_not_follow_from_one_replica_are_refused(self):
         # The router without a circuit breaker for one replica, as the chart has it by itself.

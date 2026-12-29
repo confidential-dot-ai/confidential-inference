@@ -8,10 +8,6 @@
   "kubernetes": {
     "serviceHost": "10.95.0.1"
   },
-  "cdi": {
-    "driverVersion": "595.71.05",
-    "input": "release/inputs/cdi/nvidia-595.71.05.json"
-  },
   "workloads": [
     {
       "name": "gateway",

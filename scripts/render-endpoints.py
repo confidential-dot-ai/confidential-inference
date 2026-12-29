@@ -104,6 +104,16 @@ def merged(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def node_driver(spec: dict[str, Any]) -> dict[str, str]:
+    """The policy's `cdi`: the record of the NVIDIA driver in the release's own node image."""
+    node_image = f"{spec['c8s']['nodeImage']['reference']}@{spec['c8s']['nodeImage']['digest']}"
+    found = [{"driverVersion": record["driverVersion"], "input": str(path.relative_to(ROOT))}
+             for path in sorted((ROOT / "release/inputs/cdi").glob("*.json"))
+             for record in [json.loads(path.read_text(encoding="utf-8"))] if node_image in record["nodeImages"]]
+    require(len(found) == 1, f"{len(found)} NVIDIA CDI records list the node image {node_image} (release/inputs/cdi/README.md)")
+    return found[0]
+
+
 def controllers(layout: str, replicas: int) -> dict[str, str]:
     """The controllers that run the model, by the name of their allowlist entry."""
     if layout == "worker":
@@ -122,6 +132,7 @@ def render(recipe: Path, manifest: dict[str, Any], spec: dict[str, Any], c8s: Pa
     layout = values["inference"]["layout"]
     values = merged(merged(values, settings), {"inference": {"replicas": replicas}})
     policy = json.loads((SETTINGS / "allowlist-policy.json").read_text(encoding="utf-8"))
+    policy["cdi"] = node_driver(spec)
     policy["workloads"] += [{"name": name, "controller": controller}
                             for name, controller in controllers(layout, replicas).items()]
     with tempfile.TemporaryDirectory(prefix="render-endpoints-") as directory:

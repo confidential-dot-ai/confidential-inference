@@ -15,8 +15,10 @@
 # - the node pool front, and one with the deployment's ID as its name for the
 #   model, which nodes have as the label cloud.confidential.ai/node-pool
 # - on each node of the model, the C8s volume persistent with the model's files
-# - the C8s release that the framework release pins, with its worker image and
-#   that image's NVIDIA driver (allowlist-policy.json, cdi)
+# - the C8s release that the framework release pins, with its worker image. The
+#   entries of the model admit only that image's NVIDIA driver
+#   (release/inputs/cdi), so a newer driver takes a release that pins a newer
+#   worker image
 # - in its Trust Authority, the gateway's two secrets (allowlist-policy.json,
 #   secretReads), and the Kubernetes Secret telemetry-relay with the certificate
 #   for the metrics (docs/telemetry-egress.md, 3.1)
