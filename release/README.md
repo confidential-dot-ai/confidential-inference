@@ -14,9 +14,10 @@ environment with `scripts/render-allowlist.py`. See the terms in
 [README.md](../README.md#terms).
 
 A dedicated endpoint, one gateway for one organization and the model of one
-recipe, needs no render of its own. The release has its allowlist and values
-in `dedicated-endpoints.json`, a file with a signature of its own and with
-placeholders for what is the endpoint's own ("The release build" below).
+recipe, needs no render of its own when the release has
+`dedicated-endpoints.json`: its allowlist and values, in a file with a
+signature of its own and with placeholders for what is the endpoint's own. A
+release can come without that file ("The release build" below).
 
 The repository holds no digest of an image that it builds. The release build
 takes each one from the publication evidence and base release manifest, so a
@@ -77,9 +78,9 @@ the file or with only its signature; run the failed jobs again.
 The tests compare the file with direct renders of every recipe, without a
 cluster. So before the first endpoint is installed from it, and again when
 `release/endpoint/` changes, try one recipe on a cluster like the one that
-`release/endpoint/values.yaml` describes: fill it in, upload the allowlist with
-the pinned `c8s` CLI, install the chart, and send a request. Nobody has done
-that yet.
+`release/endpoint/values.yaml` describes: take the steps at the top of
+`scripts/render-endpoints.py`, and send a small request and one of more than
+1 MiB. Nobody has done that yet.
 
 The build takes the image digests from two sources — the publication artifact
 of a `release-images` run on `main` or the matching protected `release/X.Y`

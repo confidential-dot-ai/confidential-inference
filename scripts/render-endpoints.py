@@ -44,12 +44,22 @@ To use a recipe:
 4. Set c8s.ta in the values to where the cluster's Trust Authority answers
    (`cidrs`, and `port` if it isn't the chart's). It is in no allowlist, and
    the chart's own address reaches nothing.
-5. Install the chart in the namespace confidential-inference. The allowlist
+5. Sign the allowlist with the cluster's operator key and write it to the
+   Trust Authority, with the c8s CLI of the release's C8s: `c8s allowlist
+   upload`. The signature of step 1 says who made the file, not that this
+   cluster may run it. Wait 90 s, until the nodes have it: a pod that C8s
+   refuses before that stays refused until it is deleted.
+6. Install the chart in the namespace confidential-inference. The allowlist
    has that name in it, so in another namespace C8s refuses the pods. The name
    of the Helm release isn't in it.
+7. Send the endpoint's host name to the gateway: `c8s routes add --host <host>
+   --path / --workload gateway --address
+   c8s-gateway.confidential-inference.svc.cluster.local:9443`, signed with the
+   same key.
 
-The allowlist is then the one that scripts/render-allowlist.py writes for these
-values. release/endpoint/values.yaml says what the cluster has to be like.
+After step 4, the allowlist is the one that scripts/render-allowlist.py writes
+for these values. release/endpoint/values.yaml says what the cluster has to be
+like before step 5.
 """
 
 from __future__ import annotations

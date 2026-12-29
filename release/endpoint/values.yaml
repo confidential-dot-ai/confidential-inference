@@ -14,6 +14,15 @@
 #   (allowlist-policy.json, chart)
 # - its kubernetes Service at 10.95.0.1 (allowlist-policy.json) and its pods in
 #   10.243.0.0/16 (gateway.protection.trustedProxyCidrs)
+# - in the launch file of each worker, the endpoint's host name and room for the
+#   largest body that the gateway takes: `c8s worker new --router-hostname <host>
+#   --router-max-request-body-bytes 33554432`. Without the second, C8s's front
+#   door answers 413 to a body over 1 MiB (docs/request-body-limit.md)
+# - a public address for that front door, the pod router in the namespace
+#   c8s-router. The chart makes one with c8s.frontDoorLoadBalancer, which is off
+#   here
+# - on each worker, a disk for the container images (serial confai-containerd,
+#   release/README.md)
 # - the node pool front, and one with the deployment's ID as its name for the
 #   model, which nodes have as the label cloud.confidential.ai/node-pool
 # - on each node of the model, the C8s volume persistent with the model's files
