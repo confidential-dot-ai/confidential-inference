@@ -25,7 +25,7 @@ that stands in the output wherever the endpoint's own value goes. The output:
       "holes": {<name>: {"placeholder", "pattern", "description"}},
       "recipes": {<name>: {
         "allowlist": the C8s allowlist,
-        "perReplica": {<entry>: <the text in it that has the replica's number>},
+        "perReplica": {<entry>: [<each text in it that has the replica's number>]},
         "values": the chart values
       }}
     }
@@ -44,6 +44,9 @@ To use a recipe:
 4. Set c8s.ta in the values to where the cluster's Trust Authority answers
    (`cidrs`, and `port` if it isn't the chart's). It is in no allowlist, and
    the chart's own address reaches nothing.
+5. Install the chart in the namespace confidential-inference. The allowlist
+   has that name in it, so in another namespace C8s refuses the pods. The name
+   of the Helm release isn't in it.
 
 The allowlist is then the one that scripts/render-allowlist.py writes for these
 values. release/endpoint/values.yaml says what the cluster has to be like.

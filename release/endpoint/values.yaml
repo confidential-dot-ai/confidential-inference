@@ -10,6 +10,8 @@
 # entries of a pair's PD routers.
 #
 # An endpoint's cluster has:
+# - the chart in the namespace confidential-inference, which is in the allowlist
+#   (allowlist-policy.json, chart)
 # - its kubernetes Service at 10.95.0.1 (allowlist-policy.json) and its pods in
 #   10.243.0.0/16 (gateway.protection.trustedProxyCidrs)
 # - the node pool front, and one with the deployment's ID as its name for the
