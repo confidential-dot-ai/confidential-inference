@@ -11,7 +11,8 @@ Usage:
 
 1. reads the published digests of the tag from the registry with crane: the
    core images of the chart component inventory, the worker guest image and
-   the Trust Authority guest image (C8s v0.99.0 and later);
+   the Trust Authority guest image (C8s v0.99.0 and later). The signed
+   release and guest statements of the tag must name the same digests;
 2. writes the new `c8s` mapping and the c8s operator image
    (images.c8sOperator) into release/spec.yaml, and the operator image into
    the release test overlay (tests/release-v1/fixtures/release-values.yaml).
@@ -48,7 +49,7 @@ A deployment renders its allowlist with a c8s CLI built from the pinned
 commit, so the bump does not write one. The test fixture names the c8s core
 image digests, so it moves with the pins.
 
-It checks the CLI and renders the component set before it writes a file. It stops when
+It checks the CLI and the signed statements and renders the component set before it writes a file. It stops when
 a step needs a person: protocol source files that moved, or changed in more
 than comments (without --protocol-review), changed NVIDIA driver inputs that no CDI record carries, a pin it cannot
 edit in place, a deleted pinned source file, or a failed check. A step that
@@ -631,8 +632,9 @@ def render_component_set(binary: Path, c8s_repo: Path, new: dict[str, Any]) -> b
         raise BumpError(str(error)) from error
 
 
-def require_signed_component_set(tag: str, commit: str, component_set_file: bytes) -> None:
-    """Require the rendered component set file to be the one the C8s release statement signs for the commit."""
+def require_signed_component_set(tag: str, commit: str, component_set_file: bytes) -> dict[str, Any]:
+    """Require the rendered component set file to be the one the C8s release statement signs for the commit.
+    Return the verified statement."""
     with tempfile.TemporaryDirectory(prefix="bump-c8s-statement-") as directory:
         try:
             signed = c8s_release.signed_statement(tag, Path(directory), subprocess.run,
@@ -644,6 +646,7 @@ def require_signed_component_set(tag: str, commit: str, component_set_file: byte
         raise BumpError(f"the signed c8s {tag} statement names commit {signed['commit']}, not {commit}")
     if hashlib.sha256(component_set_file).hexdigest() != expected:
         raise BumpError(f"the rendered component set is not the file the signed c8s {tag} statement names")
+    return signed
 
 
 def record_component_set(commit: str, component_set_file: bytes, old: dict[str, Any]) -> None:
@@ -705,11 +708,12 @@ def restore_tree() -> None:
 
 def write_bump(args: argparse.Namespace, c8s_repo: Path, commit: str,
                old: dict[str, Any], new: dict[str, Any]) -> None:
-    """Check the CLI and render the component set, then write every tracked input, or none."""
+    """Check the CLI and the images and render the component set, then write every tracked input, or none."""
     with tempfile.TemporaryDirectory(prefix="bump-c8s-") as directory:
         binary = c8s_cli(args.c8s.resolve() if args.c8s else None, commit, args.tag, Path(directory))
         component_set_file = render_component_set(binary, c8s_repo, new)
-        require_signed_component_set(args.tag, commit, component_set_file)
+        signed = require_signed_component_set(args.tag, commit, component_set_file)
+        c8s_release.require_signed_images(new, signed)
         try:
             pin_spec(new)
             bump_module(old["release"], args.tag)

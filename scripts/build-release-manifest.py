@@ -571,12 +571,14 @@ def seed_images(c8s: dict[str, Any]) -> list[str]:
     The seed is the allowlist-seed-tdx.json asset of the pinned C8s release,
     taken only when cosign verifies the release statement and the asset has
     the SHA-256 that the statement names. It can name images that are not
-    C8s core images, for example kube-state-metrics.
+    C8s core images, for example kube-state-metrics. The signed statements of
+    the release must also name the pinned core and guest images.
     """
     try:
-        _statement, seed = c8s_release.verified_seed(c8s)
+        statement, seed = c8s_release.verified_seed(c8s)
+        c8s_release.require_signed_images(c8s, statement)
     except c8s_release.ReleaseError as error:
-        raise ManifestError(f"C8s seed: {error}") from error
+        raise ManifestError(f"C8s release: {error}") from error
     images = set()
     for name, entry in seed["workloads"].items():
         for container in (entry.get("initContainers") or []) + (entry.get("containers") or []):

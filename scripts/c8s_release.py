@@ -39,6 +39,11 @@ TRUSTED_ROOT = ROOT / "release/trust/sigstore-public-good-trusted-root.json"
 C8S_REPOSITORY = "confidential-dot-ai/confidential-kubernetes"
 C8S_STATEMENT = "release-statement.json"
 C8S_BUNDLE = "release-statement.sigstore.json"
+C8S_GUEST_STATEMENT = "guest-statement.json"
+C8S_GUEST_BUNDLE = "guest-statement.sigstore.json"
+# This workflow runs on main and signs the guest images of every release, betas included.
+C8S_GUEST_SIGNER = f"https://github.com/{C8S_REPOSITORY}/.github/workflows/c8s-image-publish.yml@refs/heads/main"
+C8S_REGISTRY = "ghcr.io/confidential-dot-ai/"
 C8S_SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CHART = re.compile(r"ghcr\.io/confidential-dot-ai/charts/c8s-cloud@sha256:[0-9a-f]{64}")
@@ -119,34 +124,48 @@ def verify_c8s_tag(tag: str, run: Callable[..., subprocess.CompletedProcess[str]
 STATEMENT_FIELDS = {"repository", "tag", "commit", "allowlistSeeds", "componentSets", "chart", "cli", "images"}
 
 
+def verify_blob(blob: Path, bundle: Path, identity: str, what: str,
+                run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+                cosign: str | None = None) -> None:
+    """Require a keyless signature of `blob` by exactly the GitHub Actions workflow `identity`.
+    cosign checks it offline with the pinned trusted root. `what` names the signature in errors."""
+    cosign = cosign or shutil.which("cosign")
+    if not cosign:
+        raise ReleaseError(f"{what} is signed, but cosign is not installed")
+    if not TRUSTED_ROOT.is_file():
+        raise ReleaseError(f"missing pinned Sigstore trusted root: {TRUSTED_ROOT}")
+    checked = run([cosign, "verify-blob", "--offline",
+                   "--trusted-root", str(TRUSTED_ROOT),
+                   "--bundle", str(bundle),
+                   "--certificate-identity", identity,
+                   "--certificate-oidc-issuer", C8S_SIGNER_ISSUER, str(blob)],
+                  text=True, capture_output=True, check=False)
+    if checked.returncode:
+        raise ReleaseError(f"{what} signature does not verify: {checked.stderr.strip()}")
+
+
+def download_statement(tag: str, directory: Path, run: Callable[..., subprocess.CompletedProcess[str]],
+                       cosign: str | None, asset: str, bundle: str, identity: str, kind: str) -> Any:
+    """Download a statement asset of the c8s tag and its bundle; return the statement after cosign verifies it."""
+    download = run(["gh", "release", "download", tag, "--repo", C8S_REPOSITORY, "--dir", str(directory),
+                    "--pattern", asset, "--pattern", bundle],
+                   text=True, capture_output=True, check=False)
+    if download.returncode:
+        raise ReleaseError(f"cannot download the c8s {tag} {kind} statement: {download.stderr.strip()}")
+    verify_blob(directory / asset, directory / bundle, identity, f"the c8s {tag} {kind}", run, cosign)
+    try:
+        return json.loads((directory / asset).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ReleaseError(f"the c8s {tag} {kind} statement is not JSON: {error}") from error
+
+
 def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.CompletedProcess[str]],
                      cosign: str | None, allow_beta: bool) -> dict[str, Any]:
     """Download the release statement and its bundle of the c8s tag into
     `directory`; return the statement after cosign verifies it against
     the exact release workflow identity and it names this repository and tag."""
-    cosign = cosign or shutil.which("cosign")
-    if not cosign:
-        raise ReleaseError(f"the c8s {tag} release is signed, but cosign is not installed")
-    if not TRUSTED_ROOT.is_file():
-        raise ReleaseError(f"missing pinned Sigstore trusted root: {TRUSTED_ROOT}")
-    patterns = [arg for name in (C8S_STATEMENT, C8S_BUNDLE) for arg in ("--pattern", name)]
-    download = run(["gh", "release", "download", tag, "--repo", C8S_REPOSITORY, "--dir", str(directory), *patterns],
-                   text=True, capture_output=True, check=False)
-    if download.returncode:
-        raise ReleaseError(f"cannot download the c8s {tag} release statement: {download.stderr.strip()}")
-    statement = directory / C8S_STATEMENT
-    checked = run([cosign, "verify-blob", "--offline",
-                   "--trusted-root", str(TRUSTED_ROOT),
-                   "--bundle", str(directory / C8S_BUNDLE),
-                   "--certificate-identity", signer(tag, allow_beta),
-                   "--certificate-oidc-issuer", C8S_SIGNER_ISSUER, str(statement)],
-                  text=True, capture_output=True, check=False)
-    if checked.returncode:
-        raise ReleaseError(f"the c8s {tag} release signature does not verify: {checked.stderr.strip()}")
-    try:
-        signed = json.loads(statement.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ReleaseError(f"the c8s {tag} release statement is not JSON: {error}") from error
+    signed = download_statement(tag, directory, run, cosign, C8S_STATEMENT, C8S_BUNDLE,
+                                signer(tag, allow_beta), "release")
     # Statements from C8s #1070 list the allowlist seed assets; later ones name the chart instead,
     # from C8s #1685 the CLI binaries, and from C8s #2078 the component image digests.
     if (not isinstance(signed, dict) or set(signed) - STATEMENT_FIELDS
@@ -156,6 +175,45 @@ def signed_statement(tag: str, directory: Path, run: Callable[..., subprocess.Co
     if "chart" in signed and CHART.fullmatch(str(signed["chart"])) is None:
         raise ReleaseError(f"the signed c8s {tag} statement names no digest-pinned C8s chart: {signed['chart']}")
     return signed
+
+
+def signed_guest_statement(tag: str, commit: str, directory: Path,
+                           run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+                           cosign: str | None = None) -> dict[str, Any]:
+    """Download the guest image statement of the c8s tag into `directory`; return it after cosign
+    verifies it against the exact guest image workflow identity and it names this repository, tag and commit."""
+    signed = download_statement(tag, directory, run, cosign, C8S_GUEST_STATEMENT, C8S_GUEST_BUNDLE,
+                                C8S_GUEST_SIGNER, "guest")
+    if (not isinstance(signed, dict) or signed.get("repository") != C8S_REPOSITORY
+            or signed.get("tag") != tag or signed.get("commit") != commit):
+        raise ReleaseError(f"the signed c8s {tag} guest statement does not name {C8S_REPOSITORY} {tag} {commit}")
+    return signed
+
+
+def require_signed_images(c8s: dict[str, Any], signed: dict[str, Any]) -> None:
+    """Require the pinned C8s images to be the ones that the signed statements of the release name:
+    the core images in the release statement `signed`, the guest images in the guest statement."""
+    tag = c8s["release"]
+    images = signed.get("images")
+    for reference in c8s["coreImages"]:
+        repository, _, digest = reference.partition("@")
+        # The router nginx image comes from another registry; the chart of the signed commit pins it.
+        if repository.startswith(C8S_REGISTRY) and (not isinstance(images, dict) or images.get(repository) != digest):
+            raise ReleaseError(f"the signed c8s {tag} statement does not name the pinned core image {reference}")
+    with tempfile.TemporaryDirectory(prefix="c8s-guests-") as directory:
+        statement = signed_guest_statement(tag, c8s["sourceCommit"], Path(directory))
+    try:
+        guests = {"node": statement["guests"]["worker"][PLATFORM], "ta": statement["guests"]["ta"]}
+        named = {name: (guest["kubevirt"], guest["raw"], guest["manifestJson"]) for name, guest in guests.items()}
+    except (KeyError, TypeError) as error:
+        raise ReleaseError(f"the signed c8s {tag} guest statement names no {PLATFORM} guest images") from error
+    for name, digests in named.items():
+        image, artifact = c8s[f"{name}Image"], c8s[f"{name}ManifestArtifact"]
+        pinned = (f"{image['reference']}@{image['digest']}", f"{image['reference']}@{artifact['digest']}",
+                  artifact["manifestJson"])
+        if pinned != digests:
+            raise ReleaseError(f"the signed c8s {tag} guest statement names other {image['reference']} digests "
+                               "than the pinned ones")
 
 
 def signed_entry(signed: dict[str, Any], field: str, platform: str, asset: str, what: str) -> dict[str, str]:
