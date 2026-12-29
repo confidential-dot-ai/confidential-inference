@@ -613,7 +613,8 @@ inference:
       cpu: "8"
       memory: 64Gi
     shmSizeLimit: 64Gi
-    # /tmp of the pair: HOME, the plan's kernel caches, sglang-pair's run files.
+    # /tmp of the pair: HOME, sglang-pair's run files and, without a seed, the
+    # plan's kernel caches.
     scratchSizeLimit: 128Gi
     # Seed the plan's kernel caches (Triton, Inductor, CUDA, FlashInfer and
     # SGLang under planDirectory, about 145 MB for dsv41-262k) from a model
@@ -627,7 +628,9 @@ inference:
     # and a kernel cache seed may be keyed by it (seed below).
     kernelCache:
       # The plan's cache root (paths.kernel_cache_dir of the plan), in the
-      # /tmp emptyDir. The seed is fetched here. scripts/recipe-values.py
+      # /tmp emptyDir, or in its own memory emptyDir with the seed on. The
+      # pod requests that memory on top of resources.memory. The seed is
+      # fetched here. scripts/recipe-values.py
       # renders it from the plan; with the seed on, the chart refuses a
       # directory that is not the workers' SGLANG_CACHE_DIR, or a worker
       # cache (CUDA, FlashInfer, Inductor, Triton) outside it.

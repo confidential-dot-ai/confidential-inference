@@ -539,8 +539,8 @@ spec:
           volumeMounts:
             - name: shm
               mountPath: /dev/shm
-            # HOME, the kernel caches of the plan (/tmp/dsv41/kernel-cache) and
-            # sglang-pair's run directory.
+            # HOME, sglang-pair's run directory and, without a seed, the plan's
+            # kernel caches (/tmp/dsv41/kernel-cache).
             - name: scratch
               mountPath: /tmp
             {{- if $seed.enabled }}
