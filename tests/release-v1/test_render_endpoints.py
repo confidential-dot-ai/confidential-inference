@@ -184,6 +184,12 @@ class EndpointTests(unittest.TestCase):
         for value, good in (("org-Acme_1", True), ("org-" + "a" * 64, True), ("org-", False), ("org-" + "a" * 65, False),
                             ("org-a b", False), ('org-a"', False)):
             self.assertEqual(takes("organization", value), good, value)
+        label = "a" * 63
+        for hole in ("cloudHost", "kubernetesHost", "metricsHost"):
+            for value, good in (("api", True), ("api.example.com", True), ("a-1.b", True), (f"{label}.{label}", True),
+                                ("", False), (label + "a", False), ("-api.example.com", False), ("api-.example.com", False),
+                                ("api..com", False), ("api.example.com.", False), ("API.example.com", False), ("api/x", False)):
+                self.assertEqual(takes(hole, value), good, value)
         for hole in ("cloudAddress", "kubernetesAddress", "metricsAddress"):
             for value, good in (("0.0.0.0", True), ("255.249.199.9", True), ("256.1.1.1", False), ("999.999.999.999", False),
                                 ("192.168.001.1", False), ("1.2.3", False), ("1.2.3.4.5", False)):

@@ -16,7 +16,7 @@
   },
   "cloudHost": {
     "placeholder": "cloud-api.example.com",
-    "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+",
+    "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*",
     "description": "The host name of the API where the gateway checks keys and reads its feed."
   },
   "cloudAddress": {
@@ -26,7 +26,7 @@
   },
   "kubernetesHost": {
     "placeholder": "cl-0000000000000000.k8s.example.com",
-    "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+",
+    "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*",
     "description": "The host name of the cluster's Kubernetes API, where the router finds the workers."
   },
   "kubernetesAddress": {
@@ -36,7 +36,7 @@
   },
   "metricsHost": {
     "placeholder": "metrics.example.com",
-    "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+",
+    "pattern": "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*",
     "description": "The host name of the receiver of the endpoint's metrics."
   },
   "metricsAddress": {
