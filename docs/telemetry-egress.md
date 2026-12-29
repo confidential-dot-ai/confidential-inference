@@ -11,10 +11,10 @@ Terms:
 - **Collector**: the stock OpenTelemetry Collector pod `telemetry-collector`.
   It is the only pod of the chart with an exit for telemetry. Its full
   configuration is one argument, and the allowlist pins that argument.
-- **Node log agent**: the DaemonSet `node-log-agent`, one pod on each node,
-  of the same pinned collector image. It reads the container output that the
-  kubelet writes under `/var/log/pods` (a read-only host mount) and sends
-  only reviewed records to the collector over the C8s mesh. It has no exit,
+- **Node log agent**: with a relay, the DaemonSet `node-log-agent`, one pod on
+  each node, of the same pinned collector image. It reads the container output
+  that the kubelet writes under `/var/log/pods` (a read-only host mount) and
+  sends only reviewed records to the collector over the C8s mesh. It has no exit,
   no secret, and no Kubernetes API access. Its configuration is one argument
   too. With `telemetry.nodeAgent.kernelLog` it also reads, through a second
   read-only host mount, `/var/log/c8s-kernel/kernel.log`: the guest kernel's
@@ -110,6 +110,11 @@ personal data, also without content. Thus each field below has a reason.
 
 ## 2. How the rules are enforced
 
+This section is written for a deployment with a relay. Without one, no log
+leaves: the chart runs no node log agent, and the collector has no receiver,
+processor or exporter for logs and agent metrics. What this section says about
+them, in the text and in the table, then doesn't apply. The rest does.
+
 Each container writes JSON events to its standard output. The node log
 agent keeps only the records of the log policy and drops the rest. The
 collector is a second gate. It does not trust the agents or the senders,
@@ -154,8 +159,8 @@ output against the worker log policy.
 The collector is the only workload with a telemetry exit. With a relay it has
 two exporters and no others: `prometheusremotewrite` (3.1) and `otlphttp/loki`
 (3.2). With `telemetry.metrics.ingest` and no relay it has only
-`prometheusremotewrite`, and section 3.2 doesn't apply. The gateway also has
-exits to the admin service (key snapshots and usage events), or with
+`prometheusremotewrite`, and sections 3.2 and 3.2a don't apply. The gateway also
+has exits to the admin service (key snapshots and usage events), or with
 `gateway.keySource: cloud` to Confidential Cloud (3.4); to the live catalog endpoint when
 `gateway.providerFeed.pricingUrl` is set; to
 `attestationReceipts.evidenceEgressCidrs` on TCP 443 when configured; and to
@@ -532,8 +537,8 @@ names and these labels.
 
 The public repository does not set retention. The table covers the relay
 path; with `telemetry.metrics.ingest`, the receiver's store takes the place of
-the two Prometheus rows. These values come from the
-private repository `confidential-inference-internal` on 2026-11-13:
+the two Prometheus rows, and without a relay nothing goes to Loki. These values
+come from the private repository `confidential-inference-internal` on 2026-11-13:
 
 | Store | Retention | Source |
 |---|---|---|
@@ -584,6 +589,10 @@ events keep millisecond time for billing.
   request data, or a value with `{:?}` that holds request data.
 
 ## 8. Not yet covered
+
+Without a relay, the collector takes no log and no agent metric, so the points
+below about them, the two on forged ones included, don't apply. The one about
+the collector's credentials does.
 
 - The Trust Authority VM: it is not a pod, so no agent reads its output.
 - C8s services that are host units on a worker (the NRI admission plugin,
