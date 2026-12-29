@@ -133,11 +133,11 @@ publicProtection:
     bodyTimeoutSeconds: 10
     streamIdleTimeoutSeconds: 60
     globalRequestConcurrency: 256
-    perAddressConcurrency: 256
+    perAddressConcurrency: 128
     inferenceConcurrency: 48
     inferenceQueue: 0
     queueTimeoutSeconds: 2
-    perKeyConcurrency: 128
+    perKeyConcurrency: 24
   outerForwarder:
     maximumConnections: 512
     maximumConnectionsPerAddress: 32

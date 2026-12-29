@@ -1551,8 +1551,12 @@ def check_provider_feed() -> None:
 
 
 def check_gateway_concurrency_caps() -> None:
-    """The chart schema accepts per-key and per-address concurrency up to 1024,
-    matching the gateway's validate_args, and rejects anything above it."""
+    """By default one key and one address get half of the capacity. The chart
+    schema accepts an explicit value up to 1024, also above the total, matching
+    the gateway's validate_args, and rejects anything above it."""
+    defaults = Gateway(render_values({})).settings
+    assert (defaults["perKeyConcurrency"], defaults["inferenceConcurrency"]) == (24, 48)
+    assert (defaults["perAddressConcurrency"], defaults["globalRequestConcurrency"]) == (128, 256)
     render_values({"gateway": {"protection": {"perKeyConcurrency": 1024, "perAddressConcurrency": 1024}}})
     assert "perKeyConcurrency" in render_values(
         {"gateway": {"protection": {"perKeyConcurrency": 1025}}}, success=False)

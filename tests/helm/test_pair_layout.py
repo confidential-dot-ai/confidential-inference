@@ -489,7 +489,8 @@ class PairLayoutTests(unittest.TestCase):
         found = self.documents
         self.assertFalse([item for item in found if item["metadata"]["name"] == "kernel-cache-manifest"])
         template = named(found, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
-        self.assertNotIn("kernel-cache-manifest", [volume["name"] for volume in template["volumes"]])
+        self.assertFalse({"kernel-cache-manifest", "kernel-cache"} & {volume["name"] for volume in template["volumes"]})
+        self.assertEqual("400Gi", template["containers"][0]["resources"]["requests"]["memory"])
         self.assertNotIn("kernel-cache-manifest", json.dumps(pair_config(found)["modelGate"]))
         self.assertNotIn("volumeClaimTemplates", named(found, "StatefulSet", "inference-pair")["spec"])
 
@@ -519,6 +520,37 @@ class PairLayoutTests(unittest.TestCase):
             self.assertEqual(worker["env"]["TRITON_CACHE_DIR"], "/tmp/dsv41/kernel-cache/triton")
         admission = runpy.run_path(str(ROOT / "scripts/check-c8s-admission.py"))
         self.assertEqual(admission["refusals"](found), [])
+
+    def test_the_seeded_kernel_cache_is_a_sized_memory_volume(self):
+        def pod(size: int, memory: str | int = "400Gi", directory: str = "/tmp/dsv41/kernel-cache") -> dict:
+            files = [{"content_sha256": "0" * 64, "path": path, "size": size} for path in ("triton/a", "triton/b")]
+            text = json.dumps(self.seed_values(files=files)).replace("/tmp/dsv41/kernel-cache", directory)
+            found = documents(render("--set-json", f"inference.pair.resources.memory={json.dumps(memory)}",
+                                     values=json.loads(text)))
+            return named(found, "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
+
+        def mounts(spec: dict) -> dict[str, str]:
+            return {mount["mountPath"]: mount["name"] for mount in spec["containers"][0]["volumeMounts"]}
+
+        # Two files of 1 MiB and one byte: 2 x (2 MiB + 2 pages), rounded up, plus 1 GiB.
+        spec = pod(1048577)
+        self.assertIn({"name": "kernel-cache", "emptyDir": {"medium": "Memory", "sizeLimit": "1029Mi"}}, spec["volumes"])
+        self.assertEqual("kernel-cache", mounts(spec)["/tmp/dsv41/kernel-cache"])
+        # The pair writes its run directory beside the cache, in the scratch volume.
+        self.assertIn("--run-dir=/tmp/dsv41/pair", spec["containers"][0]["args"])
+        self.assertEqual(("scratch", "scratch"), (mounts(spec)["/tmp"], mounts(spec)["/tmp/dsv41"]))
+        # A cache directly below /tmp needs no second scratch mount.
+        flat = mounts(pod(1, directory="/tmp/cache"))
+        self.assertEqual("kernel-cache", flat["/tmp/cache"])
+        self.assertEqual(1, list(flat.values()).count("scratch"))
+        # The cache's size is part of the pod's memory request, whatever its unit.
+        for memory, expected in {"400Gi": 409600, "1.5Gi": 1536, "2G": 1908, "1073741825": 1025, 2147483648: 2048}.items():
+            with self.subTest(memory=memory):
+                requests = pod(1, memory)["containers"][0]["resources"]["requests"]
+                self.assertEqual(f"{expected + 1025}Mi", requests["memory"])
+        result = render("--set-string", "inference.pair.resources.memory=1e9", values=self.seed_values(), check=False)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("inference.pair.resources.memory 1e9", result.stderr)
 
     def test_the_recipe_renders_the_plan_kernel_cache_directory(self):
         self.assertEqual(recipe_values()["inference"]["pair"]["kernelCache"], {"planDirectory": "/tmp/dsv41/kernel-cache"})
@@ -564,7 +596,7 @@ class PairLayoutTests(unittest.TestCase):
                       "(ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model --endpoint=$e fetch ", script)
         self.assertIn('if wait $f; then f=; break; fi; echo "kernel cache seed: $e failed" >&2; done; '
                       '[ -z "$f" ] || echo ', script)
-        self.assertIn('[ ! -d /tmp/dsv41/kernel-cache ] || chmod -R u+w /tmp/dsv41/kernel-cache; ', script)
+        self.assertIn('[ ! -d /tmp/dsv41/kernel-cache ] || find /tmp/dsv41/kernel-cache -type f -exec chmod u+w {} +; ', script)
         self.assertTrue(script.endswith('trap - TERM INT; exec "$@"'))
         self.assertNotRegex(script, r"exit 1(?![0-9])")
 
@@ -586,7 +618,7 @@ class PairLayoutTests(unittest.TestCase):
             self.assertEqual(log.read_text().split("\n")[:-1], ["fetch 4096 4096", "gate 256 4096"])
 
     def test_the_rendered_kernel_cache_seed_makes_the_cache_writable(self):
-        """fetch-model leaves 0444 files; the seed gate's chmod -R u+w makes them writable before the
+        """fetch-model leaves 0444 files; the seed gate makes them writable before the
         model gate runs, because FlashInfer and ninja write into the cache."""
         one = self.seed_gate()
         with tempfile.TemporaryDirectory() as temporary:
@@ -762,6 +794,7 @@ class PairLayoutTests(unittest.TestCase):
         container = pair["spec"]["template"]["spec"]["containers"][0]
         rules = gen.container_mounts(pair, container, {"mounts": []}, c8s_release="v0.101.9")
         self.assertIn({"destination": "/mnt/c8s-data/models/persistent", "kind": "data"}, rules)
+        self.assertIn({"destination": "/tmp/dsv41/kernel-cache", "kind": "emptyDir"}, rules)
         self.assertFalse([rule for rule in rules if rule["kind"] == "host"])
         self.assertEqual(gen.volume_reads(pair), [VOLUME_SOURCE])
         # The seed gate's argv must reach the node unchanged (the kubelet rewrites $( and $$).

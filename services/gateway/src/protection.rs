@@ -16,6 +16,8 @@ use axum::{
 use ipnet::IpNet;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::request_body::{BodyMemory, KeyShare};
+
 const ADDRESS_CAPACITY: usize = 4_096;
 
 #[derive(Clone, Debug)]
@@ -74,11 +76,11 @@ impl Default for ProtectionConfig {
             body_memory_bytes: 256 << 20,
             maximum_body_bytes: 32 << 20,
             global_request_concurrency: 256,
-            per_address_concurrency: 16,
+            per_address_concurrency: 128,
             inference_concurrency: 64,
             inference_queue: 64,
             queue_timeout: Duration::from_secs(2),
-            per_key_concurrency: 4,
+            per_key_concurrency: 24,
             requests_per_address_per_second: 30,
             trusted_proxy_cidrs: Vec::new(),
         }
@@ -88,14 +90,14 @@ impl Default for ProtectionConfig {
 #[derive(Clone)]
 pub struct ProtectionState {
     pub config: ProtectionConfig,
-    pub body_memory: crate::request_body::BodyMemory,
+    pub body_memory: BodyMemory,
     inference_slots: Arc<Semaphore>,
     inference_admission: Arc<Semaphore>,
     public_requests: Arc<Semaphore>,
     /// Refusals that drain their body at once (`drain_body`).
     refusal_drains: Arc<Semaphore>,
     address_slots: Arc<Mutex<HashMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<HashMap<String, KeySlots>>>,
+    keys: Arc<Mutex<HashMap<String, KeyCapacity>>>,
     addresses: Arc<Mutex<AddressWindows>>,
 }
 
@@ -104,8 +106,13 @@ struct AddressWindows {
     last_pruned: Instant,
 }
 
-/// A key's slots and the limit they were made with.
-type KeySlots = (usize, Arc<Semaphore>);
+/// What one key can hold: its slots, the limit they were made with, and its
+/// share of the body memory.
+struct KeyCapacity {
+    limit: usize,
+    slots: Arc<Semaphore>,
+    body_memory: KeyShare,
+}
 
 #[derive(Clone, Copy)]
 struct AddressWindow {
@@ -116,6 +123,8 @@ struct AddressWindow {
 /// One slot of a key's concurrency limit (`ProtectionState::key_slot`).
 pub struct KeySlot {
     _permit: OwnedSemaphorePermit,
+    /// The key's share of the body memory.
+    pub body_memory: KeyShare,
 }
 
 pub struct InferencePermits {
@@ -140,12 +149,12 @@ impl ProtectionState {
             public_requests: Arc::new(Semaphore::new(config.global_request_concurrency)),
             refusal_drains: Arc::new(Semaphore::new(config.global_request_concurrency)),
             address_slots: Arc::new(Mutex::new(HashMap::new())),
-            key_slots: Arc::new(Mutex::new(HashMap::new())),
+            keys: Arc::new(Mutex::new(HashMap::new())),
             addresses: Arc::new(Mutex::new(AddressWindows {
                 entries: HashMap::new(),
                 last_pruned: Instant::now(),
             })),
-            body_memory: crate::request_body::BodyMemory::new(config.body_memory_bytes),
+            body_memory: BodyMemory::new(config.body_memory_bytes, config.maximum_body_bytes),
             config,
         }
     }
@@ -163,25 +172,34 @@ impl ProtectionState {
         key_concurrency: Option<usize>,
     ) -> Result<KeySlot, CapacityError> {
         let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
-        let key_slots = {
-            let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            if let Some(slot) = slots.get_mut(key_id) {
-                // A changed limit takes new slots. Requests that hold the old
-                // ones finish on them, so the key can briefly exceed the new
-                // limit by those requests.
-                if slot.0 != limit {
-                    *slot = (limit, Arc::new(Semaphore::new(limit)));
-                }
-                slot.1.clone()
-            } else {
-                let semaphore = Arc::new(Semaphore::new(limit));
-                slots.insert(key_id.to_owned(), (limit, semaphore.clone()));
-                semaphore
+        let (slots, body_memory) = {
+            let mut keys = self.keys.lock().map_err(|_| CapacityError)?;
+            if !keys.contains_key(key_id) {
+                keys.insert(
+                    key_id.to_owned(),
+                    KeyCapacity {
+                        limit,
+                        slots: Arc::new(Semaphore::new(limit)),
+                        body_memory: self.body_memory.key_share(),
+                    },
+                );
             }
+            let key = keys.get_mut(key_id).ok_or(CapacityError)?;
+            // A changed limit takes new slots. Requests that hold the old
+            // ones finish on them, so the key can briefly exceed the new
+            // limit by those requests.
+            if key.limit != limit {
+                key.limit = limit;
+                key.slots = Arc::new(Semaphore::new(limit));
+            }
+            (key.slots.clone(), key.body_memory.clone())
         };
-        key_slots
+        slots
             .try_acquire_owned()
-            .map(|permit| KeySlot { _permit: permit })
+            .map(|permit| KeySlot {
+                _permit: permit,
+                body_memory,
+            })
             .map_err(|_| CapacityError)
     }
 

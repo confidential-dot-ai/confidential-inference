@@ -297,7 +297,7 @@ gateway:
       presence_penalty: {type: range, min: -2, max: 2}
       repetition_penalty: {type: range, min: 0, max: 2}
       seed: {type: integer}
-      stop: {type: array, maxItems: 16}
+      stop: {type: array, maxItems: 4}
       logit_bias: {type: boolean}
       logprobs: {type: boolean}
       top_logprobs: {type: integer, min: 0, max: 20}
@@ -329,7 +329,8 @@ gateway:
     # The memory budget of all request bodies in progress together, in
     # bytes. A request reserves 4 x its body before the read, and 1 x after
     # the parse until the router answers; above the budget it waits up to
-    # queueTimeoutSeconds, then gets 429 body_memory_capacity. At least
+    # queueTimeoutSeconds, then gets 429 body_memory_capacity. One API key
+    # holds at most half of it, or 5 x maximumBodyBytes if more. At least
     # 5 x maximumBodyBytes. Set gateway.resources.memory to 256Mi plus this
     # value or more. See docs/long-context-sizing.md.
     bodyMemoryBytes: 268435456
@@ -370,11 +371,15 @@ gateway:
     # refusal keeps its own status. 0 waits for the router's headers.
     # streamHeaderWaitSeconds: 5
     globalRequestConcurrency: 256
-    perAddressConcurrency: 256
+    # The requests in progress of one client address. At or above
+    # globalRequestConcurrency, one address can use all of it.
+    perAddressConcurrency: 128
     inferenceConcurrency: 48
     inferenceQueue: 0
     queueTimeoutSeconds: 2
-    perKeyConcurrency: 128
+    # The inference requests in progress of one API key. At or above
+    # inferenceConcurrency, one key can use all of the capacity.
+    perKeyConcurrency: 24
     attestationConcurrency: 4
     requestsPerAddressPerSecond: 256
     # Add only a trusted front door that appends $remote_addr to X-Forwarded-For (and overwrites X-Real-IP).
@@ -608,7 +613,8 @@ inference:
       cpu: "8"
       memory: 64Gi
     shmSizeLimit: 64Gi
-    # /tmp of the pair: HOME, the plan's kernel caches, sglang-pair's run files.
+    # /tmp of the pair: HOME, sglang-pair's run files and, without a seed, the
+    # plan's kernel caches.
     scratchSizeLimit: 128Gi
     # Seed the plan's kernel caches (Triton, Inductor, CUDA, FlashInfer and
     # SGLang under planDirectory, about 145 MB for dsv41-262k) from a model
@@ -622,7 +628,9 @@ inference:
     # and a kernel cache seed may be keyed by it (seed below).
     kernelCache:
       # The plan's cache root (paths.kernel_cache_dir of the plan), in the
-      # /tmp emptyDir. The seed is fetched here. scripts/recipe-values.py
+      # /tmp emptyDir, or in its own memory emptyDir with the seed on. The
+      # pod requests that memory on top of resources.memory. The seed is
+      # fetched here. scripts/recipe-values.py
       # renders it from the plan; with the seed on, the chart refuses a
       # directory that is not the workers' SGLANG_CACHE_DIR, or a worker
       # cache (CUDA, FlashInfer, Inductor, Triton) outside it.

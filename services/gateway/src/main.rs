@@ -191,7 +191,7 @@ struct Args {
         default_value_t = 256
     )]
     global_request_concurrency: usize,
-    #[arg(long, env = "GATEWAY_PER_ADDRESS_CONCURRENCY", default_value_t = 16)]
+    #[arg(long, env = "GATEWAY_PER_ADDRESS_CONCURRENCY", default_value_t = 128)]
     per_address_concurrency: usize,
     #[arg(long, env = "GATEWAY_INFERENCE_CONCURRENCY", default_value_t = 64)]
     inference_concurrency: usize,
@@ -199,7 +199,7 @@ struct Args {
     inference_queue: usize,
     #[arg(long, env = "GATEWAY_QUEUE_TIMEOUT_SECONDS", default_value_t = 2)]
     queue_timeout_seconds: u64,
-    #[arg(long, env = "GATEWAY_PER_KEY_CONCURRENCY", default_value_t = 4)]
+    #[arg(long, env = "GATEWAY_PER_KEY_CONCURRENCY", default_value_t = 24)]
     per_key_concurrency: usize,
     #[arg(
         long,
@@ -1101,11 +1101,11 @@ mod tests {
             stream_header_wait_seconds: 5,
             body_memory_bytes: 268_435_456,
             global_request_concurrency: 256,
-            per_address_concurrency: 16,
+            per_address_concurrency: 128,
             inference_concurrency: 64,
             inference_queue: 64,
             queue_timeout_seconds: 2,
-            per_key_concurrency: 4,
+            per_key_concurrency: 24,
             requests_per_address_per_second: 30,
             shutdown_grace_seconds: 900,
             endpoint_drain_seconds: 35,
@@ -1211,6 +1211,25 @@ mod tests {
         assert!(validate_args(&value).is_err());
         value.per_address_concurrency = 0;
         assert!(validate_args(&value).is_err());
+    }
+
+    #[test]
+    fn the_default_per_key_and_per_address_limits_leave_capacity_for_others() -> Result<()> {
+        let mut value = Args::try_parse_from(["gateway", "--environment", "production"])?;
+        assert_eq!(value.per_key_concurrency, 24);
+        assert_eq!(value.per_address_concurrency, 128);
+        let library = ProtectionConfig::default();
+        assert_eq!(library.per_key_concurrency, value.per_key_concurrency);
+        assert_eq!(
+            library.per_address_concurrency,
+            value.per_address_concurrency
+        );
+        // An explicit value above the total stays valid.
+        value.model = "test".into();
+        value.inference_url = INFERENCE_UPSTREAM_URL.into();
+        value.per_key_concurrency = value.inference_concurrency + 1;
+        value.per_address_concurrency = value.global_request_concurrency + 1;
+        validate_args(&value)
     }
 
     #[test]

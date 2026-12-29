@@ -381,16 +381,21 @@ pub fn router_with_admin_and_catalog(
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(messages))
         .layer(middleware::from_fn(no_store));
-    Router::new()
-        .route("/health", get(health))
-        .route("/ready", get(ready))
+    let limited = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/provider/models", get(provider_models))
         .merge(inference)
         // The handler enforces the configured limit with the API error body.
         // This layer only bounds the largest limit the settings accept.
         .layer(RequestBodyLimitLayer::new(MAXIMUM_BODY_BYTES_CEILING))
-        .layer(limits.clone())
+        .layer(limits.clone());
+    // The kubelet's probes share the listener with clients, so they take no
+    // slot of the request limits: a full gateway stays live and ready. They
+    // read no body and only answer from state in memory.
+    Router::new()
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .merge(limited)
         .layer(middleware::from_fn(messages_errors))
         .layer(middleware::from_fn(request_id))
         .layer(
@@ -672,7 +677,8 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     let body_memory = &state.protection.body_memory;
     let mut body_reservation = match body_memory
         .reserve(
-            request_body::read_cost(declared.unwrap_or(config.maximum_body_bytes)),
+            &key_slot.body_memory,
+            request_body::first_cost(declared, config.maximum_body_bytes),
             config.protection.queue_timeout,
         )
         .await
@@ -693,7 +699,13 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
     };
     let body = match tokio::time::timeout(
         config.protection.body_timeout,
-        request_body::read(request.into_body(), declared, config.maximum_body_bytes),
+        request_body::read(
+            request.into_body(),
+            declared,
+            config.maximum_body_bytes,
+            &mut body_reservation,
+            body_memory,
+        ),
     )
     .await
     {
@@ -703,6 +715,14 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         }
         Ok(Err(request_body::ReadError::Failed)) => {
             return client_error(StatusCode::BAD_REQUEST, "request_body_failed");
+        }
+        Ok(Err(request_body::ReadError::Memory(error))) => {
+            // The rest of the body is unread (`protection::refuse_unread`).
+            let mut refusal = body_memory_refused(&state, &error);
+            refusal
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return refusal;
         }
         Err(_) => return client_error(StatusCode::REQUEST_TIMEOUT, "request_body_timeout"),
     };
@@ -1874,12 +1894,12 @@ mod tests {
         assert!(futures_util::poll!(&mut waiting).is_pending());
         let response = app
             .clone()
-            .oneshot(Request::get("/health").body(Body::empty())?)
+            .oneshot(Request::get("/v1/models").body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(waiting);
         let response = app
-            .oneshot(Request::get("/health").body(Body::empty())?)
+            .oneshot(Request::get("/v1/models").body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         Ok(())

@@ -87,6 +87,9 @@ gateway:
 both are bounded by `globalRequestConcurrency`: a per-key or per-address value
 above it has no extra effect, because the global limit admits a request first.
 Raise `globalRequestConcurrency` to match when you raise either one.
+The defaults (24 of 48, and 128 of 256) leave half of the capacity to other
+keys and addresses. One key at or above `inferenceConcurrency` can use all of
+it.
 
 `inferenceQueue` holds a request at the gateway for `queueTimeoutSeconds`
 (30 s at most). A long request waits longer than that, so let the worker
@@ -115,6 +118,10 @@ A request above the budget waits up to `queueTimeoutSeconds` for space, then
 gets 429 `body_memory_capacity`. After the parse a request holds 1 x its
 body until the router sends the response headers, so `N` requests in flight
 hold at most `N x maximumBodyBytes`.
+
+One API key holds at most half of `bodyMemoryBytes`
+(`docs/request-body-limit.md`). When one key sends all `U` bodies at the same
+time, as in a load test, set `bodyMemoryBytes` to twice the value above.
 
 | `U` | `bodyMemoryBytes` at 32 MiB | `gateway.resources.memory` |
 | --- | --- | --- |

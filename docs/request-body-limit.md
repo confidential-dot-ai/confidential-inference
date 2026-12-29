@@ -90,10 +90,13 @@ the body to the router. One budget, `gateway.protection.bodyMemoryBytes`,
 bounds the memory of all bodies in progress together
 (`services/gateway/src/request_body.rs`):
 
-1. Before the read, a request reserves 4 x its `Content-Length` (4 x
-   `maximumBodyBytes` when the length is not known). When the budget does
-   not have this space, the request waits up to `queueTimeoutSeconds`, then
-   gets 429 `body_memory_capacity` with `Retry-After: 1`.
+1. Before the read, a request reserves 4 x its `Content-Length`. When the
+   budget does not have this space, the request waits up to
+   `queueTimeoutSeconds`, then gets 429 `body_memory_capacity` with
+   `Retry-After: 1`. A body without a declared length starts with 192 KiB.
+   Its reservation grows with the bytes that arrive, to at most 4 x
+   `maximumBodyBytes`. A growth does not wait: without space the request gets
+   the same 429, and the connection closes.
 2. After the read, the gateway counts the JSON items of the body and
    changes the reservation to the cost of the parse: 2 x the body, plus
    2 x the longest string with an escape, plus 96 bytes for each JSON item
@@ -107,6 +110,13 @@ bounds the memory of all bodies in progress together
 The budget must be at least 5 x `maximumBodyBytes` + 64 KiB, so that one
 request of the largest body fits. The chart and the gateway refuse a
 smaller budget.
+
+The bodies of one API key together hold at most a share of the budget: half
+of it, or 5 x `maximumBodyBytes` + 64 KiB when that is more. A request above
+the share waits and gets 429 as in step 1. One body of the largest size always
+fits in the share. A body with a larger parse cost (step 2) is accepted up to
+the whole budget while its key has no other body in the budget. The share is
+fixed; `perKeyConcurrency` does not change it.
 
 Measured peak heap of one request through the gateway (a counting
 allocator, the body in 64 KiB chunks with a `Content-Length`, the chat
