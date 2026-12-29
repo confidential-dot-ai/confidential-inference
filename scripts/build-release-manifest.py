@@ -220,8 +220,10 @@ def validate_spec(spec: Any) -> dict[str, Any]:
 
 
 def confidential_sglang(spec: dict[str, Any]) -> dict[str, Any]:
-    """The confidential-sglang pin of the manifest. The placeholder record stops the build."""
+    """The confidential-sglang pin of the manifest. The placeholder record, or a record without a valid
+    signature, stops the build."""
     try:
+        confidential_sglang_release.verify_pins(spec["confidentialSglang"])
         return confidential_sglang_release.release_pin(spec["confidentialSglang"])
     except confidential_sglang_release.RecordError as error:
         raise ManifestError(str(error)) from error
@@ -571,12 +573,14 @@ def seed_images(c8s: dict[str, Any]) -> list[str]:
     The seed is the allowlist-seed-tdx.json asset of the pinned C8s release,
     taken only when cosign verifies the release statement and the asset has
     the SHA-256 that the statement names. It can name images that are not
-    C8s core images, for example kube-state-metrics.
+    C8s core images, for example kube-state-metrics. The signed statements of
+    the release must also name the pinned core and guest images.
     """
     try:
-        _statement, seed = c8s_release.verified_seed(c8s)
+        statement, seed = c8s_release.verified_seed(c8s)
+        c8s_release.require_signed_images(c8s, statement)
     except c8s_release.ReleaseError as error:
-        raise ManifestError(f"C8s seed: {error}") from error
+        raise ManifestError(f"C8s release: {error}") from error
     images = set()
     for name, entry in seed["workloads"].items():
         for container in (entry.get("initContainers") or []) + (entry.get("containers") or []):

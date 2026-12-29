@@ -104,17 +104,30 @@ def fixture_c8s_release(tag: str, commit: str, directory: Path, **_kwargs) -> tu
     seed.write_text(json.dumps(fixture_seed()))
     component_set = (ROOT / "release/inputs/c8s-component-sets" / (commit + ".json")).read_bytes()
     statement = {"repository": C8S_RELEASE.C8S_REPOSITORY, "tag": tag, "commit": commit,
+                 "images": dict(image.split("@") for image in c8s["coreImages"]),
                  "allowlistSeeds": {"tdx": {"asset": seed.name, "sha256": C8S_RELEASE.file_sha256(seed)}},
                  "componentSets": {"tdx": {"asset": "component-set-tdx.json",
                                            "sha256": hashlib.sha256(component_set).hexdigest()}}}
     return statement, seed
 
 
+def fixture_guest_statement(tag: str, commit: str, _directory: Path) -> dict:
+    """The verified guest statement of the C8s pin, without gh or cosign."""
+    c8s = SPEC.read_spec()["c8s"]
+
+    def guest(name: str) -> dict:
+        image, artifact = c8s[name + "Image"], c8s[name + "ManifestArtifact"]
+        return {"kubevirt": f"{image['reference']}@{image['digest']}", "raw": f"{image['reference']}@{artifact['digest']}",
+                "manifestJson": artifact["manifestJson"]}
+    return {"tag": tag, "commit": commit, "guests": {"worker": {"tdx": guest("node")}, "ta": guest("ta")}}
+
+
 def setUpModule():
     # Not at import: scripts/bump-c8s.py loads this file to regenerate the fixture with the real seed.
-    patcher = mock.patch.object(C8S_RELEASE, "signed_allowlist_seed", side_effect=fixture_c8s_release)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+    for name, fixture in (("signed_allowlist_seed", fixture_c8s_release), ("signed_guest_statement", fixture_guest_statement)):
+        patcher = mock.patch.object(C8S_RELEASE, name, side_effect=fixture)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 def fixture_sglang_pin(_spec=None) -> dict:
@@ -711,6 +724,17 @@ class ProcessTests(unittest.TestCase):
                                side_effect=C8S_RELEASE.ReleaseError("unverified statement")):
             with self.assertRaisesRegex(MAN.ManifestError, "unverified statement"):
                 MAN.seed_images(spec)
+
+    def test_the_manifest_build_requires_the_statements_to_name_the_pinned_images(self):
+        c8s = SPEC.read_spec()["c8s"]
+        self.assertTrue(MAN.seed_images(c8s))
+        moved = "sha256:" + "0" * 64
+        operator = next(image for image in c8s["coreImages"] if "/c8s-operator@" in image)
+        cases = {"a core image": {"coreImages": [operator.split("@")[0] + "@" + moved]},
+                 "a guest image": {"taImage": {**c8s["taImage"], "digest": moved}}}
+        for name, change in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(MAN.ManifestError, "pinned"):
+                MAN.seed_images({**c8s, **change})
 
     def test_one_render_reads_the_signed_c8s_release_once(self):
         spec = {"release": "v0.120.5", "sourceCommit": "a" * 40, "coreImages": [CORE]}

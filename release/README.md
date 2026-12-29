@@ -30,6 +30,7 @@ publication controls. See the evidence checks below.
 | `ta-manifest.json` | `fetch-node-manifest.py` | The C8s `manifest.json` of the Trust Authority guest image. The release manifest binds its SHA-256 as `taImage.manifestSha256`, and the release publishes it as an asset; a deployment's `ta-pin.json` takes its launch digest from it |
 | `inputs/image-config.json` | `generate-release-allowlist.py --refresh-image-config` | The `ENV`, `ENTRYPOINT`, and `CMD` of every image in `spec.yaml` that this repository does not build, and of the C8s core images. Review the diff by hand |
 | `inputs/confidential-sglang/images-<12hex>.json` | `confidential_sglang_release.py pin` or `pin --secondary` | The primary `record` supplies the engine, optional CPU engine and router. Optional `secondaryRecord` supplies a second GPU engine. The signed manifest binds both record digests, the engine references and their respective layouts (`layouts` and `secondaryLayouts`). See [SGLang images](../docs/confidential-sglang-images.md). |
+| `inputs/confidential-sglang/images-<12hex>.sigstore.json` | `confidential_sglang_release.py pin` or `pin --secondary` | The keyless signature of the record by confidential-sglang's images workflow. The release build verifies it. The records in `UNSIGNED_RECORDS` have none |
 | `inputs/cdi/nvidia-<driver>.json` | A person, from a reviewed record | The NVIDIA CDI environment variables and driver mounts of one driver version |
 | `inputs/c8s-source-lock.json` | `bump-c8s.py` | The pinned C8s commits and source hashes. The signed manifest records its path and digest |
 | `inputs/c8s-attestation-protocols/<commit>.json` | `bump-c8s.py` | The attestation protocol of each C8s commit |
@@ -150,7 +151,11 @@ With `--check`, each file in `--output-dir` must equal a new build.
 Downloading the base release needs no token; the build sends `GH_TOKEN` to
 GitHub when it is set. Verifying the base release needs `cosign`. The build
 also takes the C8s seed images from the signed release of the pinned C8s
-commit, so it needs `gh` signed in to GitHub and `cosign`.
+commit, so it needs `gh` signed in to GitHub and `cosign`. The signed release
+statement must name each pinned C8s core image except `nginx/nginx-unprivileged`,
+which C8s does not build, and the signed guest statement
+(`guest-statement.json`) the pinned worker and Trust Authority guest images and
+their manifests. Otherwise the build stops.
 
 ## Render a deployment allowlist
 
@@ -216,7 +221,10 @@ it never builds the CLI from source, and a release without a signed CLI for the
 host stops the bump. It changes the C8s pins in `spec.yaml`, the source lock,
 the component set file, the node and Trust Authority manifests, the image
 config, and the allowlist test fixture, and then runs the release checks.
-The script stops when the attestation
+It stops before it writes a file when the signed release and guest statements
+do not name the digests that the registry has for the tag. C8s publishes the
+guest statement after the release; a release without one cannot be pinned.
+The script also stops when the attestation
 protocol files move or change; do those steps by hand. When the NVIDIA inputs
 of the node image change, it leaves the old CDI record alone if a committed
 record carries the new inputs, and stops otherwise: add that record before the

@@ -206,6 +206,8 @@ class BumpTests(unittest.TestCase):
             called = {name: stack.enter_context(mock.patch.object(BUMP, name)) for name in steps}
             stack.enter_context(mock.patch.object(BUMP, "c8s_cli", return_value=Path("c8s")))
             stack.enter_context(mock.patch.object(BUMP, "require_signed_component_set"))
+            images = stack.enter_context(mock.patch.object(
+                BUMP.c8s_release, "require_signed_images", side_effect=BUMP.c8s_release.ReleaseError("unsigned image")))
             render = stack.enter_context(mock.patch.object(
                 BUMP, "render_component_set", side_effect=BUMP.BumpError("the C8s component set renders with Helm v3.14.4")))
             with self.assertRaisesRegex(BUMP.BumpError, "Helm v3.14.4"):
@@ -213,6 +215,10 @@ class BumpTests(unittest.TestCase):
             self.assertEqual([name for name, step in called.items() if step.called], [])
             render.side_effect = None
             render.return_value = b""
+            with self.assertRaisesRegex(BUMP.c8s_release.ReleaseError, "unsigned image"):
+                BUMP.write_bump(args, Path("c8s"), "b" * 40, {}, {})
+            self.assertEqual([name for name, step in called.items() if step.called], [])
+            images.side_effect = None
             called["share_protocol_manifest"].side_effect = BUMP.BumpError("protocol source files changed")
             with self.assertRaisesRegex(BUMP.BumpError, "protocol"):
                 BUMP.write_bump(args, Path("c8s"), "b" * 40, {"release": "v0.99.29", "sourceCommit": "a" * 40}, {})
