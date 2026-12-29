@@ -787,11 +787,13 @@ router:
 # agents' records and SGLang traces over OTLP, and sends logs, and metrics
 # unless metrics.ingest names their own endpoint, to one relay. The relay
 # address, and metrics.ingest.address when set, are the collector's
-# allowlist egress (C8s #1047), so they are public in the served allowlist. With telemetry on, the chart also
+# allowlist egress (C8s #1047), so they are public in the served allowlist. With a relay, the chart also
 # runs the node log agent (templates/node-log-agent.yaml) on every node: it
 # reads the container output under /var/log/pods, keeps only the reviewed
 # records of templates/_log-policy.tpl, and sends them to the collector over
 # the mesh. It has no exit and no secret.
+# With metrics.ingest and no relay (serverName and address empty), only metrics
+# leave: no log is read, and the node log agent doesn't run.
 telemetry:
   enabled: false
   attestedWorkload: telemetry-collector
@@ -815,18 +817,21 @@ telemetry:
     dataCollectionRule: ""
     # A Prometheus remote-write endpoint that authenticates the collector by
     # client certificate, in place of the workspace above: its host name and
-    # its fixed IPv4 address, the collector's second exit, on 443 like the
-    # relay. The collector shows the certificate in the Secret keys
-    # ingest-tls.crt and ingest-tls.key and asks for TLS 1.3. The endpoint,
-    # not the collector, decides which series it keeps and where they go.
+    # its fixed IPv4 address, always on 443. It is the collector's second exit,
+    # or its only one without a relay. The collector shows the certificate in
+    # the Secret keys ingest-tls.crt and ingest-tls.key and asks for TLS 1.3.
+    # The endpoint, not the collector, decides which series it keeps and where
+    # they go.
     ingest:
       serverName: ""
       address: ""
   logs:
-    # The Loki basic-auth user; the password is the Secret key loki-password.
+    # The Loki basic-auth user of the relay; the password is the Secret key
+    # loki-password.
     username: loki-push
-  # Keys entra-client-secret (or, with metrics.ingest, ingest-tls.crt and
-  # ingest-tls.key; entra-client-secret is then not read) and loki-password.
+  # The Secret with the collector's credentials. It reads only the keys of what is
+  # set: loki-password with a relay, ingest-tls.crt and ingest-tls.key with
+  # metrics.ingest, and entra-client-secret with a relay and no metrics.ingest.
   secretName: telemetry-relay
   traces:
     # SGLang request spans (not the simulator); they leave only as
@@ -841,8 +846,8 @@ telemetry:
     # kubernetes-mixin alerts read. C8s exports no Secrets or ConfigMaps and
     # no object labels or annotations.
     metrics: kube_(node|pod|deployment|statefulset|daemonset|job|persistentvolumeclaim|namespace)_.*
-  # The node log agent (templates/node-log-agent.yaml). A DaemonSet of the
-  # same pinned collector image.
+  # The node log agent (templates/node-log-agent.yaml), which runs only with a
+  # relay. A DaemonSet of the same pinned collector image.
   nodeAgent:
     attestedWorkload: node-log-agent
     # Also ship the guest kernel's warnings and GPU driver lines (NVRM, Xid,
