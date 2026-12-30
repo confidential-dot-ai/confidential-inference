@@ -294,6 +294,38 @@ differ in the pair they reach, so each claims its own entry
 {{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"kernel cache seed: $e failed\" >&2; done; [ -z \"$f\" ] || echo 'kernel cache seed: no source gave it; the workers compile their kernels' >&2; [ ! -d %s ] || chmod -R u+w %s; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $cacheDir $cacheDir }}
 {{- $gate = concat (list "/bin/sh" "-c" $script "sh") $gate }}
 {{- end }}
+{{- /* inference.pair.modelAddons: files of the model that the model volume
+       does not hold (e.g. the Engram CP2 tables), fetched at start into a
+       memory-backed directory and checked against a byte manifest whose
+       SHA-256 this argv pins. Unlike the kernel cache seed, an add-on is
+       required: if no host gives it, the pair fails and restarts. */}}
+{{- $addons := $pair.modelAddons | default list }}
+{{- $addonNames := dict }}
+{{- range $addon := $addons }}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" ($addon.name | default "")) }}
+{{- fail (printf "inference.pair.modelAddons name %q must be a DNS label of at most 32 characters" ($addon.name | default "")) }}
+{{- end }}
+{{- if hasKey $addonNames $addon.name }}{{ fail (printf "duplicate inference.pair.modelAddons name %q" $addon.name) }}{{ end }}
+{{- $_ := set $addonNames $addon.name true }}
+{{- if not (hasPrefix "/mnt/c8s-data/model-addons/" ($addon.directory | default "")) }}
+{{- fail (printf "inference.pair.modelAddons %s directory must be below /mnt/c8s-data/model-addons/" $addon.name) }}
+{{- end }}
+{{- if not $addon.hosts }}{{ fail (printf "inference.pair.modelAddons %s needs hosts" $addon.name) }}{{ end }}
+{{- if or (not $addon.manifest) (gt (len $addon.manifest) 921600) }}
+{{- fail (printf "inference.pair.modelAddons %s needs a manifest of at most 900 KiB" $addon.name) }}
+{{- end }}
+{{- $addonManifest := $addon.manifest | fromJson }}
+{{- if or (ne ($addonManifest.schema | default "") "confidential-benchmark/local-model-byte-manifest/v1") (not $addonManifest.files) }}
+{{- fail (printf "inference.pair.modelAddons %s manifest is not a fetch-model byte manifest with files" $addon.name) }}
+{{- end }}
+{{- $addonHosts := list }}
+{{- range $addon.hosts }}{{ $addonHosts = append $addonHosts (merge (dict) . (dict "scheme" (.scheme | default "https"))) }}{{ end }}
+{{- $aliasHosts = concat $aliasHosts $addonHosts }}
+{{- $endpoints := include "confidential-inference.sourceEndpoints" (dict "root" $root "hosts" $addonHosts) | fromJsonArray }}
+{{- $fetch := printf "(ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout %d /usr/local/bin/fetch-model --endpoint=$e fetch --path=%s --manifest=/mnt/c8s-data/model-addon-manifests/%s/manifest.json --manifest-sha256=%s --revision-metadata=.model-addon-manifest.json)" (int ($addon.timeoutSeconds | default 1800)) $addon.directory $addon.name (sha256sum $addon.manifest) }}
+{{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"model add-on %s: $e failed\" >&2; done; [ -z \"$f\" ] || { echo 'model add-on %s: no source gave it' >&2; exit 1; }; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $addon.name $addon.name }}
+{{- $gate = concat (list "/bin/sh" "-c" $script "sh") $gate }}
+{{- end }}
 {{- $workers := list }}
 {{- range $item := $named }}
 {{- $worker := $item.worker }}
@@ -337,6 +369,22 @@ metadata:
     {{- end }}
 data:
   manifest.json: {{ $seed.manifest | quote }}
+---
+{{- end }}
+{{- range $addon := $addons }}
+# The byte manifest of the model add-on {{ $addon.name }}. fetch-model checks it
+# against the SHA-256 that the pair's argv pins.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-addon-{{ $addon.name }}{{ $suffix }}
+  labels:
+    {{- include "confidential-inference.labels" $root | nindent 4 }}
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
+data:
+  manifest.json: {{ $addon.manifest | quote }}
 ---
 {{- end }}
 apiVersion: v1
@@ -529,6 +577,13 @@ spec:
               mountPath: {{ include "confidential-inference.kernelCacheManifestDirectory" . }}
               readOnly: true
             {{- end }}
+            {{- range $addon := $addons }}
+            - name: model-addon-{{ $addon.name }}
+              mountPath: {{ $addon.directory }}
+            - name: model-addon-manifest-{{ $addon.name }}
+              mountPath: /mnt/c8s-data/model-addon-manifests/{{ $addon.name }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: shm
           emptyDir:
@@ -553,6 +608,16 @@ spec:
         - name: kernel-cache-manifest
           configMap:
             name: kernel-cache-manifest{{ $suffix }}
+        {{- end }}
+        {{- range $addon := $addons }}
+        # In guest memory: the bytes stay checked after fetch-model wrote them.
+        - name: model-addon-{{ $addon.name }}
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ required (printf "inference.pair.modelAddons %s needs sizeLimit" $addon.name) $addon.sizeLimit }}
+        - name: model-addon-manifest-{{ $addon.name }}
+          configMap:
+            name: model-addon-{{ $addon.name }}{{ $suffix }}
         {{- end }}
 {{- range $index := until (int .Values.inference.replicas) }}
 {{- $name := printf "%s-%d" $pair.pdRouter.attestedWorkloadPrefix $index }}
