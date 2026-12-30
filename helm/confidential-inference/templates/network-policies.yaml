@@ -570,6 +570,30 @@ spec:
         - {protocol: TCP, port: {{ gt (int (.port | default 0)) 0 | ternary (int .port) (eq $scheme "http" | ternary 80 443) }}}
     {{- end }}
 {{- end }}
+{{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") (gt (int .Values.inference.replicas) 0) }}
+{{- range $addon := ((.Values.inference.pair | default dict).modelAddons | default list) }}
+---
+# fetch-model fetches the model add-on {{ $addon.name }} from these pinned
+# addresses, which are also the pair's allowlist exits.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference-pair-model-addon-{{ $addon.name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: inference-pair
+  policyTypes: [Egress]
+  egress:
+    {{- range $addon.hosts }}
+    {{- $scheme := .scheme | default "https" }}
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" .address | quote }}}
+      ports:
+        - {protocol: TCP, port: {{ gt (int (.port | default 0)) 0 | ternary (int .port) (eq $scheme "http" | ternary 80 443) }}}
+    {{- end }}
+{{- end }}
+{{- end }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
 {{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
@@ -605,6 +629,27 @@ spec:
         {{- end }}
       ports:
         - {protocol: TCP, port: {{ int $port }}}
+    {{- end }}
+{{- end }}
+{{- range $addon := (($poolInf.pair | default dict).modelAddons | default list) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference-pair-model-addon-{{ $addon.name }}-{{ $pool.name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: inference-pair
+      confidential.ai/pair-pool: {{ $pool.name | quote }}
+  policyTypes: [Egress]
+  egress:
+    {{- range $addon.hosts }}
+    {{- $scheme := .scheme | default "https" }}
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" .address | quote }}}
+      ports:
+        - {protocol: TCP, port: {{ gt (int (.port | default 0)) 0 | ternary (int .port) (eq $scheme "http" | ternary 80 443) }}}
     {{- end }}
 {{- end }}
 {{- $poolSeed := (($poolInf.pair | default dict).kernelCache | default dict).seed | default dict }}

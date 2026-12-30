@@ -653,6 +653,15 @@ inference:
         # Empty: the inference.model.download hosts. Required with the C8s
         # model volume (no download).
         hosts: []
+    # Files of the model that the model volume does not hold, fetched at
+    # start into a memory-backed directory (e.g. the Engram CP2 tables of
+    # confidential-sglang #99). Each: name, directory (below
+    # /mnt/c8s-data/model-addons/), manifest (a fetch-model byte manifest; the
+    # pair's argv pins its SHA-256), hosts (as kernelCache.seed.hosts; each
+    # address is an allowlist exit, so the pair's allowlist policy declares
+    # that egress port), sizeLimit (guest memory), timeoutSeconds (default
+    # 1800). Required: a pair whose add-on no host gives fails and restarts.
+    modelAddons: []
     # Each replica's PD router (the router image). Its C8s allowlist entry is
     # <attestedWorkloadPrefix>-<i>: the routers differ in the pair they reach.
     pdRouter:
