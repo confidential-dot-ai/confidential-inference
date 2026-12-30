@@ -285,6 +285,11 @@ template reads the pools through this helper, never the value directly. */}}
 {{- range $key := list "name" "replicas" "poolSelector" "nodePools" "nvidiaDriver" -}}
 {{- if hasKey $set $key }}{{ $_ := set $entry $key (deepCopy (get $set $key)) }}{{ end -}}
 {{- end -}}
+{{- /* A set may run another engine image or model volume of the same model
+       (a canary): its model merges over the pool's, as a pool's does over
+       inference.model. */ -}}
+{{- with $set.engineImage }}{{ $_ := set $entry "engineImage" . }}{{ end -}}
+{{- with $set.model }}{{ $_ := set $entry "model" (mergeOverwrite (deepCopy ($pool.model | default dict)) (deepCopy .)) }}{{ end -}}
 {{- $_ := set $entry "pairSetOf" $pool.name -}}
 {{- $pair := mergeOverwrite (deepCopy ($pool.pair | default dict)) (deepCopy ($set.pair | default dict)) -}}
 {{- /* A set's prefill or prefills replaces the pool's, whichever that is. */ -}}
