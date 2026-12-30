@@ -3,7 +3,7 @@ use crate::{
     messages,
     model_response::{IntermediateUsage, OpenAiOutput, Output},
     responses::{self, ResponsesError},
-    settings::{DEFAULT_SUPPORTED_PARAMETER_NAMES, SupportedParameter},
+    settings::{SupportedParameter, default_supported_parameters},
 };
 use axum::{
     Json,
@@ -13,6 +13,15 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::io;
+
+const MAXIMUM_PROMPTS: usize = 16;
+/// Counted on the translated Chat Completions body.
+const MAXIMUM_MESSAGES: usize = 8192;
+/// The largest counts the `OpenAI` API accepts.
+const MAXIMUM_COMPLETION_LOGPROBS: f64 = 5.0;
+const MAXIMUM_TOP_LOGPROBS: f64 = 20.0;
+const MAXIMUM_STOP_SEQUENCES: usize = 4;
+const MAXIMUM_STOP_SEQUENCE_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Api {
@@ -40,21 +49,27 @@ pub(crate) enum RequestError {
     Messages(&'static str),
     Responses(ResponsesError),
     Chat(&'static str),
+    /// The request holds more items than the gateway accepts.
+    TooMany(&'static str),
+    /// The value of this parameter is not supported.
+    Unsupported(&'static str),
 }
 
 impl RequestError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Responses(err) => err.code(),
-            Self::Messages(code) | Self::Chat(code) => code,
+            Self::Messages(code) | Self::Chat(code) | Self::TooMany(code) => code,
+            Self::Unsupported(_) => "unsupported_parameter",
         }
     }
     pub(crate) fn response(self) -> Response<Body> {
         match self {
             Self::Responses(err) => err.response(),
-            Self::Messages(code) | Self::Chat(code) => {
+            Self::Messages(code) | Self::Chat(code) | Self::TooMany(code) => {
                 crate::client_error(StatusCode::BAD_REQUEST, code)
             }
+            Self::Unsupported(name) => unsupported_parameter_response(name),
         }
     }
 }
@@ -113,15 +128,33 @@ impl Api {
                 }
             }
             Self::ChatCompletions => {
+                if !valid_chat_tool_choice(&payload["tool_choice"]) {
+                    return Err(RequestError::Unsupported("tool_choice"));
+                }
                 prepare_chat_completions(payload).map_err(RequestError::Chat)?
             }
             Self::Completions => {
-                return Ok(PreparedRequest {
+                check_completions(payload)?;
+                PreparedRequest {
                     exclude_reasoning: false,
-                });
+                }
             }
         };
-        merge_leading_system_messages(payload);
+        if count_exceeds(&payload["top_logprobs"], MAXIMUM_TOP_LOGPROBS) {
+            return Err(RequestError::Unsupported("top_logprobs"));
+        }
+        if !valid_stop(&payload["stop"]) {
+            return Err(RequestError::Unsupported("stop"));
+        }
+        if !matches!(self, Self::Completions) {
+            if payload["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.len() > MAXIMUM_MESSAGES)
+            {
+                return Err(RequestError::TooMany("too_many_messages"));
+            }
+            merge_leading_system_messages(payload);
+        }
         Ok(prepared)
     }
 
@@ -146,6 +179,55 @@ impl Api {
             Self::ChatCompletions => IntermediateUsage::Remove,
             // Their converted events never carry an upstream `usage` object.
             Self::Messages | Self::Responses => IntermediateUsage::Pass,
+        }
+    }
+}
+
+/// Whether a count is above `maximum`. A string is refused too, because the
+/// engine could read it as a number; `null` and booleans are not counts.
+fn count_exceeds(value: &Value, maximum: f64) -> bool {
+    !(value.is_null() || value.is_boolean() || value.as_f64().is_some_and(|count| count <= maximum))
+}
+
+/// Bounds the count and length only; the router checks the types.
+fn valid_stop(value: &Value) -> bool {
+    let sequences = match value {
+        Value::Array(sequences) => sequences.as_slice(),
+        sequence => std::slice::from_ref(sequence),
+    };
+    sequences.len() <= MAXIMUM_STOP_SEQUENCES
+        && sequences
+            .iter()
+            .filter_map(Value::as_str)
+            .all(|sequence| sequence.len() <= MAXIMUM_STOP_SEQUENCE_BYTES)
+}
+
+fn check_completions(payload: &Value) -> Result<(), RequestError> {
+    // One flat list of token IDs is one prompt.
+    if payload["prompt"].as_array().is_some_and(|prompts| {
+        prompts.len() > MAXIMUM_PROMPTS && !prompts.iter().all(Value::is_number)
+    }) {
+        return Err(RequestError::TooMany("too_many_prompts"));
+    }
+    // `echo` with `logprobs` asks for the logprobs of every prompt token.
+    let logprobs = &payload["logprobs"];
+    let echo = !matches!(payload["echo"], Value::Null | Value::Bool(false));
+    if count_exceeds(logprobs, MAXIMUM_COMPLETION_LOGPROBS) || (echo && !logprobs.is_null()) {
+        return Err(RequestError::Unsupported("logprobs"));
+    }
+    Ok(())
+}
+
+/// The same choices as the Responses translation: a mode or one named function.
+fn valid_chat_tool_choice(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(mode) => matches!(mode.as_str(), "auto" | "none" | "required"),
+        _ => {
+            value["type"] == "function"
+                && value["function"]["name"]
+                    .as_str()
+                    .is_some_and(|name| !name.is_empty())
         }
     }
 }
@@ -554,7 +636,7 @@ const REJECTED_ENGINE_PARAMETERS: &[&str] = &[
 ];
 
 /// Validate and sanitize top-level upstream request parameters against the
-/// `supportedParameters` allowlist:
+/// `supportedParameters` allowlist (the built-in default when it is empty):
 /// - Rejects explicitly dangerous engine-internal parameters (`chat_template`,
 ///   `lora_path`, `custom_logit_processor`, etc.) when non-null with
 ///   `Some(name)`.
@@ -572,6 +654,13 @@ pub(crate) fn sanitize_parameters(
     parameters: &[SupportedParameter],
 ) -> Option<String> {
     let object = payload.as_object_mut()?;
+    let defaults;
+    let parameters = if parameters.is_empty() {
+        defaults = default_supported_parameters();
+        &defaults
+    } else {
+        parameters
+    };
     let mut strip_keys = Vec::new();
     for (key, value) in object.iter() {
         if REJECTED_ENGINE_PARAMETERS.contains(&key.as_str()) {
@@ -581,33 +670,23 @@ pub(crate) fn sanitize_parameters(
             }
             return Some(key.clone());
         }
-        if parameters.is_empty() {
-            if !DEFAULT_SUPPORTED_PARAMETER_NAMES.contains(&key.as_str()) {
-                strip_keys.push(key.clone());
-                continue;
-            }
-            if value.is_null() {
-                continue;
-            }
-        } else {
-            let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
-                strip_keys.push(key.clone());
-                continue;
-            };
-            if value.is_null() {
-                continue;
-            }
-            if !entry.allowed.is_empty() {
-                let allowed = entry
-                    .allowed
-                    .iter()
-                    .any(|candidate| match (candidate, value) {
-                        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
-                        _ => candidate == value,
-                    });
-                if !allowed {
-                    return Some(key.clone());
-                }
+        let Some(entry) = parameters.iter().find(|p| p.name == *key) else {
+            strip_keys.push(key.clone());
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if !entry.allowed.is_empty() {
+            let allowed = entry
+                .allowed
+                .iter()
+                .any(|candidate| match (candidate, value) {
+                    (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+                    _ => candidate == value,
+                });
+            if !allowed {
+                return Some(key.clone());
             }
         }
         if key == "chat_template_kwargs" && !valid_chat_template_kwargs(value) {

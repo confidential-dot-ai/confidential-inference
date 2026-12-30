@@ -2,7 +2,7 @@
 //! environment, so the exact allowlist pins them and a change rolls the pods.
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A request parameter the served model supports (the recipe's
 /// `behavior.supportedParameters`). The gateway refuses any non-null top-level
@@ -57,14 +57,18 @@ pub const DEFAULT_SUPPORTED_PARAMETER_NAMES: &[&str] = &[
     "user",
 ];
 
-/// Build the default `SupportedParameter` allowlist.
+/// Build the default `SupportedParameter` allowlist. `n` and `best_of` accept
+/// only 1; a configured allowlist can accept more.
 #[must_use]
 pub fn default_supported_parameters() -> Vec<SupportedParameter> {
     DEFAULT_SUPPORTED_PARAMETER_NAMES
         .iter()
         .map(|name| SupportedParameter {
             name: (*name).to_owned(),
-            allowed: Vec::new(),
+            allowed: match *name {
+                "n" | "best_of" => vec![json!(1)],
+                _ => Vec::new(),
+            },
         })
         .collect()
 }

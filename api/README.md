@@ -109,6 +109,26 @@ The pinned `cloudKeys` settings hold `origin`, `allowedOrgs`, `monitoringKeyIds`
 
 Fields of a `200` body other than these three are ignored: not stored, logged or sent on. Which Cloud environment a deployment trusts (`gateway.cloud.url` and `address`) is the deployment repository's choice.
 
+### Request bounds
+
+With either key source, the gateway refuses a request outside these bounds with
+HTTP 400, before the router. `null` counts as absent, except for Messages
+`stop_sequences`, which must be an array of strings.
+
+| Field | Accepted | Error code |
+| --- | --- | --- |
+| Completions `prompt` | At most 16 prompts. One flat list of token IDs is one prompt. | `too_many_prompts` |
+| Chat messages, after the translation of Responses and Messages requests | At most 8192 | `too_many_messages` |
+| `n`, `best_of` | 1, unless the configured `supportedParameters` accept more | `unsupported_parameter` |
+| Completions `logprobs` | At most 5, and not together with `echo: true` | `unsupported_parameter` |
+| `top_logprobs` | At most 20 | `unsupported_parameter` |
+| `stop`, Messages `stop_sequences` | At most 4 sequences of at most 256 bytes each | `unsupported_parameter` |
+| Chat Completions `tool_choice` | `auto`, `none`, `required`, or one named function | `unsupported_parameter` |
+
+A configured `supportedParameters` allowlist can narrow the bounds on
+`logprobs`, `top_logprobs`, `stop` and `tool_choice`, but not widen them. On
+`/v1/messages`, the error carries the code as its `message`.
+
 ## Maintenance
 
 - `maintenance-dns-receipt.schema.json`: secret-free DNS change receipts.
