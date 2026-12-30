@@ -386,7 +386,7 @@
               "model": {"type": "object"},
               "pair": {"type": "object"},
               "pairSets": {
-                "description": "Pair sets of this pool: each is its own StatefulSet, PD routers, Service, NetworkPolicies and allowlist entry, serving the pool's model.",
+                "description": "Pair sets of this pool: each is its own StatefulSet, PD routers, Service, NetworkPolicies and allowlist entry, serving the pool's model. A set may run another engineImage or model volume of that model (its model merges over the pool's).",
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 8,
@@ -400,6 +400,8 @@
                     "poolSelector": {"type": "object", "additionalProperties": {"type": "string"}},
                     "nodePools": {"$ref": "#/definitions/nodePools"},
                     "nvidiaDriver": {"$ref": "#/definitions/nvidiaDriver"},
+                    "engineImage": {"enum": ["confidentialSglangEngine", "confidentialSglangEngineSecondary"]},
+                    "model": {"type": "object"},
                     "pair": {"type": "object"}
                   }
                 }
