@@ -1163,6 +1163,48 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         self.assertEqual(ports["inference-pairs-c"][0], "prefill")
         self.assertEqual(len(ports["inference-pairs-b"]) - len(ports["inference-pairs-c"]), len(prefills) - 1)
 
+    def test_a_pair_set_runs_its_own_engine_image_and_model_addon(self):
+        """A set may name another engine image of the pool's model and fetch a model add-on into
+        guest memory; the pool's first set and its pair are unchanged."""
+        secondary = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "d" * 64
+        manifest = json.dumps({"schema": "confidential-benchmark/local-model-byte-manifest/v1", "repository": "example/addon",
+                               "immutable_revision": "r1", "files": [{"path": "t.safetensors", "size": 4, "content_sha256": "a" * 64}]})
+        addon = {"name": "tables", "directory": "/mnt/c8s-data/model-addons/tables", "manifest": manifest,
+                 "hosts": [SEED_HOST], "sizeLimit": "8Gi"}
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
+        sets = [{"name": "b", "replicas": 1},
+                {"name": "c", "replicas": 1, "engineImage": "confidentialSglangEngineSecondary",
+                 "pair": {"attestedWorkload": "inference-pair-c", "modelAddons": [addon]}}]
+        found = documents(render(*VOLUME, "--set-string", f"images.confidentialSglangEngineSecondary={secondary}",
+                                 "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'pairSets': sets}])}",
+                                 values=self.values))
+        first = named(found, "StatefulSet", "inference-pair-b")["spec"]["template"]["spec"]
+        canary = named(found, "StatefulSet", "inference-pair-c")["spec"]["template"]
+        self.assertEqual(first["containers"][0]["image"], ENGINE)
+        self.assertEqual(canary["spec"]["containers"][0]["image"], secondary)
+        self.assertNotIn("model-addon-tables", [volume["name"] for volume in first["volumes"]])
+        volumes = {volume["name"]: volume for volume in canary["spec"]["volumes"]}
+        self.assertEqual(volumes["model-addon-tables"]["emptyDir"], {"medium": "Memory", "sizeLimit": "8Gi"})
+        self.assertEqual(volumes["model-addon-manifest-tables"]["configMap"]["name"], "model-addon-tables-c")
+        mounts = {mount["mountPath"] for mount in canary["spec"]["containers"][0]["volumeMounts"]}
+        self.assertLessEqual({"/mnt/c8s-data/model-addons/tables", "/mnt/c8s-data/model-addon-manifests/tables"}, mounts)
+        self.assertIn({"ip": SEED_HOST["address"], "hostnames": [SEED_HOST["serverName"]]}, canary["spec"]["hostAliases"])
+        self.assertEqual(named(found, "ConfigMap", "model-addon-tables-c")["data"]["manifest.json"], manifest)
+        policy = named(found, "NetworkPolicy", "inference-pair-model-addon-tables-c")["spec"]
+        self.assertEqual(policy["egress"], [{"to": [{"ipBlock": {"cidr": f"{SEED_HOST['address']}/32"}}],
+                                             "ports": [{"protocol": "TCP", "port": 443}]}])
+        config = json.loads(canary["spec"]["containers"][0]["args"][canary["spec"]["containers"][0]["args"].index("--config-json") + 1])
+        gate = config["modelGate"]
+        self.assertEqual(gate[:2], ["/bin/sh", "-c"])
+        self.assertIn(f"--manifest-sha256={hashlib.sha256(manifest.encode()).hexdigest()}", gate[2])
+        self.assertIn("exit 1", gate[2])
+        gen = load("generate_release_allowlist_addon", ROOT / "scripts/generate-release-allowlist.py")
+        gen.refuse_kubelet_expansion(canary["spec"]["containers"][0])
+        bad = render(*VOLUME, "--set-json", "inference.additionalPairPools=" + json.dumps([{**pool, "pairSets": [
+            {"name": "b", "replicas": 1, "pair": {"modelAddons": [{**addon, "directory": "/tmp/tables"}]}}]}]),
+            values=self.values, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_pair_sets_refusals(self):
         pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
         cases = {
