@@ -263,9 +263,9 @@ gateway:
     # The operator's monitoring keys, by Cloud record ID (ik-...), served
     # whatever their org; any other key of the operator's org is refused.
     monitoringKeyIds: []
-    # Default per-key limits (rateLimit {requestsPerMinute, burst},
-    # concurrency). Overridden per field when /inference/whoami returns
-    # optional per-key `limits`.
+    # Default per-organization limits (rateLimit {requestsPerMinute, burst},
+    # concurrency), shared across all API keys of each org. Overridden per
+    # field when /inference/whoami returns optional org `limits`.
     keyDefaults: {}
     usageUrl: https://usage.example.invalid
     location: ""

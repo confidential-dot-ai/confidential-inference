@@ -124,21 +124,24 @@ reference for that contract.
 
 ### Limits
 
-- Every key starts with `gateway.cloud.keyDefaults` (`rateLimit`,
-  `concurrency`; no token budget, with or without usage events), per gateway
-  replica like the admin's key limits. If `/inference/whoami` returns optional
-  `limits` (`rateLimit`, `concurrency`), each present field overrides
-  `keyDefaults` for that key while cached; omitted fields fall back to
-  `keyDefaults`. Effective `concurrency` replaces
-  `gateway.protection.perKeyConcurrency` when set.
-- With `keyDefaults: {}` (the default) a key has no request rate limit of its
-  own, only `gateway.protection`: one key from many addresses can use the
-  whole shared capacity. Set at least `rateLimit.requestsPerMinute` for
-  production. With `allOrgs` it is required (the chart and the gateway refuse
-  it without), since every org's keys are served; leaving it out is an
-  accepted risk only for a deployment of listed, trusted orgs. The rate is
-  per key, and there is no limit per org: an org with N keys gets N times
-  it.
+- Rate limits and concurrency are enforced **per organization (`orgId`)**,
+  shared across all API keys belonging to the same organization, per gateway
+  replica (a monitoring key with no `orgId` falls back to its `keyId`). Each
+  organization starts with `gateway.cloud.keyDefaults` (`rateLimit`,
+  `concurrency`; no token budget, with or without usage events). If
+  `/inference/whoami` returns optional `limits` (`rateLimit`, `concurrency`),
+  each present field overrides `keyDefaults` for that organization while
+  cached; omitted fields fall back to `keyDefaults`. Effective `concurrency`
+  replaces `gateway.protection.perKeyConcurrency` when set.
+- With `keyDefaults: {}` (the default) an organization has no request rate
+  limit of its own, only `gateway.protection`: one organization from many
+  addresses can use the whole shared capacity. Set at least
+  `rateLimit.requestsPerMinute` for production. With `allOrgs` it is required
+  (the chart and the gateway refuse it without), since every org's keys are
+  served; leaving it out is an accepted risk only for a deployment of listed,
+  trusted orgs. Because the rate and concurrency limits are shared per
+  organization, creating multiple API keys in the same organization does not
+  multiply its limit.
 - A check holds the request's global and per-address permits for at most
   10 s, so a Cloud outage or a spray of new keys is bounded by
   `gateway.protection`. Each request with a key that has no kept answer makes

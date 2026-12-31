@@ -61,6 +61,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Mutex,
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -76,8 +77,8 @@ pub const MAX_BUDGET_TOKENS: u64 = 1_000_000_000_000_000;
 pub const USAGE_GRACE_SECONDS: i64 = 30;
 /// At this many buckets, a new key first drops the refilled ones.
 const MAX_BUCKETS: usize = 100_000;
-/// At this many per-key override rows, a new Cloud key clears the map; each
-/// request re-applies its key's cached limits before admission.
+/// At this many per-org override rows, a new Cloud org clears the map; each
+/// request re-applies its org's cached limits before admission.
 const MAX_POLICIES: usize = 100_000;
 /// Local tokens older than this merge into one total per key.
 const RECENT_SECONDS: i64 = 600;
@@ -211,11 +212,15 @@ impl LocalSpend {
 #[derive(Default)]
 struct Inner {
     policies: HashMap<String, KeyPolicy>,
+    /// Monotonic time of the newest whoami check applied per Cloud org limiter
+    /// key, so a warm cache hit from another key of the same org cannot revert
+    /// a newer org limit update or clear.
+    policy_observed_at: HashMap<String, Instant>,
     buckets: HashMap<String, Bucket>,
     local: HashMap<String, LocalSpend>,
     admin: HashMap<String, (i64, u64)>,
     usage_as_of: Option<i64>,
-    /// The limits of a key without its own (Confidential Cloud keys).
+    /// The default limits of an org without an override (Confidential Cloud).
     default: KeyPolicy,
 }
 
@@ -236,12 +241,35 @@ impl KeyLimits {
         self.lock().default = policy;
     }
 
-    /// Set or clear one key's per-key limits (Confidential Cloud keys whose
-    /// whoami returned optional `limits`). Any omitted field falls back to the
-    /// default policy. A key whose rate limit stays keeps its bucket level,
-    /// capped at the new burst, so a refresh never refills a bucket.
-    pub fn set_key_policy(&self, key_id: &str, policy: Option<KeyPolicy>) {
+    /// Set or clear one org's Cloud limits (from `/inference/whoami` optional
+    /// `limits`). Any omitted field falls back to the default policy. Updates
+    /// are ordered by `observed_at` (when the whoami check started), so a warm
+    /// cache hit on another key in the same org cannot revert a newer org
+    /// limit update or clear. An org whose rate limit stays keeps its bucket
+    /// level, capped at the new burst, so a refresh never refills a bucket.
+    pub fn set_org_policy(
+        &self,
+        limit_key: &str,
+        policy: Option<KeyPolicy>,
+        observed_at: Instant,
+    ) {
         let mut inner = self.lock();
+        if inner
+            .policy_observed_at
+            .get(limit_key)
+            .is_some_and(|last_observed| observed_at < *last_observed)
+        {
+            return;
+        }
+        if inner.policy_observed_at.len() >= MAX_POLICIES
+            && !inner.policy_observed_at.contains_key(limit_key)
+        {
+            inner.policy_observed_at.clear();
+            inner.policies.clear();
+        }
+        inner
+            .policy_observed_at
+            .insert(limit_key.to_owned(), observed_at);
         let effective = match policy {
             Some(override_policy) => KeyPolicy {
                 rate_limit: override_policy.rate_limit.or(inner.default.rate_limit),
@@ -251,25 +279,29 @@ impl KeyLimits {
             None => inner.default,
         };
         if effective == inner.default {
-            if inner.policies.remove(key_id).is_none() {
+            if inner.policies.remove(limit_key).is_none() {
                 return;
             }
-        } else if inner.policies.get(key_id) == Some(&effective) {
+        } else if inner.policies.get(limit_key) == Some(&effective) {
             return;
         } else {
-            if inner.policies.len() >= MAX_POLICIES && !inner.policies.contains_key(key_id) {
+            if inner.policies.len() >= MAX_POLICIES && !inner.policies.contains_key(limit_key) {
                 inner.policies.clear();
+                inner.policy_observed_at.clear();
+                inner
+                    .policy_observed_at
+                    .insert(limit_key.to_owned(), observed_at);
             }
-            inner.policies.insert(key_id.to_owned(), effective);
+            inner.policies.insert(limit_key.to_owned(), effective);
         }
         match effective.rate_limit {
             Some(rate) => {
-                if let Some(bucket) = inner.buckets.get_mut(key_id) {
+                if let Some(bucket) = inner.buckets.get_mut(limit_key) {
                     bucket.level = bucket.level.min(capacity(rate));
                 }
             }
             None => {
-                inner.buckets.remove(key_id);
+                inner.buckets.remove(limit_key);
             }
         }
     }
@@ -836,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_per_key_policy_overrides_defaults_per_field_and_preserves_buckets() {
+    fn cloud_per_org_policy_overrides_defaults_per_field_and_preserves_buckets() {
         let limits = KeyLimits::new();
         limits.set_default(KeyPolicy {
             rate_limit: Some(RateLimit {
@@ -846,10 +878,13 @@ mod tests {
             token_budget: None,
             concurrency: Some(4),
         });
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        let t2 = t0 + std::time::Duration::from_secs(2);
 
         // Partial override: rateLimit only keeps default concurrency.
-        limits.set_key_policy(
-            KEY,
+        limits.set_org_policy(
+            "org:org-a",
             Some(KeyPolicy {
                 rate_limit: Some(RateLimit {
                     requests_per_minute: 120,
@@ -858,16 +893,17 @@ mod tests {
                 token_budget: None,
                 concurrency: None,
             }),
+            t0,
         );
-        assert_eq!(limits.concurrency(KEY), Some(4));
+        assert_eq!(limits.concurrency("org:org-a"), Some(4));
         for _ in 0..5 {
-            assert_eq!(limits.admit(KEY, NOON), Ok(()));
+            assert_eq!(limits.admit("org:org-a", NOON), Ok(()));
         }
-        assert!(limits.admit(KEY, NOON).is_err());
+        assert!(limits.admit("org:org-a", NOON).is_err());
 
         // Re-applying the same policy does not refill the exhausted bucket.
-        limits.set_key_policy(
-            KEY,
+        limits.set_org_policy(
+            "org:org-a",
             Some(KeyPolicy {
                 rate_limit: Some(RateLimit {
                     requests_per_minute: 120,
@@ -876,26 +912,28 @@ mod tests {
                 token_budget: None,
                 concurrency: None,
             }),
+            t1,
         );
-        assert!(limits.admit(KEY, NOON).is_err());
+        assert!(limits.admit("org:org-a", NOON).is_err());
 
         // Partial override: concurrency only falls back to default rateLimit.
-        limits.set_key_policy(
-            "key_conc",
+        limits.set_org_policy(
+            "org:org-conc",
             Some(KeyPolicy {
                 rate_limit: None,
                 token_budget: None,
                 concurrency: Some(32),
             }),
+            t0,
         );
-        assert_eq!(limits.concurrency("key_conc"), Some(32));
-        assert_eq!(limits.admit("key_conc", NOON), Ok(()));
-        assert_eq!(limits.admit("key_conc", NOON), Ok(()));
-        assert!(limits.admit("key_conc", NOON).is_err());
+        assert_eq!(limits.concurrency("org:org-conc"), Some(32));
+        assert_eq!(limits.admit("org:org-conc", NOON), Ok(()));
+        assert_eq!(limits.admit("org:org-conc", NOON), Ok(()));
+        assert!(limits.admit("org:org-conc", NOON).is_err());
 
         // Clearing the override reverts to default and caps any higher bucket.
-        limits.set_key_policy(
-            "key_shrink",
+        limits.set_org_policy(
+            "org:org-shrink",
             Some(KeyPolicy {
                 rate_limit: Some(RateLimit {
                     requests_per_minute: 600,
@@ -904,24 +942,55 @@ mod tests {
                 token_budget: None,
                 concurrency: Some(16),
             }),
+            t0,
         );
-        assert_eq!(limits.admit("key_shrink", NOON), Ok(()));
+        assert_eq!(limits.admit("org:org-shrink", NOON), Ok(()));
         // Bucket level is now 9.0; clearing reverts to default burst 2.
-        limits.set_key_policy("key_shrink", None);
-        assert_eq!(limits.concurrency("key_shrink"), Some(4));
-        assert_eq!(limits.admit("key_shrink", NOON), Ok(()));
-        assert_eq!(limits.admit("key_shrink", NOON), Ok(()));
-        assert!(limits.admit("key_shrink", NOON).is_err());
+        limits.set_org_policy("org:org-shrink", None, t1);
+        assert_eq!(limits.concurrency("org:org-shrink"), Some(4));
+        assert_eq!(limits.admit("org:org-shrink", NOON), Ok(()));
+        assert_eq!(limits.admit("org:org-shrink", NOON), Ok(()));
+        assert!(limits.admit("org:org-shrink", NOON).is_err());
+
+        // An older check (e.g., warm cache hit on another key of the same org)
+        // must not overwrite a newer clear or update.
+        limits.set_org_policy(
+            "org:org-shrink",
+            Some(KeyPolicy {
+                rate_limit: Some(RateLimit {
+                    requests_per_minute: 600,
+                    burst: Some(10),
+                }),
+                token_budget: None,
+                concurrency: Some(16),
+            }),
+            t0,
+        );
+        assert_eq!(limits.concurrency("org:org-shrink"), Some(4));
+
+        // A newer check updates cleanly.
+        limits.set_org_policy(
+            "org:org-shrink",
+            Some(KeyPolicy {
+                rate_limit: None,
+                token_budget: None,
+                concurrency: Some(8),
+            }),
+            t2,
+        );
+        assert_eq!(limits.concurrency("org:org-shrink"), Some(8));
     }
 
     #[test]
     fn clearing_override_with_unlimited_default_removes_bucket() {
         let limits = KeyLimits::new();
-        limits.set_key_policy(KEY, Some(rate(60, Some(1))));
-        assert_eq!(limits.admit(KEY, NOON), Ok(()));
-        assert!(limits.admit(KEY, NOON).is_err());
-        limits.set_key_policy(KEY, None);
-        assert_eq!(limits.admit(KEY, NOON), Ok(()));
-        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(1);
+        limits.set_org_policy("org:org-a", Some(rate(60, Some(1))), t0);
+        assert_eq!(limits.admit("org:org-a", NOON), Ok(()));
+        assert!(limits.admit("org:org-a", NOON).is_err());
+        limits.set_org_policy("org:org-a", None, t1);
+        assert_eq!(limits.admit("org:org-a", NOON), Ok(()));
+        assert_eq!(limits.admit("org:org-a", NOON), Ok(()));
     }
 }

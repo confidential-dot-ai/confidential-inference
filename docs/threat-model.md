@@ -288,26 +288,26 @@ listed by record ID in `gateway.cloud.monitoringKeyIds` (the operator's
 monitoring keys), whatever their org; the list is pinned in the allowlist, so
 a verifier sees which operator keys can reach the deployment. A monitoring key is trusted by
 identity, not by org: moving it to another org does not change its access,
-and rotating it means editing `monitoringKeyIds` and moving to a new gateway slot. The gateway keeps per-key state (rate buckets, pruned at
-100,000 when refilled; concurrency slots, not pruned) for each key ID it has
-served; in cloud mode the IDs are Cloud's record IDs of the live keys of the allowed
-orgs (every live key of each listed org; with `allOrgs`, every live key of
-every org that calls the endpoint) and the listed `monitoringKeyIds` (up
-to 16, pinned), so this grows with the number of those keys, not with the
-number of orgs, and resets with the pod (an
-accepted risk; on the shared endpoint that is every live key that calls it,
-across all orgs). Optional `limits` returned by `whoami` are trusted to
-override `gateway.cloud.keyDefaults` per field (`rateLimit`, `concurrency`)
-while cached, within validated maxima (`requestsPerMinute` and `burst` up to
-`1_000_000`, `concurrency` up to `65_536`; out-of-range values are treated as
-no answer). Without `gateway.cloud.keyDefaults.rateLimit` (and when `whoami`
-returns no `rateLimit` for the key), a key has no request rate limit of its own
-(its concurrency is `gateway.protection.perKeyConcurrency` unless
+and rotating it means editing `monitoringKeyIds` and moving to a new gateway slot. In cloud mode the gateway keeps per-organization state (rate buckets, pruned at
+100,000 when refilled; concurrency slots, not pruned) keyed by `orgId` (with a
+fallback to `keyId` only for an org-less monitoring key), so all API keys of
+one organization share a single RPM token bucket and a single concurrency pool
+on each replica. This prevents an organization from multiplying its rate or
+concurrency limit by minting multiple API keys, and bounds limiter state by the
+number of active organizations (and up to 16 pinned `monitoringKeyIds`) rather
+than the number of individual keys, resetting with the pod. Optional `limits`
+returned by `whoami` are trusted to override `gateway.cloud.keyDefaults` per
+field (`rateLimit`, `concurrency`) for that organization while cached, within
+validated maxima (`requestsPerMinute` and `burst` up to `1_000_000`,
+`concurrency` up to `65_536`; out-of-range values are treated as no answer).
+Without `gateway.cloud.keyDefaults.rateLimit` (and when `whoami` returns no
+`rateLimit` for the organization), an organization has no request rate limit of
+its own (its concurrency is `gateway.protection.perKeyConcurrency` unless
 `keyDefaults.concurrency` or a `whoami` `concurrency` limit replaces it), so
-one key used from many addresses can take the shared capacity; production sets
-`keyDefaults.rateLimit`. With `allOrgs` it is required (the chart and the
-gateway refuse it without); a deployment of listed orgs may accept the risk for
-trusted orgs. The whoami
+one organization used from many addresses can take the shared capacity;
+production sets `keyDefaults.rateLimit`. With `allOrgs` it is required (the
+chart and the gateway refuse it without); a deployment of listed orgs may
+accept the risk for trusted orgs. The whoami
 contract is in [api/README.md](../api/README.md#confidential-cloud-whoami).
 Trust Authority application secrets are distinct from Kubernetes Secrets. Launch checks
 do not establish that approved application code never writes sensitive data

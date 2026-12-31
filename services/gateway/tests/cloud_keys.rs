@@ -20,7 +20,7 @@ use axum::{
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, NoAnswer,
     api_keys::KeyStore,
-    cloud_keys::{CloudKeys, Config, WHOAMI_PATH},
+    cloud_keys::{CloudKeys, Config, WHOAMI_PATH, org_limit_key},
     key_limits::{KeyPolicy, LimitRejection, RateLimit},
     metrics::GatewayMetrics,
     protection::ProtectionConfig,
@@ -364,7 +364,7 @@ async fn a_monitoring_key_of_another_org_is_served_by_its_id()
 }
 
 #[tokio::test]
-async fn every_cloud_key_gets_the_default_limits() -> Result<(), Box<dyn std::error::Error>> {
+async fn every_cloud_org_gets_the_default_limits() -> Result<(), Box<dyn std::error::Error>> {
     let cloud = Arc::new(Cloud::default());
     let ttl = Duration::from_secs(60);
     let policy = KeyPolicy {
@@ -376,13 +376,15 @@ async fn every_cloud_key_gets_the_default_limits() -> Result<(), Box<dyn std::er
         concurrency: Some(8),
     };
     let store = store(cloud, ttl, ttl, policy).await?;
-    assert_eq!(store.concurrency("ik-live"), Some(8));
-    assert_eq!(store.admit("ik-live"), Ok(()));
+    let org_a = org_limit_key("org-a");
+    let org_b = org_limit_key("org-b");
+    assert_eq!(store.concurrency(&org_a), Some(8));
+    assert_eq!(store.admit(&org_a), Ok(()));
     assert!(matches!(
-        store.admit("ik-live"),
+        store.admit(&org_a),
         Err(LimitRejection::RateLimited { .. })
     ));
-    assert_eq!(store.admit("ik-other"), Ok(()));
+    assert_eq!(store.admit(&org_b), Ok(()));
     Ok(())
 }
 
@@ -634,7 +636,7 @@ async fn dedicated_deployment_sends_deployment_query_param()
 }
 
 #[tokio::test]
-async fn whoami_per_key_limits_override_defaults_and_reject_invalid_values()
+async fn whoami_per_org_limits_override_defaults_and_reject_invalid_values()
 -> Result<(), Box<dyn std::error::Error>> {
     let cloud = Arc::new(Cloud::default());
     let (default_key, custom_key, partial_key, bad_rate_key, bad_conc_key) =
@@ -642,27 +644,27 @@ async fn whoami_per_key_limits_override_defaults_and_reject_invalid_values()
     cloud.answer(
         &default_key,
         StatusCode::OK,
-        r#"{"keyId":"ik-default","orgId":"org-tenant"}"#,
+        r#"{"keyId":"ik-default","orgId":"org-default"}"#,
     );
     cloud.answer(
         &custom_key,
         StatusCode::OK,
-        r#"{"keyId":"ik-custom","orgId":"org-tenant","limits":{"rateLimit":{"requestsPerMinute":60,"burst":3},"concurrency":32}}"#,
+        r#"{"keyId":"ik-custom","orgId":"org-custom","limits":{"rateLimit":{"requestsPerMinute":60,"burst":3},"concurrency":32}}"#,
     );
     cloud.answer(
         &partial_key,
         StatusCode::OK,
-        r#"{"keyId":"ik-partial","orgId":"org-tenant","limits":{"concurrency":16}}"#,
+        r#"{"keyId":"ik-partial","orgId":"org-partial","limits":{"concurrency":16}}"#,
     );
     cloud.answer(
         &bad_rate_key,
         StatusCode::OK,
-        r#"{"keyId":"ik-bad-rate","orgId":"org-tenant","limits":{"rateLimit":{"requestsPerMinute":0}}}"#,
+        r#"{"keyId":"ik-bad-rate","orgId":"org-bad-rate","limits":{"rateLimit":{"requestsPerMinute":0}}}"#,
     );
     cloud.answer(
         &bad_conc_key,
         StatusCode::OK,
-        r#"{"keyId":"ik-bad-conc","orgId":"org-tenant","limits":{"concurrency":0}}"#,
+        r#"{"keyId":"ik-bad-conc","orgId":"org-bad-conc","limits":{"concurrency":0}}"#,
     );
 
     let defaults = KeyPolicy {
@@ -673,49 +675,54 @@ async fn whoami_per_key_limits_override_defaults_and_reject_invalid_values()
         token_budget: None,
         concurrency: Some(4),
     };
-    let store = store(
+    let store = store_of(
         cloud.clone(),
         Duration::from_millis(80),
         Duration::from_secs(60),
         defaults,
+        true,
+        None,
     )
     .await?;
 
-    // Key without limits uses keyDefaults.
+    // Org without limits uses keyDefaults.
     assert_eq!(
         store.lookup(&default_key).await,
         Ok(Some("ik-default".into()))
     );
-    assert_eq!(store.concurrency("ik-default"), Some(4));
-    assert_eq!(store.admit("ik-default"), Ok(()));
+    let org_default = org_limit_key("org-default");
+    assert_eq!(store.concurrency(&org_default), Some(4));
+    assert_eq!(store.admit(&org_default), Ok(()));
     assert!(matches!(
-        store.admit("ik-default"),
+        store.admit(&org_default),
         Err(LimitRejection::RateLimited { .. })
     ));
 
-    // Key with custom limits overrides both rateLimit and concurrency.
+    // Org with custom limits overrides both rateLimit and concurrency.
     assert_eq!(
         store.lookup(&custom_key).await,
         Ok(Some("ik-custom".into()))
     );
-    assert_eq!(store.concurrency("ik-custom"), Some(32));
+    let org_custom = org_limit_key("org-custom");
+    assert_eq!(store.concurrency(&org_custom), Some(32));
     for _ in 0..3 {
-        assert_eq!(store.admit("ik-custom"), Ok(()));
+        assert_eq!(store.admit(&org_custom), Ok(()));
     }
     assert!(matches!(
-        store.admit("ik-custom"),
+        store.admit(&org_custom),
         Err(LimitRejection::RateLimited { .. })
     ));
 
-    // Key with only concurrency falls back to keyDefaults.rateLimit.
+    // Org with only concurrency falls back to keyDefaults.rateLimit.
     assert_eq!(
         store.lookup(&partial_key).await,
         Ok(Some("ik-partial".into()))
     );
-    assert_eq!(store.concurrency("ik-partial"), Some(16));
-    assert_eq!(store.admit("ik-partial"), Ok(()));
+    let org_partial = org_limit_key("org-partial");
+    assert_eq!(store.concurrency(&org_partial), Some(16));
+    assert_eq!(store.admit(&org_partial), Ok(()));
     assert!(matches!(
-        store.admit("ik-partial"),
+        store.admit(&org_partial),
         Err(LimitRejection::RateLimited { .. })
     ));
 
@@ -723,18 +730,18 @@ async fn whoami_per_key_limits_override_defaults_and_reject_invalid_values()
     assert_eq!(store.lookup(&bad_rate_key).await, Err(NoAnswer));
     assert_eq!(store.lookup(&bad_conc_key).await, Err(NoAnswer));
 
-    // When whoami removes limits on refresh, key falls back to keyDefaults.
+    // When whoami removes limits on refresh, org falls back to keyDefaults.
     cloud.answer(
         &custom_key,
         StatusCode::OK,
-        r#"{"keyId":"ik-custom","orgId":"org-tenant"}"#,
+        r#"{"keyId":"ik-custom","orgId":"org-custom"}"#,
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         store.lookup(&custom_key).await,
         Ok(Some("ik-custom".into()))
     );
-    assert_eq!(store.concurrency("ik-custom"), Some(4));
+    assert_eq!(store.concurrency(&org_custom), Some(4));
     Ok(())
 }
 
@@ -787,6 +794,567 @@ async fn invalid_or_malformed_limits_never_override_org_or_expiry_denial()
         store.lookup(&expired_key).await,
         Ok(None),
         "expiry denial must replace warm cache even when limits are malformed"
+    );
+    Ok(())
+}
+
+const CHAT_OK: &str = r#"{"id":"cmpl-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+
+async fn start_instant_upstream() -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { ([(header::CONTENT_TYPE, "application/json")], CHAT_OK) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(addr)
+}
+
+/// Upstream that gates requests while `hold` is true, notifying `entered` for
+/// each held request and waiting on `release` before answering `200 OK`.
+struct GatedUpstream {
+    hold: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Default for GatedUpstream {
+    fn default() -> Self {
+        Self {
+            hold: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+async fn start_gated_upstream(
+    gate: Arc<GatedUpstream>,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let gate = gate.clone();
+            async move {
+                if gate.hold.load(Ordering::SeqCst) {
+                    let notified = gate.release.notified();
+                    gate.entered.notify_one();
+                    notified.await;
+                }
+                ([(header::CONTENT_TYPE, "application/json")], CHAT_OK)
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(addr)
+}
+
+fn gateway_app(keys: KeyStore, upstream: SocketAddr) -> Router {
+    router_with_admin(
+        GatewayConfig {
+            catalog_model_ids: vec!["m".to_owned()],
+            inference_model_ids: vec!["m".to_owned()],
+            upstream_base_url: format!("http://{upstream}"),
+            maximum_body_bytes: 1_048_576,
+            upstream_timeout: Duration::from_secs(30),
+            protection: ProtectionConfig {
+                global_request_concurrency: 64,
+                per_address_concurrency: 64,
+                inference_concurrency: 64,
+                inference_queue: 64,
+                per_key_concurrency: 8,
+                requests_per_address_per_second: 1_000,
+                ..ProtectionConfig::default()
+            },
+            supported_parameters: Vec::new(),
+            provider_feed: None,
+        },
+        Arc::new(keys),
+        Arc::new(NoAudit),
+        Arc::new(GatewayMetrics::new("test")),
+        reqwest::Client::new(),
+        None,
+        Router::new(),
+    )
+}
+
+async fn send_chat(
+    app: &Router,
+    bearer: &str,
+) -> Result<axum::http::Response<Body>, Box<dyn std::error::Error>> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+                ))?,
+        )
+        .await?;
+    Ok(response)
+}
+
+#[tokio::test]
+async fn same_org_keys_share_one_rpm_bucket_and_cannot_bypass_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (key_a, key_b) = (key('a'), key('b'));
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha"}"#,
+    );
+    cloud.answer(
+        &key_b,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b","orgId":"org-alpha"}"#,
+    );
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 2,
+            burst: Some(2),
+        }),
+        token_budget: None,
+        concurrency: Some(8),
+    };
+    let keys = store_of(
+        cloud,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        defaults,
+        true,
+        None,
+    )
+    .await?;
+    let app = gateway_app(keys, start_instant_upstream().await?);
+
+    // 1 request on Key A + 1 request on Key B exhaust the shared org burst of 2.
+    assert_eq!(send_chat(&app, &key_a).await?.status(), StatusCode::OK);
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+
+    // The 3rd request on Key A or Key B is rejected with 429 + Retry-After.
+    for bearer in [&key_a, &key_b] {
+        let resp = send_chat(&app, bearer).await?;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            resp.headers().contains_key(header::RETRY_AFTER),
+            "429 must include Retry-After header"
+        );
+        let body = to_bytes(resp.into_body(), 1 << 16).await?;
+        let text = std::str::from_utf8(&body)?;
+        assert!(text.contains("rate_limit_exceeded"), "{text}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_org_keys_share_one_concurrency_pool_and_release_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (key_a, key_b) = (key('a'), key('b'));
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha"}"#,
+    );
+    cloud.answer(
+        &key_b,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b","orgId":"org-alpha"}"#,
+    );
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 1_000,
+            burst: Some(1_000),
+        }),
+        token_budget: None,
+        concurrency: Some(1),
+    };
+    let keys = store_of(
+        cloud,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        defaults,
+        true,
+        None,
+    )
+    .await?;
+    let gate = Arc::new(GatedUpstream::default());
+    let app = gateway_app(keys, start_gated_upstream(gate.clone()).await?);
+
+    // Key A acquires the single org concurrency slot and blocks at upstream.
+    let app_a = app.clone();
+    let bearer_a = key_a.clone();
+    let entered = gate.entered.notified();
+    let in_flight = tokio::spawn(async move {
+        let resp = send_chat(&app_a, &bearer_a)
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let _ = to_bytes(resp.into_body(), 1 << 16).await;
+        Ok::<_, String>(status)
+    });
+    entered.await;
+
+    // While Key A is in flight, Key B of the same org gets 429 inference_capacity.
+    let rejected = send_chat(&app, &key_b).await?;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(rejected.headers().contains_key(header::RETRY_AFTER));
+    let body = to_bytes(rejected.into_body(), 1 << 16).await?;
+    let text = std::str::from_utf8(&body)?;
+    assert!(text.contains("inference_capacity"), "{text}");
+
+    // Release Key A; once it finishes, Key B succeeds.
+    gate.hold.store(false, Ordering::SeqCst);
+    gate.release.notify_waiters();
+    assert_eq!(in_flight.await??, StatusCode::OK);
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cross_org_isolation_for_rpm_and_concurrency() -> Result<(), Box<dyn std::error::Error>> {
+    // Part 1: RPM isolation between Org A and Org B.
+    let cloud = Arc::new(Cloud::default());
+    let (alpha_key, beta_key) = (key('a'), key('b'));
+    cloud.answer(
+        &alpha_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a1","orgId":"org-a"}"#,
+    );
+    cloud.answer(
+        &beta_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b1","orgId":"org-b"}"#,
+    );
+    let rpm_defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 1,
+            burst: Some(1),
+        }),
+        token_budget: None,
+        concurrency: Some(4),
+    };
+    let keys = store_of(
+        cloud,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        rpm_defaults,
+        true,
+        None,
+    )
+    .await?;
+    let app = gateway_app(keys, start_instant_upstream().await?);
+
+    assert_eq!(send_chat(&app, &alpha_key).await?.status(), StatusCode::OK);
+    assert_eq!(
+        send_chat(&app, &alpha_key).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Org B is unaffected by Org A exhausting its RPM bucket.
+    assert_eq!(send_chat(&app, &beta_key).await?.status(), StatusCode::OK);
+
+    // Part 2: Concurrency isolation between Org A and Org B.
+    let cloud = Arc::new(Cloud::default());
+    let (alpha_first, alpha_second, beta_first) = (key('c'), key('d'), key('e'));
+    cloud.answer(
+        &alpha_first,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a1","orgId":"org-a"}"#,
+    );
+    cloud.answer(
+        &alpha_second,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a2","orgId":"org-a"}"#,
+    );
+    cloud.answer(
+        &beta_first,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b1","orgId":"org-b"}"#,
+    );
+    let conc_defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 1_000,
+            burst: Some(1_000),
+        }),
+        token_budget: None,
+        concurrency: Some(1),
+    };
+    let keys = store_of(
+        cloud,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        conc_defaults,
+        true,
+        None,
+    )
+    .await?;
+    let gate = Arc::new(GatedUpstream::default());
+    let app = gateway_app(keys, start_gated_upstream(gate.clone()).await?);
+
+    // Hold Org A's single concurrency slot.
+    let app_a = app.clone();
+    let k_a = alpha_first.clone();
+    let entered = gate.entered.notified();
+    let in_flight_a = tokio::spawn(async move {
+        let resp = send_chat(&app_a, &k_a).await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let _ = to_bytes(resp.into_body(), 1 << 16).await;
+        Ok::<_, String>(status)
+    });
+    entered.await;
+
+    // Org A's second key is blocked with 429, while Org B succeeds immediately.
+    assert_eq!(
+        send_chat(&app, &alpha_second).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    gate.hold.store(false, Ordering::SeqCst);
+    assert_eq!(send_chat(&app, &beta_first).await?.status(), StatusCode::OK);
+
+    gate.release.notify_waiters();
+    assert_eq!(in_flight_a.await??, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn org_custom_whoami_limits_higher_and_lower_than_defaults_across_keys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (h1, h2, l1, l2, d1, d2) = (key('a'), key('b'), key('c'), key('d'), key('e'), key('f'));
+    // Org High: burst 4 (higher than default 2).
+    cloud.answer(
+        &h1,
+        StatusCode::OK,
+        r#"{"keyId":"ik-h1","orgId":"org-high","limits":{"rateLimit":{"requestsPerMinute":60,"burst":4},"concurrency":4}}"#,
+    );
+    cloud.answer(
+        &h2,
+        StatusCode::OK,
+        r#"{"keyId":"ik-h2","orgId":"org-high","limits":{"rateLimit":{"requestsPerMinute":60,"burst":4},"concurrency":4}}"#,
+    );
+    // Org Low: burst 1 (lower than default 2).
+    cloud.answer(
+        &l1,
+        StatusCode::OK,
+        r#"{"keyId":"ik-l1","orgId":"org-low","limits":{"rateLimit":{"requestsPerMinute":60,"burst":1},"concurrency":1}}"#,
+    );
+    cloud.answer(
+        &l2,
+        StatusCode::OK,
+        r#"{"keyId":"ik-l2","orgId":"org-low","limits":{"rateLimit":{"requestsPerMinute":60,"burst":1},"concurrency":1}}"#,
+    );
+    // Org Default: no limits in whoami -> keyDefaults (burst 2).
+    cloud.answer(
+        &d1,
+        StatusCode::OK,
+        r#"{"keyId":"ik-d1","orgId":"org-default"}"#,
+    );
+    cloud.answer(
+        &d2,
+        StatusCode::OK,
+        r#"{"keyId":"ik-d2","orgId":"org-default"}"#,
+    );
+
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 60,
+            burst: Some(2),
+        }),
+        token_budget: None,
+        concurrency: Some(2),
+    };
+    let keys = store_of(
+        cloud,
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        defaults,
+        true,
+        None,
+    )
+    .await?;
+    let app = gateway_app(keys, start_instant_upstream().await?);
+
+    // Org High gets 4 across its two keys, then 429.
+    assert_eq!(send_chat(&app, &h1).await?.status(), StatusCode::OK);
+    assert_eq!(send_chat(&app, &h2).await?.status(), StatusCode::OK);
+    assert_eq!(send_chat(&app, &h1).await?.status(), StatusCode::OK);
+    assert_eq!(send_chat(&app, &h2).await?.status(), StatusCode::OK);
+    assert_eq!(
+        send_chat(&app, &h1).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Org Low gets 1 across its two keys, then 429 on Key L2.
+    assert_eq!(send_chat(&app, &l1).await?.status(), StatusCode::OK);
+    assert_eq!(
+        send_chat(&app, &l2).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Org Default gets 2 across its two keys, then 429.
+    assert_eq!(send_chat(&app, &d1).await?.status(), StatusCode::OK);
+    assert_eq!(send_chat(&app, &d2).await?.status(), StatusCode::OK);
+    assert_eq!(
+        send_chat(&app, &d1).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_org_limit_update_and_clear_without_leaking_permits_or_stale_revert()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (key_a, key_b) = (key('a'), key('b'));
+    // Initially Org Alpha has custom concurrency: 2 (default is 1).
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha","limits":{"concurrency":2}}"#,
+    );
+    cloud.answer(
+        &key_b,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b","orgId":"org-alpha","limits":{"concurrency":2}}"#,
+    );
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 1_000,
+            burst: Some(1_000),
+        }),
+        token_budget: None,
+        concurrency: Some(1),
+    };
+    let keys = store_of(
+        cloud.clone(),
+        Duration::from_millis(80),
+        Duration::from_secs(60),
+        defaults,
+        true,
+        None,
+    )
+    .await?;
+    let gate = Arc::new(GatedUpstream::default());
+    let app = gateway_app(keys, start_gated_upstream(gate.clone()).await?);
+
+    // Key A holds 1 in-flight request (under custom concurrency: 2).
+    let app_a = app.clone();
+    let k_a = key_a.clone();
+    let entered = gate.entered.notified();
+    let in_flight_a = tokio::spawn(async move {
+        let resp = send_chat(&app_a, &k_a).await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let _ = to_bytes(resp.into_body(), 1 << 16).await;
+        Ok::<_, String>(status)
+    });
+    entered.await;
+
+    // While Key A is in flight, Key B can also run concurrently because limit is 2.
+    gate.hold.store(false, Ordering::SeqCst);
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+
+    // Cloud clears Org Alpha's custom limits (back to default concurrency: 1)
+    // while Key A is still in flight. Wait past answer_ttl and refresh via Key B.
+    cloud.answer(
+        &key_b,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b","orgId":"org-alpha"}"#,
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+
+    // Release Key A: its old permit drops cleanly without leaking.
+    gate.release.notify_waiters();
+    assert_eq!(in_flight_a.await??, StatusCode::OK);
+
+    // Now Cloud keeps key_a returning cleared limits too; verify Org Alpha is
+    // back to default concurrency 1 with zero leaked permits.
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha"}"#,
+    );
+    gate.hold.store(true, Ordering::SeqCst);
+    let app_a2 = app.clone();
+    let k_a2 = key_a.clone();
+    let entered2 = gate.entered.notified();
+    let in_flight_a2 = tokio::spawn(async move {
+        let resp = send_chat(&app_a2, &k_a2).await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let _ = to_bytes(resp.into_body(), 1 << 16).await;
+        Ok::<_, String>(status)
+    });
+    entered2.await;
+
+    // Key B is rejected with 429 because cleared limits reverted to concurrency 1.
+    assert_eq!(
+        send_chat(&app, &key_b).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // Release Key A; Key B succeeds immediately (no permit leaked).
+    gate.hold.store(false, Ordering::SeqCst);
+    gate.release.notify_waiters();
+    assert_eq!(in_flight_a2.await??, StatusCode::OK);
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn warm_cache_hit_on_older_key_never_reverts_newer_org_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (key_a, key_b) = (key('a'), key('b'));
+    // Key A is cached at t0 with burst 10.
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha","limits":{"rateLimit":{"requestsPerMinute":60,"burst":10}}}"#,
+    );
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 60,
+            burst: Some(1),
+        }),
+        token_budget: None,
+        concurrency: Some(4),
+    };
+    let keys = store_of(
+        cloud.clone(),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        defaults,
+        true,
+        None,
+    )
+    .await?;
+    let app = gateway_app(keys, start_instant_upstream().await?);
+
+    // Key A warms its cache at t0 (burst 10 -> 9 remaining).
+    assert_eq!(send_chat(&app, &key_a).await?.status(), StatusCode::OK);
+
+    // Later at t1, Key B authenticates and Cloud returns burst 2 for the org.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    cloud.answer(
+        &key_b,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b","orgId":"org-alpha","limits":{"rateLimit":{"requestsPerMinute":60,"burst":2}}}"#,
+    );
+    // Key B caps org bucket to 2 and consumes 1 (1 remaining).
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+
+    // Key A hits its warm t0 cache: must NOT revert org burst back to 10!
+    // Consumes the 1 remaining token (0 remaining), then next request gets 429.
+    assert_eq!(send_chat(&app, &key_a).await?.status(), StatusCode::OK);
+    assert_eq!(
+        send_chat(&app, &key_a).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
     );
     Ok(())
 }

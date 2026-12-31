@@ -17,7 +17,9 @@
 //! With Confidential Cloud keys ([`KeyStore::with_cloud`],
 //! `gateway.keySource: cloud`) none of the above applies: there is no
 //! snapshot, the store is ready at once, Cloud answers for each key
-//! (`crate::cloud_keys`), and every key gets one default policy.
+//! (`crate::cloud_keys`), and limits are enforced per organization (`orgId`),
+//! starting from one default policy and overridden per field by optional
+//! `whoami` `limits`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -43,7 +45,7 @@ use tokio::sync::watch;
 use futures_util::future::BoxFuture;
 
 use crate::{
-    ApiKeyVerifier, BearerStatus, NoAnswer,
+    ApiKeyVerifier, AuthStatus, AuthenticatedKey, BearerStatus, NoAnswer,
     cloud_keys::CloudKeys,
     key_limits::{KeyLimits, KeyPolicy, LimitRejection, ParsedTokenUsage, TokenUsage},
     key_registry::{
@@ -620,7 +622,9 @@ impl ApiKeyVerifier for KeyStore {
         match &self.cloud {
             Some(cloud) => Box::pin(async move {
                 Ok(cloud.lookup_with_limits(bearer).await?.map(|key| {
-                    self.limits.set_key_policy(&key.key_id, key.limits);
+                    let limit_key = key.limit_key();
+                    self.limits
+                        .set_org_policy(&limit_key, key.limits, key.observed_at);
                     key.key_id
                 }))
             }),
@@ -636,13 +640,45 @@ impl ApiKeyVerifier for KeyStore {
             Some(cloud) => Box::pin(async move {
                 Ok(match cloud.lookup_with_limits(bearer).await? {
                     Some(key) => {
-                        self.limits.set_key_policy(&key.key_id, key.limits);
+                        let limit_key = key.limit_key();
+                        self.limits
+                            .set_org_policy(&limit_key, key.limits, key.observed_at);
                         BearerStatus::Active(key.key_id)
                     }
                     None => BearerStatus::Invalid,
                 })
             }),
             None => Box::pin(std::future::ready(Ok(self.verify_status(bearer)))),
+        }
+    }
+
+    fn authenticate_with_limit_key<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> BoxFuture<'a, Result<AuthStatus, NoAnswer>> {
+        match &self.cloud {
+            Some(cloud) => Box::pin(async move {
+                Ok(match cloud.lookup_with_limits(bearer).await? {
+                    Some(key) => {
+                        let limit_key = key.limit_key();
+                        self.limits
+                            .set_org_policy(&limit_key, key.limits, key.observed_at);
+                        AuthStatus::Active(AuthenticatedKey {
+                            key_id: key.key_id,
+                            limit_key,
+                        })
+                    }
+                    None => AuthStatus::Invalid,
+                })
+            }),
+            None => Box::pin(std::future::ready(Ok(match self.verify_status(bearer) {
+                BearerStatus::Active(key_id) => AuthStatus::Active(AuthenticatedKey {
+                    limit_key: key_id.clone(),
+                    key_id,
+                }),
+                BearerStatus::Revoked(key_id) => AuthStatus::Revoked(key_id),
+                BearerStatus::Invalid => AuthStatus::Invalid,
+            }))),
         }
     }
 
