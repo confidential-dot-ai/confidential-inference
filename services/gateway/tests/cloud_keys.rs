@@ -737,3 +737,56 @@ async fn whoami_per_key_limits_override_defaults_and_reject_invalid_values()
     assert_eq!(store.concurrency("ik-custom"), Some(4));
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_or_malformed_limits_never_override_org_or_expiry_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (org_denied, expired_key) = (key('d'), key('e'));
+    cloud.answer(&org_denied, StatusCode::OK, LIVE);
+    cloud.answer(&expired_key, StatusCode::OK, LIVE);
+
+    // Unbounded stale serving (None): if a denial were misclassified as Down,
+    // the warm cache would keep serving forever.
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(40),
+        None,
+        KeyPolicy::default(),
+    )
+    .await?;
+
+    assert_eq!(store.lookup(&org_denied).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&expired_key).await, Ok(Some("ik-live".into())));
+
+    // Now Cloud returns unauthorized org with invalid limits (concurrency: 0),
+    // and past expiresAt with malformed limits type.
+    cloud.answer(
+        &org_denied,
+        StatusCode::OK,
+        r#"{"keyId":"ik-live","orgId":"org-other","limits":{"concurrency":0}}"#,
+    );
+    let past = (time::OffsetDateTime::now_utc() - time::Duration::seconds(10))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    cloud.answer(
+        &expired_key,
+        StatusCode::OK,
+        &format!(
+            r#"{{"keyId":"ik-live","orgId":"org-tenant","expiresAt":"{past}","limits":"bad"}}"#
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    assert_eq!(
+        store.lookup(&org_denied).await,
+        Ok(None),
+        "org denial must replace warm cache even when limits are invalid"
+    );
+    assert_eq!(
+        store.lookup(&expired_key).await,
+        Ok(None),
+        "expiry denial must replace warm cache even when limits are malformed"
+    );
+    Ok(())
+}

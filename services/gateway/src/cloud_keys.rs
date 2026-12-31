@@ -128,8 +128,11 @@ struct Whoami {
     org_id: Option<String>,
     #[serde(default)]
     expires_at: Option<String>,
+    /// Deserialized lazily after authorization and expiry checks so malformed
+    /// or out-of-range limits can never turn an explicit denial into `Down`
+    /// and trigger stale-cache fallback.
     #[serde(default)]
-    limits: Option<WhoamiLimits>,
+    limits: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -601,6 +604,11 @@ impl CloudKeysInner {
         let allowed = whoami.org_id.is_some_and(|org| {
             !org.is_empty() && (self.all_orgs || self.allowed_orgs.contains(&org))
         }) || self.monitoring_key_ids.contains(&whoami.key_id);
+        // Apply explicit org denials before parsing expiry or limits so a
+        // malformed optional field can never prevent revoking a cached key.
+        if !allowed {
+            return Ok(None);
+        }
         let expires_at = match whoami.expires_at {
             Some(at) => Some(SystemTime::from(
                 time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
@@ -608,21 +616,28 @@ impl CloudKeysInner {
             )),
             None => None,
         };
+        // Apply explicit expiry denials before validating limits for the same
+        // reason: an already-expired key must replace any stale cached answer.
+        if expires_at.is_some_and(|at| at <= SystemTime::now()) {
+            return Ok(None);
+        }
         let limits = match whoami.limits {
-            Some(limits) => {
+            Some(raw) if !raw.is_null() => {
+                let parsed: WhoamiLimits =
+                    serde_json::from_value(raw).map_err(|_| Unanswered::Down)?;
                 let policy = KeyPolicy {
-                    rate_limit: limits.rate_limit,
+                    rate_limit: parsed.rate_limit,
                     token_budget: None,
-                    concurrency: limits.concurrency,
+                    concurrency: parsed.concurrency,
                 };
                 if !policy.is_valid() {
                     return Err(Unanswered::Down);
                 }
                 (!policy.is_unlimited()).then_some(policy)
             }
-            None => None,
+            _ => None,
         };
-        Ok(allowed.then_some(KeptKey {
+        Ok(Some(KeptKey {
             key_id: whoami.key_id,
             expires_at,
             limits,
