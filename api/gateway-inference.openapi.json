@@ -1154,7 +1154,7 @@
         }
       },
       "Unauthorized": {
-        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). With chart `gateway.keySource: cloud`, a key that Confidential Cloud refuses (unknown, revoked, out of credits, which is Cloud's 402) or whose org is outside `cloudKeys.allowedOrgs` (none is with `cloudKeys.allOrgs`; and not in `monitoringKeyIds`) gets the same `invalid_api_key`. A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
+        "description": "The bearer token is missing, malformed, unknown, or revoked (`invalid_api_key`). With chart `gateway.keySource: cloud`, a key that Confidential Cloud refuses (unknown, revoked, or, where credits are checked, out of credits, which is Cloud's 402) or whose org is outside `cloudKeys.allowedOrgs` (none is with `cloudKeys.allOrgs`; and not in `monitoringKeyIds`) gets the same `invalid_api_key`. A `model` this deployment does not serve is 404 `model_not_found`, not 401.",
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/GatewayError"},
