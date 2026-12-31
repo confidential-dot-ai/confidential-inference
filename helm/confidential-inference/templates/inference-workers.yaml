@@ -43,6 +43,8 @@ spec:
     - name: inference
       port: {{ .Values.inference.port }}
       targetPort: inference
+    - name: gpu-metrics
+      port: {{ .Values.inference.metricsPort }}
 {{- if .Values.inference.model.cache.enabled }}
 {{- fail "inference.model.cache is unsupported from C8s v0.99.29: the worker mounts /var/lib/models read-only; use inference.model.download or the c8s model volume" }}
 {{- end }}
@@ -112,6 +114,10 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- else if $.Values.scheduling.inferencePoolSelector }}
+      # Every node of the pool has the C8s model volume.
+      nodeSelector:
+        {{- toYaml $.Values.scheduling.inferencePoolSelector | nindent 8 }}
       {{- else if $.Values.scheduling.inferenceNodeNames }}
       # A C8s model volume is node-local: run only on the listed nodes.
       affinity:
@@ -180,15 +186,26 @@ spec:
             {{- if $simulatorMode }}
             {{- if $modelMount }}
             - python3
-            - -m
             {{- else }}
-            - -m
+            {{- /* No model volume to verify. Use the same private-output supervisor
+            as mounted workers. The simulator assets ship with the image, so
+            their revision is the image source revision. */}}
+            - -I
+            - -B
+            - -c
+            - |
+              import os, runpy, sys, time
+              run_server = runpy.run_path("/usr/local/bin/wait-for-model")["run_server"]
+              raise SystemExit(run_server([sys.executable, *sys.argv[1:]],
+                                          os.environ["CI_DIAGNOSTIC_SOURCE_REVISION"],
+                                          started=time.monotonic()))
             {{- end }}
+            - -m
             - sglang_simulator.simulation.sglang.launch_server
             - --model-path=/opt/confidential-inference/sglang-simulator/test/assets/qwen3-8b
             - --tokenizer-path=/opt/confidential-inference/sglang-simulator/examples/assets/tokenizer
             - --sim-config-path=/opt/confidential-inference/sglang-simulator/examples/sim_configs/replay.json
-            - --served-model-name={{ $.Values.inference.model.name }}
+            - --served-model-name={{ $.Values.inference.servedModelName | default $.Values.inference.model.name }}
             {{- if $.Values.inference.reasoningParser }}
             - --reasoning-parser={{ $.Values.inference.reasoningParser }}
             {{- end }}
@@ -226,7 +243,7 @@ spec:
             - -m
             - sglang.launch_server
             - --model-path={{ $modelPath }}
-            - --served-model-name={{ $.Values.inference.model.name }}
+            - --served-model-name={{ $.Values.inference.servedModelName | default $.Values.inference.model.name }}
             - --revision={{ $.Values.inference.model.revision }}
             - --tool-call-parser={{ $.Values.inference.toolCallParser }}
             {{- if $.Values.inference.reasoningParser }}

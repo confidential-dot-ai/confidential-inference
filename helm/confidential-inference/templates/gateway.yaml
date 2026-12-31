@@ -231,7 +231,18 @@ spec:
             {{- if .Values.gateway.usage.enabled }}
             {{- $usageModels := .Values.gateway.usage.models | default dict }}
             {{- $primaryPublicName := .Values.inference.model.name }}
-            {{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+            {{- /* The primary's served name must be an approved served model of its
+                   public name, as for every additional pool below. */}}
+            {{- with .Values.inference.servedModelName }}
+            {{- $binding := index $usageModels $primaryPublicName }}
+            {{- if not $binding }}
+            {{- fail (printf "gateway.usage.enabled requires gateway.usage.models[%q] for inference.servedModelName %q" $primaryPublicName .) }}
+            {{- end }}
+            {{- if not (has . (concat (list ($binding.served_model | default "")) ($binding.served_models | default list))) }}
+            {{- fail (printf "gateway.usage.models[%q] approved served models must include inference.servedModelName %q" $primaryPublicName .) }}
+            {{- end }}
+            {{- end }}
+            {{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
             {{- if gt (int $pool.replicas) 0 }}
             {{- $publicName := $primaryPublicName }}
             {{- if and $pool.model $pool.model.name }}
@@ -272,7 +283,7 @@ spec:
               value: /mnt/c8s-data/admin-api-key/..data/sha256
             {{- end }}
             - name: DEPLOYMENT_ENVIRONMENT
-              value: {{ .Values.environment | quote }}
+              value: {{ .Values.gateway.deploymentEnvironment | default .Values.environment | quote }}
           ports:
             - name: http
               containerPort: {{ .Values.gateway.containerPorts.public }}

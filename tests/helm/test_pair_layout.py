@@ -235,6 +235,10 @@ class PairLayoutTests(unittest.TestCase):
             self.assertIn("MC_INTRANODE_NVLINK", worker["env"])
             self.assertNotIn("CUDA_VISIBLE_DEVICES", worker["env"])
 
+    def test_the_workers_serve_the_model_under_the_name_the_values_give(self):
+        for worker in pair_config(documents(render("--set", "inference.servedModelName=deployment-1")))["workers"]:
+            self.assertIn("--served-model-name=deployment-1", worker["command"])
+
     def test_each_pd_router_reaches_only_its_own_pair(self):
         router = self.values["inference"]["pair"]["router"]
         for index in range(2):
@@ -290,6 +294,41 @@ class PairLayoutTests(unittest.TestCase):
                          "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
             self.assertEqual(pair["nodeSelector"], gpu)
             self.assertNotIn("affinity", pair)
+
+    def test_pd_router_selector_and_spread_place_only_the_pd_routers(self):
+        gateway, gpu = {"cloud.confidential.ai/node-pool": "gateway"}, {"inference.confidential.ai/role": "gpu"}
+        pool = [{"name": "b", "replicas": 2, "servedModelName": "example-b"}]
+        base = ("--set", "inference.replicas=2", "--set-json", f"inference.additionalPairPools={json.dumps(pool)}",
+                "--set-json", f"scheduling.inferenceNodeSelector={json.dumps(gpu)}")
+        before = documents(render(*base))
+        after = documents(render(*base, "--set-json", f"scheduling.pdRouterNodeSelector={json.dumps(gateway)}",
+                                 "--set", "scheduling.pdRouterSpread=true"))
+        key = lambda item: (item["kind"], item["metadata"]["name"])
+        changed = sorted(key(item) for item, other in zip(before, after) if item != other)
+        self.assertEqual([key(item) for item in before], [key(item) for item in after])
+        routers = ["pd-router-0", "pd-router-1", "pd-router-b-0", "pd-router-b-1"]
+        self.assertEqual(changed, [("Deployment", name) for name in routers])
+        for name in routers:
+            old = named(before, "Deployment", name)["spec"]["template"]["spec"]
+            new = named(after, "Deployment", name)["spec"]["template"]["spec"]
+            self.assertEqual(old["nodeSelector"], gpu)
+            self.assertNotIn("topologySpreadConstraints", old)
+            self.assertEqual(new["nodeSelector"], gateway)
+            (spread,) = new.pop("topologySpreadConstraints")
+            self.assertEqual({**old, "nodeSelector": gateway}, new)
+            self.assertEqual((spread["maxSkew"], spread["topologyKey"], spread["whenUnsatisfiable"], spread["nodeTaintsPolicy"]),
+                             (1, "kubernetes.io/hostname", "DoNotSchedule", "Honor"))
+            selector = spread["labelSelector"]
+            self.assertEqual(selector["matchLabels"]["app.kubernetes.io/component"], "pd-router")
+            if name.startswith("pd-router-b-"):
+                self.assertEqual(selector["matchLabels"]["confidential.ai/pair-pool"], "b")
+                self.assertNotIn("matchExpressions", selector)
+            else:
+                self.assertNotIn("confidential.ai/pair-pool", selector["matchLabels"])
+                self.assertEqual(selector["matchExpressions"],
+                                 [{"key": "confidential.ai/pair-pool", "operator": "DoesNotExist"}])
+            labels = named(after, "Deployment", name)["spec"]["template"]["metadata"]["labels"]
+            self.assertTrue(all(labels.get(k) == v for k, v in selector["matchLabels"].items()))
 
     def test_the_cache_aware_router_routes_between_the_pd_routers(self):
         container = named(self.two, "Deployment", "sglang-router")["spec"]["template"]["spec"]["containers"][0]
@@ -464,7 +503,7 @@ class PairLayoutTests(unittest.TestCase):
         gate = pair_config(found)["modelGate"]
         self.assertEqual(gate[:2], ["/bin/sh", "-c"])
         self.assertEqual(gate[3], "sh")
-        self.assertIn("for e in http://models.example.invalid:8080; do /usr/local/bin/fetch-model --endpoint=$e fetch "
+        self.assertIn("for e in http://models.example.invalid:8080; do (ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model --endpoint=$e fetch "
                       "--path=/tmp/dsv41/kernel-cache --manifest=/mnt/c8s-data/kernel-cache-manifest/manifest.json "
                       f"--manifest-sha256={hashlib.sha256(manifest.encode()).hexdigest()} "
                       "--revision-metadata=.kernel-cache-manifest.json", gate[2])
@@ -522,11 +561,51 @@ class PairLayoutTests(unittest.TestCase):
                  {"serverName": "models.example.invalid", "address": "192.0.2.20"}]
         script = self.seed_gate("--set-json", f"inference.model.download.hosts={json.dumps(hosts)}")[2]
         self.assertIn("for e in http://cache.example.invalid:8080 http://models.example.invalid:8080; do "
-                      "/usr/local/bin/fetch-model --endpoint=$e fetch ", script)
+                      "(ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model --endpoint=$e fetch ", script)
         self.assertIn('if wait $f; then f=; break; fi; echo "kernel cache seed: $e failed" >&2; done; '
                       '[ -z "$f" ] || echo ', script)
+        self.assertIn('[ ! -d /tmp/dsv41/kernel-cache ] || chmod -R u+w /tmp/dsv41/kernel-cache; ', script)
         self.assertTrue(script.endswith('trap - TERM INT; exec "$@"'))
         self.assertNotRegex(script, r"exit 1(?![0-9])")
+
+    def test_the_rendered_kernel_cache_seed_raises_only_fetch_models_open_file_limit(self):
+        """An engine image's fetch-model before confidential-sglang #123 opens every seed file at once:
+        the seed gate raises its soft open-file limit to the hard limit, and leaves the model gate's alone."""
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "log"
+            stub = Path(temporary) / "fetch-model"
+            stub.write_text(f'#!/bin/sh\necho "fetch $(ulimit -Sn) $(ulimit -Hn)" >> "{log}"\n')
+            stub.chmod(0o755)
+            script = self.seed_gate()[2].replace("/usr/local/bin/fetch-model", str(stub))
+            limited = ["python3", "-c", "import os, resource, sys; resource.setrlimit(resource.RLIMIT_NOFILE, "
+                       "(256, 4096)); os.execvp(sys.argv[1], sys.argv[1:])"]
+            done = subprocess.run([*limited, "/bin/sh", "-c", script, "sh", "sh", "-c",
+                                   f'echo "gate $(ulimit -Sn) $(ulimit -Hn)" >> "{log}"'],
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text().split("\n")[:-1], ["fetch 4096 4096", "gate 256 4096"])
+
+    def test_the_rendered_kernel_cache_seed_makes_the_cache_writable(self):
+        """fetch-model leaves 0444 files; the seed gate's chmod -R u+w makes them writable before the
+        model gate runs, because FlashInfer and ninja write into the cache."""
+        one = self.seed_gate()
+        with tempfile.TemporaryDirectory() as temporary:
+            cache_dir = Path(temporary) / "kernel-cache"
+            readonly_stub = Path(temporary) / "fetch-model-ro"
+            readonly_stub.write_text(
+                f'#!/bin/sh\nmkdir -p "{cache_dir}/flashinfer"\n'
+                f'printf "log" > "{cache_dir}/flashinfer/flashinfer_jit.log"\n'
+                f'chmod 0444 "{cache_dir}/flashinfer/flashinfer_jit.log"\nexit 0\n'
+            )
+            readonly_stub.chmod(0o755)
+            ro_script = one[2].replace("/usr/local/bin/fetch-model", str(readonly_stub)).replace(
+                "/tmp/dsv41/kernel-cache", str(cache_dir)
+            )
+            ro_done = subprocess.run(
+                ["/bin/sh", "-c", ro_script, "sh", "sh", "-c", f'test -w "{cache_dir}/flashinfer/flashinfer_jit.log"'],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(ro_done.returncode, 0, ro_done.stderr)
 
     def test_the_rendered_kernel_cache_seed_runs_failover_and_goes_on_cold(self):
         """Run the rendered seed shell with a fetch-model stub: the hosts go in order, the first success
@@ -590,6 +669,16 @@ class PairLayoutTests(unittest.TestCase):
             process.send_signal(signal.SIGTERM)
             self.assertEqual(process.wait(timeout=10), 143)
             self.assertEqual(log.read_text().split("\n")[:-1], [f"fetch {cache} {path}"])
+            # A host that hangs counts as failed at the timeout, and the next one is tried.
+            log.write_text("")
+            hung = command(two)
+            hung[2] = hung[2].replace("exec timeout 900 ", "exec timeout 1 ")
+            done = subprocess.run(hung, env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": "30"},
+                                  capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text().split("\n")[:-1],
+                             [f"fetch {cache} {path}", f"fetch {server} {path}", "gate --model-gate-arg"])
+            self.assertIn("no source gave it", done.stderr)
 
     def test_the_chart_refuses_a_kernel_cache_seed_of_another_image_or_plan(self):
         other = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "d" * 64
@@ -675,6 +764,8 @@ class PairLayoutTests(unittest.TestCase):
         self.assertIn({"destination": "/mnt/c8s-data/models/persistent", "kind": "data"}, rules)
         self.assertFalse([rule for rule in rules if rule["kind"] == "host"])
         self.assertEqual(gen.volume_reads(pair), [VOLUME_SOURCE])
+        # The seed gate's argv must reach the node unchanged (the kubelet rewrites $( and $$).
+        gen.refuse_kubelet_expansion(container)
         exits = gen.declared_egress(pair, {"controller": "StatefulSet/inference-pair", "egress": {"port": 443}})
         self.assertEqual(exits, [{"cidr": f"{SEED_HOST['address']}/32", "port": 443}])
 
@@ -686,7 +777,7 @@ class PairLayoutTests(unittest.TestCase):
         gate = pair_config(found)["modelGate"]
         self.assertEqual(gate[:2], ["/bin/sh", "-c"])
         # https on 443 by default, not the download's http on 8080.
-        self.assertIn(f"for e in https://{SEED_HOST['serverName']}; do /usr/local/bin/fetch-model", gate[2])
+        self.assertIn(f"for e in https://{SEED_HOST['serverName']}; do (ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout 900 /usr/local/bin/fetch-model", gate[2])
         self.assertEqual(gate[4], "/usr/local/bin/wait-for-model")
         self.assertNotIn("--plain-cache", gate)
         policy = named(found, "NetworkPolicy", "inference-pair-kernel-cache-seed")["spec"]
@@ -713,6 +804,37 @@ class PairLayoutTests(unittest.TestCase):
         spec = named(documents(render(values=values)), "StatefulSet", "inference-pair")["spec"]["template"]["spec"]
         self.assertEqual(spec["hostAliases"], [{"ip": "192.0.2.20", "hostnames": ["models.example.invalid"]}])
 
+    def test_the_kernel_cache_seed_key_names_the_driver_with_the_cuda_driver_cache(self):
+        """nv/ (CUDA_CACHE_PATH) is keyed by the driver: a seed with it must name the pair's nvidiaDriver;
+        a seed without it renders for any driver."""
+        base = json.loads(self.seed_values()["inference"]["pair"]["kernelCache"]["seed"]["manifest"])
+        revision = base["immutable_revision"]
+        nv = [{"content_sha256": "0" * 64, "path": "nv/ComputeCache/index", "size": 1}]
+
+        def values(revision: str, files: list | None = None, driver: str | None = None) -> dict:
+            manifest = {**base, "immutable_revision": revision, "files": files or base["files"]}
+            result = self.seed_values()
+            result["inference"]["pair"]["kernelCache"]["seed"]["manifest"] = json.dumps(manifest)
+            if driver:
+                result["inference"]["pair"]["nvidiaDriver"] = driver
+            return result
+
+        self.assertEqual(values(revision)["inference"]["pair"]["decode"]["env"]["CUDA_CACHE_PATH"], "/tmp/dsv41/kernel-cache/nv")
+        accepted = {"no nv/, no driver": values(revision), "no nv/, a driver": values(revision, driver="595.112.13"),
+                    "nv/ and its driver": values(f"{revision}-nvidia-595.112.13", base["files"] + nv, "595.112.13")}
+        for name, given in accepted.items():
+            with self.subTest(case=name):
+                self.assertEqual(render(values=given, check=False).returncode, 0, name)
+        refused = {"holds the CUDA driver cache (nv/)": values(revision, base["files"] + nv, "595.112.13"),
+                   f"not of this engine image and plan ({revision}-nvidia-595.71.05)":
+                       values(f"{revision}-nvidia-595.112.13", base["files"] + nv, "595.71.05"),
+                   f"not of this engine image and plan ({revision})": values(f"{revision}-nvidia-595.112.13", base["files"] + nv)}
+        for message, given in refused.items():
+            with self.subTest(case=message):
+                result = render(values=given, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
     def test_the_kernel_cache_manifest_tool(self):
         with tempfile.TemporaryDirectory() as temporary:
             cache = Path(temporary)
@@ -720,17 +842,39 @@ class PairLayoutTests(unittest.TestCase):
             (cache / "nv/index").write_bytes(b"index")
             (cache / "x.partial").write_bytes(b"")
             (cache / ".kernel-cache-manifest.json").write_bytes(b"{}")
-            manifest = json.loads(KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k"))
+            # nv/ is the CUDA driver cache: keyed by the driver, so the revision must name it.
+            with self.assertRaisesRegex(KCM["ManifestError"], "pass --nvidia-driver"):
+                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k")
+            with self.assertRaisesRegex(KCM["ManifestError"], "not a version"):
+                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k", "latest")
+            manifest = json.loads(KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k", "595.112.13"))
+            self.assertEqual(manifest["immutable_revision"], f"sha256-{ENGINE.split(':')[-1]}-dsv41-262k-nvidia-595.112.13")
             self.assertEqual(manifest["files"], [{"path": "nv/index", "size": 5,
                                                   "content_sha256": hashlib.sha256(b"index").hexdigest()}])
             self.assertEqual(manifest["schema"], "confidential-benchmark/local-model-byte-manifest/v1")
             self.assertEqual(manifest["repository"], "confidential-ai/kernel-cache")
             (cache / "link").symlink_to(cache / "nv/index")
             with self.assertRaisesRegex(KCM["ManifestError"], "symbolic link"):
-                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k")
+                KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k", "595.112.13")
             (cache / "link").unlink()
             with self.assertRaisesRegex(KCM["ManifestError"], "digest-pinned"):
                 KCM["manifest"](cache, "confidential-ai/kernel-cache", "engine:latest", "dsv41-262k")
+
+    def test_the_kernel_cache_manifest_leaves_out_run_time_state(self):
+        """Locks, logs and pid files of a warm cache are not seeded; commit markers and ninja's state are."""
+        kept = ["deep_gemm/cache/sm100_fp8_gemm_1d1d.1b87/.committed", "triton/RVEY/_kernel.cubin",
+                "torch_extensions/flashinfer_globaltimer/.ninja_log",
+                "torch_extensions/flashinfer_globaltimer/.ninja_deps"]
+        left_out = ["torch_extensions/flashinfer_globaltimer/lock", "flashinfer/.cache/flashinfer/0.7.3/103a/flashinfer_jit.log",
+                    "inductor/locks/a.lock", "triton/RVEY/kernel.json.tmp", "worker.pid",
+                    "triton/tmp.pid_12_ab/_kernel.cubin"]
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            for name in kept + left_out:
+                (cache / name).parent.mkdir(parents=True, exist_ok=True)
+                (cache / name).write_bytes(b"")
+            manifest = json.loads(KCM["manifest"](cache, "confidential-ai/kernel-cache", ENGINE, "dsv41-262k"))
+            self.assertEqual(sorted(kept), [item["path"] for item in manifest["files"]])
 
     def test_the_worker_layout_renders_as_before(self):
         """Without inference.layout, no pair object renders and the router finds the workers."""
@@ -818,7 +962,7 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
                          [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
         service = named(self.documents, "Service", "inference-pairs")
         self.assertEqual([(p["name"], p["port"]) for p in service["spec"]["ports"]],
-                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043)])
+                         [("prefill0", 8041), ("prefill1", 8042), ("decode", 8043), ("gpu-metrics", 29000)])
 
     def test_each_pd_router_sends_to_both_prefills_of_its_own_pair(self):
         router = self.values["inference"]["pair"]["router"]
@@ -844,13 +988,9 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         (argument,) = collector["spec"]["template"]["spec"]["containers"][0]["args"]
         config = json.loads(argument.removeprefix("--config=yaml:"))
         jobs = {job["job_name"]: job for job in config["receivers"]["prometheus"]["config"]["scrape_configs"]}
-        for index in range(2):
-            host = f"inference-pair-{index}.inference-pairs.{NAMESPACE}.svc.cluster.local"
-            for name, port, component in (("prefill0", 8041, "inference-prefill"), ("prefill1", 8042, "inference-prefill"),
-                                          ("decode", 8043, "inference-decode")):
-                [target] = jobs[f"inference-pair-{index}-{name}"]["static_configs"]
-                self.assertEqual(target["targets"], [f"{host}:{port}"])
-                self.assertEqual(target["labels"]["component"], component)
+        for name in ("prefill0", "prefill1", "decode"):
+            self.assertEqual(jobs[f"inference-pair-{name}"]["dns_sd_configs"], [
+                {"type": "SRV", "names": [f"_{name}._tcp.inference-pairs.{NAMESPACE}.svc.cluster.local"]}])
         collector_policies = {item["metadata"]["name"]: item["spec"] for item in self.two if item["kind"] == "NetworkPolicy"}
         egress = {port["port"] for rule in collector_policies["telemetry-collector-paths"]["egress"]
                   for port in rule.get("ports", [])}
@@ -950,6 +1090,145 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
         gw_cfg = json.loads(gw_env["GATEWAY_RUNTIME_CONFIG"])
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1214", gw_cfg["catalogModelIds"])
         self.assertIn(self.values["inference"]["model"]["name"], gw_cfg["catalogModelIds"])
+
+    def test_pair_sets_split_one_pool_without_touching_its_first_set(self):
+        """A pool's pairSets: the set named after the pool renders the pool's objects unchanged; another
+        set adds its own StatefulSet, Service, PD routers and NetworkPolicies, and the model routes, the
+        cache-aware router and the gateway stay the same."""
+        pool = {"name": "b", "servedModelName": "example-b", "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-b"},
+                "pair": {"attestedWorkload": "inference-pair-b"}}
+        plain = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'replicas': 2}])}",
+                                 values=self.values))
+        sets = [{"name": "b", "replicas": 2},
+                {"name": "c", "replicas": 1, "nodePools": ["gpu-c1", "gpu-c2"], "nvidiaDriver": "595.112.13",
+                 "pair": {"attestedWorkload": "inference-pair-c"}}]
+        split = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'pairSets': sets}])}",
+                                 values=self.values))
+        key = lambda item: (item["kind"], item["metadata"]["name"])
+        before, after = {key(item): item for item in plain}, {key(item): item for item in split}
+        self.assertEqual(sorted(set(after) - set(before)), [
+            ("Deployment", "pd-router-c-0"), ("NetworkPolicy", "pair-ingress-c"), ("NetworkPolicy", "pd-router-paths-c"),
+            ("Service", "inference-pairs-c"), ("StatefulSet", "inference-pair-c")])
+        self.assertEqual(set(before) - set(after), set())
+        # Only the collector (it scrapes the new set) and the log agent (it reads it) may change.
+        self.assertLessEqual({k for k in before if before[k] != after[k]},
+                             {("DaemonSet", "node-log-agent"), ("Deployment", "telemetry-collector")})
+        statefulset = after[("StatefulSet", "inference-pair-c")]
+        self.assertEqual(statefulset["metadata"]["annotations"], {"confidential.ai/nvidia-driver": "595.112.13"})
+        self.assertNotIn("annotations", after[("StatefulSet", "inference-pair-b")]["metadata"])
+        pod = statefulset["spec"]["template"]
+        self.assertEqual(pod["metadata"]["annotations"]["confidential.ai/cw"], "inference-pair-c")
+        self.assertEqual(pod["metadata"]["labels"]["confidential.ai/pair-pool"], "c")
+        self.assertNotIn("nodeSelector", pod["spec"])
+        self.assertEqual(pod["spec"]["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"],
+                         {"nodeSelectorTerms": [{"matchExpressions": [
+                             {"key": "cloud.confidential.ai/node-pool", "operator": "In", "values": ["gpu-c1", "gpu-c2"]}]}]})
+        router = after[("Deployment", "pd-router-c-0")]["spec"]["template"]
+        self.assertEqual(router["metadata"]["annotations"]["confidential.ai/cw"], "pd-router-c-0")
+        self.assertIn("http://inference-pair-c-0.inference-pairs-c.", json.dumps(router["spec"]["containers"][0]["args"]))
+        if ("Deployment", "telemetry-collector") in after:
+            collector = after[("Deployment", "telemetry-collector")]["spec"]["template"]["spec"]["containers"][0]["args"][0]
+            self.assertIn("_gpu-metrics._tcp.inference-pairs-c.", collector)
+        # A set's own placement may combine a selector and node pools.
+        both = [{"name": "b", "replicas": 1, "nodePools": ["gpu-b2"], "poolSelector": {"cloud.confidential.ai/node-pool": "gpu-b"}}]
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'pairSets': both}])}",
+                                 values=self.values))
+        spec = named(found, "StatefulSet", "inference-pair-b")["spec"]["template"]["spec"]
+        self.assertEqual(spec["nodeSelector"], {"cloud.confidential.ai/node-pool": "gpu-b"})
+        self.assertEqual(spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+                         [0]["matchExpressions"][0]["values"], ["gpu-b2"])
+
+    def test_pair_sets_qualify_a_pool_pd_router_prefix(self):
+        """A PD router prefix the pool names stays the pool's set's; another set gets it with its name."""
+        pool = {"name": "b", "servedModelName": "example-b",
+                "pair": {"attestedWorkload": "inference-pair-b", "pdRouter": {"attestedWorkloadPrefix": "router-own"}},
+                "pairSets": [{"name": "b", "replicas": 1},
+                             {"name": "c", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-c"}},
+                             {"name": "d", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-d",
+                                                                  "pdRouter": {"attestedWorkloadPrefix": "router-d"}}}]}
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values))
+        routers = sorted(item["metadata"]["name"] for item in found
+                         if item["kind"] == "Deployment" and item["metadata"]["name"].startswith("router-"))
+        self.assertEqual(routers, ["router-d-0", "router-own-0", "router-own-c-0"])
+
+    def test_a_pair_set_prefill_replaces_the_pools_prefills(self):
+        prefills = self.values["inference"]["pair"].get("prefills") or [self.values["inference"]["pair"]["prefill"]]
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b", "prefills": prefills},
+                "pairSets": [{"name": "b", "replicas": 1},
+                             {"name": "c", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-c",
+                                                                  "prefill": {**prefills[0], "gpus": sum(int(p["gpus"]) for p in prefills)}}}]}
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values))
+        ports = {item["metadata"]["name"]: [port["name"] for port in item["spec"]["ports"]]
+                 for item in found if item["kind"] == "Service" and item["metadata"]["name"].startswith("inference-pairs-")}
+        self.assertEqual(ports["inference-pairs-c"][0], "prefill")
+        self.assertEqual(len(ports["inference-pairs-b"]) - len(ports["inference-pairs-c"]), len(prefills) - 1)
+
+    def test_a_pair_set_runs_its_own_engine_image_and_model_addon(self):
+        """A set may name another engine image of the pool's model and fetch a model add-on into
+        guest memory; the pool's first set and its pair are unchanged."""
+        secondary = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "d" * 64
+        manifest = json.dumps({"schema": "confidential-benchmark/local-model-byte-manifest/v1", "repository": "example/addon",
+                               "immutable_revision": "r1", "files": [{"path": "t.safetensors", "size": 4, "content_sha256": "a" * 64}]})
+        addon = {"name": "tables", "directory": "/mnt/c8s-data/model-addons/tables", "manifest": manifest,
+                 "hosts": [SEED_HOST], "sizeLimit": "8Gi"}
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
+        sets = [{"name": "b", "replicas": 1},
+                {"name": "c", "replicas": 1, "engineImage": "confidentialSglangEngineSecondary",
+                 "pair": {"attestedWorkload": "inference-pair-c", "modelAddons": [addon]}}]
+        found = documents(render(*VOLUME, "--set-string", f"images.confidentialSglangEngineSecondary={secondary}",
+                                 "--set-json", f"inference.additionalPairPools={json.dumps([{**pool, 'pairSets': sets}])}",
+                                 values=self.values))
+        first = named(found, "StatefulSet", "inference-pair-b")["spec"]["template"]["spec"]
+        canary = named(found, "StatefulSet", "inference-pair-c")["spec"]["template"]
+        self.assertEqual(first["containers"][0]["image"], ENGINE)
+        self.assertEqual(canary["spec"]["containers"][0]["image"], secondary)
+        self.assertNotIn("model-addon-tables", [volume["name"] for volume in first["volumes"]])
+        volumes = {volume["name"]: volume for volume in canary["spec"]["volumes"]}
+        self.assertEqual(volumes["model-addon-tables"]["emptyDir"], {"medium": "Memory", "sizeLimit": "8Gi"})
+        self.assertEqual(volumes["model-addon-manifest-tables"]["configMap"]["name"], "model-addon-tables-c")
+        mounts = {mount["mountPath"] for mount in canary["spec"]["containers"][0]["volumeMounts"]}
+        self.assertLessEqual({"/mnt/c8s-data/model-addons/tables", "/mnt/c8s-data/model-addon-manifests/tables"}, mounts)
+        self.assertIn({"ip": SEED_HOST["address"], "hostnames": [SEED_HOST["serverName"]]}, canary["spec"]["hostAliases"])
+        self.assertEqual(named(found, "ConfigMap", "model-addon-tables-c")["data"]["manifest.json"], manifest)
+        policy = named(found, "NetworkPolicy", "inference-pair-model-addon-tables-c")["spec"]
+        self.assertEqual(policy["egress"], [{"to": [{"ipBlock": {"cidr": f"{SEED_HOST['address']}/32"}}],
+                                             "ports": [{"protocol": "TCP", "port": 443}]}])
+        config = json.loads(canary["spec"]["containers"][0]["args"][canary["spec"]["containers"][0]["args"].index("--config-json") + 1])
+        gate = config["modelGate"]
+        self.assertEqual(gate[:2], ["/bin/sh", "-c"])
+        self.assertIn(f"--manifest-sha256={hashlib.sha256(manifest.encode()).hexdigest()}", gate[2])
+        self.assertIn("exit 1", gate[2])
+        gen = load("generate_release_allowlist_addon", ROOT / "scripts/generate-release-allowlist.py")
+        gen.refuse_kubelet_expansion(canary["spec"]["containers"][0])
+        bad = render(*VOLUME, "--set-json", "inference.additionalPairPools=" + json.dumps([{**pool, "pairSets": [
+            {"name": "b", "replicas": 1, "pair": {"modelAddons": [{**addon, "directory": "/tmp/tables"}]}}]}]),
+            values=self.values, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
+    def test_pair_sets_refusals(self):
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
+        cases = {
+            "duplicate attestedWorkload": [{**pool, "pairSets": [{"name": "b", "replicas": 1}, {"name": "c", "replicas": 1}]}],
+            "collides with another active pool": [{**pool, "replicas": 1},
+                                                  {**pool, "name": "c", "replicas": 1, "pair": {"attestedWorkload": "x"}}],
+            "duplicate inference.additionalPairPools entry name": [
+                {**pool, "pairSets": [{"name": "b", "replicas": 1}, {"name": "b", "replicas": 1, "pair": {"attestedWorkload": "y"}}]}],
+            "values don't meet the specifications": [{**pool, "replicas": 1, "pairSets": [{"name": "b", "replicas": 1}]}],
+            # Two pool entries of one name do not become sets of one pool.
+            "duplicate inference.additionalPairPools entry name \"b\"": [
+                {**pool, "pairSets": [{"name": "x", "replicas": 1}]},
+                {**pool, "pairSets": [{"name": "y", "replicas": 1, "pair": {"attestedWorkload": "y"}}]}],
+            "duplicate pdRouter.attestedWorkloadPrefix": [
+                {**pool, "replicas": 1, "pair": {"attestedWorkload": "p", "pdRouter": {"attestedWorkloadPrefix": "router-own"}}},
+                {**pool, "name": "c", "servedModelName": "example-c", "replicas": 1,
+                 "pair": {"attestedWorkload": "q", "pdRouter": {"attestedWorkloadPrefix": "router-own"}}}],
+        }
+        for message, pools in cases.items():
+            with self.subTest(case=message):
+                result = render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps(pools)}",
+                                values=self.values, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_additional_pair_pool_usage_rejects_ambiguous_admin_engine_ramp(self):
         primary_model = self.values["inference"]["model"]["name"]
@@ -1074,61 +1353,92 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
         (argument,) = named(found, kind, name)["spec"]["template"]["spec"]["containers"][0]["args"]
         return json.loads(argument.removeprefix("--config=yaml:"))
 
-    def scrapes(self, found: list[dict]) -> dict[str, tuple]:
-        jobs = self.pipeline(found, "Deployment", "telemetry-collector")["receivers"]["prometheus"]["config"]["scrape_configs"]
+    def test_c8s_can_pin_collector_args_in_both_gpu_layouts(self):
+        # The signed simulator fixture has no GPU job. Exercise the same
+        # kubelet expansion guard as a real GPU deployment before signing.
+        generator = runpy.run_path(str(ROOT / "scripts/generate-release-allowlist.py"))
+        configs = json.loads((ROOT / "release/inputs/image-config.json").read_text())
+        for layout, found in (("pair", self.render_pools(self.canary)), ("worker", worker_layout())):
+            with self.subTest(layout=layout):
+                collector = named(found, "Deployment", "telemetry-collector")
+                container, = collector["spec"]["template"]["spec"]["containers"]
+                self.assertIn("inference-gpu", container["args"][0])
+                process = generator["effective_process"](container, configs[container["image"]])
+                self.assertEqual(process["args"], container["args"])
+
+    def test_each_service_port_maps_to_one_job_and_only_its_own_pods(self):
+        found = self.render_pools(self.canary, self.single, self.idle)
+        pipeline = self.pipeline(found, "Deployment", "telemetry-collector")
+        jobs = pipeline["receivers"]["prometheus"]["config"]["scrape_configs"]
         self.assertEqual(len({job["job_name"] for job in jobs}), len(jobs))
-        return {job["job_name"]: (*static["targets"], static["labels"]["component"], static["labels"]["replica"])
-                for job in jobs for static in job.get("static_configs", []) if "replica" in static["labels"]}
-
-    def check_every_pod_is_scraped(self, found: list[dict]) -> None:
-        """The scrapes are the worker and GPU ports of the rendered pods, and the network policies admit them."""
+        srv = {sd["names"][0]: job for job in jobs for sd in job.get("dns_sd_configs", []) if sd["type"] == "SRV"}
         policies = {item["metadata"]["name"]: item["spec"] for item in found if item["kind"] == "NetworkPolicy"}
-
-        def collector_ports(rules: list[dict], peer: str) -> set[int]:
-            return {port["port"] for rule in rules if "collector" in json.dumps(rule[peer]) for port in rule["ports"]}
-
         egress = {port["port"] for rule in policies["telemetry-collector-paths"]["egress"]
                   if "inference-pair" in json.dumps(rule.get("to")) for port in rule["ports"]}
-        expected = set()
-        for item in found:
-            if item["kind"] != "StatefulSet":
+        models = {"": self.values["inference"]["model"]["name"], "-canary": "canary", "-single-prefill": "single"}
+        for suffix, model in models.items():
+            service = "inference-pairs" + suffix
+            pod = "inference-pair" + suffix
+            spec = named(found, "Service", service)["spec"]
+            self.assertEqual(spec["clusterIP"], "None")
+            ingress = {port["port"] for rule in policies["pair-ingress" + suffix]["ingress"]
+                       if "collector" in json.dumps(rule["from"]) for port in rule["ports"]}
+            container = named(found, "StatefulSet", pod)["spec"]["template"]["spec"]["containers"][0]
+            ports = {p["name"]: p["containerPort"] for p in container["ports"] if p["name"] != "pair-status"}
+            self.assertEqual(ports, {p["name"]: p["port"] for p in spec["ports"]})
+            for name, number in ports.items():
+                self.assertIn(number, egress & ingress)
+                domain = f"{service}.{NAMESPACE}.svc.cluster.local"
+                job = srv.pop(f"_{name}._tcp.{domain}")
+                keep, replica, role, served, job_label = job["relabel_configs"]
+                self.assertEqual(keep["source_labels"], ["__address__"])
+                self.assertEqual(keep["action"], "keep")
+                self.assertEqual(replica, {"source_labels": ["__address__"], "regex": keep["regex"],
+                                           "target_label": "replica"})
+                pattern = re.compile(keep["regex"])
+                self.assertEqual(pattern.fullmatch(f"{pod}-13.{domain}:{number}")[1], f"{pod}-13")
+                for bad in (f"{pod}-extra-0.{domain}:{number}", f"{pod}-0.other:{number}",
+                            f"{pod}-0.{domain}:1", f"10-0-0-1.{domain}:{number}"):
+                    self.assertIsNone(pattern.fullmatch(bad))
+                component = "gpu" if name == "gpu-metrics" else name.rstrip("0123456789")
+                self.assertEqual(role, {"target_label": "component", "replacement": "inference-" + component})
+                self.assertEqual(served, {"target_label": "model_name", "replacement": model})
+                self.assertEqual(job_label["source_labels"], ["replica"])
+                self.assertEqual(job_label["target_label"], "job")
+                group = re.fullmatch(job_label.get("regex", "(.*)"), f"{pod}-13")[1]
+                exported = job_label["replacement"].replace("$1", group)
+                expected = f"inference-gpu{suffix}-13" if component == "gpu" else f"{pod}-13-{name}"
+                self.assertEqual(exported, expected)
+                for label in ("replica", "component", "model_name"):
+                    self.assertIsNotNone(re.fullmatch(job["metric_relabel_configs"][0]["regex"], label))
+        self.assertTrue(all(".inference-pairs-idle." in key for key in srv))
+        self.assertNotIn(8063, egress)
+
+    def test_model_discovery_survives_older_exporter_label_lists(self):
+        found = documents(render(*VOLUME, *TELEMETRY, "--set-json", 'telemetry.labels.worker=["tp_rank"]',
+                                 "--set-json", 'telemetry.labels.gpu=["gpu","modelName"]', values=self.values))
+        pipeline = self.pipeline(found, "Deployment", "telemetry-collector")
+        jobs = pipeline["receivers"]["prometheus"]["config"]["scrape_configs"]
+        sources = set()
+        for job in jobs:
+            if not any(sd["type"] == "SRV" for sd in job.get("dns_sd_configs", [])):
                 continue
-            name, spec = item["metadata"]["name"], item["spec"]
-            ports = {port["containerPort"] for port in spec["template"]["spec"]["containers"][0]["ports"]
-                     if re.fullmatch("prefill[0-9]*|decode|gpu-metrics", port["name"])}
-            suffix = name.removeprefix("inference-pair")
-            self.assertLessEqual(ports, egress)
-            self.assertLessEqual(ports, collector_ports(policies[f"pair-ingress{suffix}"]["ingress"], "from"))
-            expected |= {(f"{name}-{index}.{spec['serviceName']}.{NAMESPACE}.svc.cluster.local:{port}", f"{name}-{index}")
-                         for index in range(spec["replicas"]) for port in ports}
-        self.assertEqual({(target, replica) for target, _, replica in self.scrapes(found).values()}, expected)
+            sources.add("gpu" if job["job_name"].startswith("inference-gpu") else "worker")
+            labels = job["metric_relabel_configs"][0]["regex"]
+            self.assertRegex("model_name", f"^{labels}$")
+            self.assertIsNone(re.fullmatch(labels, "prompt"))
+        self.assertEqual(sources, {"worker", "gpu"})
+        keep, = pipeline["processors"]["transform/metrics"]["metric_statements"]
+        self.assertIn('"model_name"', keep)
 
-    def test_without_additional_pools_only_the_primary_is_scraped(self):
-        found = self.render_pools()
-        self.check_every_pod_is_scraped(found)
-        self.assertEqual(list(self.scrapes(found)), ["inference-pair-0-prefill0", "inference-pair-0-prefill1",
-                                                     "inference-pair-0-decode", "inference-gpu-0"])
-
-    def test_one_pool_is_scraped_on_its_own_ports(self):
-        found = self.render_pools(self.canary)
-        self.check_every_pod_is_scraped(found)
-        scrapes = self.scrapes(found)
-        host = f"inference-pair-canary-1.inference-pairs-canary.{NAMESPACE}.svc.cluster.local"
-        self.assertEqual({name: scrape for name, scrape in scrapes.items() if "canary-1" in name}, {
-            "inference-pair-canary-1-prefill0": (f"{host}:8041", "inference-prefill", "inference-pair-canary-1"),
-            "inference-pair-canary-1-prefill1": (f"{host}:8042", "inference-prefill", "inference-pair-canary-1"),
-            "inference-pair-canary-1-decode": (f"{host}:8044", "inference-decode", "inference-pair-canary-1"),
-            "inference-gpu-canary-1": (f"{host}:29000", "inference-gpu", "inference-pair-canary-1")})
-        self.assertEqual(len(scrapes), 12)
-
-    def test_pools_with_other_prefills_and_replicas_are_scraped(self):
-        found = self.render_pools(self.canary, self.single, self.idle)
-        self.check_every_pod_is_scraped(found)
-        scrapes = self.scrapes(found)
-        self.assertEqual([(name, scrape[0].rsplit(":")[1]) for name, scrape in scrapes.items() if "single" in name],
-                         [("inference-pair-single-prefill-0-prefill", "8051"), ("inference-pair-single-prefill-0-decode", "8053"),
-                          ("inference-gpu-single-prefill-0", "29000")])
-        self.assertFalse([name for name in scrapes if "idle" in name])
+    def test_scaling_does_not_change_either_signed_pipeline(self):
+        baseline = self.render_pools(self.canary)
+        for replicas in (0, 1, 3):
+            scaled = self.render_pools(dict(self.canary, replicas=replicas))
+            for kind, name in (("Deployment", "telemetry-collector"), ("DaemonSet", "node-log-agent")):
+                self.assertEqual(self.pipeline(scaled, kind, name), self.pipeline(baseline, kind, name))
+        self.assertNotIn("inference-pairs-canary", json.dumps(self.pipeline(
+            self.render_pools(), "Deployment", "telemetry-collector")))
 
     def test_the_log_agent_reads_only_the_configured_pools(self):
         def sources(*pools: dict) -> dict[str, re.Pattern]:
@@ -1138,7 +1448,7 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
             return {match[1]: re.compile(match[2]) for match in found if match}
 
         self.assertEqual({name: pattern.pattern for name, pattern in sources().items()},
-                         {"pd-router": "^pd-router-[0-9]+-", "sglang-pair": "^inference-pair-[0-9]+$"})
+                         {"pd-router": "^pd-router-[0-9]+-[a-z0-9]{1,10}-[a-z0-9]{5}$", "sglang-pair": "^inference-pair-[0-9]+$"})
         patterns = sources(self.canary, self.single, self.idle, self.prefixed)
         for item in self.render_pools(self.canary, self.single, self.idle, self.prefixed):
             name = item["metadata"]["name"]
@@ -1155,6 +1465,8 @@ class AdditionalPairPoolTelemetryTests(unittest.TestCase):
         for infix in ("other-", "canary2-", "canary-idle-", "xcanary-", "canary", "single-", "-", "()-"):
             self.assertNotRegex(f"inference-pair-{infix}0", patterns["sglang-pair"])
             self.assertNotRegex(f"pd-router-{infix}0-5d4c-k9j8h", patterns["pd-router"])
+        for pod in ("pd-router-canary-0-", "pd-router-canary-0-extra-5d4c-k9j8h", "pd-router-canary-0-5d4c-k9j8h-copy"):
+            self.assertNotRegex(pod, patterns["pd-router"])
         for pod in ("inference-pair-canary-", "inference-pair-canary-2-0", "inference-pair-canary-0-x", "x-inference-pair-canary-0", "inference-pair-canary-x"):
             self.assertNotRegex(pod, patterns["sglang-pair"])
 

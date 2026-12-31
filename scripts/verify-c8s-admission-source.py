@@ -185,11 +185,20 @@ def select_entry(lock: dict[str, Any], commit: str) -> dict[str, Any]:
     raise SourceError("the requested c8s commit is not pinned in the source lock")
 
 
-def verify(repository: Path, lock_path: Path, commit: str) -> dict[str, Any]:
+def verify(repository: Path, lock_path: Path, commit: str, *, fetch: bool = False) -> dict[str, Any]:
     if not repository.is_dir() or repository.is_symlink():
         raise SourceError("the c8s repository is invalid")
     lock = select_entry(read_lock(lock_path), commit)
     commit = lock["commit"]
+    candidate = lock.get("candidate")
+    if fetch:
+        # A depth-one fetch of the pin does not include a separate candidate.
+        # Fetch only validated IDs from the selected entry and a fixed upstream.
+        commits = [commit]
+        if candidate and candidate["status"] == "release-ready":
+            commits.append(candidate["commit"])
+        git(repository, ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                         "https://github.com/confidential-dot-ai/confidential-kubernetes.git", *commits])
     resolved = git(repository, ["rev-parse", f"{commit}^{{commit}}"])
     if resolved.decode("ascii", "strict").strip() != commit:
         raise SourceError("git resolved a different c8s commit")
@@ -200,7 +209,6 @@ def verify(repository: Path, lock_path: Path, commit: str) -> dict[str, Any]:
         if actual != expected:
             raise SourceError(f"the pinned c8s source differs at {name}")
         verified[name] = actual
-    candidate = lock.get("candidate")
     candidate_checks = candidate.get("sourceChecks") if candidate is not None else None
     candidate_status = "not-declared"
     if candidate_checks is not None:
@@ -231,6 +239,8 @@ def verify(repository: Path, lock_path: Path, commit: str) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True, type=Path)
+    parser.add_argument("--fetch", action="store_true",
+                        help="fetch the selected source pin and any release-ready candidate before verifying")
     parser.add_argument(
         "--lock",
         type=Path,
@@ -243,7 +253,7 @@ def main() -> int:
     )
     try:
         args = parser.parse_args()
-        result = verify(args.repository, args.lock, args.commit)
+        result = verify(args.repository, args.lock, args.commit, fetch=args.fetch)
     except (SourceError, UnicodeError) as error:
         print(f"source verification failed: {error}", file=sys.stderr)
         return 1
