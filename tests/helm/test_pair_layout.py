@@ -1205,6 +1205,110 @@ class TwoPrefillPairLayoutTests(unittest.TestCase):
             values=self.values, check=False)
         self.assertNotEqual(bad.returncode, 0)
 
+    def addon(self, **changes) -> dict:
+        manifest = {"schema": "confidential-benchmark/local-model-byte-manifest/v1", "repository": "example/addon",
+                    "immutable_revision": "r1", "files": [{"path": "t.safetensors", "size": 4, "content_sha256": "a" * 64}]}
+        return {"name": "tables", "directory": "/mnt/c8s-data/model-addons/tables", "manifest": json.dumps(manifest),
+                "hosts": [SEED_HOST], "sizeLimit": "8Gi", **changes}
+
+    def render_set_addons(self, addons: list[dict], check: bool = True):
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"},
+                "pairSets": [{"name": "b", "replicas": 1},
+                             {"name": "c", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-c", "modelAddons": addons}}]}
+        return render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values, check=check)
+
+    def test_model_addon_refusals(self):
+        """An add-on fetch-model could not fetch, or two add-ons in one directory, fail the render."""
+        base = json.loads(self.addon()["manifest"])
+        cases = {
+            "names no repository": [self.addon(manifest=json.dumps({k: v for k, v in base.items() if k != "repository"}))],
+            "no immutable_revision": [self.addon(manifest=json.dumps({**base, "immutable_revision": ""}))],
+            "is not a fetch-model byte manifest": [self.addon(manifest="{not json")],
+            "share the directory /mnt/c8s-data/model-addons/tables": [self.addon(), self.addon(name="other")],
+        }
+        for message, addons in cases.items():
+            with self.subTest(case=message):
+                result = self.render_set_addons(addons, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        self.render_set_addons([self.addon(), self.addon(name="other", directory="/mnt/c8s-data/model-addons/other")])
+        hostless = self.addon(hosts=[{"serverName": "models.example.invalid"}])
+        result = render(*VOLUME, "--set-json", f"inference.pair.modelAddons={json.dumps([hostless])}", values=self.values, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("address", result.stderr)
+
+    def test_the_primary_model_addon_policy_selects_only_the_primary_pairs(self):
+        """Egress policies add up, so the primary pool's add-on hosts must not open for another pool's
+        pairs; a pool that inherits the add-on gets its own policy."""
+        pool = {"name": "b", "servedModelName": "example-b", "replicas": 1, "pair": {"attestedWorkload": "inference-pair-b"}}
+        found = documents(render(*VOLUME, "--set-json", f"inference.pair.modelAddons={json.dumps([self.addon()])}",
+                                 "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values))
+        primary = named(found, "NetworkPolicy", "inference-pair-model-addon-tables")["spec"]["podSelector"]
+        self.assertEqual(primary, {"matchLabels": {"app.kubernetes.io/component": "inference-pair"},
+                                   "matchExpressions": [{"key": "confidential.ai/pair-pool", "operator": "DoesNotExist"}]})
+        inherited = named(found, "NetworkPolicy", "inference-pair-model-addon-tables-b")["spec"]["podSelector"]
+        self.assertEqual(inherited["matchLabels"]["confidential.ai/pair-pool"], "b")
+
+    def test_the_rendered_model_addon_gate_needs_a_host(self):
+        """Run the rendered add-on shell with a fetch-model stub: the first host that gives the add-on
+        stops the loop; when every host fails the pair exits non-zero without the inner gate; TERM
+        stops it at once with 143."""
+        import os
+        import signal
+        import time
+        second = {"serverName": "models.example.invalid", "address": "192.0.2.20"}
+        canary = named(documents(self.render_set_addons([self.addon(hosts=[SEED_HOST, second])])),
+                       "StatefulSet", "inference-pair-c")["spec"]["template"]["spec"]["containers"][0]["args"]
+        rendered = json.loads(canary[canary.index("--config-json") + 1])["modelGate"][:4]
+        self.assertEqual(rendered[:2], ["/bin/sh", "-c"])
+        first, other = (f"https://{host['serverName']}" for host in (SEED_HOST, second))
+        with tempfile.TemporaryDirectory() as temporary:
+            log = Path(temporary) / "log"
+            stub = Path(temporary) / "fetch-model"
+            stub.write_text('#!/bin/sh\nendpoint=${1#--endpoint=}\necho "fetch $endpoint" >> "$LOG"\n'
+                            'case " $FAIL " in *" $endpoint "*) exit 7;; esac\n'
+                            '[ -n "$SLEEP" ] && exec sleep "$SLEEP"\nexit 0\n')
+            stub.chmod(0o755)
+            command = ["/bin/sh", "-c", rendered[2].replace("/usr/local/bin/fetch-model", str(stub)), rendered[3],
+                       "sh", "-c", f'echo gate >> "{log}"', "sh"]
+
+            def run(fail: str = "", sleep: str = "") -> tuple[int, list[str], str]:
+                log.write_text("")
+                done = subprocess.run(command, env={**os.environ, "LOG": str(log), "FAIL": fail, "SLEEP": sleep},
+                                      capture_output=True, text=True, timeout=30)
+                return done.returncode, log.read_text().split("\n")[:-1], done.stderr
+
+            self.assertEqual(run()[:2], (0, [f"fetch {first}", "gate"]))
+            self.assertEqual(run(fail=first)[:2], (0, [f"fetch {first}", f"fetch {other}", "gate"]))
+            code, lines, stderr = run(fail=f"{first} {other}")
+            self.assertEqual((code, lines), (1, [f"fetch {first}", f"fetch {other}"]))
+            self.assertIn("model add-on tables: no source gave it", stderr)
+            log.write_text("")
+            process = subprocess.Popen(command, env={**os.environ, "LOG": str(log), "FAIL": "", "SLEEP": "30"},
+                                       stderr=subprocess.DEVNULL)
+            for _ in range(200):
+                if log.read_text():
+                    break
+                time.sleep(0.05)
+            time.sleep(0.2)
+            process.send_signal(signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=10), 143)
+            self.assertEqual(log.read_text().split("\n")[:-1], [f"fetch {first}"])
+
+    def test_a_pair_set_model_merges_over_the_pools_model(self):
+        """A set's model overrides the pool's fields it names (here the revision its gate expects);
+        the pool's first set keeps the pool's model."""
+        pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"},
+                "pairSets": [{"name": "b", "replicas": 1},
+                             {"name": "c", "replicas": 1, "model": {"revision": "f" * 40},
+                              "pair": {"attestedWorkload": "inference-pair-c"}}]}
+        found = documents(render(*VOLUME, "--set-json", f"inference.additionalPairPools={json.dumps([pool])}", values=self.values))
+        gates = {name: json.dumps(named(found, "StatefulSet", f"inference-pair-{name}")["spec"]["template"]["spec"]["containers"][0]["args"])
+                 for name in ("b", "c")}
+        self.assertIn(f"--expected-revision={'f' * 40}", gates["c"])
+        self.assertIn(f"--expected-revision={self.values['inference']['model']['revision']}", gates["b"])
+        self.assertNotIn("f" * 40, gates["b"])
+
     def test_pair_sets_refusals(self):
         pool = {"name": "b", "servedModelName": "example-b", "pair": {"attestedWorkload": "inference-pair-b"}}
         cases = {

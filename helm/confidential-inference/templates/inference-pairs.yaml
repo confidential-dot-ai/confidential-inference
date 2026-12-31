@@ -301,6 +301,7 @@ differ in the pair they reach, so each claims its own entry
        required: if no host gives it, the pair fails and restarts. */}}
 {{- $addons := $pair.modelAddons | default list }}
 {{- $addonNames := dict }}
+{{- $addonDirectories := dict }}
 {{- range $addon := $addons }}
 {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" ($addon.name | default "")) }}
 {{- fail (printf "inference.pair.modelAddons name %q must be a DNS label of at most 32 characters" ($addon.name | default "")) }}
@@ -310,13 +311,20 @@ differ in the pair they reach, so each claims its own entry
 {{- if not (hasPrefix "/mnt/c8s-data/model-addons/" ($addon.directory | default "")) }}
 {{- fail (printf "inference.pair.modelAddons %s directory must be below /mnt/c8s-data/model-addons/" $addon.name) }}
 {{- end }}
+{{- $directory := trimSuffix "/" $addon.directory }}
+{{- if hasKey $addonDirectories $directory }}{{ fail (printf "inference.pair.modelAddons %s and %s share the directory %s" (get $addonDirectories $directory) $addon.name $directory) }}{{ end }}
+{{- $_ := set $addonDirectories $directory $addon.name }}
 {{- if not $addon.hosts }}{{ fail (printf "inference.pair.modelAddons %s needs hosts" $addon.name) }}{{ end }}
 {{- if or (not $addon.manifest) (gt (len $addon.manifest) 921600) }}
 {{- fail (printf "inference.pair.modelAddons %s needs a manifest of at most 900 KiB" $addon.name) }}
 {{- end }}
 {{- $addonManifest := $addon.manifest | fromJson }}
-{{- if or (ne ($addonManifest.schema | default "") "confidential-benchmark/local-model-byte-manifest/v1") (not $addonManifest.files) }}
-{{- fail (printf "inference.pair.modelAddons %s manifest is not a fetch-model byte manifest with files" $addon.name) }}
+{{- if or (hasKey $addonManifest "Error") (ne ($addonManifest.schema | default "") "confidential-benchmark/local-model-byte-manifest/v1") }}
+{{- fail (printf "inference.pair.modelAddons %s manifest is not a fetch-model byte manifest (schema confidential-benchmark/local-model-byte-manifest/v1)" $addon.name) }}
+{{- end }}
+{{- /* fetch-model reads <repository>/resolve/<immutable_revision>/<path>. */}}
+{{- if not (and $addonManifest.repository $addonManifest.immutable_revision $addonManifest.files) }}
+{{- fail (printf "inference.pair.modelAddons %s manifest names no repository, no immutable_revision or no file" $addon.name) }}
 {{- end }}
 {{- $addonHosts := list }}
 {{- range $addon.hosts }}{{ $addonHosts = append $addonHosts (merge (dict) . (dict "scheme" (.scheme | default "https"))) }}{{ end }}
