@@ -31,9 +31,11 @@ the exact active bytes.
 
 The gateway keeps no state on disk. With `gateway.keySource: admin` (the
 default) the admin key registry is the only key store; with `cloud`,
-Confidential Cloud keeps the keys, there is no snapshot, and every key gets
-the chart's `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`, no
-`tokenBudget`); see the [chart README](../helm/confidential-inference/README.md).
+Confidential Cloud keeps the keys, there is no snapshot, and every key starts
+from the chart's `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`, no
+`tokenBudget`), with optional `whoami` `limits` able to override `rateLimit`
+and `concurrency` per field while cached; see the
+[chart README](../helm/confidential-inference/README.md).
 The rest of this section describes the admin mode.
 
 In admin mode a snapshot carries key hashes, never a plaintext API key or the

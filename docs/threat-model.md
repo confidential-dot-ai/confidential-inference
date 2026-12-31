@@ -263,11 +263,17 @@ key of an org outside `gateway.cloud.allowedOrgs` (without `allOrgs`) all get th
 invalid_api_key`, so a caller cannot learn whether a key belongs to another
 org. A check with no answer gets `503 key_registry_not_ready`, not `401`,
 since the key may be valid. A key revoked at Confidential Cloud can still be
-served until the gateway's kept answer ages out, up to a minute, or up to ten
-minutes while Cloud does not answer (not after a `429`, which a caller can
-cause by sending unknown keys); the `expiresAt` that whoami returns is
-the only tighter bound (an `expiresAt` at or before the gateway's clock
-refuses the key with `401`, so clock skew shows as `401`). Any failure other than a `429` (a `5xx`, including
+served until the gateway's kept answer ages out: up to a minute normally, or up
+to `gateway.cloud.staleTtlSeconds` (default `600` seconds; `60` to `604800`, or
+`0` to disable the age cap) while Cloud does not answer (not after a `429`,
+which a caller can cause by sending unknown keys); the `expiresAt` that whoami
+returns is the only tighter bound (an `expiresAt` at or before the gateway's
+clock refuses the key with `401`, so clock skew shows as `401`). Setting
+`gateway.cloud.staleTtlSeconds: 0` is an explicit operator opt-in for outage
+continuity and carries a revocation trade-off: any previously cached key
+without `expiresAt` remains usable during a later Cloud outage, even if revoked
+earlier, until Cloud recovers and answers or the gateway pods recycle (still
+bounded by `expiresAt` and `429` handling). Any failure other than a `429` (a `5xx`, including
 one caused by load, or no answer) counts as Cloud not answering; a `429`
 makes every live answer from a check that started before the gateway saw the `429` ineligible for the stale window, so no later failure serves such a key stale (a fresh answer, under a minute old, is still served, and a kept refusal still answers `401`). The answer cache is filled per presented key string, so a sustained spray of well-formed unknown keys paced below Cloud's `429` can fill it and trigger clears, each a short burst of `503`s for new keys (an accepted risk). The expiry is checked when the key is checked, not
 again before the request is sent to the model, so a request admitted just
@@ -290,13 +296,17 @@ every org that calls the endpoint) and the listed `monitoringKeyIds` (up
 to 16, pinned), so this grows with the number of those keys, not with the
 number of orgs, and resets with the pod (an
 accepted risk; on the shared endpoint that is every live key that calls it,
-across all orgs). Without
-`gateway.cloud.keyDefaults.rateLimit`, a key has no request rate limit of its
-own (its concurrency is `gateway.protection.perKeyConcurrency` unless
-`keyDefaults.concurrency` replaces it), so one key used from many addresses
-can take the shared capacity;
-production sets it. With `allOrgs` it is required (the chart and the gateway
-refuse it without); a deployment of listed orgs may accept the risk for
+across all orgs). Optional `limits` returned by `whoami` are trusted to
+override `gateway.cloud.keyDefaults` per field (`rateLimit`, `concurrency`)
+while cached, within validated maxima (`requestsPerMinute` and `burst` up to
+`1_000_000`, `concurrency` up to `65_536`; out-of-range values are treated as
+no answer). Without `gateway.cloud.keyDefaults.rateLimit` (and when `whoami`
+returns no `rateLimit` for the key), a key has no request rate limit of its own
+(its concurrency is `gateway.protection.perKeyConcurrency` unless
+`keyDefaults.concurrency` or a `whoami` `concurrency` limit replaces it), so
+one key used from many addresses can take the shared capacity; production sets
+`keyDefaults.rateLimit`. With `allOrgs` it is required (the chart and the
+gateway refuse it without); a deployment of listed orgs may accept the risk for
 trusted orgs. The whoami
 contract is in [api/README.md](../api/README.md#confidential-cloud-whoami).
 Trust Authority application secrets are distinct from Kubernetes Secrets. Launch checks
