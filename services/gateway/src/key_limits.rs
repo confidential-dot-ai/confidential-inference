@@ -251,12 +251,7 @@ impl KeyLimits {
     /// cache hit on another key in the same org cannot revert a newer org
     /// limit update or clear. An org whose rate limit stays keeps its bucket
     /// level, capped at the new burst, so a refresh never refills a bucket.
-    pub fn set_org_policy(
-        &self,
-        limit_key: &str,
-        policy: Option<KeyPolicy>,
-        observed_at: Instant,
-    ) {
+    pub fn set_org_policy(&self, limit_key: &str, policy: Option<KeyPolicy>, observed_at: Instant) {
         let mut inner = self.lock();
         if inner
             .min_observed_at
@@ -1037,7 +1032,9 @@ mod tests {
         {
             let mut inner = limits.lock();
             for index in 0..MAX_POLICIES {
-                inner.policy_observed_at.insert(format!("org:fill-{index}"), t1);
+                inner
+                    .policy_observed_at
+                    .insert(format!("org:fill-{index}"), t1);
             }
         }
         let trigger_time = Instant::now();
