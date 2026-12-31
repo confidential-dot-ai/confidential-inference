@@ -543,11 +543,17 @@ model once, so adding or removing a set of a pool that already serves does not
 change the router or the gateway. The first active set of a new pool (a new
 model) adds its route and model name, as a new pool does.
 
-A set takes the pool's `model`, `servedModelName` and `engineImage`, and the
-pool's `pair` merged with its own `pair`. It has its own `name` and
-`replicas`, and optionally its own placement and driver; else it takes the
-pool's. A set that sets `poolSelector` or `nodePools` takes neither from the
-pool.
+A set takes the pool's `servedModelName`, and the pool's `pair` merged with
+its own `pair`. It has its own `name` and `replicas`, and optionally its own
+placement and driver; else it takes the pool's. A set that sets
+`poolSelector` or `nodePools` takes neither from the pool.
+
+- `engineImage`: the set may run another release-signed engine key
+  (`confidentialSglangEngine` or `confidentialSglangEngineSecondary`) than the
+  pool, for example a canary of a new engine on one set. Else the pool's.
+- `model`: merged over the pool's `model`, so a set can name another model
+  volume or revision of the same served model. Else the pool's.
+- `pair.modelAddons`: add-ons only this set fetches (see "Model add-ons").
 
 - `nodePools`: Cloud node pool names. The pairs run on any node of one of them
   (node affinity `cloud.confidential.ai/node-pool In [...]`). Like
@@ -807,6 +813,29 @@ could also corrupt or roll back a cache kept there. A C8s mutable volume
 persists but has no integrity either, and a host rollback of it goes
 undetected (C8s `docs/volumes.md`). The seed's bytes are pinned instead.
 
+
+### Model add-ons
+
+`inference.pair.modelAddons` lists files of the model that the model volume
+does not hold (for example the Engram CP2 tables). Each add-on is fetched at
+pair start by `fetch-model` into a memory-backed `emptyDir` at its `directory`
+(below `/mnt/c8s-data/model-addons/`), and checked against its byte manifest.
+The manifest is in a ConfigMap, and the pair's argv pins its SHA-256, so the
+allowlist entry pins every byte. The manifest must name `repository`,
+`immutable_revision` and `files`; the render fails otherwise. Names and
+directories must be unique.
+
+The pair tries `hosts` in order (each `serverName` with a pinned IPv4
+`address`, optional `scheme` and `port`). Each address is in the pair's
+hostAliases and a NetworkPolicy egress rule, so it is one allowlist exit and
+the pair's allowlist policy must declare that egress port. The primary pool's
+add-on policy selects only the primary pairs. An additional pool or set gets
+its own policy from its own (or inherited) add-ons.
+
+Unlike the kernel cache seed, an add-on is required. A host that fails or
+passes `timeoutSeconds` (default 1800) counts as failed, and the next one is
+tried. If no host gives the add-on, the pair exits non-zero before the model
+gate and restarts. `sizeLimit` is guest memory, counted against the pod.
 ### Drain one pair
 
 Enable `replicaControl.enabled` only with the pair layout and one discovery

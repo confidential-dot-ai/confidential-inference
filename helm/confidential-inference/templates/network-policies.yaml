@@ -580,9 +580,14 @@ kind: NetworkPolicy
 metadata:
   name: inference-pair-model-addon-{{ $addon.name }}
 spec:
+  # Only the primary pool's pairs: an additional pool gets its own policy
+  # below, from its own modelAddons.
   podSelector:
     matchLabels:
       app.kubernetes.io/component: inference-pair
+    matchExpressions:
+      - key: confidential.ai/pair-pool
+        operator: DoesNotExist
   policyTypes: [Egress]
   egress:
     {{- range $addon.hosts }}

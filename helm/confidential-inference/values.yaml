@@ -657,10 +657,12 @@ inference:
     # start into a memory-backed directory (e.g. the Engram CP2 tables of
     # confidential-sglang #99). Each: name, directory (below
     # /mnt/c8s-data/model-addons/), manifest (a fetch-model byte manifest; the
-    # pair's argv pins its SHA-256), hosts (as kernelCache.seed.hosts; each
-    # address is an allowlist exit, so the pair's allowlist policy declares
-    # that egress port), sizeLimit (guest memory), timeoutSeconds (default
-    # 1800). Required: a pair whose add-on no host gives fails and restarts.
+    # pair's argv pins its SHA-256; it must name repository, immutable_revision
+    # and files), hosts (as kernelCache.seed.hosts; each address is an
+    # allowlist exit, so the pair's allowlist policy declares that egress
+    # port), sizeLimit (guest memory), timeoutSeconds (default 1800). Names and
+    # directories are unique. Required: a pair whose add-on no host gives
+    # fails and restarts.
     modelAddons: []
     # Each replica's PD router (the router image). Its C8s allowlist entry is
     # <attestedWorkloadPrefix>-<i>: the routers differ in the pair they reach.
@@ -688,8 +690,10 @@ inference:
   # run: each set renders its own StatefulSet inference-pair-<set>, PD routers
   # pd-router-<set>-<i>, Service, NetworkPolicies and allowlist entry, and the
   # cache-aware router balances the model over all of them. A set takes the
-  # pool's model, servedModelName and engineImage, the pool's pair merged with
-  # its own pair (attestedWorkload, kernelCache.seed, ...), and its own name,
+  # pool's servedModelName, the pool's engineImage unless it names its own,
+  # the pool's model merged with its own model, the pool's pair merged with
+  # its own pair (attestedWorkload, kernelCache.seed, modelAddons, ...), and
+  # its own name,
   # replicas, poolSelector, nodePools and nvidiaDriver (or the pool's; a set
   # with poolSelector or nodePools takes neither from the pool). Each
   # set needs its own pair.attestedWorkload when the pool sets one. Example,

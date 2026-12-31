@@ -331,7 +331,22 @@
                   "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$"},
                   "directory": {"type": "string", "pattern": "^/mnt/c8s-data/model-addons/[a-z0-9][a-z0-9._-]*$"},
                   "manifest": {"type": "string", "minLength": 2},
-                  "hosts": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                  "hosts": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["serverName", "address"],
+                      "properties": {
+                        "serverName": {"type": "string", "format": "hostname", "pattern": "^[A-Za-z0-9.-]+$"},
+                        "scheme": {"enum": ["https", "http"]},
+                        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "address": {"type": "string", "format": "ipv4", "pattern": "^[0-9]{1,3}(?:\\.[0-9]{1,3}){3}$"}
+                      }
+                    }
+                  },
                   "sizeLimit": {"type": "string"},
                   "timeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 21600}
                 }
