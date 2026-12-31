@@ -18,7 +18,7 @@ use std::{
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
     response::IntoResponse,
     routing::post,
 };
@@ -26,7 +26,9 @@ use confidential_gateway::{
     ApiKeyVerifier, GatewayConfig, TracingAuditSink, log_privacy,
     metrics::{GatewayMetrics, MetricsSource},
     provider_feed::LiveProviderFeed,
-    router, router_with_usage, usage,
+    router, router_with_usage,
+    routing_key::{RoutingKeys, RoutingPepper},
+    usage,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -36,6 +38,11 @@ const CANARY: &str = "CANARY_7f3a91_PRIVATE_PROMPT_TEXT";
 const CLIENT_ADDRESS: &str = "198.51.100.77";
 const KEY_RECORD: &str = "key_record_privacy_1";
 const PEPPER: [u8; 32] = [42; 32];
+// From `routing_key_vectors.py`: the routing key of the canary conversation,
+// the routing pepper, and the routing secret of `accepted`, under `PEPPER`.
+const ROUTING_KEY: &str = "38bf7c871bc952d3d969b045ea568592";
+const ROUTING_PEPPER: &str = "e77278d0d7bb5ebd37709ae1afde4749f89ad16d49db4bb89b66c98443f07c09";
+const ROUTING_SECRET: &str = "9021b490b79b669e24df2fa9d6581c65dc2a417f9f7593a903df56ff664194bc";
 /// The audit record pattern of the node log agent and the collector. Keep it
 /// equal to the chart's pattern.
 const AUDIT_RECORD: &str = r#"^[{]"event":"gateway_request_completed","key_ref":("kp_[0-9a-f]{24}"|null),"request_id":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}","route":"/v1/(models|provider/models|chat/completions|completions|responses|messages)","status":[1-5][0-9][0-9][}]$"#;
@@ -51,6 +58,10 @@ struct Keys;
 impl ApiKeyVerifier for Keys {
     fn verify_bearer(&self, value: &str) -> Option<String> {
         (value == "accepted").then(|| KEY_RECORD.to_owned())
+    }
+
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        RoutingPepper::new(&PEPPER).routing_keys(bearer)
     }
 }
 
@@ -655,8 +666,8 @@ fn every_audited_route_matches_log_policy() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn canaries_across_all_routes_leave_nowhere() {
-    async fn chat_backend(body: Bytes) -> impl IntoResponse {
-        let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+    fn chat_backend(body: &Bytes) -> axum::Json<Value> {
+        let request: Value = serde_json::from_slice(body).unwrap_or_default();
         axum::Json(serde_json::json!({
             "id": "chatcmpl-1",
             "model": request["model"],
@@ -691,11 +702,20 @@ async fn canaries_across_all_routes_leave_nowhere() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let address = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let upstream_requests = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::clone(&upstream_requests);
+    let chat = move |headers: HeaderMap, body: Bytes| async move {
+        let request = format!("{headers:?} {}", String::from_utf8_lossy(&body));
+        seen.lock()
+            .unwrap_or_else(|_| unreachable!())
+            .push_str(&request);
+        chat_backend(&body)
+    };
     tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             Router::new()
-                .route("/v1/chat/completions", post(chat_backend))
+                .route("/v1/chat/completions", post(chat))
                 .route("/v1/completions", post(completions_backend)),
         )
         .await;
@@ -897,5 +917,21 @@ async fn canaries_across_all_routes_leave_nowhere() {
             !serialized.contains(secret),
             "usage events carry {secret}:\n{serialized}"
         );
+    }
+
+    // 4. Only the upstream request carries the routing key; nothing carries the routing pepper or secret.
+    let upstream = upstream_requests.lock().unwrap_or_else(|_| unreachable!());
+    assert!(upstream.contains(ROUTING_KEY), "{upstream}");
+    for secret in [ROUTING_PEPPER, ROUTING_SECRET] {
+        assert!(!upstream.contains(secret), "{upstream}");
+    }
+    for (place, text) in [
+        ("logs", &logs),
+        ("metrics", &prometheus),
+        ("usage", &serialized),
+    ] {
+        for value in [ROUTING_KEY, ROUTING_PEPPER, ROUTING_SECRET] {
+            assert!(!text.contains(value), "{place} carry {value}");
+        }
     }
 }

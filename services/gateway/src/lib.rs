@@ -20,10 +20,9 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{StreamExt, future::BoxFuture};
-use hmac::{Hmac, Mac};
+use hmac::Mac;
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::Sha256;
 use tower_http::{
     cors::{AllowHeaders, Any, CorsLayer},
     limit::RequestBodyLimitLayer,
@@ -70,6 +69,9 @@ pub enum BearerStatus {
 
 pub trait ApiKeyVerifier: Send + Sync + 'static {
     fn verify_bearer(&self, bearer: &str) -> Option<String>;
+
+    /// The routing keys of an accepted bearer (`crate::routing_key`).
+    fn routing_keys(&self, bearer: &str) -> routing_key::RoutingKeys;
 
     /// The record ID of a live key, from a source that may not answer
     /// (`crate::cloud_keys`).
@@ -225,7 +227,6 @@ struct AppState {
     metrics: Arc<GatewayMetrics>,
     protection: Arc<ProtectionState>,
     usage: Option<Arc<usage::Recorder>>,
-    routing_keys: Option<Arc<routing_key::RoutingKeys>>,
 }
 
 /// The largest `maximum_body_bytes` a deployment can configure: 64 MiB.
@@ -357,12 +358,6 @@ pub fn router_with_admin_and_catalog(
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
         .unwrap_or_else(|| "fixed-router".into());
-    let routing_keys = routing_key::RoutingKeys::generate()
-        .inspect_err(|error| {
-            tracing::error!(%error, "no routing key secret: the router routes requests at random");
-        })
-        .ok()
-        .map(Arc::new);
     let state = Arc::new(AppState {
         config,
         live_catalog,
@@ -373,7 +368,6 @@ pub fn router_with_admin_and_catalog(
         metrics,
         protection: protection.clone(),
         usage,
-        routing_keys,
     });
     let inference = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
@@ -594,8 +588,12 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     }
-    let (key_id, salt) = match authentication {
-        Authentication::Active(key_id, salt) => (key_id, salt),
+    let (key_id, salt, routing_keys) = match authentication {
+        Authentication::Active {
+            key_id,
+            salt,
+            routing_keys,
+        } => (key_id, salt, routing_keys),
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
     };
@@ -754,10 +752,7 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
             .record_key_rejection("unsupported_parameter", &key_id);
         return inference_api::unsupported_parameter_response(&name);
     }
-    let routing_key = state
-        .routing_keys
-        .as_ref()
-        .and_then(|keys| keys.derive(&key_id, api.upstream_route(), &payload));
+    let routing_key = routing_keys.derive(&key_id, api.upstream_route(), &payload);
     let Some(resolved) = state.live_catalog.resolve_inference_model(
         &model,
         &key_id,
@@ -1585,8 +1580,7 @@ fn derive_cache_salt(key_salt: &str, partition_key: Option<&str>) -> String {
     let Some(partition_key) = partition_key else {
         return key_salt.to_owned();
     };
-    let mut mac = Hmac::<Sha256>::new_from_slice(key_salt.as_bytes())
-        .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+    let mut mac = routing_key::new_mac(key_salt.as_bytes());
     mac.update(CACHE_PARTITION_CONTEXT);
     let len = u32::try_from(partition_key.len()).unwrap_or(u32::MAX);
     mac.update(&len.to_be_bytes());
@@ -1595,7 +1589,11 @@ fn derive_cache_salt(key_salt: &str, partition_key: Option<&str>) -> String {
 }
 
 enum Authentication {
-    Active(String, String),
+    Active {
+        key_id: String,
+        salt: String,
+        routing_keys: routing_key::RoutingKeys,
+    },
     Revoked(String),
     Invalid,
 }
@@ -1615,18 +1613,24 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Authentic
         return Some(Authentication::Invalid);
     }
     let authentication = match state.keys.authenticate_bearer(bearer).await.ok()? {
-        BearerStatus::Active(key_id) => {
-            // A domain-specific MAC keyed by the bearer is stable across
-            // gateway replicas and changes when the credential changes.
-            let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
-                .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
-            mac.update(b"confidential.ai/gateway-cache-salt/v1");
-            Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
-        }
+        BearerStatus::Active(key_id) => Authentication::Active {
+            key_id,
+            salt: key_cache_salt(bearer),
+            routing_keys: state.keys.routing_keys(bearer),
+        },
         BearerStatus::Revoked(key_id) => Authentication::Revoked(key_id),
         BearerStatus::Invalid => Authentication::Invalid,
     };
     Some(authentication)
+}
+
+/// A domain-specific MAC keyed by the bearer is stable across gateway
+/// replicas and changes when the credential changes.
+fn key_cache_salt(bearer: &str) -> String {
+    hex::encode(routing_key::hmac_sha256(
+        bearer.as_bytes(),
+        b"confidential.ai/gateway-cache-salt/v1",
+    ))
 }
 
 fn unauthorized(state: &AppState) -> Response<Body> {
@@ -1782,6 +1786,7 @@ fn request_id_from(headers: &HeaderMap) -> String {
 mod tests {
     use super::*;
     use crate::metrics::MetricsSource;
+    use crate::routing_key::{RoutingKeys, RoutingPepper};
     use axum::body::to_bytes;
     use tower::ServiceExt;
 
@@ -1789,6 +1794,10 @@ mod tests {
     impl ApiKeyVerifier for Keys {
         fn verify_bearer(&self, value: &str) -> Option<String> {
             (value == "accepted").then(|| "key_record_1".to_owned())
+        }
+
+        fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+            RoutingPepper::new(b"test pepper").routing_keys(bearer)
         }
 
         fn verify_revoked_bearer(&self, value: &str) -> Option<String> {
@@ -1807,6 +1816,10 @@ mod tests {
     impl ApiKeyVerifier for NotReadyKeys {
         fn verify_bearer(&self, _value: &str) -> Option<String> {
             None
+        }
+
+        fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+            RoutingPepper::new(b"test pepper").routing_keys(bearer)
         }
 
         fn is_ready(&self) -> bool {
@@ -2201,6 +2214,10 @@ mod tests {
             (value == "accepted").then(|| "key_record_1".to_owned())
         }
 
+        fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+            RoutingPepper::new(b"test pepper").routing_keys(bearer)
+        }
+
         fn admit(&self, _key_id: &str) -> Result<(), key_limits::LimitRejection> {
             Err(key_limits::LimitRejection::RateLimited {
                 retry_after_seconds: 1,
@@ -2293,6 +2310,10 @@ mod tests {
     impl ApiKeyVerifier for LookupKeys {
         fn verify_bearer(&self, _value: &str) -> Option<String> {
             None
+        }
+
+        fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+            RoutingPepper::new(b"test pepper").routing_keys(bearer)
         }
 
         fn lookup<'a>(

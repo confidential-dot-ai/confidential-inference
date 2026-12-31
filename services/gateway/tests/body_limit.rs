@@ -18,6 +18,7 @@ use axum::{
     http::{Request, StatusCode, header},
     routing::post,
 };
+use confidential_gateway::routing_key::{RoutingKeys, RoutingPepper};
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig, MAXIMUM_BODY_BYTES_CEILING,
     metrics::GatewayMetrics, protection::ProtectionConfig, router,
@@ -35,6 +36,9 @@ struct Keys;
 impl ApiKeyVerifier for Keys {
     fn verify_bearer(&self, bearer: &str) -> Option<String> {
         (bearer == "valid").then(|| "key".to_owned())
+    }
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        RoutingPepper::new(b"test pepper").routing_keys(bearer)
     }
 }
 

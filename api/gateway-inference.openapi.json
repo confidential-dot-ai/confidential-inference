@@ -3,7 +3,7 @@
   "info": {
     "title": "Confidential Inference Public Gateway API",
     "version": "1.0.0",
-    "description": "This contract defines the real public API of the Rust gateway in services/gateway. The gateway sits behind the c8s tls-lb, which terminates public TLS inside the TEE and forwards HTTP to the gateway process. `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` are OpenAI-compatible: request and response bodies follow the OpenAI chat-completions, legacy-completions, and Responses API shapes. The SGLang worker serves `/v1/responses` natively and the sglang-router forwards it; the gateway does not translate it. The gateway translates `/v1/messages` to Chat Completions. On the OpenAI routes, the gateway itself validates the `model` field on inference requests (services/gateway/src/lib.rs, `proxy_inference`); it forwards the rest of the body to the upstream sglang-router unchanged. Bearer tokens authenticate with `Authorization: Bearer <api-key>` (services/gateway/src/lib.rs, `authenticate`). Every response carries an `X-Request-ID` header (services/gateway/src/lib.rs, `request_id`); a caller may supply this header on the request, and the gateway echoes a valid value back or generates one. Every response also carries a fresh server-generated `X-CI-Request-ID`, which identifies the internal audit record and upstream request. Caller values cannot set this ID. It is exposed to browser clients. The caller-facing `X-Request-ID` is never used as the audit ID. The gateway sends the router an `X-SMG-Routing-Key` header that keeps one conversation on one inference worker (services/gateway/src/routing_key.rs); a caller may supply its own conversation key in the same header."
+    "description": "This contract defines the real public API of the Rust gateway in services/gateway. The gateway sits behind the c8s tls-lb, which terminates public TLS inside the TEE and forwards HTTP to the gateway process. `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` are OpenAI-compatible: request and response bodies follow the OpenAI chat-completions, legacy-completions, and Responses API shapes. The gateway translates `/v1/responses` and `/v1/messages` to Chat Completions. On the OpenAI routes, the gateway itself validates the `model` field on inference requests (services/gateway/src/lib.rs, `proxy_inference`); it forwards the rest of the body to the upstream sglang-router unchanged. Bearer tokens authenticate with `Authorization: Bearer <api-key>` (services/gateway/src/lib.rs, `authenticate`). Every response carries an `X-Request-ID` header (services/gateway/src/lib.rs, `request_id`); a caller may supply this header on the request, and the gateway echoes a valid value back or generates one. Every response also carries a fresh server-generated `X-CI-Request-ID`, which identifies the internal audit record and upstream request. Caller values cannot set this ID. It is exposed to browser clients. The caller-facing `X-Request-ID` is never used as the audit ID. The gateway sends the router an `X-SMG-Routing-Key` header that keeps one conversation on one inference worker (services/gateway/src/routing_key.rs). It derives the value by HMAC (under a secret derived from the API-key pepper and the caller's bearer) over the API key's record ID and the conversation opening (the requested model and the messages up to and including the first user message; legacy completions get no key). It ignores a caller's value of that header."
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "servers": [
@@ -160,7 +160,6 @@
         "summary": "Create an OpenAI-compatible chat completion",
         "description": "This route accepts an OpenAI chat-completions request and proxies it to the sglang-router upstream (services/gateway/src/lib.rs, `chat_completions` calls `proxy_inference`). The gateway itself checks only that the body is valid JSON and that `model` names one authorized model. It does not validate `messages`; the upstream sglang service performs OpenAI request validation. Set `stream: true` for a `text/event-stream` response.",
         "security": [{"bearerAuth": []}],
-        "parameters": [{"$ref": "#/components/parameters/RoutingKey"}],
         "requestBody": {
           "required": true,
           "content": {
@@ -226,7 +225,6 @@
         "summary": "Create an OpenAI-compatible legacy completion",
         "description": "This is the legacy (non-chat) OpenAI-compatible completions route. It shares the same gateway-side validation, proxy path, and error behavior as `/v1/chat/completions` (services/gateway/src/lib.rs, `completions` calls `proxy_inference`).",
         "security": [{"bearerAuth": []}],
-        "parameters": [{"$ref": "#/components/parameters/RoutingKey"}],
         "requestBody": {
           "required": true,
           "content": {
@@ -289,9 +287,6 @@
           }
         ],
         "parameters": [
-          {
-            "$ref": "#/components/parameters/RoutingKey"
-          },
           {
             "in": "header",
             "name": "anthropic-version",
@@ -559,7 +554,6 @@
         "summary": "Create an OpenAI-compatible response (stateless Responses API)",
         "description": "This route accepts a stateless OpenAI Responses API request and translates it at the gateway boundary to `/v1/chat/completions` on the inference router and GPU workers, then formats the response (JSON or Responses SSE events) back into the Responses API schema. Authentication, the body limit, the body-read timeout, the per-key and global admission limits, model authorization, model-name rewriting, audit records, metrics, and usage accounting are the same as for `/v1/chat/completions`. The gateway keeps no response state: it rejects a request with a non-null `previous_response_id` or `conversation`, or with `store` or `background` set to a value other than `false` or `null` (400, `stateful_responses_not_supported`). Send the full `input` with each request. Supported `input` item types are `message` (`input_text`, `output_text`, `text`, `refusal`), `reasoning`, `function_call`, and `function_call_output` (non-text parts `input_image`, `input_audio`, and `input_file` return 400 `unsupported_modality`; other item types return 400 `unsupported_responses_input`, and other unsupported content parts return 400 `unsupported_responses_content`). Supported `tools` type is `function` (other tool types return 400 `unsupported_responses_tool`). `text.format` (`text`, `json_object`, `json_schema`) and `reasoning` (`effort`: `none`..`max`, `summary`: `auto` | `concise` | `detailed`) are supported; `include: ['message.output_text.logprobs']` is normalized to `logprobs: true` before `supportedParameters` checks run. Fields not applicable to single-choice Chat Completions (`n`, `reasoning.summary`, and `include` entries other than `message.output_text.logprobs`) are ignored during translation. Non-streaming JSON responses are buffered up to 16 MiB for translation (outside `bodyMemoryBytes`); streaming expects standard OpenAI Chat Completions SSE lines ending in `data: [DONE]` (a malformed or truncated upstream stream emits `response.failed`, and a malformed non-streaming response returns 502 `invalid_upstream_response`). The gateway does not serve `GET /v1/responses/{response_id}`, `POST /v1/responses/{response_id}/cancel`, `DELETE /v1/responses/{response_id}`, or `GET /v1/responses/{response_id}/input_items`. Set `stream: true` for a `text/event-stream` response. Usage uses `input_tokens` and `output_tokens` (including `output_tokens_details.reasoning_tokens`); in a stream, the usage is in the `response` of the terminal `response.completed` or `response.incomplete` event.",
         "security": [{"bearerAuth": []}],
-        "parameters": [{"$ref": "#/components/parameters/RoutingKey"}],
         "requestBody": {
           "required": true,
           "content": {
@@ -741,15 +735,6 @@
     }
   },
   "components": {
-    "parameters": {
-      "RoutingKey": {
-        "name": "X-SMG-Routing-Key",
-        "in": "header",
-        "required": false,
-        "description": "Ignored by the gateway. The gateway never reads or forwards caller-supplied `X-SMG-Routing-Key` values; instead, when forwarding to the router, it derives its own opaque routing key by HMAC (under a secret drawn at gateway start) over the API key's record ID and the conversation opening (for chat completions, the model and messages up to and including the first user message; for Responses API requests, the model, `instructions`, and `input` items up to and including the first user message; legacy completions get no key) (services/gateway/src/routing_key.rs).",
-        "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"}
-      }
-    },
     "securitySchemes": {
       "anthropicApiKey": {"type": "apiKey", "in": "header", "name": "x-api-key"},
       "bearerAuth": {

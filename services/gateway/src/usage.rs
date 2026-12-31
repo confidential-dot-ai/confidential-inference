@@ -368,6 +368,7 @@ impl Drop for RequestUsage {
 mod tests {
     use super::*;
     use crate::metrics::MetricsSource;
+    use crate::routing_key::{RoutingKeys, RoutingPepper};
 
     fn recorder(capacity: usize) -> (Arc<Recorder>, Arc<GatewayMetrics>) {
         let metrics = Arc::new(GatewayMetrics::new("staging"));
@@ -421,6 +422,9 @@ mod tests {
         impl ApiKeyVerifier for Charges {
             fn verify_bearer(&self, _: &str) -> Option<String> {
                 None
+            }
+            fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+                RoutingPepper::new(b"test pepper").routing_keys(bearer)
             }
             fn record_tokens(&self, _: &str, tokens: u64) {
                 self.0.lock().unwrap().push((tokens, true));

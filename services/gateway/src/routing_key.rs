@@ -7,17 +7,17 @@
 //! without the header goes to a random worker.
 //!
 //! The gateway never forwards a caller's header value. It sends an HMAC, under
-//! a secret drawn at process start, of the caller's API key ID and one of:
-//!
-//! - for chat completions, the model and the messages up to and including
-//!   the first user message, which every later turn repeats unchanged;
-//! - for stateless Responses, the model, instructions and input up to and
-//!   including the first user message. A string input is one user message.
+//! the caller's routing secret, of the caller's API key ID, the model and the
+//! messages up to and including the first user message, which every later
+//! turn repeats unchanged. The gateway translates Responses and Messages
+//! requests to chat completions before it derives the key.
 //!
 //! The router therefore never sees a client string or prompt text, and one API
-//! key can neither share nor target another key's routing slot. A gateway
-//! restart draws a new secret, so each conversation is assigned a worker
-//! again; replicas would each assign their own.
+//! key can neither share nor target another key's routing slot.
+//!
+//! The routing secret is an HMAC of the caller's bearer under the routing
+//! pepper, which the key store derives from the API-key pepper. Every gateway
+//! process with that pepper gives a conversation the same key.
 
 use axum::http::{HeaderName, HeaderValue};
 use hmac::{Hmac, Mac};
@@ -29,31 +29,47 @@ use sha2::Sha256;
 pub static HEADER: HeaderName = HeaderName::from_static("x-smg-routing-key");
 
 const CONTEXT: &[u8] = b"confidential.ai/gateway-routing-key/v2";
+/// INVARIANT: no bearer equals this (zero byte): the API-key pepper also MACs bearers.
+const ROUTING_PEPPER_CONTEXT: &[u8] = b"\0confidential.ai/gateway-routing-pepper/v1";
 /// The key is 16 bytes of the HMAC: 32 hex characters.
 const KEY_BYTES: usize = 16;
 
-/// Derives routing keys under one secret.
+/// Derives each bearer's routing secret.
+pub struct RoutingPepper([u8; 32]);
+
+impl RoutingPepper {
+    #[must_use]
+    pub fn new(api_key_pepper: &[u8]) -> Self {
+        Self(hmac_sha256(api_key_pepper, ROUTING_PEPPER_CONTEXT))
+    }
+
+    /// The routing keys of one bearer, under its routing secret.
+    #[must_use]
+    pub fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        RoutingKeys::from_secret(&hmac_sha256(&self.0, bearer.as_bytes()))
+    }
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut mac = new_mac(key);
+    mac.update(message);
+    mac.finalize().into_bytes().into()
+}
+
+pub(crate) fn new_mac(key: &[u8]) -> Hmac<Sha256> {
+    Hmac::<Sha256>::new_from_slice(key)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"))
+}
+
+/// Derives routing keys under one routing secret.
 pub struct RoutingKeys {
-    /// Pre-seeded with the HMAC key and the length-prefixed `CONTEXT` so each
-    /// request clones the midstate instead of repeating key schedule setup.
+    /// Keyed with the routing secret and fed the length-prefixed `CONTEXT`.
     base_mac: Hmac<Sha256>,
 }
 
 impl RoutingKeys {
-    /// Draw a new secret from the operating system.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the operating system has no randomness.
-    pub fn generate() -> Result<Self, getrandom::Error> {
-        let mut secret = [0; 32];
-        getrandom::fill(&mut secret)?;
-        Ok(Self::from_secret(&secret))
-    }
-
     fn from_secret(secret: &[u8; 32]) -> Self {
-        let mut base_mac = Hmac::<Sha256>::new_from_slice(secret)
-            .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
+        let mut base_mac = new_mac(secret);
         base_mac.update(&(CONTEXT.len() as u64).to_be_bytes());
         base_mac.update(CONTEXT);
         Self { base_mac }
@@ -70,9 +86,6 @@ impl RoutingKeys {
         match route {
             "/v1/chat/completions" => {
                 self.sign_opening(key_id, b"chat", &conversation_opening(payload)?)
-            }
-            "/v1/responses" => {
-                self.sign_opening(key_id, b"responses", &responses_opening(payload)?)
             }
             _ => None,
         }
@@ -135,15 +148,8 @@ static NULL: Value = Value::Null;
 /// the JSON `serde_json` writes for a `Value` with these keys.
 #[derive(Serialize)]
 struct Turn<'a> {
-    content: Content<'a>,
+    content: &'a Value,
     role: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Content<'a> {
-    Value(&'a Value),
-    Text(&'a str),
 }
 
 #[derive(Serialize)]
@@ -152,56 +158,18 @@ struct ChatOpening<'a> {
     model: &'a str,
 }
 
-#[derive(Serialize)]
-struct ResponsesOpening<'a> {
-    input: Vec<Turn<'a>>,
-    instructions: &'a Value,
-    model: &'a str,
-}
-
 fn conversation_opening(payload: &Value) -> Option<ChatOpening<'_>> {
     let model = payload.get("model")?.as_str()?;
     let mut opening = Vec::new();
     for message in payload.get("messages")?.as_array()? {
         let role = message.get("role")?.as_str()?;
-        let content = Content::Value(message.get("content").unwrap_or(&NULL));
+        let content = message.get("content").unwrap_or(&NULL);
         opening.push(Turn { content, role });
         if role == "user" {
             return Some(ChatOpening {
                 messages: opening,
                 model,
             });
-        }
-    }
-    None
-}
-
-/// The model, the instructions, and each input item's role and content, up
-/// to and including the first user message of a Responses API request.
-fn responses_opening(payload: &Value) -> Option<ResponsesOpening<'_>> {
-    let model = payload.get("model")?.as_str()?;
-    let instructions = payload.get("instructions").unwrap_or(&NULL);
-    let first_user = |input| {
-        Some(ResponsesOpening {
-            input,
-            instructions,
-            model,
-        })
-    };
-    let input = payload.get("input")?;
-    if let Some(text) = input.as_str() {
-        return first_user(vec![Turn {
-            content: Content::Text(text),
-            role: "user",
-        }]);
-    }
-    let mut opening = Vec::new();
-    for item in input.as_array()? {
-        let role = item.get("role")?.as_str()?;
-        let content = Content::Value(item.get("content").unwrap_or(&NULL));
-        opening.push(Turn { content, role });
-        if role == "user" {
-            return first_user(opening);
         }
     }
     None
@@ -231,22 +199,6 @@ mod tests {
             {"role": "user", "content": [{"type": "text", "text": "hello"}]},
         ]});
         assert_eq!(keys.derive("key", CHAT, &chat), sign(b"chat", &expected));
-        let responses = json!({"model": "m", "input": [{"role": "user"}]});
-        let expected = json!({"model": "m", "instructions": null, "input": [
-            {"role": "user", "content": null},
-        ]});
-        assert_eq!(
-            keys.derive("key", "/v1/responses", &responses),
-            sign(b"responses", &expected)
-        );
-        let text = json!({"model": "m", "instructions": "i", "input": "hi"});
-        let expected = json!({"model": "m", "instructions": "i", "input": [
-            {"role": "user", "content": "hi"},
-        ]});
-        assert_eq!(
-            keys.derive("key", "/v1/responses", &text),
-            sign(b"responses", &expected)
-        );
     }
 
     const CHAT: &str = "/v1/chat/completions";
@@ -356,34 +308,5 @@ mod tests {
         let key = derive(CHAT, &base);
         assert_ne!(key, derive(CHAT, &other_model));
         assert_ne!(key, derive(CHAT, &other_system));
-    }
-
-    #[test]
-    fn every_turn_of_a_responses_conversation_gets_one_key() {
-        const RESPONSES: &str = "/v1/responses";
-        let first =
-            json!({"model": "deepseek", "instructions": "Be terse.", "input": "Name a prime."});
-        let second = json!({"model": "deepseek", "instructions": "Be terse.", "input": [
-            {"role": "user", "content": "Name a prime."},
-            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "7"}]},
-            {"role": "user", "content": "Another."}
-        ]});
-        let key = derive(RESPONSES, &first);
-        assert!(key.is_some());
-        assert_eq!(key, derive(RESPONSES, &second));
-        let other =
-            json!({"model": "deepseek", "instructions": "Be verbose.", "input": "Name a prime."});
-        assert_ne!(key, derive(RESPONSES, &other));
-        // The kind keeps a Responses key apart from a chat key.
-        let chat = turn(&json!([{"role": "user", "content": "Name a prime."}]));
-        assert_ne!(key, derive(CHAT, &chat));
-        for payload in [
-            json!({"model": "deepseek"}),
-            json!({"model": "deepseek", "input": []}),
-            json!({"model": "deepseek", "input": [{"type": "function_call_output", "output": "x"}]}),
-            json!({"input": "no model"}),
-        ] {
-            assert_eq!(derive(RESPONSES, &payload), None, "{payload}");
-        }
     }
 }

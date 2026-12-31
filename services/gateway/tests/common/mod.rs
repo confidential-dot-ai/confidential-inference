@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use confidential_gateway::routing_key::{RoutingKeys, RoutingPepper};
 use confidential_gateway::{
     ApiKeyVerifier, AuditEvent, AuditSink, GatewayConfig,
     metrics::{GatewayMetrics, MetricsSource},
@@ -150,6 +151,9 @@ pub struct Keys {
 impl ApiKeyVerifier for Keys {
     fn verify_bearer(&self, bearer: &str) -> Option<String> {
         (bearer == BEARER).then(|| KEY_ID.to_owned())
+    }
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        RoutingPepper::new(b"test pepper").routing_keys(bearer)
     }
     fn has_token_budget(&self, _: &str) -> bool {
         true

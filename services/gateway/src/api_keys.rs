@@ -51,6 +51,7 @@ use crate::{
         revision_decision, validate_push,
     },
     metrics::GatewayMetrics,
+    routing_key::{RoutingKeys, RoutingPepper},
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -139,6 +140,7 @@ struct Snapshot {
 pub struct KeyStore {
     pepper_mac: HmacSha256,
     pepper_fingerprint: String,
+    routing_pepper: RoutingPepper,
     environment: String,
     max_age: Duration,
     metrics: Option<Arc<GatewayMetrics>>,
@@ -179,6 +181,7 @@ impl KeyStore {
         Ok(Self {
             pepper_fingerprint: pepper_fingerprint(&pepper),
             pepper_mac: HmacSha256::new_from_slice(&pepper).map_err(|_| SnapshotError::Invalid)?,
+            routing_pepper: RoutingPepper::new(&pepper),
             environment: environment.to_owned(),
             max_age: Duration::from_secs(DEFAULT_SNAPSHOT_MAX_AGE_SECONDS),
             metrics: None,
@@ -614,6 +617,10 @@ impl ApiKeyVerifier for KeyStore {
 
     fn verify_revoked_bearer(&self, bearer: &str) -> Option<String> {
         self.verify_revoked(bearer)
+    }
+
+    fn routing_keys(&self, bearer: &str) -> RoutingKeys {
+        self.routing_pepper.routing_keys(bearer)
     }
 
     fn lookup<'a>(&'a self, bearer: &'a str) -> BoxFuture<'a, Result<Option<String>, NoAnswer>> {
