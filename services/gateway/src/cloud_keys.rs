@@ -4,7 +4,8 @@
 //! key as the bearer token, which key record and org the key belongs to, and
 //! serves only the keys of `allowed_orgs`, or of every org with `all_orgs`
 //! (and of `monitoring_key_ids`). The key store (`crate::api_keys`) holds no snapshot then;
-//! its limits apply the chart's per-key default to every key.
+//! its limits apply per organization (`orgId`), starting from the chart's
+//! `keyDefaults` and overridden per field by optional `whoami` `limits`.
 //!
 //! - Only a string of an inference key's form (`ci_` and 43 base64url
 //!   characters) is sent.
@@ -12,12 +13,20 @@
 //!   revoked key stops within it; a key is never served past the `expiresAt`
 //!   that Confidential Cloud answered.
 //! - When Confidential Cloud gives no answer (not a `429`), a key it answered
-//!   live within [`STALE_TTL`] stays live. Any other key gets no answer: `503`, not
-//!   `401`, since the key may be fine.
+//!   live within `stale_ttl` (default [`STALE_TTL`], or unbounded when
+//!   `staleTtlSeconds` is `0`) stays live, still bounded by `expiresAt`. Any
+//!   other key gets no answer: `503`, not `401`, since the key may be fine.
 //! - Credits pay for tokens. A gateway that serves only some orgs and reports
 //!   no usage asks with `checkCredits=false` for every key, a monitoring key
 //!   too, so none needs credits, and no billing system has to answer. Any
-//!   other asks for them.
+//!   other asks for them. A shared gateway (`all_orgs`) also sends
+//!   `scope=public`; a dedicated gateway with `deployment_id` sends
+//!   `deployment=<id>`.
+//! - Optional `limits` (`rateLimit`, `concurrency`) returned by whoami are
+//!   validated, cached with the answer, and applied per organization (`orgId`),
+//!   falling back to the chart's `keyDefaults` for any omitted field. All API
+//!   keys of the same organization share one RPM token bucket and one
+//!   concurrency pool.
 //! - `401` and `402` (a prepaid org out of credits) are refusals, as is a
 //!   live key of an org that is not allowed, unless its record ID is one of
 //!   `monitoring_key_ids` (the operator's monitoring keys). A `429` is no answer, and the
@@ -42,14 +51,19 @@ use tokio::sync::watch;
 
 use crate::{
     NoAnswer,
-    key_limits::{KeyPolicy, RateLimit},
+    key_limits::{KeyLimits, KeyPolicy, RateLimit},
 };
 
 pub const WHOAMI_PATH: &str = "/inference/whoami";
 /// How long an answer is used without asking again.
 pub const ANSWER_TTL: Duration = Duration::from_secs(60);
-/// How long a live answer is used while Confidential Cloud gives none.
+/// Default time a live answer is used while Confidential Cloud gives none.
 pub const STALE_TTL: Duration = Duration::from_secs(600);
+/// Smallest bounded `staleTtlSeconds` value (matches [`ANSWER_TTL`]). `0`
+/// means unbounded.
+pub const MIN_STALE_TTL_SECONDS: u64 = 60;
+/// Largest bounded `staleTtlSeconds` value (7 days). `0` means unbounded.
+pub const MAX_STALE_TTL_SECONDS: u64 = 604_800;
 /// A full cache is cleared.
 const MAX_KEPT: usize = 100_000;
 /// The largest whoami answer read; a larger one is no answer.
@@ -65,15 +79,27 @@ pub struct Config {
     #[serde(default)]
     pub allowed_orgs: Vec<String>,
     /// Serve every org's live keys, as the shared endpoint does; each org is
-    /// billed for its own keys' requests. Never with `allowed_orgs`, and only
-    /// with a `rate_limit`, so no one key takes the whole shared capacity.
+    /// billed for its own keys' requests. Never with `allowed_orgs` or
+    /// `deployment_id`, and only with a `rate_limit`, so no one key takes the
+    /// whole shared capacity. Sends `scope=public` to whoami.
     #[serde(default)]
     pub all_orgs: bool,
+    /// Optional dedicated deployment ID sent as `deployment=<id>` to whoami.
+    /// Never with `all_orgs`.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    /// Optional stale-serving cap in seconds while Confidential Cloud is
+    /// unreachable (not `429`). Absent uses [`STALE_TTL`] (600 s); `0` allows
+    /// unbounded stale serving (still bounded by `expiresAt`); bounded values
+    /// must be in `60..=604_800`.
+    #[serde(default)]
+    pub stale_ttl_seconds: Option<u64>,
     /// Keys served whatever their org: the operator's monitoring keys, by
     /// Cloud record ID (`ik-...`).
     #[serde(default)]
     pub monitoring_key_ids: Vec<String>,
-    /// The limits of every key (`crate::key_limits`).
+    /// The default per-org limits (`crate::key_limits`), overridden per field
+    /// when whoami returns `limits`.
     #[serde(default)]
     pub rate_limit: Option<RateLimit>,
     #[serde(default)]
@@ -99,22 +125,78 @@ impl Config {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Whoami {
+struct WhoamiAuth {
     key_id: String,
     #[serde(default)]
     org_id: Option<String>,
     #[serde(default)]
     expires_at: Option<String>,
+    /// Ignored during the authorization pass so malformed or nested `limits`
+    /// are never deserialized before org and expiry denials run.
+    #[serde(default)]
+    #[allow(dead_code)]
+    limits: Option<serde::de::IgnoredAny>,
 }
 
-/// One kept answer: a live key's record ID and expiry, or `None` for a
-/// refusal.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WhoamiLimitsEnvelope {
+    #[serde(default)]
+    limits: Option<WhoamiLimits>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct WhoamiLimits {
+    #[serde(default)]
+    rate_limit: Option<RateLimit>,
+    #[serde(default)]
+    concurrency: Option<u32>,
+}
+
+/// Limiter key for a Confidential Cloud organization, shared across all API
+/// keys belonging to `org_id`.
+#[must_use]
+pub fn org_limit_key(org_id: &str) -> String {
+    format!("org:{org_id}")
+}
+
+/// A live Cloud key decision returned from cache or whoami.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedKey {
+    pub key_id: String,
+    pub org_id: Option<String>,
+    pub limits: Option<KeyPolicy>,
+    pub observed_at: Instant,
+}
+
+impl VerifiedKey {
+    /// Limiter identity for Cloud mode: shared per organization (`org:<org_id>`),
+    /// falling back to `key:<key_id>` only for monitoring keys without an `orgId`.
+    #[must_use]
+    pub fn limit_key(&self) -> String {
+        match &self.org_id {
+            Some(org_id) => org_limit_key(org_id),
+            None => format!("key:{}", self.key_id),
+        }
+    }
+}
+
+struct KeptKey {
+    key_id: String,
+    org_id: Option<String>,
+    expires_at: Option<SystemTime>,
+    limits: Option<KeyPolicy>,
+}
+
+/// One kept answer: a live key's record ID, org ID, expiry, and optional
+/// per-org limits, or `None` for a refusal.
 struct Answer {
     asked: Instant,
-    key: Option<(String, Option<SystemTime>)>,
+    key: Option<KeptKey>,
 }
 
-type RefreshResult = Result<Option<String>, NoAnswer>;
+type RefreshResult = Result<Option<VerifiedKey>, NoAnswer>;
 type InFlightMap = HashMap<[u8; 32], watch::Receiver<Option<RefreshResult>>>;
 
 struct CloudKeysInner {
@@ -132,7 +214,12 @@ struct CloudKeysInner {
     /// started no later is never used stale.
     limited_at: Mutex<Option<Instant>>,
     answer_ttl: Duration,
-    stale_ttl: Duration,
+    /// Maximum age for serving a cached live key while Cloud is down; `None`
+    /// means unbounded (still bounded by `expiresAt` and `limited_at`).
+    stale_ttl: Option<Duration>,
+    /// Shared org limit store updated immediately on every accepted refresh
+    /// (foreground or background).
+    key_limits: Option<Arc<KeyLimits>>,
 }
 
 pub struct CloudKeys {
@@ -173,6 +260,26 @@ impl CloudKeys {
         let unique = |ids: &[String]| {
             ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
         };
+        let stale_ttl = match config.stale_ttl_seconds {
+            None => Some(STALE_TTL),
+            Some(0) => None,
+            Some(seconds) if (MIN_STALE_TTL_SECONDS..=MAX_STALE_TTL_SECONDS).contains(&seconds) => {
+                Some(Duration::from_secs(seconds))
+            }
+            Some(_) => {
+                return Err(format!(
+                    "Confidential Cloud staleTtlSeconds must be 0 (unbounded) or between {MIN_STALE_TTL_SECONDS} and {MAX_STALE_TTL_SECONDS}"
+                ));
+            }
+        };
+        if let Some(deployment_id) = &config.deployment_id {
+            if config.all_orgs {
+                return Err("Confidential Cloud deploymentId cannot be set with allOrgs".into());
+            }
+            if !is_safe_id(deployment_id) {
+                return Err("invalid Confidential Cloud deploymentId".into());
+            }
+        }
         if whoami_url.scheme() != "https"
             || config.all_orgs != config.allowed_orgs.is_empty()
             || (config.all_orgs && config.rate_limit.is_none())
@@ -183,13 +290,22 @@ impl CloudKeys {
             || !config.policy().is_valid()
         {
             return Err(
-                "Confidential Cloud keys need an https origin, 1 to 64 unique allowed orgs or all orgs, at most 16 unique monitoring keys and valid limits, and all orgs a per-key rate limit"
+                "Confidential Cloud keys need an https origin, 1 to 64 unique allowed orgs or all orgs, at most 16 unique monitoring keys and valid limits, and all orgs a default rate limit"
                     .into(),
             );
         }
         whoami_url.set_path(WHOAMI_PATH);
+        let mut query_params: Vec<(&str, &str)> = Vec::new();
         if !config.all_orgs && config.usage_url.is_none() {
-            whoami_url.set_query(Some("checkCredits=false"));
+            query_params.push(("checkCredits", "false"));
+        }
+        if config.all_orgs {
+            query_params.push(("scope", "public"));
+        } else if let Some(deployment_id) = &config.deployment_id {
+            query_params.push(("deployment", deployment_id.as_str()));
+        }
+        if !query_params.is_empty() {
+            whoami_url.query_pairs_mut().extend_pairs(query_params);
         }
         Ok(Self {
             inner: Arc::new(CloudKeysInner {
@@ -211,17 +327,33 @@ impl CloudKeys {
                 cleared_at: Mutex::new(None),
                 limited_at: Mutex::new(None),
                 answer_ttl: ANSWER_TTL,
-                stale_ttl: STALE_TTL,
+                stale_ttl,
+                key_limits: None,
             }),
         })
     }
 
-    /// Shorter answer times, for tests.
+    /// Publish accepted org limits directly into `limits` on every refresh
+    /// (foreground or background).
     #[must_use]
-    pub fn with_ttls(mut self, answer_ttl: Duration, stale_ttl: Duration) -> Self {
+    pub fn with_key_limits(mut self, limits: Arc<KeyLimits>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.key_limits = Some(limits);
+        }
+        self
+    }
+
+    /// Shorter answer times, for tests. Pass `None` for `stale_ttl` to disable
+    /// the stale age cap.
+    #[must_use]
+    pub fn with_ttls(
+        mut self,
+        answer_ttl: Duration,
+        stale_ttl: impl Into<Option<Duration>>,
+    ) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.answer_ttl = answer_ttl;
-            inner.stale_ttl = stale_ttl;
+            inner.stale_ttl = stale_ttl.into();
         }
         self
     }
@@ -233,12 +365,25 @@ impl CloudKeys {
     ///
     /// Returns [`NoAnswer`] when Confidential Cloud gives none.
     pub async fn lookup(&self, bearer: &str) -> Result<Option<String>, NoAnswer> {
+        self.lookup_with_limits(bearer)
+            .await
+            .map(|opt| opt.map(|key| key.key_id))
+    }
+
+    /// The record ID, org ID, and optional per-org limits of a live key of an
+    /// allowed org, or `None` for any other key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoAnswer`] when Confidential Cloud gives none.
+    pub async fn lookup_with_limits(&self, bearer: &str) -> Result<Option<VerifiedKey>, NoAnswer> {
         if !is_inference_key(bearer) {
             return Ok(None);
         }
         let digest: [u8; 32] = Sha256::digest(bearer.as_bytes()).into();
         if let Ok((kept, elapsed, is_live)) =
-            self.inner.kept_meta(&digest, self.inner.answer_ttl, false)
+            self.inner
+                .kept_meta(&digest, Some(self.inner.answer_ttl), false)
         {
             // Proactively refresh active live keys in the last quarter of their
             // TTL so callers do not pay a synchronous whoami RTT on TTFT.
@@ -283,7 +428,7 @@ impl CloudKeys {
                         return result;
                     }
                     // Leader dropped before finishing; re-check cache or fall through.
-                    if let Ok(kept) = self.kept(&digest, self.inner.answer_ttl, false) {
+                    if let Ok(kept) = self.kept(&digest, Some(self.inner.answer_ttl), false) {
                         return Ok(kept);
                     }
                 }
@@ -330,21 +475,21 @@ impl CloudKeys {
     }
 
     #[cfg(test)]
-    fn stale(&self, digest: &[u8; 32]) -> Result<Option<String>, NoAnswer> {
+    fn stale(&self, digest: &[u8; 32]) -> Result<Option<VerifiedKey>, NoAnswer> {
         self.inner.stale(digest)
     }
 
     #[cfg(test)]
-    fn complete(&self, digest: [u8; 32], answer: Answer) -> Result<Option<String>, NoAnswer> {
+    fn complete(&self, digest: [u8; 32], answer: Answer) -> Result<Option<VerifiedKey>, NoAnswer> {
         self.inner.complete(digest, answer)
     }
 
     fn kept(
         &self,
         digest: &[u8; 32],
-        age: Duration,
+        age: Option<Duration>,
         live_only: bool,
-    ) -> Result<Option<String>, NoAnswer> {
+    ) -> Result<Option<VerifiedKey>, NoAnswer> {
         self.inner.kept(digest, age, live_only)
     }
 
@@ -359,10 +504,16 @@ impl CloudKeysInner {
         &self,
         digest: [u8; 32],
         bearer: &str,
-    ) -> Result<Option<String>, NoAnswer> {
+    ) -> Result<Option<VerifiedKey>, NoAnswer> {
         let asked = Instant::now();
         match self.ask(bearer).await {
             Ok(key) => self.complete(digest, Answer { asked, key }),
+            Err(Unanswered::MalformedLimits { expires_at }) => {
+                if let Some(new_expires_at) = expires_at {
+                    self.tighten_expiry(&digest, asked, new_expires_at);
+                }
+                self.stale(&digest)
+            }
             Err(Unanswered::Down) => self.stale(&digest),
             // Cloud limits the gateway's address after refused keys, which a
             // caller can cause: no stale answer then, or a revoked key could
@@ -373,6 +524,21 @@ impl CloudKeysInner {
                 self.mark_limited(Instant::now());
                 Err(NoAnswer)
             }
+        }
+    }
+
+    /// Persist a newly imposed or tighter `expiresAt` from an authorized `200`
+    /// whose `limits` failed validation so stale serving cannot outlive it.
+    fn tighten_expiry(&self, digest: &[u8; 32], asked: Instant, new_expires_at: SystemTime) {
+        let mut answers = self.lock();
+        if let Some(kept) = answers.get_mut(digest)
+            && kept.asked < asked
+            && let Some(kept_key) = kept.key.as_mut()
+            && kept_key
+                .expires_at
+                .is_none_or(|existing| new_expires_at < existing)
+        {
+            kept_key.expires_at = Some(new_expires_at);
         }
     }
 
@@ -389,10 +555,11 @@ impl CloudKeysInner {
         *limited_at = Some(limited_at.map_or(at, |kept| kept.max(at)));
     }
 
-    /// A kept live answer within the stale time, unless it comes from a
-    /// check that started no later than a `429`: an older `200` that
-    /// completes after the `429` must not outlive its minute.
-    fn stale(&self, digest: &[u8; 32]) -> Result<Option<String>, NoAnswer> {
+    /// A kept live answer within the stale time (or unbounded when `stale_ttl`
+    /// is `None`), unless it comes from a check that started no later than a
+    /// `429`: an older `200` that completes after the `429` must not outlive
+    /// its minute.
+    fn stale(&self, digest: &[u8; 32]) -> Result<Option<VerifiedKey>, NoAnswer> {
         let limited_at = *self
             .limited_at
             .lock()
@@ -410,7 +577,11 @@ impl CloudKeysInner {
     /// so a 200 that Cloud gave before a revocation cannot undo it. A full
     /// cache is cleared, which may drop a refusal: a live answer from a check
     /// that started before the clear is no answer (503).
-    fn complete(&self, digest: [u8; 32], mut answer: Answer) -> Result<Option<String>, NoAnswer> {
+    fn complete(
+        &self,
+        digest: [u8; 32],
+        mut answer: Answer,
+    ) -> Result<Option<VerifiedKey>, NoAnswer> {
         if answer.key.is_none() {
             answer.asked = Instant::now();
         }
@@ -423,26 +594,35 @@ impl CloudKeysInner {
         if decision.is_some() && cleared_at.is_some_and(|at| answer.asked <= at) {
             return Err(NoAnswer);
         }
-        if let Some(kept) = answers.get_mut(&digest) {
+        let result = if let Some(kept) = answers.get_mut(&digest) {
             if kept.asked < answer.asked {
                 *kept = answer;
             }
-            return Ok(live(kept));
+            live(kept)
+        } else {
+            if answers.len() >= MAX_KEPT {
+                answers.clear();
+                *cleared_at = Some(Instant::now());
+            }
+            answers.insert(digest, answer);
+            decision
+        };
+        drop(cleared_at);
+        drop(answers);
+        if let Some(ref verified) = result
+            && let Some(limits) = &self.key_limits
+        {
+            limits.set_org_policy(&verified.limit_key(), verified.limits, verified.observed_at);
         }
-        if answers.len() >= MAX_KEPT {
-            answers.clear();
-            *cleared_at = Some(Instant::now());
-        }
-        answers.insert(digest, answer);
-        Ok(decision)
+        Ok(result)
     }
 
     fn kept(
         &self,
         digest: &[u8; 32],
-        age: Duration,
+        age: Option<Duration>,
         live_only: bool,
-    ) -> Result<Option<String>, NoAnswer> {
+    ) -> Result<Option<VerifiedKey>, NoAnswer> {
         self.kept_meta(digest, age, live_only)
             .map(|(decision, _, _)| decision)
     }
@@ -450,9 +630,9 @@ impl CloudKeysInner {
     fn kept_meta(
         &self,
         digest: &[u8; 32],
-        age: Duration,
+        age: Option<Duration>,
         live_only: bool,
-    ) -> Result<(Option<String>, Duration, bool), NoAnswer> {
+    ) -> Result<(Option<VerifiedKey>, Duration, bool), NoAnswer> {
         let answers = self.lock();
         // A kept live answer whose key has expired since is a refusal, also
         // in the stale window: the key is known to be expired (401, not 503).
@@ -460,7 +640,9 @@ impl CloudKeysInner {
             .get(digest)
             .and_then(|answer| {
                 let elapsed = answer.asked.elapsed();
-                if elapsed >= age || (live_only && answer.key.is_none()) {
+                if age.is_some_and(|max_age| elapsed >= max_age)
+                    || (live_only && answer.key.is_none())
+                {
                     return None;
                 }
                 let decision = live(answer);
@@ -470,7 +652,7 @@ impl CloudKeysInner {
             .ok_or(NoAnswer)
     }
 
-    async fn ask(&self, bearer: &str) -> Result<Option<(String, Option<SystemTime>)>, Unanswered> {
+    async fn ask(&self, bearer: &str) -> Result<Option<KeptKey>, Unanswered> {
         let response = self
             .http
             .get(self.whoami_url.clone())
@@ -489,21 +671,22 @@ impl CloudKeysInner {
         let body = crate::admin_client::bounded_body(response, MAX_ANSWER_BYTES)
             .await
             .map_err(|_| Unanswered::Down)?;
-        let whoami: Whoami = serde_json::from_slice(&body).map_err(|_| Unanswered::Down)?;
+        let whoami: WhoamiAuth = serde_json::from_slice(&body).map_err(|_| Unanswered::Down)?;
         // The record ID keys limits and log pseudonyms: a malformed one is
         // no answer, not a shared identity.
-        if whoami.key_id.is_empty()
-            || whoami.key_id.len() > 128
-            || !whoami
-                .key_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+        if !is_safe_id(&whoami.key_id) {
             return Err(Unanswered::Down);
         }
-        let allowed = whoami.org_id.is_some_and(|org| {
-            !org.is_empty() && (self.all_orgs || self.allowed_orgs.contains(&org))
-        }) || self.monitoring_key_ids.contains(&whoami.key_id);
+        let org_id = whoami.org_id.filter(|org| !org.is_empty());
+        let allowed = org_id
+            .as_ref()
+            .is_some_and(|org| self.all_orgs || self.allowed_orgs.contains(org))
+            || self.monitoring_key_ids.contains(&whoami.key_id);
+        // Apply explicit org denials before parsing expiry or limits so a
+        // malformed optional field can never prevent revoking a cached key.
+        if !allowed {
+            return Ok(None);
+        }
         let expires_at = match whoami.expires_at {
             Some(at) => Some(SystemTime::from(
                 time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
@@ -511,7 +694,33 @@ impl CloudKeysInner {
             )),
             None => None,
         };
-        Ok(allowed.then_some((whoami.key_id, expires_at)))
+        // Apply explicit expiry denials before validating limits for the same
+        // reason: an already-expired key must replace any stale cached answer.
+        if expires_at.is_some_and(|at| at <= SystemTime::now()) {
+            return Ok(None);
+        }
+        let envelope: WhoamiLimitsEnvelope = serde_json::from_slice(&body)
+            .map_err(|_| Unanswered::MalformedLimits { expires_at })?;
+        let limits = match envelope.limits {
+            Some(parsed) => {
+                let policy = KeyPolicy {
+                    rate_limit: parsed.rate_limit,
+                    token_budget: None,
+                    concurrency: parsed.concurrency,
+                };
+                if !policy.is_valid() {
+                    return Err(Unanswered::MalformedLimits { expires_at });
+                }
+                (!policy.is_unlimited()).then_some(policy)
+            }
+            None => None,
+        };
+        Ok(Some(KeptKey {
+            key_id: whoami.key_id,
+            org_id,
+            expires_at,
+            limits,
+        }))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 32], Answer>> {
@@ -525,18 +734,35 @@ impl CloudKeysInner {
 enum Unanswered {
     /// No answer, a `5xx`, or an answer that is not a whoami.
     Down,
+    /// Authorized `200` whose `limits` failed validation; carries any validated
+    /// future `expiresAt` so stale cache entries cannot outlive it.
+    MalformedLimits { expires_at: Option<SystemTime> },
     /// `429`: Cloud limits the gateway's address.
     Limited,
 }
 
-/// A kept answer as a decision: the record ID of a live key before its
-/// expiry, `None` for a refusal or an expired key.
-fn live(answer: &Answer) -> Option<String> {
-    answer.key.as_ref().and_then(|(key_id, expires_at)| {
-        expires_at
+/// A kept answer as a decision: the record ID, org ID, and optional per-org
+/// limits of a live key before its expiry, `None` for a refusal or an expired
+/// key.
+fn live(answer: &Answer) -> Option<VerifiedKey> {
+    answer.key.as_ref().and_then(|kept| {
+        kept.expires_at
             .is_none_or(|at| SystemTime::now() < at)
-            .then(|| key_id.clone())
+            .then(|| VerifiedKey {
+                key_id: kept.key_id.clone(),
+                org_id: kept.org_id.clone(),
+                limits: kept.limits,
+                observed_at: answer.asked,
+            })
     })
+}
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn is_inference_key(bearer: &str) -> bool {
@@ -552,18 +778,60 @@ fn is_inference_key(bearer: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn keys() -> CloudKeys {
-        let config = Config {
+    fn base_config() -> Config {
+        Config {
             origin: "https://cloud.test".into(),
             allowed_orgs: vec!["org-tenant".into()],
             all_orgs: false,
+            deployment_id: None,
+            stale_ttl_seconds: None,
             monitoring_key_ids: Vec::new(),
             rate_limit: None,
             concurrency: None,
             usage_url: None,
             location: None,
+        }
+    }
+
+    fn keys() -> CloudKeys {
+        CloudKeys::new(&base_config(), None, None).unwrap_or_else(|_| unreachable!())
+    }
+
+    fn kept(id: &str, expires_at: Option<SystemTime>, limits: Option<KeyPolicy>) -> KeptKey {
+        KeptKey {
+            key_id: id.to_owned(),
+            org_id: Some("org-tenant".to_owned()),
+            expires_at,
+            limits,
+        }
+    }
+
+    fn verified(id: &str, limits: Option<KeyPolicy>, observed_at: Instant) -> VerifiedKey {
+        VerifiedKey {
+            key_id: id.to_owned(),
+            org_id: Some("org-tenant".to_owned()),
+            limits,
+            observed_at,
+        }
+    }
+
+    #[test]
+    fn limit_key_is_org_scoped_with_key_fallback_for_orgless_monitors() {
+        let now = Instant::now();
+        let org_key = VerifiedKey {
+            key_id: "ik-1".into(),
+            org_id: Some("org-acme".into()),
+            limits: None,
+            observed_at: now,
         };
-        CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!())
+        assert_eq!(org_key.limit_key(), "org:org-acme");
+        let monitor = VerifiedKey {
+            key_id: "ik-monitor".into(),
+            org_id: None,
+            limits: None,
+            observed_at: now,
+        };
+        assert_eq!(monitor.limit_key(), "key:ik-monitor");
     }
 
     #[test]
@@ -580,15 +848,19 @@ mod tests {
         assert_eq!(keys.complete([1; 32], refusal), Ok(None));
         let delayed = Answer {
             asked: before + Duration::from_millis(2),
-            key: Some(("ik-live".to_owned(), None)),
+            key: Some(kept("ik-live", None, None)),
         };
         assert_eq!(keys.complete([1; 32], delayed), Ok(None));
         std::thread::sleep(Duration::from_millis(5));
+        let later_asked = Instant::now();
         let later = Answer {
-            asked: Instant::now(),
-            key: Some(("ik-live".to_owned(), None)),
+            asked: later_asked,
+            key: Some(kept("ik-live", None, None)),
         };
-        assert_eq!(keys.complete([1; 32], later), Ok(Some("ik-live".into())));
+        assert_eq!(
+            keys.complete([1; 32], later),
+            Ok(Some(verified("ik-live", None, later_asked)))
+        );
     }
 
     #[test]
@@ -604,11 +876,110 @@ mod tests {
             [1; 32],
             Answer {
                 asked,
-                key: Some(("ik-live".to_owned(), Some(expired))),
+                key: Some(kept("ik-live", Some(expired), None)),
             },
         );
         assert_eq!(keys.stale(&[1; 32]), Ok(None));
         assert_eq!(keys.stale(&[2; 32]), Err(NoAnswer));
+    }
+
+    #[test]
+    fn unbounded_stale_ttl_serves_old_live_keys_but_still_honors_expiry_and_429() {
+        let config = Config {
+            stale_ttl_seconds: Some(0),
+            ..base_config()
+        };
+        let keys = CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!());
+        assert_eq!(keys.inner.stale_ttl, None);
+
+        let old = Instant::now()
+            .checked_sub(STALE_TTL + Duration::from_secs(3_600))
+            .unwrap_or_else(Instant::now);
+        let custom_limits = Some(KeyPolicy {
+            rate_limit: Some(RateLimit {
+                requests_per_minute: 2_000,
+                burst: Some(200),
+            }),
+            token_budget: None,
+            concurrency: Some(64),
+        });
+        keys.lock().insert(
+            [1; 32],
+            Answer {
+                asked: old,
+                key: Some(kept("ik-live", None, custom_limits)),
+            },
+        );
+        assert_eq!(
+            keys.stale(&[1; 32]),
+            Ok(Some(verified("ik-live", custom_limits, old)))
+        );
+
+        // Expired key is still refused (401) even with unbounded stale_ttl.
+        let expired = SystemTime::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        keys.lock().insert(
+            [2; 32],
+            Answer {
+                asked: old,
+                key: Some(kept("ik-expired", Some(expired), None)),
+            },
+        );
+        assert_eq!(keys.stale(&[2; 32]), Ok(None));
+
+        // Refusals are never served stale.
+        keys.lock().insert(
+            [3; 32],
+            Answer {
+                asked: old,
+                key: None,
+            },
+        );
+        assert_eq!(keys.stale(&[3; 32]), Err(NoAnswer));
+
+        // A 429 still blocks older live answers from stale serving.
+        keys.mark_limited(Instant::now());
+        assert_eq!(keys.stale(&[1; 32]), Err(NoAnswer));
+    }
+
+    #[test]
+    fn stale_ttl_seconds_config_validation() {
+        let with_stale = |stale_ttl_seconds| Config {
+            stale_ttl_seconds,
+            ..base_config()
+        };
+        assert_eq!(
+            CloudKeys::new(&with_stale(None), None, None)
+                .unwrap_or_else(|_| unreachable!())
+                .inner
+                .stale_ttl,
+            Some(STALE_TTL)
+        );
+        assert_eq!(
+            CloudKeys::new(&with_stale(Some(0)), None, None)
+                .unwrap_or_else(|_| unreachable!())
+                .inner
+                .stale_ttl,
+            None
+        );
+        assert_eq!(
+            CloudKeys::new(&with_stale(Some(MIN_STALE_TTL_SECONDS)), None, None)
+                .unwrap_or_else(|_| unreachable!())
+                .inner
+                .stale_ttl,
+            Some(Duration::from_secs(MIN_STALE_TTL_SECONDS))
+        );
+        assert_eq!(
+            CloudKeys::new(&with_stale(Some(MAX_STALE_TTL_SECONDS)), None, None)
+                .unwrap_or_else(|_| unreachable!())
+                .inner
+                .stale_ttl,
+            Some(Duration::from_secs(MAX_STALE_TTL_SECONDS))
+        );
+        for bad in [1, 59, MAX_STALE_TTL_SECONDS + 1] {
+            assert!(CloudKeys::new(&with_stale(Some(bad)), None, None).is_err());
+        }
     }
 
     fn fill(keys: &CloudKeys, asked: Instant, count: usize) {
@@ -623,16 +994,11 @@ mod tests {
     #[test]
     fn the_org_and_monitoring_key_lists_are_bounded_and_unique() {
         let config = |orgs: usize, monitors: usize, repeat: bool| Config {
-            origin: "https://cloud.test".into(),
             allowed_orgs: (0..orgs)
                 .map(|n| format!("org-{}", if repeat { 0 } else { n }))
                 .collect(),
-            all_orgs: false,
             monitoring_key_ids: (0..monitors).map(|n| format!("ik-{n}")).collect(),
-            rate_limit: None,
-            concurrency: None,
-            usage_url: None,
-            location: None,
+            ..base_config()
         };
         assert!(CloudKeys::new(&config(64, 16, false), None, None).is_ok());
         let all = |orgs| Config {
@@ -651,6 +1017,31 @@ mod tests {
             ..all(0)
         };
         assert!(CloudKeys::new(&unlimited, None, None).is_err());
+        // deploymentId cannot be combined with allOrgs or contain unsafe chars.
+        assert!(
+            CloudKeys::new(
+                &Config {
+                    deployment_id: Some("dep-123".into()),
+                    ..all(0)
+                },
+                None,
+                None
+            )
+            .is_err()
+        );
+        for bad_dep in ["", "dep 123", "dep?x=1", "dep/1"] {
+            assert!(
+                CloudKeys::new(
+                    &Config {
+                        deployment_id: Some(bad_dep.into()),
+                        ..base_config()
+                    },
+                    None,
+                    None
+                )
+                .is_err()
+            );
+        }
         for bad in [
             config(0, 0, false),
             config(65, 0, false),
@@ -662,33 +1053,43 @@ mod tests {
     }
 
     #[test]
-    fn only_a_gateway_of_some_orgs_without_usage_reports_asks_for_no_credits() {
-        let asks = |all_orgs: bool, usage: bool| {
+    fn whoami_query_sets_credits_and_scope_or_deployment() {
+        let asks = |all_orgs: bool, usage: bool, deployment_id: Option<&str>| {
             let config = Config {
-                origin: "https://cloud.test".into(),
                 allowed_orgs: if all_orgs {
                     Vec::new()
                 } else {
                     vec!["org-tenant".into()]
                 },
                 all_orgs,
-                monitoring_key_ids: Vec::new(),
+                deployment_id: deployment_id.map(str::to_owned),
                 rate_limit: Some(RateLimit {
                     requests_per_minute: 60,
                     burst: None,
                 }),
-                concurrency: None,
                 usage_url: usage.then(|| "https://usage.test/inference/usage".into()),
                 location: usage.then(|| "here".into()),
+                ..base_config()
             };
             let keys = CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!());
             keys.inner.whoami_url.to_string()
         };
         let whoami = "https://cloud.test/inference/whoami";
-        assert_eq!(asks(false, false), format!("{whoami}?checkCredits=false"));
-        assert_eq!(asks(false, true), whoami);
-        assert_eq!(asks(true, false), whoami);
-        assert_eq!(asks(true, true), whoami);
+        assert_eq!(
+            asks(false, false, None),
+            format!("{whoami}?checkCredits=false")
+        );
+        assert_eq!(asks(false, true, None), whoami);
+        assert_eq!(
+            asks(false, false, Some("dep-123")),
+            format!("{whoami}?checkCredits=false&deployment=dep-123")
+        );
+        assert_eq!(
+            asks(false, true, Some("dep-123")),
+            format!("{whoami}?deployment=dep-123")
+        );
+        assert_eq!(asks(true, false, None), format!("{whoami}?scope=public"));
+        assert_eq!(asks(true, true, None), format!("{whoami}?scope=public"));
     }
 
     #[test]
@@ -700,26 +1101,35 @@ mod tests {
                 .checked_sub(Duration::from_millis(ms))
                 .unwrap_or_else(Instant::now)
         };
-        let live = || Some(("ik-live".to_owned(), None));
         keys.mark_limited(ago(50));
+        let older_asked = ago(100);
         let older = Answer {
-            asked: ago(100),
-            key: live(),
+            asked: older_asked,
+            key: Some(kept("ik-live", None, None)),
         };
-        assert_eq!(keys.complete([1; 32], older), Ok(Some("ik-live".into())));
+        assert_eq!(
+            keys.complete([1; 32], older),
+            Ok(Some(verified("ik-live", None, older_asked)))
+        );
         assert_eq!(keys.stale(&[1; 32]), Err(NoAnswer));
         // A check that started after the 429 is used stale again.
+        let newer_asked = ago(20);
         let newer = Answer {
-            asked: ago(20),
-            key: live(),
+            asked: newer_asked,
+            key: Some(kept("ik-live", None, None)),
         };
-        assert_eq!(keys.complete([1; 32], newer), Ok(Some("ik-live".into())));
-        assert_eq!(keys.stale(&[1; 32]), Ok(Some("ik-live".into())));
+        assert_eq!(
+            keys.complete([1; 32], newer),
+            Ok(Some(verified("ik-live", None, newer_asked)))
+        );
+        assert_eq!(
+            keys.stale(&[1; 32]),
+            Ok(Some(verified("ik-live", None, newer_asked)))
+        );
     }
 
     #[test]
     fn an_older_200_never_undoes_a_newer_refusal() {
-        let live_key = || Some(("ik-live".to_owned(), None));
         let keys = keys();
         // Explicit offsets: consecutive Instant::now() calls can be equal.
         let earlier = Instant::now()
@@ -732,7 +1142,7 @@ mod tests {
         assert_eq!(keys.complete([1; 32], refusal), Ok(None));
         let older = Answer {
             asked: earlier,
-            key: live_key(),
+            key: Some(kept("ik-live", None, None)),
         };
         assert_eq!(keys.complete([1; 32], older), Ok(None));
         // A full cache is cleared, refusal included: a 200 from a check that
@@ -746,31 +1156,39 @@ mod tests {
         assert_eq!(keys.lock().len(), 1);
         let older = Answer {
             asked: earlier,
-            key: live_key(),
+            key: Some(kept("ik-live", None, None)),
         };
         assert_eq!(keys.complete([1; 32], older), Err(NoAnswer));
+        let newer_asked = Instant::now() + Duration::from_millis(1);
         let newer = Answer {
-            asked: Instant::now() + Duration::from_millis(1),
-            key: live_key(),
+            asked: newer_asked,
+            key: Some(kept("ik-live", None, None)),
         };
-        assert_eq!(keys.complete([1; 32], newer), Ok(Some("ik-live".into())));
+        assert_eq!(
+            keys.complete([1; 32], newer),
+            Ok(Some(verified("ik-live", None, newer_asked)))
+        );
     }
 
     #[test]
     fn a_newer_refusal_replaces_a_kept_live_answer() {
         let keys = keys();
+        let live_asked = Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap_or_else(Instant::now);
         let live = Answer {
-            asked: Instant::now()
-                .checked_sub(Duration::from_millis(10))
-                .unwrap_or_else(Instant::now),
-            key: Some(("ik-live".to_owned(), None)),
+            asked: live_asked,
+            key: Some(kept("ik-live", None, None)),
         };
-        assert_eq!(keys.complete([1; 32], live), Ok(Some("ik-live".into())));
+        assert_eq!(
+            keys.complete([1; 32], live),
+            Ok(Some(verified("ik-live", None, live_asked)))
+        );
         let refusal = Answer {
             asked: Instant::now(),
             key: None,
         };
         assert_eq!(keys.complete([1; 32], refusal), Ok(None));
-        assert_eq!(keys.kept(&[1; 32], ANSWER_TTL, false), Ok(None));
+        assert_eq!(keys.kept(&[1; 32], Some(ANSWER_TTL), false), Ok(None));
     }
 }

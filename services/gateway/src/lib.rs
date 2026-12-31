@@ -69,6 +69,24 @@ pub enum BearerStatus {
     Invalid,
 }
 
+/// Authenticated identity for an active bearer token.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AuthenticatedKey {
+    /// Stable key record ID used for audit logs, metrics, usage reports, and routing.
+    pub key_id: String,
+    /// Limiter identity that keys rate limits and concurrency (`key_id` in
+    /// admin mode, `org:<org_id>` in Confidential Cloud mode).
+    pub limit_key: String,
+}
+
+/// Outcome of authenticating one bearer token, including its limiter key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuthStatus {
+    Active(AuthenticatedKey),
+    Revoked(String),
+    Invalid,
+}
+
 pub trait ApiKeyVerifier: Send + Sync + 'static {
     fn verify_bearer(&self, bearer: &str) -> Option<String>;
 
@@ -96,6 +114,27 @@ pub trait ApiKeyVerifier: Send + Sync + 'static {
             } else {
                 Ok(BearerStatus::Invalid)
             }
+        })
+    }
+
+    /// Classify a bearer as active (with its key ID and limiter key), revoked,
+    /// or invalid in one step.
+    ///
+    /// Default delegates to [`Self::authenticate_bearer`] and uses `key_id` as
+    /// the limiter key (admin mode and test verifiers).
+    fn authenticate_with_limit_key<'a>(
+        &'a self,
+        bearer: &'a str,
+    ) -> BoxFuture<'a, Result<AuthStatus, NoAnswer>> {
+        Box::pin(async move {
+            Ok(match self.authenticate_bearer(bearer).await? {
+                BearerStatus::Active(key_id) => AuthStatus::Active(AuthenticatedKey {
+                    limit_key: key_id.clone(),
+                    key_id,
+                }),
+                BearerStatus::Revoked(key_id) => AuthStatus::Revoked(key_id),
+                BearerStatus::Invalid => AuthStatus::Invalid,
+            })
         })
     }
 
@@ -596,18 +635,22 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     }
-    let (key_id, salt) = match authentication {
-        Authentication::Active(key_id, salt) => (key_id, salt),
+    let (key_id, limit_key, salt) = match authentication {
+        Authentication::Active {
+            key_id,
+            limit_key,
+            salt,
+        } => (key_id, limit_key, salt),
         Authentication::Revoked(key_id) => return revoked_key(&state, &key_id),
         Authentication::Invalid => return unauthorized(&state),
     };
     let key_updates = state.keys.subscribe_key_updates();
     // Without usage recording no request is charged, so a budget never
     // trips: refuse the key instead of serving it without a limit.
-    let admitted = if state.usage.is_none() && state.keys.has_token_budget(&key_id) {
+    let admitted = if state.usage.is_none() && state.keys.has_token_budget(&limit_key) {
         Err(key_limits::LimitRejection::SpendNotRecorded)
     } else {
-        state.keys.admit(&key_id)
+        state.keys.admit(&limit_key)
     };
     if let Err(rejection) = admitted {
         // The handler, not the middleware, refuses a per-key limit after the
@@ -651,11 +694,12 @@ async fn proxy_inference(state: Arc<AppState>, request: Request, api: Api) -> Re
         )
         .await;
     }
-    // The key's slot is taken before the body is read, so a key cannot hold
-    // more global and per-address slots in the body read than its limit.
+    // The limiter's slot (per-key in admin mode, per-org in Cloud mode) is
+    // taken before the body is read, so one key or org cannot hold more global
+    // and per-address slots in the body read than its limit.
     let Ok(key_slot) = state
         .protection
-        .key_slot(&key_id, state.keys.concurrency(&key_id))
+        .key_slot(&limit_key, state.keys.concurrency(&limit_key))
     else {
         state
             .metrics
@@ -1601,7 +1645,11 @@ fn derive_cache_salt(key_salt: &str, partition_key: Option<&str>) -> String {
 }
 
 enum Authentication {
-    Active(String, String),
+    Active {
+        key_id: String,
+        limit_key: String,
+        salt: String,
+    },
     Revoked(String),
     Invalid,
 }
@@ -1620,17 +1668,21 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Authentic
     if bearer.is_empty() || bearer.len() > 256 {
         return Some(Authentication::Invalid);
     }
-    let authentication = match state.keys.authenticate_bearer(bearer).await.ok()? {
-        BearerStatus::Active(key_id) => {
+    let authentication = match state.keys.authenticate_with_limit_key(bearer).await.ok()? {
+        AuthStatus::Active(authenticated) => {
             // A domain-specific MAC keyed by the bearer is stable across
             // gateway replicas and changes when the credential changes.
             let mut mac = Hmac::<Sha256>::new_from_slice(bearer.as_bytes())
                 .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
             mac.update(b"confidential.ai/gateway-cache-salt/v1");
-            Authentication::Active(key_id, hex::encode(mac.finalize().into_bytes()))
+            Authentication::Active {
+                key_id: authenticated.key_id,
+                limit_key: authenticated.limit_key,
+                salt: hex::encode(mac.finalize().into_bytes()),
+            }
         }
-        BearerStatus::Revoked(key_id) => Authentication::Revoked(key_id),
-        BearerStatus::Invalid => Authentication::Invalid,
+        AuthStatus::Revoked(key_id) => Authentication::Revoked(key_id),
+        AuthStatus::Invalid => Authentication::Invalid,
     };
     Some(authentication)
 }

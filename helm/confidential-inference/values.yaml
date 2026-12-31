@@ -252,9 +252,20 @@ gateway:
     address: 192.0.2.10
     allowedOrgs: []
     allOrgs: false
+    # Optional dedicated Cloud deployment ID sent as ?deployment=<id> to
+    # /inference/whoami. Never set with allOrgs: true (which sends
+    # ?scope=public).
+    deploymentId: ""
+    # How long a kept live answer is still used while Confidential Cloud gives
+    # no answer (not a 429): 0 (unbounded, until Cloud answers again or the key
+    # reaches expiresAt) or 60 to 604800 seconds (the gateway default is 600).
+    # staleTtlSeconds: 600
     # The operator's monitoring keys, by Cloud record ID (ik-...), served
     # whatever their org; any other key of the operator's org is refused.
     monitoringKeyIds: []
+    # Default per-organization limits (rateLimit {requestsPerMinute, burst},
+    # concurrency), shared across all API keys of each org. Overridden per
+    # field when /inference/whoami returns optional org `limits`.
     keyDefaults: {}
     usageUrl: https://usage.example.invalid
     location: ""
