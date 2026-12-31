@@ -618,7 +618,12 @@ impl ApiKeyVerifier for KeyStore {
 
     fn lookup<'a>(&'a self, bearer: &'a str) -> BoxFuture<'a, Result<Option<String>, NoAnswer>> {
         match &self.cloud {
-            Some(cloud) => Box::pin(cloud.lookup(bearer)),
+            Some(cloud) => Box::pin(async move {
+                Ok(cloud.lookup_with_limits(bearer).await?.map(|key| {
+                    self.limits.set_key_policy(&key.key_id, key.limits);
+                    key.key_id
+                }))
+            }),
             None => Box::pin(std::future::ready(Ok(self.verify(bearer)))),
         }
     }
@@ -629,8 +634,11 @@ impl ApiKeyVerifier for KeyStore {
     ) -> BoxFuture<'a, Result<BearerStatus, NoAnswer>> {
         match &self.cloud {
             Some(cloud) => Box::pin(async move {
-                Ok(match cloud.lookup(bearer).await? {
-                    Some(id) => BearerStatus::Active(id),
+                Ok(match cloud.lookup_with_limits(bearer).await? {
+                    Some(key) => {
+                        self.limits.set_key_policy(&key.key_id, key.limits);
+                        BearerStatus::Active(key.key_id)
+                    }
                     None => BearerStatus::Invalid,
                 })
             }),

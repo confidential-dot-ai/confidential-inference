@@ -12,6 +12,7 @@ use std::{
 use axum::{
     Router,
     body::{Body, to_bytes},
+    extract::RawQuery,
     http::{HeaderMap, Request, StatusCode, header},
     response::IntoResponse,
     routing::{get, post},
@@ -36,6 +37,7 @@ fn key(c: char) -> String {
 #[derive(Default)]
 struct Cloud {
     answers: Mutex<HashMap<String, (StatusCode, String)>>,
+    queries: Mutex<Vec<Option<String>>>,
     down: AtomicBool,
     slow: AtomicBool,
     served: AtomicUsize,
@@ -52,6 +54,13 @@ impl Cloud {
     fn served(&self) -> usize {
         self.served.load(Ordering::SeqCst)
     }
+
+    fn queries(&self) -> Vec<Option<String>> {
+        self.queries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 async fn start_cloud(
@@ -67,30 +76,37 @@ async fn start_cloud(
     .await?;
     let app = Router::new().route(
         WHOAMI_PATH,
-        get(move |headers: HeaderMap| async move {
-            cloud.served.fetch_add(1, Ordering::SeqCst);
-            if cloud.slow.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            if cloud.down.load(Ordering::SeqCst) {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            let bearer = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .unwrap_or_default();
-            let answer = cloud
-                .answers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(bearer)
-                .cloned();
-            match answer {
-                Some((status, body)) => (status, body).into_response(),
-                None => StatusCode::UNAUTHORIZED.into_response(),
-            }
-        }),
+        get(
+            move |headers: HeaderMap, RawQuery(query): RawQuery| async move {
+                cloud.served.fetch_add(1, Ordering::SeqCst);
+                cloud
+                    .queries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(query);
+                if cloud.slow.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if cloud.down.load(Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let bearer = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .unwrap_or_default();
+                let answer = cloud
+                    .answers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(bearer)
+                    .cloned();
+                match answer {
+                    Some((status, body)) => (status, body).into_response(),
+                    None => StatusCode::UNAUTHORIZED.into_response(),
+                }
+            },
+        ),
     );
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
@@ -101,18 +117,19 @@ async fn start_cloud(
 async fn store(
     cloud: Arc<Cloud>,
     answer_ttl: Duration,
-    stale_ttl: Duration,
+    stale_ttl: impl Into<Option<Duration>>,
     policy: KeyPolicy,
 ) -> Result<KeyStore, Box<dyn std::error::Error>> {
-    store_of(cloud, answer_ttl, stale_ttl, policy, false).await
+    store_of(cloud, answer_ttl, stale_ttl, policy, false, None).await
 }
 
 async fn store_of(
     cloud: Arc<Cloud>,
     answer_ttl: Duration,
-    stale_ttl: Duration,
+    stale_ttl: impl Into<Option<Duration>>,
     policy: KeyPolicy,
     all_orgs: bool,
+    deployment_id: Option<&str>,
 ) -> Result<KeyStore, Box<dyn std::error::Error>> {
     let (address, ca) = start_cloud(cloud).await?;
     let config = Config {
@@ -123,6 +140,8 @@ async fn store_of(
             vec!["org-tenant".into()]
         },
         all_orgs,
+        deployment_id: deployment_id.map(str::to_owned),
+        stale_ttl_seconds: None,
         monitoring_key_ids: vec!["ik-monitor".into()],
         // Every org's keys are served only with a limit per key.
         rate_limit: all_orgs.then_some(RateLimit {
@@ -201,7 +220,7 @@ async fn with_all_orgs_every_org_s_live_key_is_served() -> Result<(), Box<dyn st
     cloud.answer(&keys[2], StatusCode::OK, r#"{"keyId":"ik-no-org"}"#);
     cloud.answer(&keys[3], StatusCode::PAYMENT_REQUIRED, "");
     let ttl = Duration::from_secs(60);
-    let store = store_of(cloud, ttl, ttl, KeyPolicy::default(), true).await?;
+    let store = store_of(cloud.clone(), ttl, ttl, KeyPolicy::default(), true, None).await?;
     assert_eq!(store.lookup(&keys[0]).await, Ok(Some("ik-live".into())));
     assert_eq!(store.lookup(&keys[1]).await, Ok(Some("ik-other".into())));
     // A key Cloud places in no org (or an empty one) is still refused, as is
@@ -209,6 +228,14 @@ async fn with_all_orgs_every_org_s_live_key_is_served() -> Result<(), Box<dyn st
     assert_eq!(store.lookup(&keys[2]).await, Ok(None));
     assert_eq!(store.lookup(&keys[4]).await, Ok(None));
     assert_eq!(store.lookup(&keys[3]).await, Ok(None));
+    assert!(
+        cloud
+            .queries()
+            .iter()
+            .all(|q| q.as_deref() == Some("scope=public")),
+        "allOrgs gateway sends scope=public: {:?}",
+        cloud.queries()
+    );
     Ok(())
 }
 
@@ -533,5 +560,180 @@ async fn a_stream_of_a_cloud_key_runs_to_its_end() -> Result<(), Box<dyn std::er
     let body = to_bytes(response.into_body(), 1 << 20).await?;
     let body = std::str::from_utf8(&body)?;
     assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbounded_stale_ttl_outlasts_outage_until_cloud_recovers_or_key_expires()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (live, expiring) = (key('a'), key('b'));
+    let at = |ms: i64| {
+        (time::OffsetDateTime::now_utc() + time::Duration::milliseconds(ms))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default()
+    };
+    cloud.answer(&live, StatusCode::OK, LIVE);
+    cloud.answer(
+        &expiring,
+        StatusCode::OK,
+        &format!(
+            r#"{{"keyId":"ik-expiring","orgId":"org-tenant","expiresAt":"{}"}}"#,
+            at(250)
+        ),
+    );
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(80),
+        None,
+        KeyPolicy::default(),
+    )
+    .await?;
+    assert_eq!(store.lookup(&live).await, Ok(Some("ik-live".into())));
+    assert_eq!(
+        store.lookup(&expiring).await,
+        Ok(Some("ik-expiring".into()))
+    );
+
+    // Cloud goes down past multiple answer_ttl windows: live key stays live,
+    // expiring key stops once expiresAt passes.
+    cloud.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.lookup(&live).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&expiring).await, Ok(None));
+
+    // When Cloud recovers, revocation takes effect on the next check.
+    cloud.answer(&live, StatusCode::UNAUTHORIZED, "");
+    cloud.down.store(false, Ordering::SeqCst);
+    assert_eq!(store.lookup(&live).await, Ok(None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dedicated_deployment_sends_deployment_query_param()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let live = key('a');
+    cloud.answer(&live, StatusCode::OK, LIVE);
+    let ttl = Duration::from_secs(60);
+    let store = store_of(
+        cloud.clone(),
+        ttl,
+        ttl,
+        KeyPolicy::default(),
+        false,
+        Some("dep-dedicated-1"),
+    )
+    .await?;
+    assert_eq!(store.lookup(&live).await, Ok(Some("ik-live".into())));
+    assert_eq!(
+        cloud.queries(),
+        vec![Some("checkCredits=false&deployment=dep-dedicated-1".into())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn whoami_per_key_limits_override_defaults_and_reject_invalid_values()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (default_key, custom_key, partial_key, bad_rate_key, bad_conc_key) =
+        (key('a'), key('b'), key('c'), key('d'), key('e'));
+    cloud.answer(
+        &default_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-default","orgId":"org-tenant"}"#,
+    );
+    cloud.answer(
+        &custom_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-custom","orgId":"org-tenant","limits":{"rateLimit":{"requestsPerMinute":60,"burst":3},"concurrency":32}}"#,
+    );
+    cloud.answer(
+        &partial_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-partial","orgId":"org-tenant","limits":{"concurrency":16}}"#,
+    );
+    cloud.answer(
+        &bad_rate_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-bad-rate","orgId":"org-tenant","limits":{"rateLimit":{"requestsPerMinute":0}}}"#,
+    );
+    cloud.answer(
+        &bad_conc_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-bad-conc","orgId":"org-tenant","limits":{"concurrency":0}}"#,
+    );
+
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 60,
+            burst: Some(1),
+        }),
+        token_budget: None,
+        concurrency: Some(4),
+    };
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(80),
+        Duration::from_secs(60),
+        defaults,
+    )
+    .await?;
+
+    // Key without limits uses keyDefaults.
+    assert_eq!(
+        store.lookup(&default_key).await,
+        Ok(Some("ik-default".into()))
+    );
+    assert_eq!(store.concurrency("ik-default"), Some(4));
+    assert_eq!(store.admit("ik-default"), Ok(()));
+    assert!(matches!(
+        store.admit("ik-default"),
+        Err(LimitRejection::RateLimited { .. })
+    ));
+
+    // Key with custom limits overrides both rateLimit and concurrency.
+    assert_eq!(
+        store.lookup(&custom_key).await,
+        Ok(Some("ik-custom".into()))
+    );
+    assert_eq!(store.concurrency("ik-custom"), Some(32));
+    for _ in 0..3 {
+        assert_eq!(store.admit("ik-custom"), Ok(()));
+    }
+    assert!(matches!(
+        store.admit("ik-custom"),
+        Err(LimitRejection::RateLimited { .. })
+    ));
+
+    // Key with only concurrency falls back to keyDefaults.rateLimit.
+    assert_eq!(
+        store.lookup(&partial_key).await,
+        Ok(Some("ik-partial".into()))
+    );
+    assert_eq!(store.concurrency("ik-partial"), Some(16));
+    assert_eq!(store.admit("ik-partial"), Ok(()));
+    assert!(matches!(
+        store.admit("ik-partial"),
+        Err(LimitRejection::RateLimited { .. })
+    ));
+
+    // Invalid limits in whoami are treated as NoAnswer (503), not cached.
+    assert_eq!(store.lookup(&bad_rate_key).await, Err(NoAnswer));
+    assert_eq!(store.lookup(&bad_conc_key).await, Err(NoAnswer));
+
+    // When whoami removes limits on refresh, key falls back to keyDefaults.
+    cloud.answer(
+        &custom_key,
+        StatusCode::OK,
+        r#"{"keyId":"ik-custom","orgId":"org-tenant"}"#,
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        store.lookup(&custom_key).await,
+        Ok(Some("ik-custom".into()))
+    );
+    assert_eq!(store.concurrency("ik-custom"), Some(4));
     Ok(())
 }

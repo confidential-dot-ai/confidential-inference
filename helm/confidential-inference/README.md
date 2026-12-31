@@ -73,9 +73,18 @@ reference for that contract.
 ### What the chart renders
 
 - Cloud mode is selected only by `cloudKeys` in the pinned
-  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs or `allOrgs`, key defaults).
+  `GATEWAY_RUNTIME_CONFIG` (origin, allowed orgs or `allOrgs`, optional
+  `deploymentId` and `staleTtlSeconds`, key defaults).
   `gateway.admin.*` is then not read, pinned or checked, and no allowlist
   input; switching back to `admin` checks it again.
+- `gateway.cloud.deploymentId` (optional, never with `allOrgs`) sends
+  `?deployment=<id>` to `/inference/whoami` for a dedicated deployment. A
+  shared gateway (`allOrgs: true`) sends `?scope=public`.
+- `gateway.cloud.staleTtlSeconds` (optional, default `600`) bounds how long a
+  kept live key stays live while Cloud gives no answer (not a `429`). Set `0`
+  for unbounded stale serving during a Cloud outage, or `60` to `604800`
+  seconds. The gateway still honors `expiresAt` and still refreshes every
+  45 to 60 seconds when Cloud is healthy.
 - `gateway.cloud.monitoringKeyIds` lists the operator's monitoring keys by
   Cloud record ID (`ik-...`, up to 16). Such a key is served whatever its org,
   with the same caching, expiry, revocation and `keyDefaults`; any other key
@@ -115,9 +124,12 @@ reference for that contract.
 
 ### Limits
 
-- Every key gets `gateway.cloud.keyDefaults` (`rateLimit`, `concurrency`; no
-  token budget, with or without usage events), per gateway replica like the
-  admin's key limits. `keyDefaults.concurrency` replaces
+- Every key starts with `gateway.cloud.keyDefaults` (`rateLimit`,
+  `concurrency`; no token budget, with or without usage events), per gateway
+  replica like the admin's key limits. If `/inference/whoami` returns optional
+  `limits` (`rateLimit`, `concurrency`), each present field overrides
+  `keyDefaults` for that key while cached; omitted fields fall back to
+  `keyDefaults`. Effective `concurrency` replaces
   `gateway.protection.perKeyConcurrency` when set.
 - With `keyDefaults: {}` (the default) a key has no request rate limit of its
   own, only `gateway.protection`: one key from many addresses can use the
@@ -239,10 +251,11 @@ reference for that contract.
 ### Revocation
 
 A key revoked at Confidential Cloud is served for at most a minute, extended
-to up to ten minutes only while Cloud gives no answer for a reason other than
-a `429` (which a caller can cause), and never past the `expiresAt` that
-whoami returned. A key whose whoami gives no `expiresAt` (or `null`) has no
-expiry bound at the gateway: only those windows apply.
+up to `gateway.cloud.staleTtlSeconds` (default ten minutes, or unbounded when
+`0`) only while Cloud gives no answer for a reason other than a `429` (which a
+caller can cause), and never past the `expiresAt` that whoami returned. A key
+whose whoami gives no `expiresAt` (or `null`) has no expiry bound at the
+gateway: only those windows apply.
 
 ### Operations
 

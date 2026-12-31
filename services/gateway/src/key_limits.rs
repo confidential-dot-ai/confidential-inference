@@ -76,6 +76,9 @@ pub const MAX_BUDGET_TOKENS: u64 = 1_000_000_000_000_000;
 pub const USAGE_GRACE_SECONDS: i64 = 30;
 /// At this many buckets, a new key first drops the refilled ones.
 const MAX_BUCKETS: usize = 100_000;
+/// At this many per-key override rows, a new Cloud key clears the map; each
+/// request re-applies its key's cached limits before admission.
+const MAX_POLICIES: usize = 100_000;
 /// Local tokens older than this merge into one total per key.
 const RECENT_SECONDS: i64 = 600;
 const DAY_SECONDS: i64 = 86_400;
@@ -231,6 +234,44 @@ impl KeyLimits {
     /// Set the limits of every key that has none of its own.
     pub fn set_default(&self, policy: KeyPolicy) {
         self.lock().default = policy;
+    }
+
+    /// Set or clear one key's per-key limits (Confidential Cloud keys whose
+    /// whoami returned optional `limits`). Any omitted field falls back to the
+    /// default policy. A key whose rate limit stays keeps its bucket level,
+    /// capped at the new burst, so a refresh never refills a bucket.
+    pub fn set_key_policy(&self, key_id: &str, policy: Option<KeyPolicy>) {
+        let mut inner = self.lock();
+        let effective = match policy {
+            Some(override_policy) => KeyPolicy {
+                rate_limit: override_policy.rate_limit.or(inner.default.rate_limit),
+                token_budget: override_policy.token_budget.or(inner.default.token_budget),
+                concurrency: override_policy.concurrency.or(inner.default.concurrency),
+            },
+            None => inner.default,
+        };
+        if effective == inner.default {
+            if inner.policies.remove(key_id).is_none() {
+                return;
+            }
+        } else if inner.policies.get(key_id) == Some(&effective) {
+            return;
+        } else {
+            if inner.policies.len() >= MAX_POLICIES && !inner.policies.contains_key(key_id) {
+                inner.policies.clear();
+            }
+            inner.policies.insert(key_id.to_owned(), effective);
+        }
+        match effective.rate_limit {
+            Some(rate) => {
+                if let Some(bucket) = inner.buckets.get_mut(key_id) {
+                    bucket.level = bucket.level.min(capacity(rate));
+                }
+            }
+            None => {
+                inner.buckets.remove(key_id);
+            }
+        }
     }
 
     /// Replace the limits of every key. Keys without limits are not kept.
@@ -792,5 +833,95 @@ mod tests {
         assert!(budget(1, BudgetWindow::Day).is_valid());
         assert!(!budget(0, BudgetWindow::Day).is_valid());
         assert!(!budget(MAX_BUDGET_TOKENS + 1, BudgetWindow::Day).is_valid());
+    }
+
+    #[test]
+    fn cloud_per_key_policy_overrides_defaults_per_field_and_preserves_buckets() {
+        let limits = KeyLimits::new();
+        limits.set_default(KeyPolicy {
+            rate_limit: Some(RateLimit {
+                requests_per_minute: 60,
+                burst: Some(2),
+            }),
+            token_budget: None,
+            concurrency: Some(4),
+        });
+
+        // Partial override: rateLimit only keeps default concurrency.
+        limits.set_key_policy(
+            KEY,
+            Some(KeyPolicy {
+                rate_limit: Some(RateLimit {
+                    requests_per_minute: 120,
+                    burst: Some(5),
+                }),
+                token_budget: None,
+                concurrency: None,
+            }),
+        );
+        assert_eq!(limits.concurrency(KEY), Some(4));
+        for _ in 0..5 {
+            assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        }
+        assert!(limits.admit(KEY, NOON).is_err());
+
+        // Re-applying the same policy does not refill the exhausted bucket.
+        limits.set_key_policy(
+            KEY,
+            Some(KeyPolicy {
+                rate_limit: Some(RateLimit {
+                    requests_per_minute: 120,
+                    burst: Some(5),
+                }),
+                token_budget: None,
+                concurrency: None,
+            }),
+        );
+        assert!(limits.admit(KEY, NOON).is_err());
+
+        // Partial override: concurrency only falls back to default rateLimit.
+        limits.set_key_policy(
+            "key_conc",
+            Some(KeyPolicy {
+                rate_limit: None,
+                token_budget: None,
+                concurrency: Some(32),
+            }),
+        );
+        assert_eq!(limits.concurrency("key_conc"), Some(32));
+        assert_eq!(limits.admit("key_conc", NOON), Ok(()));
+        assert_eq!(limits.admit("key_conc", NOON), Ok(()));
+        assert!(limits.admit("key_conc", NOON).is_err());
+
+        // Clearing the override reverts to default and caps any higher bucket.
+        limits.set_key_policy(
+            "key_shrink",
+            Some(KeyPolicy {
+                rate_limit: Some(RateLimit {
+                    requests_per_minute: 600,
+                    burst: Some(10),
+                }),
+                token_budget: None,
+                concurrency: Some(16),
+            }),
+        );
+        assert_eq!(limits.admit("key_shrink", NOON), Ok(()));
+        // Bucket level is now 9.0; clearing reverts to default burst 2.
+        limits.set_key_policy("key_shrink", None);
+        assert_eq!(limits.concurrency("key_shrink"), Some(4));
+        assert_eq!(limits.admit("key_shrink", NOON), Ok(()));
+        assert_eq!(limits.admit("key_shrink", NOON), Ok(()));
+        assert!(limits.admit("key_shrink", NOON).is_err());
+    }
+
+    #[test]
+    fn clearing_override_with_unlimited_default_removes_bucket() {
+        let limits = KeyLimits::new();
+        limits.set_key_policy(KEY, Some(rate(60, Some(1))));
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        assert!(limits.admit(KEY, NOON).is_err());
+        limits.set_key_policy(KEY, None);
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
+        assert_eq!(limits.admit(KEY, NOON), Ok(()));
     }
 }

@@ -1199,6 +1199,37 @@ def main() -> None:
     # Every org's keys need a limit per key, so no one key takes the shared capacity.
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, success=False)
     assert "allOrgs" not in json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert "deploymentId" not in json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert "staleTtlSeconds" not in json.loads(cloud.env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    # Dedicated deploymentId and configurable staleTtlSeconds (0 = unbounded, or 60..=604800).
+    scoped = json.loads(Gateway(render(
+        *cloud_args,
+        "--set", "gateway.cloud.deploymentId=dep-dedicated-1",
+        "--set", "gateway.cloud.staleTtlSeconds=0",
+    )).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert (scoped["deploymentId"], scoped["staleTtlSeconds"]) == ("dep-dedicated-1", 0), scoped
+    bounded_stale = json.loads(Gateway(render(
+        *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, *limited,
+        "--set", "gateway.cloud.staleTtlSeconds=3600",
+    )).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert bounded_stale["staleTtlSeconds"] == 3600, bounded_stale
+    unbounded_shared = json.loads(Gateway(render(
+        *all_orgs_args, "--set", "gateway.cloud.allOrgs=true", *billed, *limited,
+        "--set", "gateway.cloud.staleTtlSeconds=0",
+    )).env["GATEWAY_RUNTIME_CONFIG"])["cloudKeys"]
+    assert unbounded_shared["staleTtlSeconds"] == 0, unbounded_shared
+    # deploymentId with allOrgs, invalid deploymentId, or out-of-range staleTtlSeconds: refused.
+    helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args,
+         "--set", "gateway.cloud.allOrgs=true", "--set", "gateway.cloud.deploymentId=dep-1",
+         *billed, *limited, success=False)
+    for bad in (
+        ("--set", "gateway.cloud.deploymentId=bad/id"),
+        ("--set", "gateway.cloud.staleTtlSeconds=1"),
+        ("--set", "gateway.cloud.staleTtlSeconds=59"),
+        ("--set", "gateway.cloud.staleTtlSeconds=604801"),
+        ("--set", "gateway.cloud.staleTtlSeconds=-1"),
+    ):
+        helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, *bad, success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *cloud_args, "--set", "gateway.cloud.allOrgs=true", success=False)
     helm("template", "example", str(CHART), *NEUTRAL_MODE, *all_orgs_args, success=False)
     # Usage events with no models would refuse every request: refused at render.

@@ -77,7 +77,17 @@
 {{- if not (dig "keyDefaults" "rateLimit" "requestsPerMinute" 0 $cloud) }}
 {{- fail "gateway.cloud.allOrgs needs gateway.cloud.keyDefaults.rateLimit.requestsPerMinute: with every org's keys served, a key without a limit of its own can take the whole shared capacity" }}
 {{- end }}
+{{- if $cloud.deploymentId }}
+{{- fail "gateway.cloud.deploymentId cannot be set with gateway.cloud.allOrgs" }}
+{{- end }}
 {{- $_ := set $keys "allOrgs" true }}
+{{- else if $cloud.deploymentId }}
+{{- $_ := set $keys "deploymentId" $cloud.deploymentId }}
+{{- end }}
+{{- if hasKey $cloud "staleTtlSeconds" }}
+{{- if not (kindIs "invalid" $cloud.staleTtlSeconds) }}
+{{- $_ := set $keys "staleTtlSeconds" (int64 $cloud.staleTtlSeconds) }}
+{{- end }}
 {{- end }}
 {{- $_ := set $keys "monitoringKeyIds" ($cloud.monitoringKeyIds | default list) }}
 {{- if .Values.gateway.usage.enabled }}
