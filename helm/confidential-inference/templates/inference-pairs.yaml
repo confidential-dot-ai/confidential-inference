@@ -25,17 +25,18 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 
 {{- define "confidential-inference.source.inference-pairs" -}}
-{{- $extraPools := .Values.inference.additionalPairPools | default list }}
+{{- $extraPools := include "confidential-inference.additionalPairPools" . | fromJsonArray }}
 {{- if and (gt (len $extraPools) 0) (or (not .Values.inference.enabled) (ne (.Values.inference.layout | default "worker") "pair")) }}
 {{- fail "inference.additionalPairPools requires inference.enabled=true and inference.layout=pair" }}
 {{- end }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "servedModelName" "") }}
+{{- include "confidential-inference.renderPairPool" (dict "root" . "poolName" "" "suffix" "" "servedModelName" .Values.inference.servedModelName) }}
 {{- $seenPoolNames := dict }}
 {{- $seenWorkloads := dict .Values.inference.pair.attestedWorkload true }}
 {{- $seenServedNames := dict }}
 {{- if gt (int .Values.inference.replicas) 0 }}
-{{- $_ := set $seenServedNames .Values.inference.model.name true }}
+{{- $_ := set $seenServedNames (.Values.inference.servedModelName | default .Values.inference.model.name) "" }}
+{{- $_ := set $seenWorkloads (printf "pd-router:%s" .Values.inference.pair.pdRouter.attestedWorkloadPrefix) true }}
 {{- end }}
 {{- $primaryRouterPort := int .Values.inference.pair.router.port }}
 {{- range $pool := $extraPools }}
@@ -69,15 +70,23 @@ differ in the pair they reach, so each claims its own entry
 {{- fail (printf "duplicate attestedWorkload %q in inference.additionalPairPools entry %q" $inf.pair.attestedWorkload $pool.name) }}
 {{- end }}
 {{- $_ := set $seenWorkloads $inf.pair.attestedWorkload true }}
-{{- $effectiveServedName := $pool.servedModelName | default $inf.model.name }}
-{{- if hasKey $seenServedNames $effectiveServedName }}
-{{- fail (printf "inference.additionalPairPools entry %q effective servedModelName %q collides with another active pool; set a distinct servedModelName" $pool.name $effectiveServedName) }}
+{{- $routerKey := printf "pd-router:%s" $inf.pair.pdRouter.attestedWorkloadPrefix }}
+{{- if hasKey $seenWorkloads $routerKey }}
+{{- fail (printf "duplicate pdRouter.attestedWorkloadPrefix %q in inference.additionalPairPools entry %q" $inf.pair.pdRouter.attestedWorkloadPrefix $pool.name) }}
 {{- end }}
-{{- $_ := set $seenServedNames $effectiveServedName true }}
+{{- $_ := set $seenWorkloads $routerKey true }}
+{{- $effectiveServedName := $pool.servedModelName | default $inf.model.name }}
+{{- /* The pair sets of one pool serve the same model; separate pools do not. */}}
+{{- if and (hasKey $seenServedNames $effectiveServedName) (or (not $pool.pairSetOf) (ne (get $seenServedNames $effectiveServedName) $pool.pairSetOf)) }}
+{{- fail (printf "inference.additionalPairPools entry %q effective servedModelName %q collides with another active pool; set a distinct servedModelName, or make both pairSets of one pool" $pool.name $effectiveServedName) }}
+{{- end }}
+{{- $_ := set $seenServedNames $effectiveServedName ($pool.pairSetOf | default "") }}
 {{- $_ := set $vals "inference" $inf }}
-{{- if $pool.poolSelector }}
+{{- if or $pool.poolSelector $pool.nodePools }}
 {{- $sched := deepCopy $vals.scheduling }}
-{{- $_ := set $sched "inferencePoolSelector" (deepCopy $pool.poolSelector) }}
+{{- /* nodePools replace the inherited inferencePoolSelector; a set's own poolSelector adds to them. */}}
+{{- $_ := set $sched "inferencePoolSelector" (deepCopy ($pool.poolSelector | default dict)) }}
+{{- with $pool.nodePools }}{{ $_ := set $sched "inferenceNodePools" (deepCopy .) }}{{ end }}
 {{- $_ := set $vals "scheduling" $sched }}
 {{- end }}
 {{- $poolCtx := dict "Values" $vals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
@@ -220,9 +229,17 @@ differ in the pair they reach, so each claims its own entry
 {{- if or (hasKey $manifest "Error") (ne ($manifest.schema | default "") "confidential-benchmark/local-model-byte-manifest/v1") }}
 {{- fail "inference.pair.kernelCache.seed.manifest is not a fetch-model byte manifest (schema confidential-benchmark/local-model-byte-manifest/v1)" }}
 {{- end }}
+{{- /* The seed key: sha256-<engine image digest>-<plan>, and -nvidia-<driver>
+       when the pair names its guest driver (nvidiaDriver). The CUDA driver
+       cache (CUDA_CACHE_PATH, nv/) is keyed by driver, so a seed that holds
+       it must name the driver and match the pair's; a seed without it may
+       keep the key without the driver (checked below). */}}
 {{- $revision := printf "sha256-%s-%s" $digest $pair.plan }}
-{{- if ne ($manifest.immutable_revision | default "") $revision }}
-{{- fail (printf "inference.pair.kernelCache.seed.manifest is the seed of %v, not of this engine image and plan (%s): make a seed for this image, or turn the seed off" ($manifest.immutable_revision | default "no revision") $revision) }}
+{{- $seedRevision := $manifest.immutable_revision | default "" }}
+{{- $driverRevision := "" }}
+{{- with $pair.nvidiaDriver }}{{ $driverRevision = printf "%s-nvidia-%s" $revision . }}{{ end }}
+{{- if not (or (eq $seedRevision $revision) (and $driverRevision (eq $seedRevision $driverRevision))) }}
+{{- fail (printf "inference.pair.kernelCache.seed.manifest is the seed of %v, not of this engine image and plan (%s): make a seed for this image, or turn the seed off" ($seedRevision | default "no revision") ($driverRevision | default $revision)) }}
 {{- end }}
 {{- if not (and $manifest.repository $manifest.files) }}
 {{- fail "inference.pair.kernelCache.seed.manifest names no repository or no file" }}
@@ -244,9 +261,69 @@ differ in the pair they reach, so each claims its own entry
 {{- end }}
 {{- end }}
 {{- end }}
+{{- if eq $seedRevision $revision }}
+{{- $driverCaches := list }}
+{{- range $item := $named }}
+{{- with index ($item.worker.env | default dict) "CUDA_CACHE_PATH" }}
+{{- $driverCaches = append $driverCaches (printf "%s/" (trimSuffix "/" (trimPrefix (printf "%s/" $cacheDir) .))) }}
+{{- end }}
+{{- end }}
+{{- range $file := $manifest.files }}
+{{- range $prefix := $driverCaches | uniq }}
+{{- if hasPrefix $prefix $file.path }}
+{{- fail (printf "inference.pair.kernelCache.seed.manifest holds the CUDA driver cache (%s), which is keyed by the driver, but its revision %s names no driver: capture it again with the revision %s-nvidia-<driver> and set the pair set's nvidiaDriver" $prefix $seedRevision $revision) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $endpoints := include "confidential-inference.sourceEndpoints" (dict "root" . "hosts" $seedHosts) | fromJsonArray }}
-{{- $fetch := printf "/usr/local/bin/fetch-model --endpoint=$e fetch --path=%s --manifest=%s/manifest.json --manifest-sha256=%s --revision-metadata=.kernel-cache-manifest.json" $cacheDir (include "confidential-inference.kernelCacheManifestDirectory" .) (sha256sum $seed.manifest) }}
-{{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"kernel cache seed: $e failed\" >&2; done; [ -z \"$f\" ] || echo 'kernel cache seed: no source gave it; the workers compile their kernels' >&2; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch }}
+{{- /* fetch-model keeps up to about 70 files open at once (confidential-sglang
+       #123); engine images before that one open every seed file at once, more
+       than a soft limit of 1024. The subshell raises fetch-model's soft limit
+       to the hard limit, and only its own. This assumes the pod's hard limit
+       is large (containerd's LimitNOFILE; check with `ulimit -Hn` in a pair
+       pod). If it is too small, each host logs "kernel cache seed: <host>
+       failed" and the pair starts cold. */}}
+{{- /* timeout (coreutils) bounds each host's fetch: fetch-model has no total
+       deadline, so a dropped or trickling connection would hold the gate for
+       hours (startupTimeoutSeconds). At the deadline the host counts as
+       failed (exit 124), and after the last host the pair starts cold. */}}
+{{- /* Backquotes, not $(...): the kubelet expands $( in args, and the release
+       generator refuses an argv it would rewrite. */}}
+{{- $fetch := printf "(ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout %d /usr/local/bin/fetch-model --endpoint=$e fetch --path=%s --manifest=%s/manifest.json --manifest-sha256=%s --revision-metadata=.kernel-cache-manifest.json)" (int ($seed.timeoutSeconds | default 900)) $cacheDir (include "confidential-inference.kernelCacheManifestDirectory" .) (sha256sum $seed.manifest) }}
+{{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"kernel cache seed: $e failed\" >&2; done; [ -z \"$f\" ] || echo 'kernel cache seed: no source gave it; the workers compile their kernels' >&2; [ ! -d %s ] || chmod -R u+w %s; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $cacheDir $cacheDir }}
+{{- $gate = concat (list "/bin/sh" "-c" $script "sh") $gate }}
+{{- end }}
+{{- /* inference.pair.modelAddons: files of the model that the model volume
+       does not hold (e.g. the Engram CP2 tables), fetched at start into a
+       memory-backed directory and checked against a byte manifest whose
+       SHA-256 this argv pins. Unlike the kernel cache seed, an add-on is
+       required: if no host gives it, the pair fails and restarts. */}}
+{{- $addons := $pair.modelAddons | default list }}
+{{- $addonNames := dict }}
+{{- range $addon := $addons }}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" ($addon.name | default "")) }}
+{{- fail (printf "inference.pair.modelAddons name %q must be a DNS label of at most 32 characters" ($addon.name | default "")) }}
+{{- end }}
+{{- if hasKey $addonNames $addon.name }}{{ fail (printf "duplicate inference.pair.modelAddons name %q" $addon.name) }}{{ end }}
+{{- $_ := set $addonNames $addon.name true }}
+{{- if not (hasPrefix "/mnt/c8s-data/model-addons/" ($addon.directory | default "")) }}
+{{- fail (printf "inference.pair.modelAddons %s directory must be below /mnt/c8s-data/model-addons/" $addon.name) }}
+{{- end }}
+{{- if not $addon.hosts }}{{ fail (printf "inference.pair.modelAddons %s needs hosts" $addon.name) }}{{ end }}
+{{- if or (not $addon.manifest) (gt (len $addon.manifest) 921600) }}
+{{- fail (printf "inference.pair.modelAddons %s needs a manifest of at most 900 KiB" $addon.name) }}
+{{- end }}
+{{- $addonManifest := $addon.manifest | fromJson }}
+{{- if or (ne ($addonManifest.schema | default "") "confidential-benchmark/local-model-byte-manifest/v1") (not $addonManifest.files) }}
+{{- fail (printf "inference.pair.modelAddons %s manifest is not a fetch-model byte manifest with files" $addon.name) }}
+{{- end }}
+{{- $addonHosts := list }}
+{{- range $addon.hosts }}{{ $addonHosts = append $addonHosts (merge (dict) . (dict "scheme" (.scheme | default "https"))) }}{{ end }}
+{{- $aliasHosts = concat $aliasHosts $addonHosts }}
+{{- $endpoints := include "confidential-inference.sourceEndpoints" (dict "root" $root "hosts" $addonHosts) | fromJsonArray }}
+{{- $fetch := printf "(ulimit -n \"`ulimit -Hn`\" 2>/dev/null; exec timeout %d /usr/local/bin/fetch-model --endpoint=$e fetch --path=%s --manifest=/mnt/c8s-data/model-addon-manifests/%s/manifest.json --manifest-sha256=%s --revision-metadata=.model-addon-manifest.json)" (int ($addon.timeoutSeconds | default 1800)) $addon.directory $addon.name (sha256sum $addon.manifest) }}
+{{- $script := printf "trap 'kill $f 2>/dev/null; wait $f; exit 143' TERM INT; f=; for e in %s; do %s & f=$!; if wait $f; then f=; break; fi; echo \"model add-on %s: $e failed\" >&2; done; [ -z \"$f\" ] || { echo 'model add-on %s: no source gave it' >&2; exit 1; }; trap - TERM INT; exec \"$@\"" (join " " $endpoints) $fetch $addon.name $addon.name }}
 {{- $gate = concat (list "/bin/sh" "-c" $script "sh") $gate }}
 {{- end }}
 {{- $workers := list }}
@@ -294,6 +371,22 @@ data:
   manifest.json: {{ $seed.manifest | quote }}
 ---
 {{- end }}
+{{- range $addon := $addons }}
+# The byte manifest of the model add-on {{ $addon.name }}. fetch-model checks it
+# against the SHA-256 that the pair's argv pins.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: model-addon-{{ $addon.name }}{{ $suffix }}
+  labels:
+    {{- include "confidential-inference.labels" $root | nindent 4 }}
+    {{- if $poolName }}
+    confidential.ai/pair-pool: {{ $poolName | quote }}
+    {{- end }}
+data:
+  manifest.json: {{ $addon.manifest | quote }}
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -317,6 +410,7 @@ spec:
     - {name: {{ .name }}, port: {{ int .port }}, targetPort: {{ .name }}}
     {{- end }}
     - {name: decode, port: {{ $decode.port }}, targetPort: decode}
+    - {name: gpu-metrics, port: {{ .Values.inference.metricsPort }}}
 ---
 # The pairs: pods inference-pair{{ $suffix }}-0 to inference-pair{{ $suffix }}-<replicas - 1>, one per
 # replica, all the same. Plan {{ $pair.plan }} ({{ $pair.layoutSha256 }}).
@@ -330,6 +424,13 @@ metadata:
     {{- if $poolName }}
     confidential.ai/pair-pool: {{ $poolName | quote }}
     {{- end }}
+  {{- with $pair.nvidiaDriver }}
+  # The guest NVIDIA driver of the nodes this set runs on. The allowlist
+  # generator takes the CDI record of this driver for the pair's entry. On the
+  # StatefulSet, not the pod template: a change rolls no pod.
+  annotations:
+    confidential.ai/nvidia-driver: {{ . | quote }}
+  {{- end }}
 spec:
   serviceName: inference-pairs{{ $suffix }}
   replicas: {{ int .Values.inference.replicas }}
@@ -364,9 +465,12 @@ spec:
       # The model and seed source addresses are also the pod's allowlist exits.
       {{- include "confidential-inference.sourceHostAliases" $aliasHosts | nindent 6 }}
       {{- end }}
+      {{- $nodePools := .Values.scheduling.inferenceNodePools | default list }}
       {{- if .Values.scheduling.inferencePoolSelector }}
       nodeSelector:
         {{- toYaml .Values.scheduling.inferencePoolSelector | nindent 8 }}
+      {{- else if $nodePools }}
+      {{- /* The node pools below place the pair. */}}
       {{- else if $download }}
       {{- with .Values.scheduling.inferenceNodeSelector }}
       nodeSelector:
@@ -384,6 +488,17 @@ spec:
       {{- else }}
       nodeSelector:
         kubernetes.io/hostname: {{ .Values.scheduling.inferenceNodeName | quote }}
+      {{- end }}
+      {{- with $nodePools }}
+      # A pair set's Cloud node pools (nodePools): any node of one of them.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud.confidential.ai/node-pool
+                    operator: In
+                    values: {{ toJson . }}
       {{- end }}
       {{- include "confidential-inference.nodeLossTolerations" . | nindent 6 }}
       enableServiceLinks: false
@@ -462,6 +577,13 @@ spec:
               mountPath: {{ include "confidential-inference.kernelCacheManifestDirectory" . }}
               readOnly: true
             {{- end }}
+            {{- range $addon := $addons }}
+            - name: model-addon-{{ $addon.name }}
+              mountPath: {{ $addon.directory }}
+            - name: model-addon-manifest-{{ $addon.name }}
+              mountPath: /mnt/c8s-data/model-addon-manifests/{{ $addon.name }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: shm
           emptyDir:
@@ -486,6 +608,16 @@ spec:
         - name: kernel-cache-manifest
           configMap:
             name: kernel-cache-manifest{{ $suffix }}
+        {{- end }}
+        {{- range $addon := $addons }}
+        # In guest memory: the bytes stay checked after fetch-model wrote them.
+        - name: model-addon-{{ $addon.name }}
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ required (printf "inference.pair.modelAddons %s needs sizeLimit" $addon.name) $addon.sizeLimit }}
+        - name: model-addon-manifest-{{ $addon.name }}
+          configMap:
+            name: model-addon-{{ $addon.name }}{{ $suffix }}
         {{- end }}
 {{- range $index := until (int .Values.inference.replicas) }}
 {{- $name := printf "%s-%d" $pair.pdRouter.attestedWorkloadPrefix $index }}
@@ -534,9 +666,28 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ $router.metricsPort | quote }}
     spec:
-      {{- with $root.Values.scheduling.inferenceNodeSelector }}
+      {{- with ($root.Values.scheduling.pdRouterNodeSelector | default $root.Values.scheduling.inferenceNodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $root.Values.scheduling.pdRouterSpread }}
+      # This pool's PD routers: at most one more on any node than on another.
+      # Honor leaves out a node with a taint the pod does not tolerate, such as
+      # a cordoned or unreachable node. No part-of, which a slot roll rewrites.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels:
+              {{- include "confidential-inference.scrapeSelector" (dict "component" "pd-router") | nindent 14 }}
+              {{- if $poolName }}
+              confidential.ai/pair-pool: {{ $poolName | quote }}
+              {{- else }}
+            matchExpressions:
+              - {key: confidential.ai/pair-pool, operator: DoesNotExist}
+              {{- end }}
       {{- end }}
       {{- include "confidential-inference.nodeLossTolerations" $root | nindent 6 }}
       enableServiceLinks: false

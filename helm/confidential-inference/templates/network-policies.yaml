@@ -214,7 +214,7 @@ spec:
 {{- if $pair }}
 # Each PD router takes requests from the cache-aware router and sends them to
 # the prefill and decode workers of its pair. Decode reaches prefill's KV
-{{- $hasExtraPools := gt (len (.Values.inference.additionalPairPools | default list)) 0 }}
+{{- $hasExtraPools := gt (len (include "confidential-inference.additionalPairPools" . | fromJsonArray)) 0 }}
 # bootstrap server on loopback inside the pair pod, so no policy opens it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -302,19 +302,11 @@ spec:
         - {protocol: TCP, port: {{ .Values.inference.pair.decode.port }}}
         - {protocol: TCP, port: {{ .Values.inference.metricsPort }}}
     {{- end }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $poolVals := deepCopy $.Values }}
 {{- $poolInf := deepCopy $poolVals.inference }}
-{{- if $pool.pair }}
-{{- $mergedPair := mergeOverwrite (deepCopy $poolInf.pair) (deepCopy $pool.pair) }}
-{{- if and (hasKey $pool.pair "prefills") $pool.pair.prefills }}
-{{- $_ := unset $mergedPair "prefill" }}
-{{- else if and (hasKey $pool.pair "prefill") $pool.pair.prefill }}
-{{- $_ := unset $mergedPair "prefills" }}
-{{- end }}
-{{- $_ := set $poolInf "pair" $mergedPair }}
-{{- end }}
+{{- include "confidential-inference.mergePoolPair" (dict "inference" $poolInf "pool" $pool) }}
 {{- $_ := set $poolVals "inference" $poolInf }}
 {{- $poolCtx := dict "Values" $poolVals "Release" $.Release "Chart" $.Chart "Files" $.Files "Capabilities" $.Capabilities "Template" $.Template }}
 {{- $poolPrefills := include "confidential-inference.pairPrefills" $poolCtx | fromJsonArray }}
@@ -443,7 +435,9 @@ spec:
       ports:
         {{- $workerPorts := list }}
         {{- range include "confidential-inference.pairPools" $ | fromJsonArray }}
+        {{- if or (not .suffix) (gt (int .replicas) 0) }}
         {{- range .workers }}{{ $workerPorts = append $workerPorts (int .port) }}{{ end }}
+        {{- end }}
         {{- end }}
         {{- range $workerPorts | uniq }}
         - {protocol: TCP, port: {{ . }}}
@@ -576,8 +570,32 @@ spec:
         - {protocol: TCP, port: {{ gt (int (.port | default 0)) 0 | ternary (int .port) (eq $scheme "http" | ternary 80 443) }}}
     {{- end }}
 {{- end }}
+{{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") (gt (int .Values.inference.replicas) 0) }}
+{{- range $addon := ((.Values.inference.pair | default dict).modelAddons | default list) }}
+---
+# fetch-model fetches the model add-on {{ $addon.name }} from these pinned
+# addresses, which are also the pair's allowlist exits.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference-pair-model-addon-{{ $addon.name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: inference-pair
+  policyTypes: [Egress]
+  egress:
+    {{- range $addon.hosts }}
+    {{- $scheme := .scheme | default "https" }}
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" .address | quote }}}
+      ports:
+        - {protocol: TCP, port: {{ gt (int (.port | default 0)) 0 | ternary (int .port) (eq $scheme "http" | ternary 80 443) }}}
+    {{- end }}
+{{- end }}
+{{- end }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- range $pool := (.Values.inference.additionalPairPools | default list) }}
+{{- range $pool := (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int $pool.replicas) 0 }}
 {{- $poolVals := deepCopy $.Values }}
 {{- $poolInf := deepCopy $poolVals.inference }}
@@ -611,6 +629,27 @@ spec:
         {{- end }}
       ports:
         - {protocol: TCP, port: {{ int $port }}}
+    {{- end }}
+{{- end }}
+{{- range $addon := (($poolInf.pair | default dict).modelAddons | default list) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference-pair-model-addon-{{ $addon.name }}-{{ $pool.name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: inference-pair
+      confidential.ai/pair-pool: {{ $pool.name | quote }}
+  policyTypes: [Egress]
+  egress:
+    {{- range $addon.hosts }}
+    {{- $scheme := .scheme | default "https" }}
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" .address | quote }}}
+      ports:
+        - {protocol: TCP, port: {{ gt (int (.port | default 0)) 0 | ternary (int .port) (eq $scheme "http" | ternary 80 443) }}}
     {{- end }}
 {{- end }}
 {{- $poolSeed := (($poolInf.pair | default dict).kernelCache | default dict).seed | default dict }}

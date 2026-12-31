@@ -48,4 +48,5 @@ images:
 # images-000000000000 is the PLACEHOLDER until confidential-sglang publishes
 # its first record. The release build refuses to build a release with it.
 confidentialSglang:
-  record: images-945d1e37d3ae
+  record: images-aa335aad9ae6
+  secondaryRecord: images-2f18f91b70fd

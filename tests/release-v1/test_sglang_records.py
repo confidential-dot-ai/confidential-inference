@@ -37,6 +37,29 @@ def published_record():
 
 
 class PublishedRecordTests(unittest.TestCase):
+    def test_secondary_record_only_adds_its_engine(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            inputs = Path(temporary)
+            primary = published_record()
+            secondary = copy.deepcopy(primary)
+            secondary["sourceCommit"] = "b" * 40
+            secondary_name = "images-" + secondary["sourceCommit"][:12]
+            for image, digit in zip(secondary["images"], ("3", "4")):
+                image["tag"] = "sha-" + secondary["sourceCommit"]
+                image["digest"] = "sha256:" + digit * 64
+                image["builds"] = [image["digest"]] * 2
+                image["reference"] = image["image"] + "@" + image["digest"]
+            (inputs / f"{NAME}.json").write_text(json.dumps(primary))
+            (inputs / f"{secondary_name}.json").write_text(json.dumps(secondary))
+            pin = CSR.release_pin({"record": NAME, "secondaryRecord": secondary_name}, inputs)
+            self.assertEqual(CSR.chart_images(pin), {
+                "confidentialSglangEngine": primary["images"][0]["reference"],
+                "confidentialSglangRouter": primary["images"][1]["reference"],
+                "confidentialSglangEngineSecondary": secondary["images"][0]["reference"],
+            })
+            self.assertEqual(pin["secondaryRecordSha256"],
+                             "sha256:" + hashlib.sha256(json.dumps(secondary).encode()).hexdigest())
+
     def test_download_pin_and_manifest_bind_the_exact_published_bytes(self):
         data = (json.dumps(published_record(), indent=2) + "\n").encode()
         with tempfile.TemporaryDirectory() as temporary:
@@ -118,6 +141,11 @@ class PublishedRecordTests(unittest.TestCase):
             path = inputs / (NAME + ".json")
             path.write_text(json.dumps(record))
             self.assertEqual(selector.from_record({"confidentialSglang": {"record": NAME}}, inputs),
+                             record["images"][0]["reference"])
+            primary = {"confidentialSglang": {"record": NAME}}
+            self.assertIsNone(selector.from_record(primary, inputs, "secondaryRecord"))
+            secondary = {"confidentialSglang": {"secondaryRecord": NAME}}
+            self.assertEqual(selector.from_record(secondary, inputs, "secondaryRecord"),
                              record["images"][0]["reference"])
             invalid = copy.deepcopy(record)
             invalid["images"][0]["builds"][1] = "sha256:" + "f" * 64

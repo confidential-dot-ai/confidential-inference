@@ -11,7 +11,7 @@
 {{- end }}
 {{- $totalReplicas := int .Values.inference.replicas }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- range (.Values.inference.additionalPairPools | default list) }}
+{{- range (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- $totalReplicas = add $totalReplicas (int .replicas) }}
 {{- end }}
 {{- end }}
@@ -103,7 +103,7 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- $hasExtraPools := false }}
 {{- if and .Values.inference.enabled (eq (.Values.inference.layout | default "worker") "pair") }}
-{{- range (.Values.inference.additionalPairPools | default list) }}
+{{- range (include "confidential-inference.additionalPairPools" . | fromJsonArray) }}
 {{- if gt (int .replicas) 0 }}
 {{- $hasExtraPools = true }}
 {{- end }}
