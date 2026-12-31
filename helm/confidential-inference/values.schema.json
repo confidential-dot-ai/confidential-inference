@@ -3,6 +3,10 @@
   "type": "object",
   "required": ["environment", "imagePullSecret", "images", "scheduling", "gateway", "inference", "router", "telemetry", "kubeStateMetrics", "frameworkRelease", "attestationReceipts"],
   "properties": {
+    "replicaControl": {
+      "type": "object", "additionalProperties": false, "required": ["enabled"],
+      "properties": {"enabled": {"type": "boolean"}}
+    },
     "stagingValidation": {
       "type": "object", "additionalProperties": false, "required": ["enabled"],
       "properties": {"enabled": {"type": "boolean"}}
@@ -32,6 +36,8 @@
         "gatewayNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
         "inferencePoolSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
         "routerNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
+        "pdRouterNodeSelector": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 63}},
+        "pdRouterSpread": {"type": "boolean"},
         "routerNodeName": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/kubernetesName"}]},
         "nodeLossTolerationSeconds": {"type": "integer", "minimum": 0, "maximum": 86400}
       }
@@ -116,6 +122,7 @@
           "type": "array", "uniqueItems": true, "items": {"enum": ["HOPPER", "BLACKWELL", "LS10"]}
         },
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+        "servedModelName": {"type": "string", "pattern": "^(|[A-Za-z0-9][A-Za-z0-9._/-]{0,254})$"},
         "attestedWorkloads": {
           "type": "array",
           "uniqueItems": true,
@@ -305,12 +312,31 @@
             "shutdownTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 86400},
             "parallelStart": {"type": "boolean"},
             "attestedWorkload": {"type": "string", "minLength": 1},
+            "nvidiaDriver": {"$ref": "#/definitions/nvidiaDriver"},
             "resources": {
               "type": "object", "additionalProperties": false, "required": ["cpu", "memory"],
               "properties": {"cpu": {"type": ["string", "integer"]}, "memory": {"type": ["string", "integer"]}}
             },
             "shmSizeLimit": {"type": "string"},
             "scratchSizeLimit": {"type": "string"},
+            "modelAddons": {
+              "description": "Files of the model that the volume does not hold, fetched at start into guest memory (templates/inference-pairs.yaml).",
+              "type": "array",
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "directory", "manifest", "hosts", "sizeLimit"],
+                "properties": {
+                  "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$"},
+                  "directory": {"type": "string", "pattern": "^/mnt/c8s-data/model-addons/[a-z0-9][a-z0-9._-]*$"},
+                  "manifest": {"type": "string", "minLength": 2},
+                  "hosts": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                  "sizeLimit": {"type": "string"},
+                  "timeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 21600}
+                }
+              }
+            },
             "kernelCache": {
               "description": "Seed the plan's kernel caches from a model server (templates/inference-pairs.yaml).",
               "type": "object",
@@ -323,6 +349,7 @@
                   "properties": {
                     "enabled": {"type": "boolean"},
                     "manifest": {"type": "string"},
+                    "timeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 21600},
                     "hosts": {
                       "description": "The seed's model servers, in order. Empty: the inference.model.download hosts.",
                       "type": "array",
@@ -363,15 +390,40 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "replicas"],
+            "required": ["name"],
+            "oneOf": [{"required": ["replicas"], "not": {"required": ["pairSets"]}},
+                      {"required": ["pairSets"], "not": {"required": ["replicas"]}}],
             "properties": {
               "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$"},
               "replicas": {"type": "integer", "minimum": 0, "maximum": 64},
               "poolSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+              "nodePools": {"$ref": "#/definitions/nodePools"},
+              "nvidiaDriver": {"$ref": "#/definitions/nvidiaDriver"},
               "engineImage": {"enum": ["confidentialSglangEngine", "confidentialSglangEngineSecondary"]},
               "servedModelName": {"type": "string", "minLength": 1},
               "model": {"type": "object"},
-              "pair": {"type": "object"}
+              "pair": {"type": "object"},
+              "pairSets": {
+                "description": "Pair sets of this pool: each is its own StatefulSet, PD routers, Service, NetworkPolicies and allowlist entry, serving the pool's model. A set may run another engineImage or model volume of that model (its model merges over the pool's).",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name", "replicas"],
+                  "properties": {
+                    "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$"},
+                    "replicas": {"type": "integer", "minimum": 0, "maximum": 64},
+                    "poolSelector": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "nodePools": {"$ref": "#/definitions/nodePools"},
+                    "nvidiaDriver": {"$ref": "#/definitions/nvidiaDriver"},
+                    "engineImage": {"enum": ["confidentialSglangEngine", "confidentialSglangEngineSecondary"]},
+                    "model": {"type": "object"},
+                    "pair": {"type": "object"}
+                  }
+                }
+              }
             }
           }
         }
@@ -387,6 +439,7 @@
       ]}}},
       "properties": {
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+        "deploymentEnvironment": {"type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?$"},
         "slot": {"type": "string", "pattern": "^([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?$"},
         "previousDeployment": {"type": "string", "pattern": "^(gateway(-[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?)?)?$"},
         "shutdownGraceSeconds": {"type": "integer", "minimum": 1},
@@ -619,6 +672,13 @@
         "enabled": {"type": "boolean"},
         "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
         "deployment": {"type": "string", "pattern": "^(|[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)$"},
+        "identity": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "environment": {"$ref": "#/properties/deployment"},
+            "deploymentName": {"$ref": "#/properties/deployment"}
+          }
+        },
         "relay": {
           "type": "object",
           "additionalProperties": false,
@@ -669,6 +729,7 @@
           "required": ["attestedWorkload", "healthPort", "metricsPort", "resources"],
           "properties": {
             "attestedWorkload": {"$ref": "#/definitions/workloadPolicyName"},
+            "kernelLog": {"type": "boolean"},
             "healthPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
             "metricsPort": {"type": "integer", "minimum": 1024, "maximum": 65535},
             "resources": {"$ref": "#/definitions/resources"}
@@ -733,6 +794,15 @@
     }
   },
   "definitions": {
+    "nodePools": {
+      "description": "Cloud node pool names (label cloud.confidential.ai/node-pool): the pairs run on any node of one of them.",
+      "type": "array", "minItems": 1, "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"}
+    },
+    "nvidiaDriver": {
+      "description": "The guest NVIDIA driver version of the pairs' nodes, such as 595.112.13: part of the kernel cache seed key, and the CDI record of the pair's allowlist entry.",
+      "type": "string", "pattern": "^[0-9]+(\\.[0-9]+){1,3}$"
+    },
     "taEgress": {
       "type": "object",
       "additionalProperties": false,

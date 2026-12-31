@@ -114,8 +114,22 @@ class ReleaseSignatureTests(unittest.TestCase):
         self.assertIn("--bundle dist/release-bundle.sigstore.json", workflow)
         self.assertIn("git rev-parse HEAD > dist/release-tag-commit.txt", workflow)
         self.assertIn("--require-hashes", workflow)
-        self.assertIn("git merge-base --is-ancestor HEAD refs/remotes/origin/main", workflow)
-        self.assertIn("refs/remotes/origin/main", workflow)
+        import yaml
+        jobs = yaml.safe_load(workflow)["jobs"]
+        gate = jobs["authorize-release"]
+        self.assertEqual(gate["permissions"], {"contents": "read"})
+        self.assertNotIn("environment", gate)
+        self.assertEqual(gate["steps"][0]["with"]["ref"], "refs/heads/main")
+        self.assertFalse(gate["steps"][0]["with"]["persist-credentials"])
+        self.assertEqual(gate["steps"][0]["with"]["fetch-depth"], 0)
+        self.assertEqual(gate["steps"][1]["run"],
+                         'python3 -I scripts/release_line.py --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --pushed')
+        self.assertEqual(jobs["sign-release-bundle"]["needs"], "authorize-release")
+        self.assertEqual(jobs["publish-release"]["needs"], "sign-release-bundle")
+        self.assertEqual(jobs["publish-release"]["concurrency"],
+                         {"group": "publish-framework-release", "queue": "max"})
+        self.assertNotIn("concurrency", jobs["sign-release-bundle"])
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', workflow)
         self.assertIn("The release version is already published", workflow)
         self.assertIn("sha256sum --check --strict", workflow)
         self.assertIn("release-bundle.sigstore.json", workflow)
@@ -132,6 +146,45 @@ class ReleaseSignatureTests(unittest.TestCase):
         self.assertNotIn("contents: write", signing_job)
         self.assertIn("contents: write", publishing_job)
         self.assertNotIn("id-token: write", publishing_job)
+
+    def test_maintenance_release_cannot_replace_the_latest_newer_minor(self) -> None:
+        workflow = WORKFLOW.read_text()
+        start = workflow.index("          if ! current=")
+        decision = workflow[start:workflow.index("          if ! check_tag;", start)]
+        self.assertIn('--verify-tag "${latest[@]}"', workflow)
+        for current, tag, expected in (("v1.10.0", "v1.9.9", "--latest=false"),
+                                       ("v1.10.0", "v1.10.0", "--latest=false"),
+                                       ("v1.10.0", "v1.10.1", ""), ("v1.9.9", "v1.10.0", ""),
+                                       ("", "v1.0.0", ""), ("404", "v1.0.0", ""), ("503", "v1.0.0", None)):
+            with self.subTest(current=current, tag=tag), tempfile.TemporaryDirectory() as work:
+                stub = """
+response=$1
+RELEASE_TAG=$2
+RUNNER_TEMP=$3
+GITHUB_REPOSITORY=example/repo
+gh() {
+  case "$response" in
+    404|503) echo "gh: error (HTTP $response)" >&2; return 1 ;;
+    *) printf '%s' "$response" ;;
+  esac
+}
+"""
+                result = subprocess.run(["bash", "-eu", "-c", stub + decision + 'printf "%s" "${latest[*]}"',
+                                         "_", current, tag, work], capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("503", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, expected)
+
+    def test_release_python_commands_ignore_ambient_import_paths(self):
+        for path in (WORKFLOW, WORKFLOW.with_name("release-images.yml"), ROOT / "scripts/preflight-release.sh"):
+            with self.subTest(path=path):
+                commands = [s for s in path.read_text().splitlines() if "python3 " in s]
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertIn("python3 -I ", command)
 
     def test_release_signing_dependencies_are_exact_and_hash_locked(self) -> None:
         lock = LOCK.read_text()

@@ -157,6 +157,67 @@ class ConfidentialSglangPinTests(unittest.TestCase):
                 CSR.pin(RECORD, spec, inputs, fetch=lambda name, _directory: data,
                         extract=lambda _reference: {LAYOUT: other})
 
+    def test_local_image_keys_follow_the_secondary_pin(self):
+        spec = MAN.read_spec()
+        spec["confidentialSglang"] = {"record": RECORD}
+        with mock.patch.object(MAN.release_spec, "read_spec", return_value=spec):
+            self.assertNotIn(CSR.SECONDARY_ENGINE_KEY, RV.release_image_keys(None))
+            spec["confidentialSglang"]["secondaryRecord"] = "images-aaaaaaaaaaaa"
+            self.assertIn(CSR.SECONDARY_ENGINE_KEY, RV.release_image_keys(None))
+
+    def test_secondary_pin_and_render_preserve_the_primary_and_use_the_correct_plan(self):
+        source = fixture_record()["sourceCommit"]
+        second = "images-" + "a" * 12
+        record = json.dumps(fixture_record()).replace(source, "a" * 40).replace("e" * 64, "b" * 64).encode()
+        primary = CSR.read_layouts(RECORD, source, FIXTURES)
+        plan = primary[LAYOUT].replace(source.encode(), b"a" * 40)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(CSR, "INPUTS", Path(tmp) / "inputs"):
+            inputs = CSR.INPUTS
+            shutil.copytree(FIXTURES, inputs)
+            spec = Path(tmp) / "spec.yaml"
+            original = f"confidentialSglang:\n  record: {RECORD} # keep the primary\n"
+            for existing in ("", "  secondaryRecord: images-222222222222\n"):
+                spec.write_text(original + existing)
+                CSR.pin(second, spec, inputs, fetch=lambda *_: record, extract=lambda _: {LAYOUT: plan},
+                        secondary=True)
+                self.assertEqual(spec.read_text(), original + f"  secondaryRecord: {second}\n")
+                self.assertEqual(CSR.read_layouts(RECORD, source, inputs), primary)
+                self.assertEqual((inputs / f"{RECORD}.json").read_bytes(), (FIXTURES / f"{RECORD}.json").read_bytes())
+            before = spec.read_bytes()
+            for name, secondary in ((RECORD, True), (second, False)):
+                with self.subTest(name=name), self.assertRaisesRegex(CSR.RecordError, "must differ"):
+                    CSR.pin(name, spec, inputs, secondary=secondary, fetch=lambda *_: self.fail("unexpected download"))
+                self.assertEqual(spec.read_bytes(), before)
+            with self.assertRaisesRegex(CSR.RecordError, "must differ"):
+                CSR.release_pin({"record": RECORD, "secondaryRecord": RECORD}, inputs)
+            pin = CSR.release_pin(yaml.safe_load(spec.read_text())["confidentialSglang"], inputs)
+            key = CSR.SECONDARY_ENGINE_KEY
+            release = {"images": CSR.chart_images(pin), "confidentialSglang": pin,
+                       "recipes": {"recipes": {DSV41.parent.name: CSR.sha256(DSV41.read_bytes())}}}
+            pair = RV.secondary_values(DSV41, release)["inference"]
+            self.assertEqual(pair["engineImage"], key)
+            self.assertEqual(pair["pair"]["layoutSha256"], CSR.sha256(plan))
+            self.assertNotEqual(pair["pair"]["layoutSha256"], pin["layouts"][LAYOUT])
+            with self.assertRaisesRegex(RV.RecipeError, "requires --release"):
+                RV.secondary_values(DSV41, None)
+            with self.assertRaisesRegex(RV.RecipeError, "pair recipe"):
+                RV.secondary_values(QWEN, release)
+            for fields, value in (
+                (("images", key), release["images"]["confidentialSglangEngine"]),
+                (("recipes", "recipes", DSV41.parent.name), "other"),
+                (("confidentialSglang", "secondaryRecord"), RECORD),
+                (("confidentialSglang", "secondaryRecordSha256"), pin["recordSha256"]),
+                (("confidentialSglang", "secondaryEngine"), pin["images"]["engine"]),
+                (("confidentialSglang", "secondaryLayouts", LAYOUT), pin["layouts"][LAYOUT]),
+            ):
+                bad = copy.deepcopy(release)
+                target = bad
+                for field in fields[:-1]:
+                    target = target[field]
+                target[fields[-1]] = value
+                with self.subTest(field=fields), self.assertRaises(RV.RecipeError):
+                    RV.secondary_values(DSV41, bad)
+
     def test_render_reads_a_confidential_sglang_image_config_from_the_registry(self):
         render = load("render_allowlist_recipes", "scripts/render-allowlist.py")
         image = "ghcr.io/confidential-dot-ai/confidential-sglang/engine@sha256:" + "e" * 64
@@ -315,6 +376,27 @@ class RecipeTests(unittest.TestCase):
         images.pop("confidentialSglangRouter")
         with self.assertRaisesRegex(RV.RecipeError, "routing.image"):
             RV.values(RV.load(QWEN), images)
+
+    def test_supported_recipe_formats_survive_changes_to_the_live_catalog(self):
+        # Retain this input from the signed v0.26.5 tree while v2 is supported.
+        # Add a new case when the format changes. Do not migrate old fixtures.
+        root = ROOT / "tests/release-v1/fixtures/supported-recipes/v2"
+        pin = CSR.release_pin({"record": "images-945d1e37d3ae"})
+        self.assertEqual(pin["layouts"][LAYOUT],
+                         "sha256:f77011408cb89d7813b7aac40d45c5c7882558453474e28a8624aa8ab15e3428")
+        data, binding = MAN.recipes_file({**release_images(), **CSR.chart_images(pin)}, pin, root)
+        worker, pair = "qwen35-0.8b-1xb200", "deepseek-v41-flash-262k-4xb200"
+        self.assertEqual(binding["recipes"], {
+            worker: "sha256:644bd243b1bad99739cd8471e3fcd94ae385e30cab6b2ff1ee2b3a2d7e7026fa",
+            pair: "sha256:a8cfe5b196de699068bc580e5a42d58382db1a2643cba6a6647c08fda6ec0d21",
+        })
+        for name, layout in ((worker, "worker"), (pair, "pair")):
+            files = json.loads(data)["recipes"][name]
+            recipe = yaml.safe_load(files["recipe.yaml"])
+            self.assertEqual(recipe["schema"], "confidential.ai/recipe/v2")
+            self.assertEqual(recipe["replica"]["layout"], layout)
+            for path in (root / name).iterdir():
+                self.assertEqual(files[path.name].encode(), path.read_bytes())
 
     def test_the_release_ships_every_recipe(self):
         with mock.patch.object(CSR, "INPUTS", FIXTURES):
@@ -654,6 +736,36 @@ class LayoutImageTests(unittest.TestCase):
             CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {**committed, LAYOUT: committed[LAYOUT] + b" "})
         with self.assertRaisesRegex(CSR.RecordError, "differ from the layouts of its engine image"):
             CSR.check_image(RECORD, FIXTURES, extract=lambda _reference: {LAYOUT: committed[LAYOUT]})
+
+    def test_check_image_command_checks_both_engine_digests_and_layout_sets(self):
+        source = fixture_record()["sourceCommit"]
+        second = "images-" + "a" * 12
+        section = {"record": RECORD, "secondaryRecord": second}
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = Path(tmp) / "inputs"
+            shutil.copytree(FIXTURES, inputs)
+            spec = Path(tmp) / "spec.yaml"
+            spec.write_text(yaml.safe_dump({"confidentialSglang": section}))
+            record = json.dumps(fixture_record()).replace(source, "a" * 40).replace("e" * 64, "b" * 64)
+            (inputs / f"{second}.json").write_text(record)
+            first = CSR.read_layouts(RECORD, source, inputs)
+            other = {name: data.replace(source.encode(), b"a" * 40) for name, data in first.items()}
+            CSR.write_layouts(second, other, "a" * 40, inputs)
+            refs = [CSR.IMAGE_PREFIX + "engine@sha256:" + digit * 64 for digit in ("e", "b")]
+            validate = CSR.check_image
+            pin = CSR.release_pin
+            for bad in (None, 0, 1):
+                images = dict(zip(refs, (first, other)))
+                if bad is not None:
+                    images[refs[bad]] = {}
+                extract = mock.Mock(side_effect=images.__getitem__)
+                with self.subTest(bad=bad), mock.patch.object(CSR, "SPEC", spec), \
+                        mock.patch.object(sys, "argv", ["record", "check-image"]), \
+                        mock.patch.object(CSR, "check_image", side_effect=lambda n: validate(n, inputs, extract)), \
+                        mock.patch.object(CSR, "release_pin", side_effect=lambda s: pin(s, inputs)), \
+                        mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                    self.assertEqual(CSR.main(), int(bad is not None))
+                    self.assertEqual(extract.call_args_list, [mock.call(ref) for ref in refs[:1 if bad == 0 else 2]])
 
 
 if __name__ == "__main__":

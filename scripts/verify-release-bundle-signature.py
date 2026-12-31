@@ -9,6 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parent))
 from release_signature import ReleaseSignatureError, verify_release_signature
 
 
