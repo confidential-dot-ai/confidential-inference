@@ -253,8 +253,10 @@ checked against the image's public roots (the address is pinned in the
 allowlist, the certificate is not). Every presented bearer of that form is
 sent, also one Cloud will refuse, name another org for, or answer with
 something malformed; the gateway learns that only from the answer. Nothing
-else about the request leaves. An unknown key, a refused key and a live
-key of an org outside `gateway.cloud.allowedOrgs` all get the same `401
+else about the request leaves for the key check (with `gateway.usage.enabled`,
+the usage reports below carry each request's key record ID, model, location,
+times and token counts). An unknown key, a refused key and a live
+key of an org outside `gateway.cloud.allowedOrgs` (without `allOrgs`) all get the same `401
 invalid_api_key`, so a caller cannot learn whether a key belongs to another
 org. A check with no answer gets `503 key_registry_not_ready`, not `401`,
 since the key may be valid. A key revoked at Confidential Cloud can still be
@@ -269,27 +271,64 @@ again before the request is sent to the model, so a request admitted just
 before `expiresAt` can still be served after it, within the body and queue
 timeouts (`gateway.protection`). This window is an accepted risk of the mode. Cloud is the authority on liveness: a key that Cloud keeps answering
 `200` for, even intermittently, is served; a newer `401` is kept a minute and
-an older `200` cannot undo it. Besides the keys of `allowedOrgs`, the gateway serves the keys
+an older `200` cannot undo it. With `gateway.cloud.allOrgs` (the shared
+endpoint, only with `gateway.usage.enabled`) it serves every org's live keys,
+each org billed for its own; a key Cloud places in no org is still refused,
+unless it is a listed monitoring key. Besides the keys of `allowedOrgs`, the gateway serves the keys
 listed by record ID in `gateway.cloud.monitoringKeyIds` (the operator's
 monitoring keys), whatever their org; the list is pinned in the allowlist, so
 a verifier sees which operator keys can reach the deployment. A monitoring key is trusted by
 identity, not by org: moving it to another org does not change its access,
-and rotating it means editing `monitoringKeyIds` and rolling. The gateway keeps per-key state (rate buckets, pruned at
+and rotating it means editing `monitoringKeyIds` and moving to a new gateway slot. The gateway keeps per-key state (rate buckets, pruned at
 100,000 when refilled; concurrency slots, not pruned) for each key ID it has
 served; in cloud mode the IDs are Cloud's record IDs of the live keys of the allowed
-orgs (every live key of each listed org) and the listed `monitoringKeyIds` (up
+orgs (every live key of each listed org; with `allOrgs`, every live key of
+every org that calls the endpoint) and the listed `monitoringKeyIds` (up
 to 16, pinned), so this grows with the number of those keys, not with the
 number of orgs, and resets with the pod (an
-accepted risk). Without
+accepted risk; on the shared endpoint that is every live key that calls it,
+across all orgs). Without
 `gateway.cloud.keyDefaults.rateLimit`, a key has no request rate limit of its
 own (its concurrency is `gateway.protection.perKeyConcurrency` unless
 `keyDefaults.concurrency` replaces it), so one key used from many addresses
 can take the shared capacity;
-production sets it, or accepts this only for trusted orgs. The whoami
+production sets it. With `allOrgs` it is required (the chart and the gateway
+refuse it without); a deployment of listed orgs may accept the risk for
+trusted orgs. The whoami
 contract is in [api/README.md](../api/README.md#confidential-cloud-whoami).
 Trust Authority application secrets are distinct from Kubernetes Secrets. Launch checks
 do not establish that approved application code never writes sensitive data
 to a log or exposes it through an API.
+
+Confidential Cloud usage reports (`gateway.usage.enabled` with cloud keys).
+The gateway sends Confidential Cloud a usage report per request (key ID,
+model, location, times and token counts, never content) over TLS, with the
+same server trust as the whoami (pinned address, public roots, certificate
+not pinned) and a client certificate of its reporter key. The key is derived
+from the operator-written Trust Authority secret
+`/confidential-inference/gateway/usage-reporter`
+(`gateway.c8sSecrets.usageReporter`;
+[api/product-usage.md](../api/product-usage.md#confidential-cloud-usage-reports)).
+Confidential Cloud's reporter binding is not scoped to orgs, so whoever holds
+that secret (the operators who write it, or anyone who obtains it from
+Infisical or the Trust Authority input) can post usage for any org's keys.
+Usage reports are billed, so this is a billing risk: a holder of the secret
+can charge any org with a live key. The shared endpoint (`gateway.cloud.allOrgs`)
+serves every org, so a binding scoped to orgs would not narrow it there. A
+secret the Trust Authority generates would keep it from operators, but a Trust
+Authority of more than one replica keeps only operator-written secrets (C8s
+docs/secrets.md), so the secret is operator-written and held like the pepper
+and the admin token: by the same operators, in the same store. Cloud records
+a request only for a key it knows, under that key's org, and keeps the
+reporter's name on each request, so forged usage is attributable to the
+binding that sent it. The secret is released through the allowlist
+like the pepper (its name and path are pinned there), so adding it or
+changing its name or path is an allowlist change; a gateway slot started before the
+allowlist releases it leaves every replica of that slot refusing to start. Bind only a public key read through an
+attested connection or derived from the secret on a trusted host: a key read
+over plain TLS from the public name could be an attacker's. The unauthenticated
+`/usage-reporter-key` route shares the public request limits; sustained
+traffic to it after binding is not expected.
 
 RTMR3 binds the launch configuration. It does not define Kubernetes
 permissions. In releases before C8s v0.99.29, the permissions and guards are

@@ -2,7 +2,8 @@
 //!
 //! The gateway asks Confidential Cloud's `GET /inference/whoami`, with the
 //! key as the bearer token, which key record and org the key belongs to, and
-//! serves only the keys of `allowed_orgs` (and of `monitoring_key_ids`). The key store (`crate::api_keys`) holds no snapshot then;
+//! serves only the keys of `allowed_orgs`, or of every org with `all_orgs`
+//! (and of `monitoring_key_ids`). The key store (`crate::api_keys`) holds no snapshot then;
 //! its limits apply the chart's per-key default to every key.
 //!
 //! - Only a string of an inference key's form (`ci_` and 43 base64url
@@ -56,8 +57,14 @@ const MAX_ANSWER_BYTES: usize = 4_096;
 pub struct Config {
     /// Confidential Cloud's API origin, such as `https://api.example.com`.
     pub origin: String,
-    /// The orgs whose keys are served. Required.
+    /// The orgs whose keys are served: 1 to 64, or none with `all_orgs`.
+    #[serde(default)]
     pub allowed_orgs: Vec<String>,
+    /// Serve every org's live keys, as the shared endpoint does; each org is
+    /// billed for its own keys' requests. Never with `allowed_orgs`, and only
+    /// with a `rate_limit`, so no one key takes the whole shared capacity.
+    #[serde(default)]
+    pub all_orgs: bool,
     /// Keys served whatever their org: the operator's monitoring keys, by
     /// Cloud record ID (`ik-...`).
     #[serde(default)]
@@ -67,6 +74,12 @@ pub struct Config {
     pub rate_limit: Option<RateLimit>,
     #[serde(default)]
     pub concurrency: Option<u32>,
+    /// Where usage reports go, and the location they name
+    /// (`crate::cloud_usage`), when usage events are on.
+    #[serde(default)]
+    pub usage_url: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 impl Config {
@@ -104,6 +117,7 @@ struct CloudKeysInner {
     http: reqwest::Client,
     whoami_url: url::Url,
     allowed_orgs: Vec<String>,
+    all_orgs: bool,
     monitoring_key_ids: Vec<String>,
     answers: Mutex<HashMap<[u8; 32], Answer>>,
     in_flight: Mutex<InFlightMap>,
@@ -156,14 +170,16 @@ impl CloudKeys {
             ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
         };
         if whoami_url.scheme() != "https"
-            || !(1..=64).contains(&config.allowed_orgs.len())
+            || config.all_orgs != config.allowed_orgs.is_empty()
+            || (config.all_orgs && config.rate_limit.is_none())
+            || config.allowed_orgs.len() > 64
             || config.monitoring_key_ids.len() > 16
             || !unique(&config.allowed_orgs)
             || !unique(&config.monitoring_key_ids)
             || !config.policy().is_valid()
         {
             return Err(
-                "Confidential Cloud keys need an https origin, 1 to 64 unique allowed orgs, at most 16 unique monitoring keys and valid limits"
+                "Confidential Cloud keys need an https origin, 1 to 64 unique allowed orgs or all orgs, at most 16 unique monitoring keys and valid limits, and all orgs a per-key rate limit"
                     .into(),
             );
         }
@@ -177,9 +193,11 @@ impl CloudKeys {
                     // 5 s to connect, 10 s in all (`https_client` doubles it):
                     // the bound on how long a check holds a request's permits.
                     Duration::from_secs(5),
+                    None,
                 )?,
                 whoami_url,
                 allowed_orgs: config.allowed_orgs.clone(),
+                all_orgs: config.all_orgs,
                 monitoring_key_ids: config.monitoring_key_ids.clone(),
                 answers: Mutex::new(HashMap::new()),
                 in_flight: Mutex::new(HashMap::new()),
@@ -476,10 +494,9 @@ impl CloudKeysInner {
         {
             return Err(Unanswered::Down);
         }
-        let allowed = whoami
-            .org_id
-            .is_some_and(|org| self.allowed_orgs.contains(&org))
-            || self.monitoring_key_ids.contains(&whoami.key_id);
+        let allowed = whoami.org_id.is_some_and(|org| {
+            !org.is_empty() && (self.all_orgs || self.allowed_orgs.contains(&org))
+        }) || self.monitoring_key_ids.contains(&whoami.key_id);
         let expires_at = match whoami.expires_at {
             Some(at) => Some(SystemTime::from(
                 time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
@@ -532,9 +549,12 @@ mod tests {
         let config = Config {
             origin: "https://cloud.test".into(),
             allowed_orgs: vec!["org-tenant".into()],
+            all_orgs: false,
             monitoring_key_ids: Vec::new(),
             rate_limit: None,
             concurrency: None,
+            usage_url: None,
+            location: None,
         };
         CloudKeys::new(&config, None, None).unwrap_or_else(|_| unreachable!())
     }
@@ -600,11 +620,30 @@ mod tests {
             allowed_orgs: (0..orgs)
                 .map(|n| format!("org-{}", if repeat { 0 } else { n }))
                 .collect(),
+            all_orgs: false,
             monitoring_key_ids: (0..monitors).map(|n| format!("ik-{n}")).collect(),
             rate_limit: None,
             concurrency: None,
+            usage_url: None,
+            location: None,
         };
         assert!(CloudKeys::new(&config(64, 16, false), None, None).is_ok());
+        let all = |orgs| Config {
+            all_orgs: true,
+            rate_limit: Some(RateLimit {
+                requests_per_minute: 60,
+                burst: None,
+            }),
+            ..config(orgs, 0, false)
+        };
+        assert!(CloudKeys::new(&all(0), None, None).is_ok());
+        assert!(CloudKeys::new(&all(1), None, None).is_err());
+        // Every org's keys only with a limit per key.
+        let unlimited = Config {
+            rate_limit: None,
+            ..all(0)
+        };
+        assert!(CloudKeys::new(&unlimited, None, None).is_err());
         for bad in [
             config(0, 0, false),
             config(65, 0, false),

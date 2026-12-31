@@ -1,12 +1,14 @@
-//! Per-request usage events, kept in memory and sent to the admin.
+//! Per-request usage events, kept in memory and sent to the admin or to
+//! Confidential Cloud (`crate::cloud_usage`).
 //!
 //! After each request the gateway records one immutable event: a fresh
 //! `request_id`, the key ID, the requested model, the outcome and the token
 //! counts. Request bodies, headers, addresses and credentials are never part
 //! of an event. Events wait in a bounded in-memory queue and are sent in
-//! batches (`crate::admin_client`). An event leaves the queue only after the
-//! admin acknowledged its batch; the admin stores each `request_id` once, so
-//! a batch may be sent again after any failure.
+//! batches (`crate::admin_client` or `crate::cloud_usage`). An event leaves
+//! the queue only after the receiver, the admin or Cloud, acknowledged its
+//! batch; each stores a `request_id` once, so a batch may be sent again after
+//! any failure.
 //!
 //! When the queue is full the oldest event is dropped, the request is still
 //! served, and `gateway_usage_events_dropped_total` grows. On shutdown the
@@ -18,6 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -77,8 +80,8 @@ pub struct Observation {
     pub reasoning: Option<u64>,
     pub final_usage: bool,
     /// The upstream named a model other than the approved served model. The
-    /// event then carries no counts, because the admin attributes them to
-    /// the approved model; the key's budget is still charged.
+    /// event then carries no counts, because the receiver would attribute
+    /// them to the approved model; the key's budget is still charged.
     pub model_mismatch: bool,
 }
 
@@ -97,6 +100,9 @@ pub struct Event {
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub ended_at_ms: u64,
+    /// For Confidential Cloud (`crate::cloud_usage`); the admin takes none.
+    #[serde(skip_serializing)]
+    pub started_at_ms: u64,
     /// The gateway pod that served the request.
     pub producer_instance: String,
 }
@@ -162,6 +168,7 @@ impl Recorder {
             model,
             observation: Observation::default(),
             outcome: Outcome::Cancelled,
+            started_at: now_ms(),
             ended_at: None,
             charge: None,
         })
@@ -221,17 +228,17 @@ impl Recorder {
     /// Send queued events in batches until the queue is empty or a send
     /// fails in a way that can pass later.
     ///
-    /// A batch the admin refuses (400, 413, 422) never blocks the queue: it
+    /// A batch the receiver refuses (400, 413, 422) never blocks the queue: it
     /// is split in halves until the refused events stand alone, and each
     /// refused single event is dropped, counted and logged.
     ///
     /// # Errors
     ///
     /// Returns the reason code of a send that can pass later.
-    pub async fn send_pending(&self, client: &AdminClient) -> Result<(), &'static str> {
+    pub async fn send_pending(&self, client: &dyn UsageSink) -> Result<(), &'static str> {
         let mut limit = MAX_BATCH_EVENTS;
         while let Some((last, events)) = self.batch(limit) {
-            match client.send_events(&events).await {
+            match client.send(&events).await {
                 Ok(()) => {
                     self.acknowledge(last);
                     limit = MAX_BATCH_EVENTS;
@@ -252,13 +259,13 @@ impl Recorder {
         Ok(())
     }
 
-    /// Send queued events every 5 s, backing off to 60 s while the admin
-    /// fails.
-    pub async fn deliver(self: Arc<Self>, client: Arc<AdminClient>) {
+    /// Send queued events every 5 s, backing off to 60 s while the receiver
+    /// (the admin or Confidential Cloud) fails.
+    pub async fn deliver(self: Arc<Self>, client: Arc<dyn UsageSink>) {
         let mut delay = SEND_INTERVAL;
         loop {
             tokio::time::sleep(delay).await;
-            delay = match self.send_pending(&client).await {
+            delay = match self.send_pending(client.as_ref()).await {
                 Ok(()) => SEND_INTERVAL,
                 Err(reason) => {
                     tracing::warn!(reason, pending = self.pending(), "usage delivery delayed");
@@ -269,7 +276,7 @@ impl Recorder {
     }
 
     /// Send what is left before the process exits, retrying until `timeout`.
-    pub async fn flush(&self, client: &AdminClient, timeout: Duration) {
+    pub async fn flush(&self, client: &dyn UsageSink, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.pending() > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -294,6 +301,25 @@ impl Recorder {
     }
 }
 
+/// Where usage events go: the admin, or Confidential Cloud
+/// (`crate::cloud_usage`).
+pub trait UsageSink: Send + Sync {
+    /// Send one batch.
+    fn send<'a>(&'a self, events: &'a [Event]) -> BoxFuture<'a, Result<(), SendError>>;
+}
+
+impl UsageSink for AdminClient {
+    fn send<'a>(&'a self, events: &'a [Event]) -> BoxFuture<'a, Result<(), SendError>> {
+        Box::pin(self.send_events(events))
+    }
+}
+
+impl<T: UsageSink + ?Sized> UsageSink for Arc<T> {
+    fn send<'a>(&'a self, events: &'a [Event]) -> BoxFuture<'a, Result<(), SendError>> {
+        self.as_ref().send(events)
+    }
+}
+
 /// The usage record of one request. Dropping it records the event, so a
 /// client that goes away still produces a `cancelled` event.
 pub struct RequestUsage {
@@ -303,6 +329,7 @@ pub struct RequestUsage {
     model: Model,
     pub observation: Observation,
     outcome: Outcome,
+    started_at: u64,
     ended_at: Option<u64>,
     /// Counts the request's tokens against the key's token budget.
     charge: Option<Arc<dyn ApiKeyVerifier>>,
@@ -319,6 +346,14 @@ impl RequestUsage {
     #[must_use]
     pub fn charge_to(mut self, keys: Arc<dyn ApiKeyVerifier>) -> Self {
         self.charge = Some(keys);
+        self
+    }
+
+    /// Date the request from when the gateway began handling it, before the
+    /// key check and the body read, not from this reservation.
+    #[must_use]
+    pub fn started_at(mut self, started_at_ms: u64) -> Self {
+        self.started_at = started_at_ms;
         self
     }
 
@@ -357,6 +392,7 @@ impl Drop for RequestUsage {
             cached_input_tokens: observation.cached,
             reasoning_tokens: observation.reasoning,
             ended_at_ms: self.ended_at.unwrap_or_else(now_ms),
+            started_at_ms: self.started_at,
             producer_instance: self.recorder.producer_instance.clone(),
         });
         self.recorder.open.send_modify(|open| *open -= 1);
@@ -412,6 +448,21 @@ mod tests {
         assert_eq!(events[2].outcome, Outcome::Cancelled);
         assert_eq!(events[2].producer_instance, "gateway-0");
         assert!(recorder.reserve("key_a", "model-unknown").is_none());
+    }
+
+    #[test]
+    fn a_request_is_dated_from_when_the_gateway_began_handling_it() {
+        let (recorder, _) = recorder(16);
+        let arrived = now_ms() - 40_000;
+        drop(
+            recorder
+                .reserve("key_a", "model-a")
+                .unwrap()
+                .started_at(arrived),
+        );
+        let (_, events) = recorder.batch(10).unwrap();
+        assert_eq!(events[0].started_at_ms, arrived);
+        assert!(events[0].ended_at_ms >= arrived + 40_000);
     }
 
     #[test]
