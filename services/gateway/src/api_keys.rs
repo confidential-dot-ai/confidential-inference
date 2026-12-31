@@ -146,7 +146,7 @@ pub struct KeyStore {
     metrics: Option<Arc<GatewayMetrics>>,
     snapshot: RwLock<Option<Snapshot>>,
     snapshot_version: watch::Sender<u64>,
-    limits: KeyLimits,
+    limits: Arc<KeyLimits>,
     cloud: Option<CloudKeys>,
 }
 
@@ -186,7 +186,7 @@ impl KeyStore {
             metrics: None,
             snapshot: RwLock::new(None),
             snapshot_version: watch::Sender::new(0),
-            limits: KeyLimits::new(),
+            limits: Arc::new(KeyLimits::new()),
             cloud: None,
         })
     }
@@ -196,7 +196,7 @@ impl KeyStore {
     #[must_use]
     pub fn with_cloud(mut self, cloud: CloudKeys, policy: KeyPolicy) -> Self {
         self.limits.set_default(policy);
-        self.cloud = Some(cloud);
+        self.cloud = Some(cloud.with_key_limits(Arc::clone(&self.limits)));
         self
     }
 

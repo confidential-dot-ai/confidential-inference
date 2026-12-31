@@ -51,7 +51,7 @@ use tokio::sync::watch;
 
 use crate::{
     NoAnswer,
-    key_limits::{KeyPolicy, RateLimit},
+    key_limits::{KeyLimits, KeyPolicy, RateLimit},
 };
 
 pub const WHOAMI_PATH: &str = "/inference/whoami";
@@ -125,17 +125,24 @@ impl Config {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Whoami {
+struct WhoamiAuth {
     key_id: String,
     #[serde(default)]
     org_id: Option<String>,
     #[serde(default)]
     expires_at: Option<String>,
-    /// Deserialized lazily after authorization and expiry checks so malformed
-    /// or out-of-range limits can never turn an explicit denial into `Down`
-    /// and trigger stale-cache fallback.
+    /// Ignored during the authorization pass so malformed or nested `limits`
+    /// are never deserialized before org and expiry denials run.
     #[serde(default)]
-    limits: Option<serde_json::Value>,
+    #[allow(dead_code)]
+    limits: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WhoamiLimitsEnvelope {
+    #[serde(default)]
+    limits: Option<WhoamiLimits>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -210,6 +217,9 @@ struct CloudKeysInner {
     /// Maximum age for serving a cached live key while Cloud is down; `None`
     /// means unbounded (still bounded by `expiresAt` and `limited_at`).
     stale_ttl: Option<Duration>,
+    /// Shared org limit store updated immediately on every accepted refresh
+    /// (foreground or background).
+    key_limits: Option<Arc<KeyLimits>>,
 }
 
 pub struct CloudKeys {
@@ -318,8 +328,19 @@ impl CloudKeys {
                 limited_at: Mutex::new(None),
                 answer_ttl: ANSWER_TTL,
                 stale_ttl,
+                key_limits: None,
             }),
         })
+    }
+
+    /// Publish accepted org limits directly into `limits` on every refresh
+    /// (foreground or background).
+    #[must_use]
+    pub fn with_key_limits(mut self, limits: Arc<KeyLimits>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.key_limits = Some(limits);
+        }
+        self
     }
 
     /// Shorter answer times, for tests. Pass `None` for `stale_ttl` to disable
@@ -487,6 +508,12 @@ impl CloudKeysInner {
         let asked = Instant::now();
         match self.ask(bearer).await {
             Ok(key) => self.complete(digest, Answer { asked, key }),
+            Err(Unanswered::MalformedLimits { expires_at }) => {
+                if let Some(new_expires_at) = expires_at {
+                    self.tighten_expiry(&digest, asked, new_expires_at);
+                }
+                self.stale(&digest)
+            }
             Err(Unanswered::Down) => self.stale(&digest),
             // Cloud limits the gateway's address after refused keys, which a
             // caller can cause: no stale answer then, or a revoked key could
@@ -497,6 +524,21 @@ impl CloudKeysInner {
                 self.mark_limited(Instant::now());
                 Err(NoAnswer)
             }
+        }
+    }
+
+    /// Persist a newly imposed or tighter `expiresAt` from an authorized `200`
+    /// whose `limits` failed validation so stale serving cannot outlive it.
+    fn tighten_expiry(&self, digest: &[u8; 32], asked: Instant, new_expires_at: SystemTime) {
+        let mut answers = self.lock();
+        if let Some(kept) = answers.get_mut(digest)
+            && kept.asked < asked
+            && let Some(kept_key) = kept.key.as_mut()
+            && kept_key
+                .expires_at
+                .is_none_or(|existing| new_expires_at < existing)
+        {
+            kept_key.expires_at = Some(new_expires_at);
         }
     }
 
@@ -552,18 +594,27 @@ impl CloudKeysInner {
         if decision.is_some() && cleared_at.is_some_and(|at| answer.asked <= at) {
             return Err(NoAnswer);
         }
-        if let Some(kept) = answers.get_mut(&digest) {
+        let result = if let Some(kept) = answers.get_mut(&digest) {
             if kept.asked < answer.asked {
                 *kept = answer;
             }
-            return Ok(live(kept));
+            live(kept)
+        } else {
+            if answers.len() >= MAX_KEPT {
+                answers.clear();
+                *cleared_at = Some(Instant::now());
+            }
+            answers.insert(digest, answer);
+            decision
+        };
+        drop(cleared_at);
+        drop(answers);
+        if let Some(ref verified) = result
+            && let Some(limits) = &self.key_limits
+        {
+            limits.set_org_policy(&verified.limit_key(), verified.limits, verified.observed_at);
         }
-        if answers.len() >= MAX_KEPT {
-            answers.clear();
-            *cleared_at = Some(Instant::now());
-        }
-        answers.insert(digest, answer);
-        Ok(decision)
+        Ok(result)
     }
 
     fn kept(
@@ -620,7 +671,7 @@ impl CloudKeysInner {
         let body = crate::admin_client::bounded_body(response, MAX_ANSWER_BYTES)
             .await
             .map_err(|_| Unanswered::Down)?;
-        let whoami: Whoami = serde_json::from_slice(&body).map_err(|_| Unanswered::Down)?;
+        let whoami: WhoamiAuth = serde_json::from_slice(&body).map_err(|_| Unanswered::Down)?;
         // The record ID keys limits and log pseudonyms: a malformed one is
         // no answer, not a shared identity.
         if !is_safe_id(&whoami.key_id) {
@@ -648,21 +699,21 @@ impl CloudKeysInner {
         if expires_at.is_some_and(|at| at <= SystemTime::now()) {
             return Ok(None);
         }
-        let limits = match whoami.limits {
-            Some(raw) if !raw.is_null() => {
-                let parsed: WhoamiLimits =
-                    serde_json::from_value(raw).map_err(|_| Unanswered::Down)?;
+        let envelope: WhoamiLimitsEnvelope = serde_json::from_slice(&body)
+            .map_err(|_| Unanswered::MalformedLimits { expires_at })?;
+        let limits = match envelope.limits {
+            Some(parsed) => {
                 let policy = KeyPolicy {
                     rate_limit: parsed.rate_limit,
                     token_budget: None,
                     concurrency: parsed.concurrency,
                 };
                 if !policy.is_valid() {
-                    return Err(Unanswered::Down);
+                    return Err(Unanswered::MalformedLimits { expires_at });
                 }
                 (!policy.is_unlimited()).then_some(policy)
             }
-            _ => None,
+            None => None,
         };
         Ok(Some(KeptKey {
             key_id: whoami.key_id,
@@ -683,6 +734,9 @@ impl CloudKeysInner {
 enum Unanswered {
     /// No answer, a `5xx`, or an answer that is not a whoami.
     Down,
+    /// Authorized `200` whose `limits` failed validation; carries any validated
+    /// future `expiresAt` so stale cache entries cannot outlive it.
+    MalformedLimits { expires_at: Option<SystemTime> },
     /// `429`: Cloud limits the gateway's address.
     Limited,
 }

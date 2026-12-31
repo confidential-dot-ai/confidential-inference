@@ -216,6 +216,10 @@ struct Inner {
     /// key, so a warm cache hit from another key of the same org cannot revert
     /// a newer org limit update or clear.
     policy_observed_at: HashMap<String, Instant>,
+    /// Monotonic floor set whenever the Cloud policy map clears at
+    /// `MAX_POLICIES`, so pre-eviction warm cache hits cannot reinstate
+    /// superseded overrides.
+    min_observed_at: Option<Instant>,
     buckets: HashMap<String, Bucket>,
     local: HashMap<String, LocalSpend>,
     admin: HashMap<String, (i64, u64)>,
@@ -255,6 +259,12 @@ impl KeyLimits {
     ) {
         let mut inner = self.lock();
         if inner
+            .min_observed_at
+            .is_some_and(|floor| observed_at < floor)
+        {
+            return;
+        }
+        if inner
             .policy_observed_at
             .get(limit_key)
             .is_some_and(|last_observed| observed_at < *last_observed)
@@ -266,6 +276,7 @@ impl KeyLimits {
         {
             inner.policy_observed_at.clear();
             inner.policies.clear();
+            inner.min_observed_at = Some(Instant::now());
         }
         inner
             .policy_observed_at
@@ -288,6 +299,7 @@ impl KeyLimits {
             if inner.policies.len() >= MAX_POLICIES && !inner.policies.contains_key(limit_key) {
                 inner.policies.clear();
                 inner.policy_observed_at.clear();
+                inner.min_observed_at = Some(Instant::now());
                 inner
                     .policy_observed_at
                     .insert(limit_key.to_owned(), observed_at);
@@ -992,5 +1004,68 @@ mod tests {
         limits.set_org_policy("org:org-a", None, t1);
         assert_eq!(limits.admit("org:org-a", NOON), Ok(()));
         assert_eq!(limits.admit("org:org-a", NOON), Ok(()));
+    }
+
+    #[test]
+    fn eviction_floor_blocks_pre_eviction_cached_credentials_from_reinstating_override() {
+        let limits = KeyLimits::new();
+        limits.set_default(KeyPolicy {
+            rate_limit: None,
+            token_budget: None,
+            concurrency: Some(1),
+        });
+        let t0 = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
+        let t1 = t0 + std::time::Duration::from_secs(1);
+
+        // High-limit override at t0, then superseded back to default at t1.
+        limits.set_org_policy(
+            "org:target",
+            Some(KeyPolicy {
+                rate_limit: None,
+                token_budget: None,
+                concurrency: Some(50),
+            }),
+            t0,
+        );
+        assert_eq!(limits.concurrency("org:target"), Some(50));
+        limits.set_org_policy("org:target", None, t1);
+        assert_eq!(limits.concurrency("org:target"), Some(1));
+
+        // Fill policy_observed_at to MAX_POLICIES and trigger eviction.
+        {
+            let mut inner = limits.lock();
+            for index in 0..MAX_POLICIES {
+                inner.policy_observed_at.insert(format!("org:fill-{index}"), t1);
+            }
+        }
+        let trigger_time = Instant::now();
+        limits.set_org_policy("org:trigger", None, trigger_time);
+
+        // Pre-eviction warm cached credential at t0 must not reinstate concurrency 50.
+        limits.set_org_policy(
+            "org:target",
+            Some(KeyPolicy {
+                rate_limit: None,
+                token_budget: None,
+                concurrency: Some(50),
+            }),
+            t0,
+        );
+        assert_eq!(limits.concurrency("org:target"), Some(1));
+
+        // Fresh post-eviction observation updates cleanly.
+        let post_eviction = Instant::now() + std::time::Duration::from_secs(1);
+        limits.set_org_policy(
+            "org:target",
+            Some(KeyPolicy {
+                rate_limit: None,
+                token_budget: None,
+                concurrency: Some(8),
+            }),
+            post_eviction,
+        );
+        assert_eq!(limits.concurrency("org:target"), Some(8));
     }
 }

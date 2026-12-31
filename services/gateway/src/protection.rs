@@ -95,7 +95,7 @@ pub struct ProtectionState {
     /// Refusals that drain their body at once (`drain_body`).
     refusal_drains: Arc<Semaphore>,
     address_slots: Arc<Mutex<HashMap<IpAddr, Arc<Semaphore>>>>,
-    key_slots: Arc<Mutex<HashMap<String, KeySlots>>>,
+    key_slots: Arc<Mutex<HashMap<String, usize>>>,
     addresses: Arc<Mutex<AddressWindows>>,
 }
 
@@ -103,9 +103,6 @@ struct AddressWindows {
     entries: HashMap<IpAddr, AddressWindow>,
     last_pruned: Instant,
 }
-
-/// A key's slots and the limit they were made with.
-type KeySlots = (usize, Arc<Semaphore>);
 
 #[derive(Clone, Copy)]
 struct AddressWindow {
@@ -115,7 +112,24 @@ struct AddressWindow {
 
 /// One slot of a key's concurrency limit (`ProtectionState::key_slot`).
 pub struct KeySlot {
-    _permit: OwnedSemaphorePermit,
+    slots: Arc<Mutex<HashMap<String, usize>>>,
+    key_id: String,
+}
+
+impl Drop for KeySlot {
+    fn drop(&mut self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = slots.get_mut(&self.key_id) {
+            if *active <= 1 {
+                slots.remove(&self.key_id);
+            } else {
+                *active -= 1;
+            }
+        }
+    }
 }
 
 pub struct InferencePermits {
@@ -163,26 +177,16 @@ impl ProtectionState {
         key_concurrency: Option<usize>,
     ) -> Result<KeySlot, CapacityError> {
         let limit = key_concurrency.unwrap_or(self.config.per_key_concurrency);
-        let key_slots = {
-            let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
-            if let Some(slot) = slots.get_mut(key_id) {
-                // A changed limit takes new slots. Requests that hold the old
-                // ones finish on them, so the key can briefly exceed the new
-                // limit by those requests.
-                if slot.0 != limit {
-                    *slot = (limit, Arc::new(Semaphore::new(limit)));
-                }
-                slot.1.clone()
-            } else {
-                let semaphore = Arc::new(Semaphore::new(limit));
-                slots.insert(key_id.to_owned(), (limit, semaphore.clone()));
-                semaphore
-            }
-        };
-        key_slots
-            .try_acquire_owned()
-            .map(|permit| KeySlot { _permit: permit })
-            .map_err(|_| CapacityError)
+        let mut slots = self.key_slots.lock().map_err(|_| CapacityError)?;
+        let active = slots.get(key_id).copied().unwrap_or(0);
+        if active >= limit {
+            return Err(CapacityError);
+        }
+        slots.insert(key_id.to_owned(), active + 1);
+        Ok(KeySlot {
+            slots: Arc::clone(&self.key_slots),
+            key_id: key_id.to_owned(),
+        })
     }
 
     /// Reserve one bounded queue slot and one execution slot for a request
@@ -1203,5 +1207,28 @@ mod tests {
         }
         let fresh: IpAddr = "192.0.2.55".parse().unwrap_or_else(|_| unreachable!());
         assert!(state.accept_address(fresh));
+    }
+
+    #[test]
+    fn key_slot_reduction_keeps_in_flight_requests_counted() {
+        let state = ProtectionState::new(ProtectionConfig::default());
+        let first = state
+            .key_slot("org:alpha", Some(2))
+            .unwrap_or_else(|_| unreachable!());
+        let second = state
+            .key_slot("org:alpha", Some(2))
+            .unwrap_or_else(|_| unreachable!());
+        // Limit reduced from 2 -> 1 while 2 are in flight: no new slot granted.
+        assert!(state.key_slot("org:alpha", Some(1)).is_err());
+        // Dropping 1 still leaves 1 active (>= new limit 1): still rejected.
+        drop(first);
+        assert!(state.key_slot("org:alpha", Some(1)).is_err());
+        // Dropping the 2nd leaves 0 active (< 1): now a slot is granted.
+        drop(second);
+        let third = state
+            .key_slot("org:alpha", Some(1))
+            .unwrap_or_else(|_| unreachable!());
+        assert!(state.key_slot("org:alpha", Some(1)).is_err());
+        drop(third);
     }
 }

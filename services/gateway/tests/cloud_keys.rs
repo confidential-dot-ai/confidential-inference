@@ -1261,17 +1261,23 @@ async fn dynamic_org_limit_update_and_clear_without_leaking_permits_or_stale_rev
 
     // Cloud clears Org Alpha's custom limits (back to default concurrency: 1)
     // while Key A is still in flight. Wait past answer_ttl and refresh via Key B.
+    // Key A is still active (in-flight count == 1 >= new limit 1), so Key B
+    // must NOT get an extra slot until Key A finishes.
     cloud.answer(
         &key_b,
         StatusCode::OK,
         r#"{"keyId":"ik-b","orgId":"org-alpha"}"#,
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+    assert_eq!(
+        send_chat(&app, &key_b).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
 
-    // Release Key A: its old permit drops cleanly without leaking.
+    // Release Key A: its slot drops cleanly to 0, so Key B now succeeds.
     gate.release.notify_waiters();
     assert_eq!(in_flight_a.await??, StatusCode::OK);
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
 
     // Now Cloud keeps key_a returning cleared limits too; verify Org Alpha is
     // back to default concurrency 1 with zero leaked permits.
@@ -1356,5 +1362,179 @@ async fn warm_cache_hit_on_older_key_never_reverts_newer_org_limit()
         send_chat(&app, &key_a).await?.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_refresh_publishes_reduced_org_limits_immediately_to_other_keys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (key_a, key_b) = (key('a'), key('b'));
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha","limits":{"concurrency":2}}"#,
+    );
+    cloud.answer(
+        &key_b,
+        StatusCode::OK,
+        r#"{"keyId":"ik-b","orgId":"org-alpha","limits":{"concurrency":2}}"#,
+    );
+    let defaults = KeyPolicy {
+        rate_limit: Some(RateLimit {
+            requests_per_minute: 1_000,
+            burst: Some(1_000),
+        }),
+        token_budget: None,
+        concurrency: Some(1),
+    };
+    let keys = store_of(
+        cloud.clone(),
+        Duration::from_millis(400),
+        Duration::from_secs(60),
+        defaults,
+        true,
+        None,
+    )
+    .await?;
+    let gate = Arc::new(GatedUpstream::default());
+    let app = gateway_app(keys, start_gated_upstream(gate.clone()).await?);
+
+    // Warm Key A at t0, then Key B at t0 + 150ms so Key B stays outside its
+    // proactive-refresh window while Key A enters its last quarter.
+    gate.hold.store(false, Ordering::SeqCst);
+    assert_eq!(send_chat(&app, &key_a).await?.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(send_chat(&app, &key_b).await?.status(), StatusCode::OK);
+    assert_eq!(cloud.served(), 2);
+
+    // Cloud reduces Org Alpha's concurrency to 1 for Key A.
+    cloud.answer(
+        &key_a,
+        StatusCode::OK,
+        r#"{"keyId":"ik-a","orgId":"org-alpha","limits":{"concurrency":1}}"#,
+    );
+
+    // Enter last quarter of Key A's answer_ttl (310ms >= 300ms, < 400ms; Key B
+    // is only ~160ms old) and send one warm-cache request on Key A to trigger a
+    // proactive background refresh.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(send_chat(&app, &key_a).await?.status(), StatusCode::OK);
+
+    // Wait for the background refresh to hit Cloud and publish into KeyLimits.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while cloud.served() < 3 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cloud.served(), 3);
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Without Key A sending another foreground request, Key B immediately
+    // observes the reduced concurrency 1: one in-flight Key B request blocks
+    // a second concurrent Key B request with 429.
+    gate.hold.store(true, Ordering::SeqCst);
+    let app_b = app.clone();
+    let k_b = key_b.clone();
+    let entered = gate.entered.notified();
+    let in_flight_b = tokio::spawn(async move {
+        let resp = send_chat(&app_b, &k_b).await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let _ = to_bytes(resp.into_body(), 1 << 16).await;
+        Ok::<_, String>(status)
+    });
+    entered.await;
+
+    assert_eq!(
+        send_chat(&app, &key_b).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(cloud.served(), 3);
+
+    gate.hold.store(false, Ordering::SeqCst);
+    gate.release.notify_waiters();
+    assert_eq!(in_flight_b.await??, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deeply_nested_limits_never_blocks_org_or_expiry_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let (k_org, k_exp) = (key('o'), key('e'));
+    cloud.answer(&k_org, StatusCode::OK, LIVE);
+    cloud.answer(&k_exp, StatusCode::OK, LIVE);
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(60),
+        Duration::from_secs(60),
+        KeyPolicy::default(),
+    )
+    .await?;
+
+    // Cache both keys as live first.
+    assert_eq!(store.lookup(&k_org).await, Ok(Some("ik-live".into())));
+    assert_eq!(store.lookup(&k_exp).await, Ok(Some("ik-live".into())));
+
+    // Build a 200-level nested JSON subtree (exceeds Serde's default 128 depth).
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    cloud.answer(
+        &k_org,
+        StatusCode::OK,
+        &format!(r#"{{"keyId":"ik-live","orgId":"org-other","limits":{deep}}}"#),
+    );
+    cloud.answer(
+        &k_exp,
+        StatusCode::OK,
+        &format!(
+            r#"{{"keyId":"ik-live","orgId":"org-tenant","expiresAt":"2020-01-01T00:00:00Z","limits":{deep}}}"#
+        ),
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(store.lookup(&k_org).await, Ok(None));
+    assert_eq!(store.lookup(&k_exp).await, Ok(None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_limits_still_persists_newly_imposed_expires_at_for_outage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cloud = Arc::new(Cloud::default());
+    let k = key('x');
+    cloud.answer(&k, StatusCode::OK, LIVE);
+    // Unbounded stale_ttl (None) so only expiresAt can bound outage serving.
+    let store = store(
+        cloud.clone(),
+        Duration::from_millis(60),
+        None,
+        KeyPolicy::default(),
+    )
+    .await?;
+
+    // Cache non-expiring live key.
+    assert_eq!(store.lookup(&k).await, Ok(Some("ik-live".into())));
+
+    // Cloud adds a valid future expiresAt (+250ms) alongside invalid concurrency: 0.
+    let expires_at = time::OffsetDateTime::now_utc() + time::Duration::milliseconds(250);
+    let expires_rfc3339 = expires_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| e.to_string())?;
+    cloud.answer(
+        &k,
+        StatusCode::OK,
+        &format!(
+            r#"{{"keyId":"ik-live","orgId":"org-tenant","expiresAt":"{expires_rfc3339}","limits":{{"concurrency":0}}}}"#
+        ),
+    );
+
+    // Wait past answer_ttl (but before expiresAt): malformed limits triggers
+    // stale fallback while persisting the tighter expiresAt on the cache entry.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(store.lookup(&k).await, Ok(Some("ik-live".into())));
+
+    // Subsequent Cloud outage + time passes beyond expiresAt: must be refused.
+    cloud.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(store.lookup(&k).await, Ok(None));
     Ok(())
 }
