@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schema", "product", "channel", "version", "source", "c8s_ref", "allowlist_sha256", "allowlist_url"],
+  "properties": {
+    "schema": {"const": "c8s.allowlist-manifest/v1"},
+    "product": {"type": "string", "minLength": 1},
+    "channel": {"type": "string", "minLength": 1},
+    "version": {"$ref": "boot-manifest.schema.json#/$defs/version"},
+    "source": {"$ref": "common.schema.json#/$defs/source"},
+    "c8s_ref": {"$ref": "common.schema.json#/$defs/manifestRef"},
+    "allowlist_sha256": {"$ref": "common.schema.json#/$defs/sha256"},
+    "allowlist_url": {"$ref": "common.schema.json#/$defs/https"}
+  },
+  "additionalProperties": false
+}
