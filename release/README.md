@@ -199,6 +199,20 @@ controller), the chart release name, namespace, and Kubernetes version, the
 `tests/fixtures/deployments/` holds two example environments (`staging` and
 `production`) with example addresses for the tests.
 
+## Render a channel allowlist manifest
+
+`scripts/render-allowlist-manifest.py` writes the `c8s.allowlist-manifest/v1`
+document of one channel of a release. The document gives the release tag, the
+source commit, the URL and SHA-256 of the C8s release manifest, and the
+SHA-256 and release download URL of `allowlist-<channel>.json`. It copies no
+content of either document. The allowlist must be canonical JSON (RFC 8785)
+with no trailing newline, and its `schema` member must be `c8s.allowlist/v2`.
+The tool does not check the other members of the allowlist, and it hashes the
+C8s release manifest without parsing it. It refuses floats, integers beyond
+2^53-1 and member names outside the Basic Multilingual Plane. The tool reads
+only its flags and the files that they name. It writes the manifest in the
+same canonical form and prints the manifest's SHA-256.
+
 ## Change the C8s release
 
 ```sh
